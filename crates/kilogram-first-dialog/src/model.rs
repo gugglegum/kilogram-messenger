@@ -106,6 +106,8 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consent: Option<super::consent::State>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal: Option<super::renewal::State>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<super::connection::State>,
 }
 #[derive(Deserialize)]
@@ -136,6 +138,8 @@ impl Setup {
     pub fn retain_ownership(&self) -> SetupOwnership {
         SetupOwnership {_file:self._lock.clone()}
     }
+    /// Proof of the same retained file object, never an unlock/reopen bypass.
+    pub fn retains_ownership(&self,held:&SetupOwnership)->bool{Arc::ptr_eq(&self._lock,&held._file)}
     pub fn pre_spawn_cleanup_unconfirmed(&self) -> bool {
         self.pre_spawn_cleanup_unconfirmed
     }
@@ -189,6 +193,7 @@ impl Setup {
         if let Some(state) = &record.consent {
             state.validate()?;
         }
+        if let Some(state)=&record.renewal {state.validate()?;}
         Ok(())
     }
     pub fn begin(home: &Path, invite: Option<Artifact>) -> Result<Self> {
@@ -240,6 +245,7 @@ impl Setup {
             acknowledged: false,
             public: None,
             consent: None,
+            renewal: None,
             connection: None,
         };
         Self::validate(&record, &home)?;

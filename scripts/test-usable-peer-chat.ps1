@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Exe,[Parameter(Mandatory)][string]$Evidence,[int]$Samples=10,[ValidateRange(0,360)][int]$IdleSeconds=0,[ValidateRange(0,45000)][int]$MaxMessageMs=0,[switch]$Recovery,[switch]$CheckpointRefusal,[switch]$RequireLatency,[switch]$LegacyMigration,[switch]$ConfirmationRegression,[switch]$Probe,[switch]$LocalReceiver,[ValidateSet('local-fixture','LAN','different-networks')][string]$Network='local-fixture')
+param([Parameter(Mandatory)][string]$Exe,[Parameter(Mandatory)][string]$Evidence,[int]$Samples=10,[ValidateRange(0,360)][int]$IdleSeconds=0,[ValidateRange(0,45000)][int]$MaxMessageMs=0,[switch]$Recovery,[switch]$CheckpointRefusal,[switch]$RequireLatency,[switch]$LegacyMigration,[switch]$ConfirmationRegression,[switch]$Continuity,[switch]$ContinuityLateProposal,[switch]$ContinuityStartupExpiry,[switch]$ContinuitySimultaneous,[switch]$Probe,[switch]$LocalReceiver,[ValidateSet('local-fixture','LAN','different-networks')][string]$Network='local-fixture')
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 [Diagnostics.Process]::GetCurrentProcess().PriorityClass='BelowNormal'
 $root=Split-Path $PSScriptRoot -Parent;$Evidence=[IO.Path]::GetFullPath($Evidence)
@@ -9,8 +9,9 @@ Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell
 $inputs=[ordered]@{}
 foreach($path in @($PSCommandPath,(Join-Path $PSScriptRoot 'test-usable-peer-chat.py'),(Join-Path $PSScriptRoot 'migration-s5-l1-deadline.ps1'),[IO.Path]::GetFullPath($Exe),(Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Exe))) 'kilogram-cli.exe'),(Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Exe))) 'kilogram-bootstrap.exe'))){$inputs[$path]=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()}
 if($Probe){foreach($name in @('test-usable-peer-probe.py','test-usable-peer-receiver.ps1')){$path=Join-Path $PSScriptRoot $name;$inputs[$path]=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()}}
+if($Continuity){$path=Join-Path $PSScriptRoot 'test-usable-peer-continuity.py';$inputs[$path]=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()}
 $inputs|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8
-@{samples_per_direction=$Samples;idle_seconds=$IdleSeconds;recovery=[bool]$Recovery;checkpoint_refusal=[bool]$CheckpointRefusal;require_latency=[bool]$RequireLatency;max_message_ms=$MaxMessageMs;legacy_migration=[bool]$LegacyMigration;confirmation_regression=[bool]$ConfirmationRegression;probe=[bool]$Probe;local_receiver=[bool]$LocalReceiver;network=$Network}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'invocation.json') -Encoding UTF8
+@{samples_per_direction=$Samples;idle_seconds=$IdleSeconds;recovery=[bool]$Recovery;checkpoint_refusal=[bool]$CheckpointRefusal;require_latency=[bool]$RequireLatency;max_message_ms=$MaxMessageMs;legacy_migration=[bool]$LegacyMigration;confirmation_regression=[bool]$ConfirmationRegression;continuity=[bool]$Continuity;continuity_late_proposal=[bool]$ContinuityLateProposal;continuity_startup_expiry=[bool]$ContinuityStartupExpiry;continuity_simultaneous=[bool]$ContinuitySimultaneous;probe=[bool]$Probe;local_receiver=[bool]$LocalReceiver;network=$Network}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'invocation.json') -Encoding UTF8
 $env:KILOGRAM_TEST_OD2_TIMINGS='1'
 $env:KILOGRAM_TEST_OD2_TIMING_DIRECTORY=(Join-Path $Evidence 'timings')
 . "$PSScriptRoot/migration-s5-l1-deadline.ps1"
@@ -25,6 +26,12 @@ try {
         $si.Arguments='-X utf8 -B "'+(Join-Path $PSScriptRoot 'test-usable-peer-probe.py')+'" --exe "'+[IO.Path]::GetFullPath($Exe)+'" --evidence "'+(Join-Path $Evidence 'case')+'" --samples '+$Samples+' --network '+$Network+$(if($LocalReceiver){' --local-receiver'}else{''})
     }
     if($ConfirmationRegression){if(!$LegacyMigration -or $Probe){throw 'Confirmation regression requires disposable legacy migration'};$si.Arguments+=' --confirmation-regression'}
+    if($Continuity){
+        if($Probe -or $Recovery -or $CheckpointRefusal -or $RequireLatency -or $LegacyMigration -or $ConfirmationRegression -or $IdleSeconds -gt 0 -or $MaxMessageMs -gt 0 -or $Network -cne 'local-fixture'){throw 'Separate closed continuity contract'}
+        $si.Arguments='-X utf8 -B "'+(Join-Path $PSScriptRoot 'test-usable-peer-continuity.py')+'" --exe "'+[IO.Path]::GetFullPath($Exe)+'" --evidence "'+(Join-Path $Evidence 'case')+'" --samples '+$Samples+' --seconds 840'
+        if($ContinuityLateProposal){$si.Arguments+=' --late-proposal'};if($ContinuityStartupExpiry){$si.Arguments+=' --startup-expiry'};if($ContinuitySimultaneous){$si.Arguments+=' --simultaneous'}
+    }
+    if(($ContinuityLateProposal -or $ContinuityStartupExpiry -or $ContinuitySimultaneous) -and !$Continuity){throw 'Special continuity check requires continuity mode'};if(([int][bool]$ContinuityLateProposal+[int][bool]$ContinuityStartupExpiry+[int][bool]$ContinuitySimultaneous) -gt 1){throw 'Separate continuity branches'}
     $si.UseShellExecute=$false;$si.CreateNoWindow=$true;$si.RedirectStandardOutput=$true;$si.RedirectStandardError=$true
     $p=[Diagnostics.Process]::Start($si);$guard.VerifyChild($p)
     $out=[IO.File]::Create((Join-Path $Evidence 'stdout.log'));$err=[IO.File]::Create((Join-Path $Evidence 'stderr.log'))

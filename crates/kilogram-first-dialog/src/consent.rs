@@ -22,6 +22,13 @@ use std::{
 
 const INPUT_CAP: usize = 160 * 1024;
 pub(super) const TTL: u64 = 30 * 86400;
+/// Shorter local intervals support real expiry checks without clock changes.
+/// This can never extend the protocol's existing thirty-day maximum.
+pub fn requested_ttl()->Result<u64>{
+    let ttl=std::env::var("KILOGRAM_PEER_PERMISSION_SECONDS").ok().map(|s|s.parse::<u64>()).transpose()?.unwrap_or(TTL);
+    ensure!((1..=TTL).contains(&ttl),"Permission interval1..2592000");Ok(ttl)
+}
+pub fn saved_peers(setup:&Setup)->Result<[wire::RootVerifiedCredential;2]>{get_inputs(setup,false)?.peers()}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Failure {
@@ -474,11 +481,15 @@ fn lineage(setup: &Setup, inputs: &Inputs, blobs: &[Vec<u8>; 2]) -> Result<()> {
     Ok(())
 }
 pub fn period(setup: &Setup) -> Result<(u64, u64)> {
+    if let Some(p)=crate::renewal::active(setup)? {return Ok((p.body.not_before,p.body.expires));}
     Ok(get_inputs(setup, false)?.interval())
 }
 
 /// Exact accepted final references for the connection adapter; no DB claim.
 pub(super) fn connection_refs(setup: &Setup) -> Result<[String; 2]> {
+    if let Some(p)=crate::renewal::active(setup)? {
+        valid_interval(p.body.not_before,p.body.expires,now()?)?;return p.references();
+    }
     review(setup, true)?;
     let state = setup.record.consent.as_ref().context("Consent")?;
     let envelope = Envelope::decode(
@@ -769,6 +780,31 @@ fn public_file(setup: &Setup, name: &str, raw: &[u8]) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Reuse the single-Root ceremony without replacing initial immutable files.
+pub(crate) fn renewal_parts(setup:&Setup,exe:&Path,nb:u64,ttl:u64,proposals:Option<&[String;2]>,cancel:Arc<AtomicBool>)->Result<[String;2]>{
+    let inputs=candidate_inputs(setup,nb,ttl)?;
+    let dir=tempfile::Builder::new().prefix(".renewal-sign-").tempdir_in(&setup.home)?;
+    let mut output=[String::new(),String::new()];
+    for slot in 0..2 {
+        stopped(&cancel)?;
+        let path=dir.path().join(format!("slot-{slot}.bin"));
+        let mut args=argv(&inputs,setup,slot,&path,proposals.is_some())?;
+        if let Some(p)=proposals {
+            let input=dir.path().join(format!("slot-{slot}.proposal"));
+            model::write(&input,&artifact::unhex(&p[slot],16*1024)?,false)?;
+            let at=args.iter().position(|a|a=="--proposal-file").context("Proposal argument")?;
+            args[at+1]=input.into_os_string();
+        }
+        if let Err(error)=helper::public_command(exe,&args,cancel.clone()){
+            // Preserve a possibly still-used scratch directory on an unknown
+            // helper outcome. The caller durably blocks further maintenance.
+            if error.downcast_ref::<helper::HelperError>()==Some(&helper::HelperError::CleanupUnconfirmed){let _=dir.keep();}
+            return Err(error);
+        }
+        output[slot]=artifact::hex(&model::read(&path,16*1024)?);
+    }
+    dir.close()?;Ok(output)
+}
 fn failed_helper(
     result: Result<()>,
     record: impl FnOnce() -> Result<()>,
@@ -804,7 +840,7 @@ fn execute_with(
     match action {
         Action::Propose => {
             ensure!(r == 0, Failure::WrongRole);
-            freeze(setup, now()?, TTL)?;
+            freeze(setup, now()?, requested_ttl()?)?;
         }
         Action::Cosign => ensure!(r == 1, Failure::WrongRole),
         Action::Import => setup.consent_confirmed = false,

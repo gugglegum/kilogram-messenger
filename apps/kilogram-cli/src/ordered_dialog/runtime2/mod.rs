@@ -10,6 +10,7 @@ use wire::{Id, Value, a, b, opt, u};
 pub mod admin;
 mod admission;
 pub mod config;
+pub mod continuity;
 mod data;
 mod diagnostics;
 pub mod discovery;

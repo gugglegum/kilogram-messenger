@@ -60,6 +60,7 @@ pub struct Chat {
     executable: PathBuf,
     session: Option<Session>,
     cleanup_unconfirmed: bool,
+    return_setup: Option<mpsc::SyncSender<Setup>>,
 }
 
 enum Session {
@@ -102,6 +103,7 @@ impl Chat {
             executable,
             session: None,
             cleanup_unconfirmed: false,
+            return_setup: None,
         }
     }
 
@@ -111,6 +113,9 @@ impl Chat {
         let mut chat = Self::new(setup.home.clone(), executable);
         chat.initial_setup = Some(setup);
         chat
+    }
+    pub fn from_recoverable_setup(setup:Setup,executable:PathBuf,returned:mpsc::SyncSender<Setup>)->Self{
+        let mut chat=Self::from_owned_setup(setup,executable);chat.return_setup=Some(returned);chat
     }
 
     pub fn connect(&mut self, mode: Mode, instance: Option<&str>) -> Result<ChatStatus> {
@@ -373,6 +378,7 @@ impl Chat {
                                 stop.graceful && stop.reaped && stop.eof && stop.exit == Some(0)
                             }) && !setup.home.join("connection/ipc.json").exists()));
                     self.cleanup_unconfirmed |= !stopped;
+                    if stopped && self.return_setup.is_some() {self.initial_setup=Some(setup);}
                     break;
                 }
                 if Instant::now() >= end {
@@ -388,6 +394,16 @@ impl Chat {
             "Owned runtime cleanup unconfirmed"
         );
         Ok(())
+    }
+}
+
+impl Drop for Chat {
+    fn drop(&mut self){
+        // A caller can resume administrative work only after the same strict
+        // ordinary worker/EOF/descriptor closure. Transfer the SAME file lock.
+        if self.session.is_none()&&!self.cleanup_unconfirmed {
+            if let (Some(returned),Some(setup))=(self.return_setup.take(),self.initial_setup.take()) {let _=returned.try_send(setup);}
+        }
     }
 }
 

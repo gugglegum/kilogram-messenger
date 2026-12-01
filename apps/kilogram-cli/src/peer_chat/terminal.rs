@@ -78,17 +78,19 @@ impl Bridge {
 struct Owner {
     thread: std::thread::JoinHandle<()>,
     done: oneshot::Receiver<i32>,
+    returned: mpsc::Receiver<Setup>,
 }
 async fn start(setup: Setup, ui: &Ui) -> Result<(Owner, Arc<Bridge>)> {
     let (commands, input) = io::pipe()?;
     let (stdout, output) = io::pipe()?;
     let (done_tx, done) = oneshot::channel();
+    let (returned_tx, returned) = mpsc::sync_channel(1);
     let thread = std::thread::Builder::new()
         .name("peer-chat-owner".into())
         .spawn(move || {
-            let code = crate::terminal_chat::run_product_owned(
+            let code = crate::terminal_chat::run_product_recoverable(
                 setup,
-                true,
+                returned_tx,
                 io::BufReader::new(commands),
                 output,
             );
@@ -138,15 +140,26 @@ async fn start(setup: Setup, ui: &Ui) -> Result<(Owner, Arc<Bridge>)> {
     timeout(Duration::from_secs(10), ready_rx)
         .await
         .context("Chat readiness deadline")??;
-    Ok((Owner { thread, done }, bridge))
+    Ok((
+        Owner {
+            thread,
+            done,
+            returned,
+        },
+        bridge,
+    ))
 }
 
 pub(super) async fn run(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<()> {
+    while run_once(home.clone(), local, ui).await? {}
+    Ok(())
+}
+async fn run_once(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<bool> {
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
     loop {
         if ui.stop.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(false);
         }
         confirm_pending(local, ui).await?;
         let ready = local.try_lock().is_ok_and(|l| l.ready);
@@ -155,22 +168,25 @@ pub(super) async fn run(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Re
         }
         if let Ok(input) = ui.input.try_lock() {
             match input.try_recv() {
-                Ok(line) if line == "/quit" => return Ok(()),
+                Ok(line) if line.as_str() == "/quit" => return Ok(false),
                 Ok(_) => ui.emit(
                     "notice",
                     "Ожидаю принятие приглашения. /quit — выход.",
                     Value::Null,
                 ),
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(false),
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        tokio::select! {_=tokio::time::sleep(Duration::from_millis(50))=>{},_=&mut ctrl_c=>return Ok(())}
+        tokio::select! {_=tokio::time::sleep(Duration::from_millis(50))=>{},_=&mut ctrl_c=>return Ok(false)}
+    }
+    if !super::continuity::wait_current(local, ui).await? {
+        return Ok(false);
     }
     // Move the same Setup/file lock into the regular owner; never unlock/reopen.
-    let (own_role, setup) = loop {
+    let (own_role, setup, expires) = loop {
         if ui.stop.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(false);
         }
         let mut l = match local.try_lock() {
             Ok(local) => local,
@@ -183,10 +199,22 @@ pub(super) async fn run(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Re
         let role = consent::role(l.setup.as_ref().context("Account setup unavailable")?)?;
         l.chat_started = true;
         let setup = l.setup.take().context("Account ownership unavailable")?;
-        break (role, setup);
+        let (_, expires) = consent::period(&setup)?;
+        break (role, setup, expires);
     };
+    let expected_home = setup.home.clone();
+    let expected_identity = (setup.record.local_id.clone(), setup.record.contexts.clone());
+    let expected_ownership = setup.retain_ownership();
+    let root_ui = ui;
+    let scoped_ui = Ui {
+        stop: Arc::new(AtomicBool::new(false)),
+        ..ui.clone()
+    };
+    let ui = &scoped_ui;
+    let mut repeat = false;
     let (mut owner, bridge) = start(setup, ui).await?;
     let connected = bridge.call("connect", json!({"mode":"start"})).await;
+    let startup_error = connected.as_ref().err().map(|error| format!("{error:#}"));
     let replay = Arc::new(AtomicBool::new(false));
     let presence: reader::Presence = Arc::new(Mutex::new(None));
     let reader = connected
@@ -199,7 +227,9 @@ pub(super) async fn run(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Re
             let ui = ui.clone();
             let replay = replay.clone();
             let presence = presence.clone();
-            tokio::task::spawn_blocking(move || reader::run(home, instance, ui, replay, presence))
+            tokio::task::spawn_blocking(move || {
+                reader::run(home, instance, ui, replay, presence, expires)
+            })
         });
     let mut network_task = None;
     let result=async {
@@ -249,18 +279,26 @@ pub(super) async fn run(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Re
             Ok::<_,anyhow::Error>(())
         }}));
         let mut slot=0usize;
+        let mut renewal_notice=String::new();
         let mut history_cursor:[Option<String>;2]=[None,None];
         loop {
-            if ui.stop.load(Ordering::Acquire){break}
+            if ui.stop.load(Ordering::Acquire)||root_ui.stop.load(Ordering::Acquire){break}
+            if consent::now()?>=expires {repeat=true;break}
+            if let Ok(l)=local.try_lock() && let Some(p)=&l.incoming_renewal
+                && l.public.renewal.as_ref().is_none_or(|own|own.body.id!=p.body.id)
+                && renewal_notice!=p.body.id {
+                    renewal_notice=p.body.id.clone();ui.emit("renewal_available","Собеседник предлагает восстановить разрешение. /renew — посмотреть условия. Текущая переписка продолжается до её срока.",Value::Null);
+            }
             confirm_pending(local,ui).await?;
             if owner.thread.is_finished(){bail!("Owned chat exited before shutdown")}
             let input=ui.input.try_lock().ok().map(|input|input.try_recv());
             let line=match input {
-                Some(Ok(line))=>line,
+                Some(Ok(line))=>line.text,
                 Some(Err(mpsc::TryRecvError::Disconnected))=>break,
                 _=>{tokio::select!{_=tokio::time::sleep(Duration::from_millis(10))=>continue,_=&mut ctrl_c=>break}},
             };
             if line=="/quit"{break}
+            if line=="/renew"{local.lock().map_err(|_|anyhow::anyhow!("Account unavailable"))?.renew_requested=true;repeat=true;break}
             if line=="/resync"{replay.store(true,Ordering::Release);ui.emit("notice","Повторно читаю сохранённую историю; уже показанные сообщения могут повториться.",Value::Null);continue}
             if line=="/status" {
                 let current=presence.lock().ok().and_then(|p|p.as_ref().filter(|(at,_)|at.elapsed()<Duration::from_secs(2)).map(|(_,v)|v.clone()));
@@ -333,7 +371,44 @@ pub(super) async fn run(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Re
     }
     // An ordinary cancelled confirmation is a clean user exit only when all
     // runtime/reader/locator cleanup gates also succeeded.
-    user_result(result).and(observed).and(network_closed)
+    let setup = owner
+        .returned
+        .recv_timeout(Duration::from_secs(3))
+        .context("Clean Setup ownership handoff missing")?;
+    ensure!(
+        setup.home == expected_home
+            && (setup.record.local_id.clone(), setup.record.contexts.clone()) == expected_identity
+            && setup.retains_ownership(&expected_ownership),
+        "Returned profile ownership/identity changed"
+    );
+    {
+        let mut l = local
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Account unavailable"))?;
+        ensure!(l.setup.is_none(), "Duplicate profile owner");
+        l.setup = Some(setup);
+        l.chat_started = false;
+    }
+    // A failed connect is still reported. Only a strictly closed owner and
+    // returned SAME lock may enter the expired read-only UI after that error;
+    // no runtime/reader/locator failure or current permission is reclassified.
+    if result.is_err()
+        && observed.is_ok()
+        && network_closed.is_ok()
+        && !root_ui.stop.load(Ordering::Acquire)
+        && consent::now()? >= expires
+        && let Some(error) = startup_error
+    {
+        root_ui.emit("connection_paused",&format!("Подключение не завершено: {error}. Срок разрешения истёк; прежняя история доступна. /renew — восстановить разрешение."),json!({"primary_error":error,"permission_expired":true}));
+        return Ok(true);
+    }
+    if !repeat {
+        root_ui.stop.store(true, Ordering::Release);
+    }
+    user_result(result)
+        .and(observed)
+        .and(network_closed)
+        .map(|()| repeat)
 }
 
 fn send_notice(value: &Value) -> &'static str {

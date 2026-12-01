@@ -44,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
             && args.get(1).is_some_and(|s| {
                 matches!(
                     s.to_str(),
-                    Some("context2-propose" | "context2-cosign" | "context2-import")
+                    Some("context2-propose" | "context2-cosign" | "context2-import" | "peer-continuity")
                 )
             }));
     if helper {

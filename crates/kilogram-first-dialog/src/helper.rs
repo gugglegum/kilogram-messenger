@@ -176,13 +176,15 @@ pub(super) fn public_command(
     args: &[std::ffi::OsString],
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
+    public_query(exe,args,cancel).map(|_|())
+}
+pub(super) fn public_query(exe:&Path,args:&[std::ffi::OsString],cancel:Arc<AtomicBool>)->Result<Zeroizing<Vec<u8>>>{
     let mut command = Command::new(exe);
     command.args(args);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let _ = runtime.block_on(collect(command, cancel, DEADLINE))?;
-    Ok(())
+    Ok(runtime.block_on(collect(command, cancel, DEADLINE))?)
 }
 
 #[cfg(test)]

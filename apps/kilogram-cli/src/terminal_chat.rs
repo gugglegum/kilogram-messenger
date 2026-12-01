@@ -16,6 +16,7 @@ mod coordinator;
 pub use coordinator::run;
 pub use coordinator::run_product_owner;
 pub use coordinator::run_product_owned;
+pub use coordinator::run_product_recoverable;
 
 const LINE_CAP: usize = 32 * 1024;
 const OUTPUT_CAP: usize = 256 * 1024;

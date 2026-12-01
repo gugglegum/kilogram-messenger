@@ -25,6 +25,10 @@ use std::{
 };
 use tokio::time::timeout;
 use zeroize::Zeroizing;
+#[path = "peer_chat/continuity.rs"]
+mod continuity;
+#[path = "peer_chat/decision.rs"]
+mod decision;
 #[path = "peer_chat/reader.rs"]
 mod reader;
 #[path = "peer_chat/terminal.rs"]
@@ -45,8 +49,9 @@ fn terminal_text(text: &str) -> String {
 #[derive(Clone)]
 struct Ui {
     jsonl: bool,
-    input: Arc<Mutex<mpsc::Receiver<String>>>,
+    input: Arc<Mutex<mpsc::Receiver<decision::Input>>>,
     stop: Arc<AtomicBool>,
+    prompts: Arc<decision::Prompts>,
 }
 #[derive(Debug)]
 struct UserClosed;
@@ -70,9 +75,7 @@ fn user_result(result: Result<()>) -> Result<()> {
 }
 impl Ui {
     fn new(jsonl: bool) -> Self {
-        let (tx, rx) = mpsc::sync_channel(16);
-        let stop = Arc::new(AtomicBool::new(false));
-        let input_stop = stop.clone();
+        let (ui, ingress) = Self::channel(jsonl);
         std::thread::spawn(move || {
             let stdin = io::stdin();
             let mut input = stdin.lock();
@@ -80,21 +83,19 @@ impl Ui {
                 let mut line = String::new();
                 match input.by_ref().take(32 * 1024 + 1).read_line(&mut line) {
                     Ok(0) | Err(_) => {
-                        input_stop.store(true, Ordering::Release);
+                        ingress.close();
                         break;
                     }
                     Ok(_) if line.len() > 32 * 1024 => {
-                        input_stop.store(true, Ordering::Release);
+                        ingress.close();
                         break;
                     }
                     Ok(_) => {
-                        if line.trim_end_matches(['\r', '\n']) == "/quit" {
-                            input_stop.store(true, Ordering::Release);
-                            break;
-                        }
-                        if tx
-                            .send(line.trim_end_matches(['\r', '\n']).to_owned())
+                        let quit = line.trim_end_matches(['\r', '\n']) == "/quit";
+                        if ingress
+                            .line(line.trim_end_matches(['\r', '\n']).to_owned())
                             .is_err()
+                            || quit
                         {
                             break;
                         }
@@ -102,11 +103,7 @@ impl Ui {
                 }
             }
         });
-        Self {
-            jsonl,
-            input: Arc::new(Mutex::new(rx)),
-            stop,
-        }
+        ui
     }
     fn emit(&self, kind: &str, text: &str, value: Value) {
         self.emitted(kind, text, value);
@@ -139,11 +136,11 @@ impl Ui {
         loop {
             self.check_open()?;
             match input.recv_timeout(Duration::from_millis(100)) {
-                Ok(line) if line == command => {
+                Ok(line) if line.as_str() == command => {
                     self.check_open()?;
                     return Ok(());
                 }
-                Ok(line) if line == "/quit" => {
+                Ok(line) if line.as_str() == "/quit" => {
                     self.stop.store(true, Ordering::Release);
                     bail!(UserClosed)
                 }
@@ -222,13 +219,8 @@ mod tests {
         ] {
             ensure!(!same_token(&"a".repeat(64), &bad));
         }
-        let (tx, rx) = mpsc::channel();
-        tx.send("/quit".to_owned())?;
-        let ui = Ui {
-            jsonl: true,
-            input: Arc::new(Mutex::new(rx)),
-            stop: Arc::new(AtomicBool::new(false)),
-        };
+        let (ui, ingress) = Ui::channel(true);
+        ingress.line("/quit".to_owned())?;
         ensure!(
             ui.confirm("Fixture consent", "/accept").is_err() && ui.stop.load(Ordering::Acquire)
         );
@@ -237,16 +229,12 @@ mod tests {
     #[test]
     fn usable_peer_confirmation_eof_and_stop_refuse_late_acceptance() -> Result<()> {
         for stopped in [false, true] {
-            let (tx, rx) = mpsc::channel();
+            let (ui, ingress) = Ui::channel(true);
             if stopped {
-                tx.send("/accept".into())?;
+                ingress.line("/accept".into())?;
+                ingress.close();
             }
-            drop(tx);
-            let ui = Ui {
-                jsonl: true,
-                input: Arc::new(Mutex::new(rx)),
-                stop: Arc::new(AtomicBool::new(stopped)),
-            };
+            drop(ingress);
             ensure!(ui.confirm("Fixture waiting", "/accept").is_err());
             ensure!(ui.stop.load(Ordering::Acquire));
         }
@@ -254,12 +242,7 @@ mod tests {
     }
     #[tokio::test]
     async fn usable_peer_user_close_cancels_pending_network_without_late_action() -> Result<()> {
-        let (_tx, rx) = mpsc::channel();
-        let ui = Ui {
-            jsonl: true,
-            input: Arc::new(Mutex::new(rx)),
-            stop: Arc::new(AtomicBool::new(false)),
-        };
+        let (ui, _ingress) = Ui::channel(true);
         let stop = ui.stop.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -434,6 +417,8 @@ struct Public {
     consent: Option<Envelope>,
     locators: Option<String>,
     address: Option<EndpointAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewal: Option<kilogram_first_dialog::renewal_wire::Packet>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -455,6 +440,18 @@ struct Local {
     incoming: Option<String>,
     peer_identity: Option<kilogram_first_dialog::artifact::Identity>,
     approval: Option<(EndpointId, Artifact)>,
+    incoming_renewal: Option<kilogram_first_dialog::renewal_wire::Packet>,
+    renew_requested: bool,
+}
+fn wire_peer(
+    identity: &kilogram_first_dialog::artifact::Identity,
+) -> Result<kilogram_protocol::ordered_dialog_v2::RootVerifiedCredential> {
+    Ok(
+        kilogram_protocol::ordered_dialog_v2::ParsedCredentialBundle::parse(
+            &kilogram_first_dialog::renewal_wire::public_payload(&identity.credential)?,
+        )?
+        .verify_root()?,
+    )
 }
 fn create_account(
     home: &Path,
@@ -560,6 +557,20 @@ impl Local {
             if public.address.is_some() && self.state.peer_address != public.address {
                 self.state.peer_address = public.address.clone();
                 self.state.save(&self.home)?;
+            }
+            if let Some(packet) = public.renewal {
+                let mut peers = [
+                    wire_peer(&self.public.artifact.sender)?,
+                    wire_peer(self.peer_identity.as_ref().context("Saved peer")?)?,
+                ];
+                peers.sort_by_key(|p| *p.certificate().device_id().as_bytes());
+                packet.verify(&peers, None)?;
+                ensure!(
+                    packet.body.invitation == self.public.artifact.invitation
+                        && packet.body.contexts == self.public.artifact.contexts,
+                    "Renewal conversation binding"
+                );
+                self.incoming_renewal = Some(packet);
             }
             self.incoming = public.locators;
             return Ok(());
@@ -689,7 +700,9 @@ async fn serve(endpoint: Endpoint, local: Arc<Mutex<Local>>, ui: Ui) {
         let available = active.len() < 2;
         let incoming = tokio::select! {v=endpoint.accept(),if available=>v,_=active.join_next(),if !active.is_empty()=>continue,_=tokio::time::sleep(Duration::from_millis(100))=>continue};
         let Some(incoming) = incoming else { break };
-        let Some(incoming) = kilogram_transport_iroh::retry_unvalidated_incoming(incoming) else { continue };
+        let Some(incoming) = kilogram_transport_iroh::retry_unvalidated_incoming(incoming) else {
+            continue;
+        };
         let endpoint = endpoint.clone();
         let local = local.clone();
         let ui = ui.clone();
@@ -882,7 +895,7 @@ async fn run_inner(
                     return Ok(());
                 }
                 match input.recv_timeout(Duration::from_millis(100)) {
-                    Ok(line) => break line,
+                    Ok(line) => break line.text,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(_) => return Ok(()),
                 }
@@ -1019,6 +1032,7 @@ async fn run_inner(
     connection::select_internet(&mut setup, &state.relay)?;
     let peer_identity = setup.record.peer.clone();
     let changes = Arc::new(tokio::sync::Notify::new());
+    let renewal = kilogram_first_dialog::renewal::outgoing(&setup);
     let local = Arc::new(Mutex::new(Local {
         _ownership: ownership.context("Profile ownership unavailable")?,
         home: home.clone(),
@@ -1029,6 +1043,7 @@ async fn run_inner(
             consent: final_envelope,
             locators: None,
             address: Some(endpoint.addr()),
+            renewal,
         },
         ui: ui.clone(),
         changes: changes.clone(),
@@ -1037,6 +1052,8 @@ async fn run_inner(
         incoming: None,
         peer_identity,
         approval: None,
+        incoming_renewal: None,
+        renew_requested: false,
     }));
     let server = tokio::spawn(serve(endpoint.clone(), local.clone(), ui.clone()));
     if local
@@ -1083,17 +1100,21 @@ async fn run_inner(
                         return None;
                     }
                     l.public.address = Some(endpoint.addr());
-                    l.state
-                        .peer
-                        .clone()
-                        .map(|peer| (peer, l.state.token.clone(), l.public.clone(), l.state.peer_address.clone(), l.state.relay.clone()))
+                    l.state.peer.clone().map(|peer| {
+                        (
+                            peer,
+                            l.state.token.clone(),
+                            l.public.clone(),
+                            l.state.peer_address.clone(),
+                            l.state.relay.clone(),
+                        )
+                    })
                 });
                 if let Some((peer, token, public, saved_address, relay)) = outgoing {
                     let result = async {
                         let id: EndpointId = peer.parse()?;
-                        let address = saved_address.unwrap_or(
-                            EndpointAddr::new(id).with_relay_url(relay.parse()?),
-                        );
+                        let address = saved_address
+                            .unwrap_or(EndpointAddr::new(id).with_relay_url(relay.parse()?));
                         let public = exchange(&endpoint, address, token, Some(public)).await?;
                         tokio::task::spawn_blocking({
                             let local = local.clone();

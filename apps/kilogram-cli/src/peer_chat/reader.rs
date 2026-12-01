@@ -56,6 +56,7 @@ pub(super) fn run(
     ui: Ui,
     replay: Arc<AtomicBool>,
     presence: Presence,
+    expires:u64,
 ) -> Result<()> {
     let mut chat = Chat::new(home.clone(), std::env::current_exe()?);
     let status = chat.connect_controlled(
@@ -93,6 +94,7 @@ pub(super) fn run(
         }
     });
     while !ui.stop.load(Ordering::Acquire) {
+        if consent::now()?>=expires{break}
         if Instant::now() >= next_status {
             if let Ok(status) = chat.status_controlled(Some(&control())) {
                 let value = json!({"status":status});

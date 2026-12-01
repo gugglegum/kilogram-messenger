@@ -1281,6 +1281,29 @@ fn run_threads_io(
     jsonl: bool,
     shared: &Shared,
     input: impl io::BufRead + Send + 'static,
+    stdout: impl Write + Send + 'static,
+    #[cfg(test)] test_barrier: Option<(PathBuf, bool)>,
+) -> i32 {
+    run_threads_io_inner(frontend,jsonl,shared,input,stdout,#[cfg(test)]test_barrier)
+}
+
+/// Same coordinator/cleanup gates, with a retained Setup handoff on clean close.
+pub fn run_product_recoverable(
+    setup:kilogram_first_dialog::model::Setup,
+    returned:mpsc::SyncSender<kilogram_first_dialog::model::Setup>,
+    input:impl io::BufRead+Send+'static,output:impl Write+Send+'static,
+)->i32{
+    let Ok(executable)=std::env::current_exe() else{return 2};
+    let mut state=State::new();state.monitor_enabled=false;
+    let shared=Arc::new(Mutex::new(state));
+    run_threads_io(Frontend{service:Chat::from_recoverable_setup(setup,executable,returned),status:None,selected:0,continuation:[None,None]},true,&shared,input,output,#[cfg(test)]None)
+}
+
+fn run_threads_io_inner(
+    frontend: Frontend,
+    jsonl: bool,
+    shared: &Shared,
+    input: impl io::BufRead + Send + 'static,
     mut stdout: impl Write + Send + 'static,
     #[cfg(test)] test_barrier: Option<(PathBuf, bool)>,
 ) -> i32 {

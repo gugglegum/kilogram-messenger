@@ -14,6 +14,19 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Closed offline local history and explicit peer-renewal operations.
+    PeerContinuity {
+        #[arg(long)] state_dir: PathBuf,
+        #[arg(long)] expect_account: AccountId,
+        #[arg(long)] expect_claim: String,
+        #[arg(long)] expect_device: DeviceId,
+        #[arg(long,value_parser=["status","history","sign","install","decline"])] action: String,
+        #[arg(long)] packet_file: Option<PathBuf>,
+        #[arg(long,num_args=2)] expected_current: Vec<String>,
+        #[arg(long,default_value_t=0)] slot:u8,
+        #[arg(long)] cursor:Option<String>,
+        #[arg(long,default_value_t=8)] limit:usize,
+    },
     #[command(flatten)]
     Runtime3(crate::ordered3_cli::Command),
     Consent1RenewPropose {
@@ -385,7 +398,7 @@ pub struct Ceremony2 {
 impl Command {
     pub fn state_directory(&self) -> Option<&Path> {
         match self {
-            Self::Context2Import { state_dir, .. } | Self::Enrollment2Resume { state_dir, .. } => {
+            Self::PeerContinuity { state_dir, .. } | Self::Context2Import { state_dir, .. } | Self::Enrollment2Resume { state_dir, .. } => {
                 Some(state_dir)
             }
             Self::StorageUpgrade { access, .. }
@@ -857,6 +870,12 @@ pub async fn run(command: Command, lease: Option<StateDirectoryLock>) -> Result<
         return Ok(());
     }
     let result = match command {
+        Command::PeerContinuity {expect_account,expect_claim,expect_device,action,packet_file,expected_current,slot,cursor,limit,..}=>{
+            let mut repo=db::RuntimeRepository::open(lease.context("continuity lease")?,db::ExpectedOwner{account:*expect_account.as_bytes(),claim:parse_id(&expect_claim)?},db::Config::default())?;
+            let packet=packet_file.map(|p|->Result<_>{Ok(kilogram_first_dialog::renewal_wire::Packet::decode(&shared::read_public(&p,kilogram_first_dialog::renewal_wire::CAP)?)?)}).transpose()?;
+            let expected=if expected_current.is_empty(){None}else{Some(expected_current.try_into().map_err(|_|anyhow::anyhow!("Two exact current refs required"))?)};
+            println!("{}",runtime2::continuity::execute_bound(&mut repo,*expect_device.as_bytes(),&action,packet,slot,cursor.as_deref(),limit,expected)?);return Ok(());
+        }
         Command::Consent2Create(_) | Command::Context2Create(_) => {
             unreachable!("ceremony dispatched first")
         }

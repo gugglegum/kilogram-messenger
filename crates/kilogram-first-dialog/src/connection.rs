@@ -472,7 +472,9 @@ fn prepare_observed(
     if let Some(d) = diagnostics {
         d.record(DiagnosticKind::StartupImportBegin, None, &cancel);
     }
-    let imported = (helpers.import)(setup, exe, consent::Action::Import, cancel.clone());
+    let imported = if crate::renewal::active(setup)?.is_some() {
+        crate::renewal::ensure_active(setup,exe,cancel.clone())
+    }else{(helpers.import)(setup, exe, consent::Action::Import, cancel.clone())};
     if let Some(d) = diagnostics {
         d.record(
             DiagnosticKind::StartupImportEnd,

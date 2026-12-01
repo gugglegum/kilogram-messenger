@@ -10,5 +10,7 @@ pub mod helper;
 mod locator_artifact;
 pub mod model;
 pub mod operation;
+pub mod renewal;
+pub mod renewal_wire;
 pub mod send_intent;
 pub mod send_recovery;
