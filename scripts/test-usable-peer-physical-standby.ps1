@@ -6,22 +6,40 @@ Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell
 [Diagnostics.Process]::GetCurrentProcess().PriorityClass='BelowNormal'
 if((Get-FileHash -LiteralPath $Manifest).Hash -ine $Sha256){throw 'Standby manifest pin changed'}
 $config=[IO.File]::ReadAllText($Manifest)|ConvertFrom-Json
-$deadline=[DateTimeOffset]::Parse($config.not_after_utc).UtcDateTime
-if($config.v -ne 1 -or $config.cases.Count -lt 1 -or $config.cases.Count -gt 8 -or $deadline -gt [DateTime]::UtcNow.AddHours(9)){throw 'Bounded standby manifest required'}
+$relative=$config.v -eq 2;$window=[Diagnostics.Stopwatch]::StartNew()
+if($relative){
+ if($config.v -isnot [int] -or $config.readiness_seconds -isnot [int] -or $config.readiness_seconds -ne 43200 -or $config.PSObject.Properties.Name -contains 'not_after_utc'){throw 'Relative12h standby manifest required'}
+ $deadline=[DateTime]::UtcNow.AddSeconds($config.readiness_seconds)
+}elseif($config.v -eq 1){
+ $deadline=[DateTimeOffset]::Parse($config.not_after_utc).UtcDateTime
+ if($deadline -gt [DateTime]::UtcNow.AddHours(9)){throw 'Bounded legacy standby manifest required'}
+}else{throw 'Unsupported standby manifest'}
+if($config.cases.Count -lt 1 -or $config.cases.Count -gt 8){throw 'Bounded standby cases required'}
+function Remaining-Seconds {if($relative){return 43200-$window.Elapsed.TotalSeconds};return ($deadline-[DateTime]::UtcNow).TotalSeconds}
 $base=Split-Path -Parent $Manifest;$receiver=Join-Path $PSScriptRoot 'test-usable-peer-physical-receiver.ps1'
 if((Get-FileHash -LiteralPath $receiver).Hash -ine $config.receiver_sha256){throw 'Receiver pin changed'}
+$seen=@{}
 foreach($case in $config.cases){
- if($case.run -cnotmatch '^lan-20261201-0[2-9]$'){throw 'Closed case name'}
+ $pattern=if($relative){'^lan-[0-9]{8}-[0-9]{2}$'}else{'^lan-20261201-0[2-9]$'}
+ if($case.run -cnotmatch $pattern -or $seen.ContainsKey([string]$case.run)){throw 'Closed unique case name'}
+ $seen[[string]$case.run]=$true
  $plan=Join-Path $base ($case.run+'/plan.json')
  if((Get-FileHash -LiteralPath $plan).Hash -ine $case.sha256){throw 'Case plan pin changed'}
  $parsed=[IO.File]::ReadAllText($plan)|ConvertFrom-Json
  if($parsed.run -cne $case.run -or $parsed.token -cne $case.token){throw 'Case binding changed'}
 }
-if($ValidateOnly){@{passed=$true;validation_only=$true;not_after_utc=$config.not_after_utc;cases=$config.cases.Count}|ConvertTo-Json;exit 0}
+if($ValidateOnly){@{passed=$true;validation_only=$true;not_after_utc=$deadline.ToString('o');relative_window=$relative;readiness_seconds=$(if($relative){43200}else{$null});whole_parent_seconds=$(if($relative){44220}else{$null});cases=$config.cases.Count}|ConvertTo-Json;exit 0}
 $claim=[IO.File]::Open((Join-Path $base 'night-standby.claim'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
 try {
+ if($relative){
+  $parent=[Diagnostics.Process]::GetCurrentProcess()
+  $record=@{pid=$parent.Id;started=$parent.StartTime.ToFileTimeUtc();manifest_sha256=$Sha256;receiver_sha256=$config.receiver_sha256;readiness_seconds=43200;not_after_utc=$deadline.ToString('o');whole_parent_seconds=44220;whole_until_utc=$deadline.AddSeconds(1020).ToString('o');monotonic_window=$true;cases=$config.cases.Count}
+  $bytes=[Text.UTF8Encoding]::new($false).GetBytes(($record|ConvertTo-Json -Compress))
+  $f=[IO.File]::Open((Join-Path $base 'standby-window.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+  try{$f.Write($bytes,0,$bytes.Length);$f.Flush($true)}finally{$f.Dispose();$parent.Dispose()}
+ }
  foreach($case in $config.cases){
-  if([DateTime]::UtcNow.AddSeconds(960) -ge $deadline){break}
+  if((Remaining-Seconds) -le $(if($relative){0}else{960})){break}
   $box=Join-Path $base $case.run;$plan=Join-Path $box 'plan.json'
   if(Test-Path -LiteralPath (Join-Path $box 'standby.claim')){throw 'One-use case already consumed'}
   if((Get-FileHash -LiteralPath $receiver).Hash -ine $config.receiver_sha256 -or (Get-FileHash -LiteralPath $plan).Hash -ine $case.sha256){throw 'Source/plan changed before launch'}
@@ -31,7 +49,11 @@ try {
   try {
    while(!$child.WaitForExit(500)){
     # Reserve ordinary child cleanup before the human authorization ends.
-    if([DateTime]::UtcNow.AddSeconds(90) -ge $deadline){
+    # Relative readiness is separate from the existing900/930s active budget.
+    # At12h cancel an unactivated waiter; a timely activated case may finish,
+    # with a final90s reserve at the12h+1020s outer boundary.
+    $cancelDue=if($relative){((Remaining-Seconds) -le 0 -and ![IO.File]::Exists((Join-Path $box 'activate.json'))) -or (Remaining-Seconds) -le -930}else{(Remaining-Seconds) -le 90}
+    if($cancelDue){
      $cancel=Join-Path $box 'cancel.json'
      if(![IO.File]::Exists($cancel)){[IO.File]::WriteAllText($cancel,(@{run=$case.run;token=$case.token}|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))}
      if(!$child.WaitForExit(60000)){throw 'Own receiver did not close; preserve scope, no next case'}
