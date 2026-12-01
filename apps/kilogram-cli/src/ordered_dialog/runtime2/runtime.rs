@@ -1616,7 +1616,10 @@ fn ipc2(
                 if let Some((_, Some(socket))) = lease {
                     row["selected_lan_peer"] = serde_json::json!(socket);
                 }
-                if live_admitted && s.head.active && s.head.phase==3 && owner.route.is_internet()
+                // is_internet denotes Auto, not the existing strict RelayOnly mode.
+                // Report the actual selected path for both, under the same lease gates.
+                if live_admitted && s.head.active && s.head.phase==3
+                    && (owner.route.is_internet() || owner.route.base().policy==kilogram_transport_iroh::RoutePolicy::RelayOnly)
                     && let Some(lease)=owner.leases[usize::from(c)].as_ref()
                     && let Some(path)=lease.connection.paths().iter().find(|p|p.is_selected())
                 {

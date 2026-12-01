@@ -2,6 +2,46 @@ use super::super::consent::tests::{cli, pair_in, repository, run_isolated, selec
 use super::*;
 
 #[test]
+fn usable_peer_relay_diagnostic_selection_preserves_ordinary_modes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut nodes = pair_in(temp.path(), "relay-selection-")?;
+    let setup = &mut nodes[0];
+    let relay = "https://relay.example/";
+    select_internet_relay_only_for_diagnostics(setup, relay)?;
+    let strict = setup.record.connection.as_ref().context("state")?;
+    strict.validate()?;
+    ensure!(strict.diagnostic_relay_only && strict.internet_relay.as_deref() == Some(relay));
+    let encoded = serde_json::to_value(strict)?;
+    ensure!(encoded["diagnostic_relay_only"] == true);
+    let profile = expected_profile(&setup.record, &setup.home.join("connection"))?;
+    ensure!(profile.route.policy == ProfileRoutePolicy2::RelayOnly && profile.route.bind.is_none());
+    let before = setup.record.clone();
+    for bad in ["http://127.0.0.1/", "https://user@relay.example/", "not-a-url"] {
+        ensure!(select_internet_relay_only_for_diagnostics(setup, bad).is_err());
+        ensure!(setup.record == before, "invalid diagnostic selection mutated saved state");
+    }
+    select_internet(setup, relay)?;
+    let ordinary = setup.record.connection.as_ref().context("state")?;
+    ordinary.validate()?;
+    ensure!(!ordinary.diagnostic_relay_only && serde_json::to_value(ordinary)?.get("diagnostic_relay_only").is_none());
+    let old: State = serde_json::from_value(serde_json::to_value(ordinary)?)?;
+    ensure!(!old.diagnostic_relay_only);
+    let profile = expected_profile(&setup.record, &setup.home.join("connection"))?;
+    ensure!(profile.route.policy == ProfileRoutePolicy2::Auto && profile.route.bind == Some("0.0.0.0:0".parse()?));
+    select_internet_relay_only_for_diagnostics(setup, relay)?;
+    select_route(setup, None)?;
+    let local = setup.record.connection.as_ref().context("state")?;
+    local.validate()?;
+    ensure!(local.internet_relay.is_none() && !local.diagnostic_relay_only);
+    let profile = expected_profile(&setup.record, &setup.home.join("connection"))?;
+    ensure!(profile.route.policy == ProfileRoutePolicy2::DirectOnly && profile.route.bind == Some("127.0.0.1:0".parse()?));
+    let mut bad = local.clone();
+    bad.diagnostic_relay_only = true;
+    ensure!(bad.validate().is_err());
+    Ok(())
+}
+
+#[test]
 fn usable_peer_owned_setup_never_releases_lock_during_transfer() -> Result<()> {
     let temp=tempfile::tempdir()?;
     let home=temp.path().join("profile");

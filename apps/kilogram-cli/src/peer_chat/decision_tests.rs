@@ -117,6 +117,7 @@ fn local(setup: Setup, ui: &Ui) -> Result<Arc<Mutex<Local>>> {
             relay: "https://relay.example/".into(),
             peer: None,
             peer_address: None,
+            diagnostic_relay_only: false,
         },
         public: Public {
             artifact: public,

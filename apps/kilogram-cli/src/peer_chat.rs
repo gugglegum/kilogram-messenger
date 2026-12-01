@@ -3,7 +3,7 @@
 //! setup/locator artifacts, never chat plaintext, account keys or recovery words.
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, endpoint::presets};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use kilogram_first_dialog::{
     artifact::{self, Artifact, Kind},
     connection, consent,
@@ -11,6 +11,7 @@ use kilogram_first_dialog::{
     helper,
     model::{self, Setup},
 };
+use kilogram_transport_iroh::RoutePolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -171,6 +172,22 @@ impl Ui {
 mod tests {
     use super::*;
     #[test]
+    fn usable_peer_relay_diagnostic_is_explicit_and_backward_compatible() -> Result<()> {
+        ensure!(!diagnostic_mode(None, true)? && !diagnostic_mode(None, false)?);
+        ensure!(diagnostic_mode(Some("relay-only".into()), true)?);
+        for value in ["", "auto", "direct-only", "relay-only "] {
+            ensure!(diagnostic_mode(Some(value.into()), true).is_err());
+        }
+        ensure!(diagnostic_mode(Some("relay-only".into()), false).is_err());
+        let old = json!({"version":2,"initiator":false,"key":"12".repeat(32),"token":"34".repeat(32),"relay":"https://relay.example/","peer":null,"peer_address":null});
+        let mut state: NetworkState = serde_json::from_value(old.clone())?;
+        ensure!(!state.diagnostic_relay_only && serde_json::to_value(&state)? == old);
+        state.diagnostic_relay_only = true;
+        let encoded = serde_json::to_vec(&state)?;
+        ensure!(serde_json::from_slice::<NetworkState>(&encoded)?.diagnostic_relay_only);
+        Ok(())
+    }
+    #[test]
     fn usable_peer_invitation_is_bounded_and_exact() -> Result<()> {
         let invitation = Invitation {
             version: 1,
@@ -271,6 +288,7 @@ mod tests {
             relay: "https://relay.example/".into(),
             peer: None,
             peer_address: None,
+            diagnostic_relay_only: false,
         };
         state.save(temp.path())?;
         let raw = std::fs::read(temp.path().join("peer-network.sealed"))?;
@@ -324,6 +342,23 @@ struct NetworkState {
     relay: String,
     peer: Option<String>,
     peer_address: Option<EndpointAddr>,
+    #[serde(default, skip_serializing_if = "not_diagnostic")]
+    diagnostic_relay_only: bool,
+}
+fn not_diagnostic(value: &bool) -> bool {
+    !*value
+}
+fn diagnostic_mode(raw: Option<std::ffi::OsString>, jsonl: bool) -> Result<bool> {
+    match raw {
+        None => Ok(false),
+        Some(value) => {
+            ensure!(
+                jsonl && value == "relay-only",
+                "KILOGRAM_TEST_PEER_ROUTE requires JSONL and exact relay-only; use disposable profiles"
+            );
+            Ok(true)
+        }
+    }
 }
 impl Drop for NetworkState {
     fn drop(&mut self) {
@@ -690,7 +725,28 @@ impl Drop for ControlConnection {
         self.0.close(0u32.into(), b"bounded control exchange ended");
     }
 }
-async fn serve(endpoint: Endpoint, local: Arc<Mutex<Local>>, ui: Ui) {
+async fn control_route(
+    connection: &iroh::endpoint::Connection,
+    policy: RoutePolicy,
+    ui: &Ui,
+    direction: &str,
+) -> Result<()> {
+    if policy == RoutePolicy::RelayOnly {
+        let path = kilogram_transport_iroh::await_route_policy(
+            connection,
+            policy,
+            Duration::from_secs(15),
+        )
+        .await?;
+        ui.emit(
+            "control_route",
+            "Диагностика: setup/control через relay.",
+            json!({"policy":"relay-only","selected":path.kind.as_str(),"direction":direction}),
+        );
+    }
+    Ok(())
+}
+async fn serve(endpoint: Endpoint, local: Arc<Mutex<Local>>, ui: Ui, policy: RoutePolicy) {
     // A stalled/failed TLS attempt must not head-of-line block its successful
     // alternative path. At most two bounded exchanges; Local still serializes
     // account changes and admits only the selected peer/capability.
@@ -711,6 +767,7 @@ async fn serve(endpoint: Endpoint, local: Arc<Mutex<Local>>, ui: Ui) {
             let operation = async {
                 let connection = timeout(Duration::from_secs(10), incoming).await??;
                 let _close = ControlConnection(connection.clone());
+                control_route(&connection,policy,&ui,"server").await?;
                 let peer = connection.remote_id();
                 let (mut send, mut recv) =
                     timeout(Duration::from_secs(10), connection.accept_bi()).await??;
@@ -792,9 +849,12 @@ async fn exchange(
     address: EndpointAddr,
     token: String,
     public: Option<Public>,
+    policy: RoutePolicy,
+    ui: &Ui,
 ) -> Result<Public> {
     let connection = timeout(Duration::from_secs(15), endpoint.connect(address, ALPN)).await??;
     let _close = ControlConnection(connection.clone());
+    control_route(&connection, policy, ui, "client").await?;
     let (mut send, mut recv) = timeout(Duration::from_secs(10), connection.open_bi()).await??;
     let raw = serde_json::to_vec(&Request {
         version: 1,
@@ -855,6 +915,7 @@ async fn run_inner(
     jsonl: bool,
 ) -> Result<()> {
     let ui = Ui::new(jsonl);
+    let diagnostic = diagnostic_mode(std::env::var_os("KILOGRAM_TEST_PEER_ROUTE"), jsonl)?;
     ensure!(
         cfg!(windows),
         "This account implementation currently requires ordinary Windows user context"
@@ -886,6 +947,10 @@ async fn run_inner(
     let mut ownership = selected.as_ref().map(Setup::retain_ownership);
     let existing_record = selected.as_ref().map(|s| &s.record);
     let saved_network = home.join("peer-network.sealed").exists();
+    ensure!(
+        !diagnostic || !existing || saved_network,
+        "Relay diagnostic requires a fresh disposable profile; existing profile preserved"
+    );
     let join = if (!existing || !saved_network) && join.is_none() {
         ui.emit("welcome",if existing {"Существующий аккаунт сохранён. Enter — создать ссылку для прежнего собеседника; или вставьте его приглашение."}else{"Kilogram. Нажмите Enter, чтобы создать приглашение, или вставьте приглашение собеседника."},Value::Null);
         let line = {
@@ -928,8 +993,13 @@ async fn run_inner(
                 .unwrap_or_else(|| format!("https://{}/", iroh::defaults::prod::EU_RELAY_HOSTNAME)),
             peer: invitation.as_ref().map(|i| i.address.id.to_string()),
             peer_address: invitation.as_ref().map(|i| i.address.clone()),
+            diagnostic_relay_only: diagnostic,
         }
     };
+    ensure!(
+        state.diagnostic_relay_only == diagnostic,
+        "Diagnostic route differs from saved profile; preserve it and use the exact diagnostic selection"
+    );
     if let Some(invite) = &invitation {
         ensure!(
             same_token(&state.token, &invite.token)
@@ -960,14 +1030,39 @@ async fn run_inner(
         state.relay.starts_with("https://"),
         "Peer rendezvous/relay requires HTTPS"
     );
-    let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(SecretKey::from_bytes(&kilogram_runtime_ipc::ordered2::id(
-            &state.key,
-        )?))
-        .relay_mode(RelayMode::custom([state.relay.parse()?]))
-        .alpns(vec![ALPN.to_vec()])
-        .bind()
+    let policy = if diagnostic {
+        RoutePolicy::RelayOnly
+    } else {
+        RoutePolicy::Auto
+    };
+    let endpoint =
+        kilogram_transport_iroh::endpoint_builder_with_relay(policy, Some(state.relay.parse()?))
+            .secret_key(SecretKey::from_bytes(&kilogram_runtime_ipc::ordered2::id(
+                &state.key,
+            )?))
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await?;
+    if diagnostic {
+        ui.network(async {
+            timeout(Duration::from_secs(30), endpoint.online())
+                .await
+                .context("Diagnostic relay did not become online")?;
+            Ok(())
+        })
         .await?;
+        let addr = endpoint.addr();
+        ensure!(
+            addr.ip_addrs().next().is_none()
+                && addr.relay_urls().any(|url| url.as_str() == state.relay),
+            "Strict relay endpoint advertised direct IP or lacked pinned relay"
+        );
+        ui.emit(
+            "diagnostic_route",
+            "Диагностика: IP-транспорты отключены.",
+            json!({"policy":"relay-only","advertised_ips":0,"relay":state.relay}),
+        );
+    }
     let invite_artifact = if let Some(invite) = &invitation {
         let public = ui
             .network(exchange(
@@ -975,6 +1070,8 @@ async fn run_inner(
                 invite.address.clone(),
                 invite.token.clone(),
                 None,
+                policy,
+                &ui,
             ))
             .await?;
         ensure!(
@@ -1029,7 +1126,11 @@ async fn run_inner(
             )?)
         })
         .transpose()?;
-    connection::select_internet(&mut setup, &state.relay)?;
+    if diagnostic {
+        connection::select_internet_relay_only_for_diagnostics(&mut setup, &state.relay)?;
+    } else {
+        connection::select_internet(&mut setup, &state.relay)?;
+    }
     let peer_identity = setup.record.peer.clone();
     let changes = Arc::new(tokio::sync::Notify::new());
     let renewal = kilogram_first_dialog::renewal::outgoing(&setup);
@@ -1055,7 +1156,7 @@ async fn run_inner(
         incoming_renewal: None,
         renew_requested: false,
     }));
-    let server = tokio::spawn(serve(endpoint.clone(), local.clone(), ui.clone()));
+    let server = tokio::spawn(serve(endpoint.clone(), local.clone(), ui.clone(), policy));
     if local
         .lock()
         .map_err(|_| anyhow::anyhow!("State"))?
@@ -1115,7 +1216,8 @@ async fn run_inner(
                         let id: EndpointId = peer.parse()?;
                         let address = saved_address
                             .unwrap_or(EndpointAddr::new(id).with_relay_url(relay.parse()?));
-                        let public = exchange(&endpoint, address, token, Some(public)).await?;
+                        let public =
+                            exchange(&endpoint, address, token, Some(public), policy, &ui).await?;
                         tokio::task::spawn_blocking({
                             let local = local.clone();
                             move || {

@@ -64,10 +64,19 @@ pub struct State {
     pub lan_discovery: LanDiscovery2,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internet_relay: Option<String>,
+    #[serde(default, skip_serializing_if = "not_diagnostic")]
+    pub diagnostic_relay_only: bool,
+}
+fn not_diagnostic(value: &bool) -> bool {
+    !*value
 }
 impl State {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.version == 1, "Unsupported connection progress");
+        ensure!(
+            !self.diagnostic_relay_only || self.internet_relay.is_some(),
+            "Relay diagnostic requires Internet selection"
+        );
         if let Some(relay) = &self.internet_relay {
             kilogram_protocol::ordered_dialog_v2::canonical_runtime_relay(relay)?;
             ensure!(
@@ -181,6 +190,7 @@ pub fn select_lan_discovery(
         change(setup, |state| {
             state.lan = lan;
             state.internet_relay = None;
+            state.diagnostic_relay_only = false;
             state.lan_discovery = discovery;
             state.profile = None;
             state.profile_digest = None;
@@ -192,6 +202,13 @@ pub fn select_lan_discovery(
 }
 /// Explicit peer-chat Internet mode; the original closed LAN/loopback modes remain unchanged.
 pub fn select_internet(setup: &mut Setup, relay: &str) -> Result<()> {
+    select_internet_mode(setup, relay, false)
+}
+/// Explicit disposable-profile diagnostic, never an Auto fallback.
+pub fn select_internet_relay_only_for_diagnostics(setup: &mut Setup, relay: &str) -> Result<()> {
+    select_internet_mode(setup, relay, true)
+}
+fn select_internet_mode(setup: &mut Setup, relay: &str, diagnostic_relay_only: bool) -> Result<()> {
     kilogram_protocol::ordered_dialog_v2::canonical_runtime_relay(relay)?;
     ensure!(
         relay.starts_with("https://"),
@@ -205,11 +222,18 @@ pub fn select_internet(setup: &mut Setup, relay: &str) -> Result<()> {
         .as_ref()
         .and_then(|s| s.internet_relay.as_deref())
         != Some(relay)
+        || setup
+            .record
+            .connection
+            .as_ref()
+            .is_some_and(|s| s.diagnostic_relay_only)
+            != diagnostic_relay_only
     {
         change(setup, |s| {
             s.lan = None;
             s.lan_discovery = LanDiscovery2::Manual {};
             s.internet_relay = Some(relay.to_owned());
+            s.diagnostic_relay_only = diagnostic_relay_only;
             s.profile = None;
             s.profile_digest = None;
             s.imports = [consent::Outcome::NotStarted; 2];
@@ -360,6 +384,10 @@ pub(super) fn expected_profile(record: &Record, base: &Path) -> Result<Profile2D
         .connection
         .as_ref()
         .and_then(|state| state.internet_relay.clone());
+    let diagnostic = record
+        .connection
+        .as_ref()
+        .is_some_and(|s| s.diagnostic_relay_only);
     Ok(Profile2Document {
         version: 2,
         profile_mode: "ordered-dialog-v2".into(),
@@ -372,19 +400,25 @@ pub(super) fn expected_profile(record: &Record, base: &Path) -> Result<Profile2D
         ipc_file: base.join("ipc.json"),
         locator_directory: base.join("locators"),
         route: ProfileRoute2 {
-            policy: if relay.is_some() {
+            policy: if diagnostic {
+                ProfileRoutePolicy2::RelayOnly
+            } else if relay.is_some() {
                 ProfileRoutePolicy2::Auto
             } else {
                 ProfileRoutePolicy2::DirectOnly
             },
-            bind: Some(SocketAddr::from((
-                if relay.is_some() {
-                    Ipv4Addr::UNSPECIFIED
-                } else {
-                    lan.map_or(Ipv4Addr::LOCALHOST, |lan| lan.local)
-                },
-                0,
-            ))),
+            bind: if diagnostic {
+                None
+            } else {
+                Some(SocketAddr::from((
+                    if relay.is_some() {
+                        Ipv4Addr::UNSPECIFIED
+                    } else {
+                        lan.map_or(Ipv4Addr::LOCALHOST, |lan| lan.local)
+                    },
+                    0,
+                )))
+            },
             relay,
             lan_peer_ipv4: lan.map(|lan| lan.peer),
         },
@@ -536,18 +570,16 @@ fn prepare_observed(
             "--locator-directory".into(),
             doc.locator_directory.clone().into_os_string(),
             "--route-policy".into(),
-            if doc.route.relay.is_some() {
-                "auto".into()
-            } else {
-                "direct-only".into()
-            },
-            "--ordered-bind".into(),
-            doc.route
-                .bind
-                .context("Missing direct bind")?
-                .to_string()
-                .into(),
+            match doc.route.policy {
+                ProfileRoutePolicy2::Auto => "auto",
+                ProfileRoutePolicy2::DirectOnly => "direct-only",
+                ProfileRoutePolicy2::RelayOnly => "relay-only",
+            }
+            .into(),
         ];
+        if let Some(bind) = doc.route.bind {
+            args.extend(["--ordered-bind".into(), bind.to_string().into()]);
+        }
         if let Some(relay) = &doc.route.relay {
             args.extend(["--relay-url".into(), relay.clone().into()]);
         }
