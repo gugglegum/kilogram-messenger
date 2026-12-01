@@ -12,6 +12,10 @@ fn builder(
                 &state.key,
             )?))
             .alpns(vec![ALPN.to_vec()]);
+    if let Some(raw) = std::env::var_os("KILOGRAM_TEST_PEER_NO_EXTERNAL_LOOKUP") {
+        ensure!(jsonl && policy == RoutePolicy::Auto && raw == "1", "External-lookup fixture requires JSONL/Auto and exact1");
+        builder = builder.clear_address_lookup();
+    }
     // Explicit disposable-fixture input, never a saved route or a fallback.
     // An owned exclusive UDP socket lets a test cause a REAL Iroh bind error,
     // then release it without changing Windows/network policy or this process.
@@ -85,7 +89,7 @@ pub(super) async fn bind(
         .network(async { Ok(builder(state, policy, jsonl)?.bind().await?) })
         .await
     {
-        Ok(endpoint) => return Ok(endpoint),
+        Ok(endpoint) => return observed(endpoint, ui),
         Err(error) if retryable(&error) && setup.as_ref().is_some_and(established) => error,
         Err(error) => return Err(error),
     };
@@ -175,7 +179,7 @@ pub(super) async fn bind(
                 Ok(endpoint) => {
                     ui.phase_silent(presentation::Phase::Connecting);
                     ui.emit("network_restored","Сетевой endpoint запущен. Возобновляю прежнюю переписку и доставку сохранённых сообщений.",json!({"boundary":"control-bind","attempts":attempts}));
-                    return Ok(endpoint);
+                    return observed(endpoint, ui);
                 }
                 Err(error) if retryable(&error) => {}
                 Err(error) => {
@@ -186,6 +190,14 @@ pub(super) async fn bind(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+fn observed(endpoint: Endpoint, ui: &Ui) -> Result<Endpoint> {
+    if std::env::var_os("KILOGRAM_TEST_PEER_NO_EXTERNAL_LOOKUP").is_some() {
+        ui.emit("control_endpoint","Тестовый control endpoint: внешние address lookup отключены.",
+            json!({"endpoint_id":endpoint.id().to_string(),"addresses":endpoint.addr().ip_addrs().map(ToString::to_string).collect::<Vec<_>>(),"external_lookup":false}));
+    }
+    Ok(endpoint)
 }
 
 #[cfg(test)]

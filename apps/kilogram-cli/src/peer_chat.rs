@@ -34,6 +34,8 @@ mod decision;
 mod presentation;
 #[path = "peer_chat/availability.rs"]
 mod availability;
+#[path = "peer_chat/local_discovery.rs"]
+mod local_discovery;
 #[path = "peer_chat/reader.rs"]
 mod reader;
 #[path = "peer_chat/terminal.rs"]
@@ -1167,6 +1169,14 @@ async fn run_inner(
         incoming_renewal: None,
         renew_requested: false,
     }));
+    let discovery = if policy==RoutePolicy::Auto {
+        let expected=local.lock().map_err(|_|anyhow::anyhow!("State"))?.state.peer.as_ref().map(|p|p.parse()).transpose()?;
+        match local_discovery::Discovery::start(endpoint.clone(),expected,ui.clone(),changes.clone()) {
+            Ok(service)=>Some(service),
+            Err(error)=>{ui.emit("local_discovery_status","Локальный поиск не запущен. Продолжаю обычные попытки связи.",json!({"socket_ready":false,"primary_error":format!("{error:#}")}));None}
+        }
+    }else{None};
+    let discovery_shared=discovery.as_ref().map(|d|d.shared.clone());
     let server = tokio::spawn(serve(endpoint.clone(), local.clone(), ui.clone(), policy));
     if local
         .lock()
@@ -1210,6 +1220,7 @@ async fn run_inner(
             let mut publication_pending = false;
             while !ui.stop.load(Ordering::Acquire) {
                 let outgoing = local.try_lock().ok().and_then(|mut l| {
+                    if let Some(discovery)=&discovery_shared {discovery.expect(l.state.peer.as_ref().and_then(|p|p.parse().ok()));}
                     if !l.state.initiator && !publication_pending {
                         return None;
                     }
@@ -1227,8 +1238,8 @@ async fn run_inner(
                 if let Some((peer, token, public, saved_address, relay)) = outgoing {
                     let result = async {
                         let id: EndpointId = peer.parse()?;
-                        let address = saved_address
-                            .unwrap_or(EndpointAddr::new(id).with_relay_url(relay.parse()?));
+                        let address = discovery_shared.as_ref().and_then(|d|d.address(id)).or(saved_address)
+                            .unwrap_or(EndpointAddr::new(id)).with_relay_url(relay.parse()?);
                         let public =
                             exchange(&endpoint, address, token, Some(public), policy, &ui).await?;
                         tokio::task::spawn_blocking({
@@ -1260,8 +1271,10 @@ async fn run_inner(
     });
     let result = terminal::run(home, &local, &ui).await;
     ui.stop.store(true, Ordering::Release);
+    let discovery_closed=if let Some(discovery)=discovery {discovery.close().await}else{Ok(())};
+    if let Err(error)=&discovery_closed {ui.emit("diagnostic",&format!("Local discovery shutdown unconfirmed: {error:#}"),Value::Null);}
     endpoint.close().await;
     client.abort();
     server.abort();
-    result
+    user_result(result).and(discovery_closed)
 }
