@@ -7,6 +7,8 @@ mod clock_independent_hint_tests;
 mod discovery_rejection_tests;
 #[path = "discovery_tests.rs"]
 mod discovery_tests;
+#[path = "locator_stability_tests.rs"]
+mod locator_stability_tests;
 #[allow(dead_code)]
 mod support {
     include!(concat!(

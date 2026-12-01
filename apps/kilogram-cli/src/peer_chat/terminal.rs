@@ -225,7 +225,7 @@ pub(super) async fn run(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Re
                         if let Err(error)=std::fs::remove_file(path){ui.emit("diagnostic",&format!("Locator export cleanup unconfirmed: {error}"),Value::Null);ui.stop.store(true,Ordering::Release);bail!("Locator export cleanup unconfirmed");}
                     }
                 }
-                if let Some(encoded)=&publication && let Ok(mut l)=local.try_lock(){l.public.locators=Some(encoded.clone());publication=None;}
+                if let Some(encoded)=&publication && let Ok(mut l)=local.try_lock(){l.public.locators=Some(encoded.clone());l.changes.notify_one();publication=None;}
                 let incoming=local.try_lock().ok().and_then(|mut l|l.incoming.take());
                 if let Some(encoded)=incoming && let Ok(raw)=URL_SAFE_NO_PAD.decode(encoded) && raw.len()<=48*1024 {
                     let digest=hash(&raw);

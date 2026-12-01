@@ -33,6 +33,7 @@ pub(super) struct Handle2 {
     sender: mpsc::Sender<Job2>,
     stop: Arc<AtomicBool>,
     resources: Arc<resources::Resources2>,
+    transport_changes: [tokio::sync::watch::Sender<()>; 2],
     pub(super) diagnostics: Arc<Counters>,
 }
 impl Handle2 {
@@ -63,6 +64,7 @@ fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::JoinHandle<(
         sender,
         stop: stop.clone(),
         resources: owner.resources.clone(),
+        transport_changes: owner.transport_changes.clone(),
         diagnostics: owner.diagnostics.clone(),
     };
     let join = std::thread::Builder::new()
@@ -348,6 +350,7 @@ async fn admit_b(
     deadline: Instant,
     pair: Option<Arc<discovery::LocatorPair2>>,
 ) -> Result<Link2> {
+    timing::event(timing::Event::InboundStage, 255, 3);
     let remote = *connection.remote_id().as_bytes();
     let expected = pair.clone();
     let route = handle
@@ -361,8 +364,10 @@ async fn admit_b(
             .min(Duration::from_secs(15)),
     )
     .await?;
+    timing::event(timing::Event::InboundStage, 255, 4);
     let binding = transport::binding(connection, *endpoint.id().as_bytes(), false)?;
     let (mut send, hello) = read_round(connection).await?;
+    timing::event(timing::Event::InboundStage, 255, 5);
     ensure!(hello.body().kind() == wire::FrameKind::Hello, "Hello first");
     let id = hello.body().value().fields(12)?[0].fixed::<32>()?;
     let request = hello.request();
@@ -1086,13 +1091,23 @@ pub(super) fn start_transport(
             _ = listener_stop.wait_for(|stop| *stop) => break,
             incoming=listener_endpoint.accept()=>{let Some(incoming)=incoming else{break};
                 listener_handle.diagnostics.event(Event::ListenerIncoming);
+                timing::event(timing::Event::IncomingAddressValidated,255,u64::from(incoming.remote_addr_validated()));
                 if let Some(lan)=lan
                     && !matches!(incoming.remote_addr(), IncomingAddr::Ip(socket) if socket.ip() == IpAddr::V4(lan.peer()))
                 { listener_handle.diagnostics.event(Event::ListenerPeerRejected);incoming.ignore(); continue; }
+                // A late Initial from a cancelled connection cannot answer a
+                // stateless QUIC Retry. Do not let it reserve either of our two
+                // bounded TLS/admission slots. Address validation is not peer
+                // authentication: all existing TLS/Hello/policy gates follow.
+                let Some(incoming)=kilogram_transport_iroh::retry_unvalidated_incoming(incoming) else {
+                    listener_handle.diagnostics.event(Event::ListenerAddressRetry);
+                    continue;
+                };
                 let Ok(permit)=listener_permits.clone().try_acquire_owned()else{listener_resources.refused();incoming.refuse();continue};
                 let accounting=listener_resources.acquired();
                 let endpoint=listener_endpoint.clone();let handle=listener_handle.clone();let deadline=Instant::now()+Duration::from_secs(30);
                 connections.spawn(async move{let _permit=permit;let _accounting=accounting;
+                    timing::event(timing::Event::InboundStage,255,1);
                     let result=async{
                         let connected = tokio::time::timeout(Duration::from_secs(15), async {
                             let pair = if lan.is_some() {
@@ -1115,11 +1130,13 @@ pub(super) fn start_transport(
                         if connected.is_err() { handle.diagnostics.event(Event::ListenerDeadline); }
                         if !matches!(&connected,Ok(Ok(_))) { handle.diagnostics.event(Event::ListenerTlsError); }
                         let (connection, pair, source_deadline) = connected??;
+                        timing::event(timing::Event::InboundStage,255,2);
                         let deadline = source_deadline.map_or(deadline, |end| deadline.min(end));
                         let admitted=tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),admit_b(&handle,&endpoint,&connection,deadline,pair)).await;
                         if !matches!(&admitted,Ok(Ok(_))) { handle.diagnostics.event(Event::InboundAdmissionError); }
                         let result=match admitted{Ok(Ok(link))=>serve_b(&handle,&connection,&link).await,Ok(Err(e))=>Err(e),Err(e)=>Err(e.into())};
                         connection.close(0u32.into(),b"bounded connection ended");result}.await;
+                    timing::event(timing::Event::InboundStage,255,if result.is_ok(){6}else{7});
                     if let Err(e)=result{eprintln!("od2_inbound_end {e:#}");}
                 });
             },_ =connections.join_next(),if !connections.is_empty()=>{},
@@ -1148,11 +1165,13 @@ pub(super) fn start_transport(
         let endpoint = endpoint.clone();
         let handle = handle.clone();
         let permits = permits.clone();
+        let mut changed = handle.transport_changes[usize::from(c)].subscribe();
         tasks.spawn(async move {
-            loop {
+            'manual: loop {
                 if handle.stop.load(Ordering::Acquire) {
                     break;
                 }
+                drop(changed.borrow_and_update());
                 let role = handle
                     .call(move |owner| {
                         if !owner.repository.installed(c)? {
@@ -1162,14 +1181,27 @@ pub(super) fn start_transport(
                     })
                     .await;
                 if !matches!(role, Ok(Some(0))) {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    tokio::select! {
+                        change = changed.changed() => { if change.is_err() { break 'manual; } }
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
                     continue;
                 }
                 if let Ok(permit) = permits.clone().try_acquire_owned() {
                     let _permit = permit;
-                    outbound(c, &handle, &endpoint).await;
+                    tokio::select! {
+                        biased;
+                        change = changed.changed() => {
+                            if change.is_err() { break 'manual; }
+                            continue 'manual;
+                        }
+                        _ = outbound(c, &handle, &endpoint) => {}
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::select! {
+                    change = changed.changed() => { if change.is_err() { break 'manual; } }
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
             }
         });
     }
@@ -1200,10 +1232,12 @@ async fn outbound(c: u8, handle: &Handle2, endpoint: &Endpoint) {
         }
         .await;
         if let Err(error) = outcome {
+            timing::event(timing::Event::OutboundEnded, c, link.generation);
             eprintln!("od2_outbound_end context={c} {error:#}");
         }
         handle.diagnostics.stage(c, DialStage::Ended);
     } else {
+        timing::event(timing::Event::AdmissionFailed, c, u64::from(outcome.is_err()));
         handle.diagnostics.admission_error(c, outcome.is_err());
         match outcome {
             Ok(Err(error)) => handle

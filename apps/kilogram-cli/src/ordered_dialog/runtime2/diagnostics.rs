@@ -45,6 +45,7 @@ events!(
     LocatorCommitted,
     LocatorError,
     ListenerIncoming,
+    ListenerAddressRetry,
     ListenerPeerRejected,
     ListenerTlsError,
     ListenerPrerequisiteRejected,
@@ -236,6 +237,7 @@ impl Counters {
         }
     }
     pub fn stage(&self, slot: u8, stage: DialStage) {
+        super::timing::event(super::timing::Event::DialStage, slot, stage as u64);
         if self.enabled
             && let Some(value) = self.slots.get(usize::from(slot))
         {

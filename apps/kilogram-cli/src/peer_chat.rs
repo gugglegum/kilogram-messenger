@@ -448,6 +448,7 @@ struct Local {
     setup: Option<Setup>,
     state: NetworkState,
     public: Public,
+    changes: Arc<tokio::sync::Notify>,
     ui: Ui,
     ready: bool,
     chat_started: bool,
@@ -672,6 +673,12 @@ async fn respond(stream: &mut iroh::endpoint::SendStream, value: &Public) -> Res
     stream.finish()?;
     Ok(())
 }
+struct ControlConnection(iroh::endpoint::Connection);
+impl Drop for ControlConnection {
+    fn drop(&mut self) {
+        self.0.close(0u32.into(), b"bounded control exchange ended");
+    }
+}
 async fn serve(endpoint: Endpoint, local: Arc<Mutex<Local>>, ui: Ui) {
     // A stalled/failed TLS attempt must not head-of-line block its successful
     // alternative path. At most two bounded exchanges; Local still serializes
@@ -682,6 +689,7 @@ async fn serve(endpoint: Endpoint, local: Arc<Mutex<Local>>, ui: Ui) {
         let available = active.len() < 2;
         let incoming = tokio::select! {v=endpoint.accept(),if available=>v,_=active.join_next(),if !active.is_empty()=>continue,_=tokio::time::sleep(Duration::from_millis(100))=>continue};
         let Some(incoming) = incoming else { break };
+        let Some(incoming) = kilogram_transport_iroh::retry_unvalidated_incoming(incoming) else { continue };
         let endpoint = endpoint.clone();
         let local = local.clone();
         let ui = ui.clone();
@@ -689,6 +697,7 @@ async fn serve(endpoint: Endpoint, local: Arc<Mutex<Local>>, ui: Ui) {
         active.spawn(async move {
             let operation = async {
                 let connection = timeout(Duration::from_secs(10), incoming).await??;
+                let _close = ControlConnection(connection.clone());
                 let peer = connection.remote_id();
                 let (mut send, mut recv) =
                     timeout(Duration::from_secs(10), connection.accept_bi()).await??;
@@ -744,9 +753,20 @@ async fn serve(endpoint: Endpoint, local: Arc<Mutex<Local>>, ui: Ui) {
                     }
                 });
                 if notify && !ui.stop.load(Ordering::Acquire) {
+                    // This is the public setup/locator exchange, not an
+                    // authenticated data-runtime observation. A failed refresh
+                    // must not announce that an already active chat is offline.
+                    let text = local.try_lock().ok().map_or(
+                        "Не удалось обновить сведения о подключении; повторяю автоматически. /quit — выход.",
+                        |l| if l.chat_started {
+                            "Не удалось обновить сведения о подключении; повторяю автоматически. Состояние переписки: /status."
+                        } else {
+                            "Подключение ещё не завершено; повторяю автоматически. /quit — выход."
+                        },
+                    );
                     ui.emit(
                         "network_notice",
-                        "Подключение ещё не завершено; повторяю автоматически. /quit — выход.",
+                        text,
                         Value::Null,
                     );
                 }
@@ -761,6 +781,7 @@ async fn exchange(
     public: Option<Public>,
 ) -> Result<Public> {
     let connection = timeout(Duration::from_secs(15), endpoint.connect(address, ALPN)).await??;
+    let _close = ControlConnection(connection.clone());
     let (mut send, mut recv) = timeout(Duration::from_secs(10), connection.open_bi()).await??;
     let raw = serde_json::to_vec(&Request {
         version: 1,
@@ -997,6 +1018,7 @@ async fn run_inner(
         .transpose()?;
     connection::select_internet(&mut setup, &state.relay)?;
     let peer_identity = setup.record.peer.clone();
+    let changes = Arc::new(tokio::sync::Notify::new());
     let local = Arc::new(Mutex::new(Local {
         _ownership: ownership.context("Profile ownership unavailable")?,
         home: home.clone(),
@@ -1009,6 +1031,7 @@ async fn run_inner(
             address: Some(endpoint.addr()),
         },
         ui: ui.clone(),
+        changes: changes.clone(),
         ready,
         chat_started: false,
         incoming: None,
@@ -1051,29 +1074,26 @@ async fn run_inner(
         let local = local.clone();
         let endpoint = endpoint.clone();
         let ui = ui.clone();
+        let changes = changes.clone();
         async move {
+            let mut publication_pending = false;
             while !ui.stop.load(Ordering::Acquire) {
-                let outgoing = local.try_lock().ok().and_then(|l| {
-                    if !l.state.initiator {
+                let outgoing = local.try_lock().ok().and_then(|mut l| {
+                    if !l.state.initiator && !publication_pending {
                         return None;
                     }
+                    l.public.address = Some(endpoint.addr());
                     l.state
                         .peer
                         .clone()
-                        .map(|peer| (peer, l.state.token.clone(), l.public.clone()))
+                        .map(|peer| (peer, l.state.token.clone(), l.public.clone(), l.state.peer_address.clone(), l.state.relay.clone()))
                 });
-                if let Some((peer, token, public)) = outgoing {
+                if let Some((peer, token, public, saved_address, relay)) = outgoing {
                     let result = async {
                         let id: EndpointId = peer.parse()?;
-                        let address = {
-                            let mut l = local
-                                .try_lock()
-                                .map_err(|_| anyhow::anyhow!("Peer exchange busy"))?;
-                            l.public.address = Some(endpoint.addr());
-                            l.state.peer_address.clone().unwrap_or(
-                                EndpointAddr::new(id).with_relay_url(l.state.relay.parse()?),
-                            )
-                        };
+                        let address = saved_address.unwrap_or(
+                            EndpointAddr::new(id).with_relay_url(relay.parse()?),
+                        );
                         let public = exchange(&endpoint, address, token, Some(public)).await?;
                         tokio::task::spawn_blocking({
                             let local = local.clone();
@@ -1088,10 +1108,17 @@ async fn run_inner(
                         Ok::<_, anyhow::Error>(())
                     }
                     .await;
-                    if result.is_err() { /* Saved pending messages and selected peer remain intact; retry bounded transport. */
+                    if result.is_ok() {
+                        publication_pending = false;
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                // Changes coalesce to one pending wake. Only the original
+                // initiator polls; either saved peer may push its fresh export.
+                // Failed pushes retain the normal one-second retry, not a spin.
+                tokio::select! {
+                    _ = changes.notified() => publication_pending = true,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
             }
         }
     });

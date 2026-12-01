@@ -3,7 +3,7 @@ use std::{fmt, net::IpAddr, time::Duration};
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, RelayUrl, TransportAddr,
-    endpoint::{Builder, Connection, RecvStream, SendStream, presets},
+    endpoint::{Builder, Connection, Incoming, RecvStream, SendStream, presets},
 };
 use kilogram_mailbox::{
     MAX_MAILBOX_PEER_REQUEST_BYTES, MAX_MAILBOX_PEER_RESPONSE_BYTES, MailboxPeerRequest,
@@ -254,6 +254,19 @@ impl SelectedPathDiagnostics {
     }
 }
 
+/// Defer allocating a bounded application/TLS task until the source can reply.
+/// A stateless Retry is transport reachability evidence, not peer authentication.
+/// The returned Incoming still requires full TLS and application permission.
+pub fn retry_unvalidated_incoming(incoming: Incoming) -> Option<Incoming> {
+    if incoming.remote_addr_validated() {
+        return Some(incoming);
+    }
+    if let Err(error) = incoming.retry() {
+        error.into_incoming().refuse();
+    }
+    None
+}
+
 /// Waits until the selected path satisfies the policy or returns a bounded diagnostic error.
 pub async fn await_route_policy(
     connection: &Connection,
@@ -263,6 +276,13 @@ pub async fn await_route_policy(
     let deadline = Instant::now() + wait;
     let mut last_path = None;
     loop {
+        // A closed connection cannot acquire a usable route. In particular,
+        // locator invalidation must release its admission slot/permit promptly
+        // instead of retaining this wait for the full route deadline.
+        ensure!(
+            connection.close_reason().is_none(),
+            "connection closed before route selection"
+        );
         if let Some(path) = selected_path_snapshot(connection) {
             if policy.accepts(path.kind) {
                 return Ok(path);

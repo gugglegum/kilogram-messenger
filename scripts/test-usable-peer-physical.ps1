@@ -8,7 +8,8 @@ if($Network -cne 'local-fixture' -and !$Connection){throw 'Physical mode require
 [void][IO.Directory]::CreateDirectory($Evidence)
 [void][IO.Directory]::CreateDirectory((Join-Path $Evidence 'timings'))
 $env:KILOGRAM_TEST_OD2_TIMINGS='1';$env:KILOGRAM_TEST_OD2_TIMING_DIRECTORY=(Join-Path $Evidence 'timings')
-$inputs=[ordered]@{};foreach($p in @($PSCommandPath,(Join-Path $PSScriptRoot 'test-usable-peer-physical.py'),(Join-Path $PSScriptRoot 'test-usable-peer-chat.py'),(Join-Path $PSScriptRoot 'migration-s5-l1-deadline.ps1'),$Exe)){ $inputs[[IO.Path]::GetFullPath($p)]=(Get-FileHash -LiteralPath $p).Hash.ToLowerInvariant() };if($Connection){$inputs[[IO.Path]::GetFullPath($Connection)]=(Get-FileHash -LiteralPath $Connection).Hash.ToLowerInvariant()};$inputs|ConvertTo-Json|Set-Content (Join-Path $Evidence 'inputs.json') -Encoding UTF8
+$app=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Exe))
+$inputs=[ordered]@{};foreach($p in @($PSCommandPath,(Join-Path $PSScriptRoot 'test-usable-peer-physical.py'),(Join-Path $PSScriptRoot 'test-usable-peer-chat.py'),(Join-Path $PSScriptRoot 'migration-s5-l1-deadline.ps1'),$Exe,(Join-Path $app 'kilogram-cli.exe'),(Join-Path $app 'kilogram-bootstrap.exe'))){ $inputs[[IO.Path]::GetFullPath($p)]=(Get-FileHash -LiteralPath $p).Hash.ToLowerInvariant() };if($Connection){$inputs[[IO.Path]::GetFullPath($Connection)]=(Get-FileHash -LiteralPath $Connection).Hash.ToLowerInvariant()};$inputs|ConvertTo-Json|Set-Content (Join-Path $Evidence 'inputs.json') -Encoding UTF8
 . "$PSScriptRoot/migration-s5-l1-deadline.ps1"
 $watch=[KilogramS5Deadline]::new(900,930,[KilogramS5Deadline]::TickNow());$p=$null;$exit=$null;$primary=$null;$forced=$false
 try {

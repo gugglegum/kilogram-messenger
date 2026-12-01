@@ -1,7 +1,7 @@
-//! Opt-in numerical diagnostic counters. No protocol/state values are retained.
+//! Opt-in numerical diagnostics. No raw frames, credentials, payloads or keys.
 use std::{
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -75,6 +75,59 @@ struct Counter {
 }
 static ENABLED: OnceLock<bool> = OnceLock::new();
 static COUNTERS: OnceLock<Vec<Counter>> = OnceLock::new();
+// Small numeric lifecycle evidence for the same explicit debug-only opt-in.
+// No keys, message bodies, raw errors, addresses or authentication tokens.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub(super) enum Event {
+    OwnLocator = 1,
+    PeerLocator = 2,
+    InvalidateContext = 3,
+    InvalidateAll = 4,
+    Admitted = 5,
+    SelectedPath = 6,
+    OutboundEnded = 7,
+    AdmissionCancelled = 8,
+    DialStage = 9,
+    AdmissionFailed = 10,
+    InboundStage = 11,
+    IncomingAddressValidated = 12,
+}
+const EVENT_CAP: usize = 512;
+struct Events {
+    started: Instant,
+    rows: Vec<[u64; 4]>,
+    dropped: u64,
+}
+impl Events {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            rows: Vec::new(),
+            dropped: 0,
+        }
+    }
+    fn push(&mut self, kind: Event, slot: u8, value: u64) {
+        if self.rows.len() == EVENT_CAP {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        self.rows.push([
+            u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            kind as u64,
+            u64::from(slot),
+            value,
+        ]);
+    }
+}
+static EVENTS: OnceLock<Mutex<Events>> = OnceLock::new();
+pub(super) fn event(kind: Event, slot: u8, value: u64) {
+    if enabled()
+        && let Ok(mut events) = EVENTS.get_or_init(|| Mutex::new(Events::new())).lock()
+    {
+        events.push(kind, slot, value);
+    }
+}
 fn enabled() -> bool {
     cfg!(debug_assertions)
         && *ENABLED
@@ -125,7 +178,12 @@ impl Drop for Report {
                 let count = counter.count.load(Ordering::Relaxed);
                 if count > 0 {
                     use std::fmt::Write;
-                    let _ = writeln!(&mut summary,"metric={name} count={count} nanos={} max_nanos={}",counter.nanos.load(Ordering::Relaxed),counter.max_nanos.load(Ordering::Relaxed));
+                    let _ = writeln!(
+                        &mut summary,
+                        "metric={name} count={count} nanos={} max_nanos={}",
+                        counter.nanos.load(Ordering::Relaxed),
+                        counter.max_nanos.load(Ordering::Relaxed)
+                    );
                     eprintln!(
                         "od2_diag pid={} metric={name} count={count} nanos={} max_nanos={}",
                         std::process::id(),
@@ -136,13 +194,52 @@ impl Drop for Report {
             }
             // Explicit numerical-only test evidence, since the ordinary owner
             // correctly discards private runtime stdout/stderr. Never overwrite.
-            if let Some(directory)=std::env::var_os("KILOGRAM_TEST_OD2_TIMING_DIRECTORY") {
+            if let Some(directory) = std::env::var_os("KILOGRAM_TEST_OD2_TIMING_DIRECTORY") {
                 use std::io::Write;
-                let path=std::path::PathBuf::from(directory).join(format!("runtime-{}.timings",std::process::id()));
-                if let Ok(mut file)=std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
-                    let _=file.write_all(summary.as_bytes());
+                let path = std::path::PathBuf::from(directory)
+                    .join(format!("runtime-{}.timings", std::process::id()));
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                {
+                    let _ = file.write_all(summary.as_bytes());
                 }
             }
         }
+        if let Some(directory) = std::env::var_os("KILOGRAM_TEST_OD2_TIMING_DIRECTORY")
+            && let Some(events) = EVENTS.get()
+            && let Ok(events) = events.lock()
+        {
+            use std::io::Write;
+            let path = std::path::PathBuf::from(directory)
+                .join(format!("runtime-{}.events", std::process::id()));
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                let _ = writeln!(file, "v=1 cap={EVENT_CAP} dropped={}", events.dropped);
+                for [micros, kind, slot, value] in &events.rows {
+                    let _ = writeln!(file, "us={micros} event={kind} slot={slot} value={value}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn usable_peer_locator_scope_trace_is_bounded_numeric_only() {
+        let mut events = Events::new();
+        for n in 0..EVENT_CAP + 17 {
+            events.push(Event::Admitted, 1, n as u64);
+        }
+        assert_eq!(events.rows.len(), EVENT_CAP);
+        assert_eq!(events.dropped, 17);
+        assert!(events.rows.windows(2).all(|p| p[0][0] <= p[1][0]));
+        assert_eq!(events.rows[EVENT_CAP - 1][3], (EVENT_CAP - 1) as u64);
     }
 }

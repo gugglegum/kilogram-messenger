@@ -33,11 +33,21 @@ async fn real_local_relay_preserves_adapter_frames_route_policies_and_reconnect(
             .await?;
         sender.online().await;
         let mut previous_exporter = None;
+        let mut address_retries = 0;
         for round in 0..3_u8 {
         let (left, right) = tokio::try_join!(
             async { Ok::<_, anyhow::Error>(sender.connect(receiver.addr(), ALPN).await?) },
             async {
-                Ok::<_, anyhow::Error>(receiver.accept().await.context("incoming relay")?.await?)
+                loop {
+                    let incoming = receiver.accept().await.context("incoming relay")?;
+                    // Compatibility of the runtime's pre-TLS stateless Retry
+                    // with a real relay path; this is not physical NAT proof.
+                    let Some(incoming) = kilogram_transport_iroh::retry_unvalidated_incoming(incoming) else {
+                        address_retries += 1;
+                        continue;
+                    };
+                    break Ok::<_, anyhow::Error>(incoming.await?);
+                }
             },
         )?;
         ensure!(left.remote_id() == receiver.id() && right.remote_id() == sender.id());
@@ -89,6 +99,8 @@ async fn real_local_relay_preserves_adapter_frames_route_policies_and_reconnect(
         left.close(0_u32.into(), b"functional reconnect");
         right.close(0_u32.into(), b"functional reconnect");
         }
+        ensure!(address_retries > 0, "relay address validation was not exercised");
+        println!("relay_address_retries={address_retries} exporter_and_route_policies=verified");
         sender.close().await;
         receiver.close().await;
         relay.shutdown().await?;

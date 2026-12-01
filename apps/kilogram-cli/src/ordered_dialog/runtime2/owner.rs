@@ -209,6 +209,7 @@ pub struct Owner2 {
     pub(super) admissions: [Option<admission::Admission2>; 2],
     pub(super) window: Arc<window::RefWindow2>,
     pub(super) resources: Arc<resources::Resources2>,
+    pub(super) transport_changes: [tokio::sync::watch::Sender<()>; 2],
     current_cache: [Option<(Id, policy::Current2)>; 2],
     selection_cache: [Option<(Id, wire::StaticSelection2)>; 2],
     native_cache: [Option<(Id, Native2)>; 2],
@@ -291,6 +292,7 @@ impl Owner2 {
             test_revoke_lan_at_commit: false,
             window,
             resources: Arc::new(resources::Resources2::default()),
+            transport_changes: std::array::from_fn(|_| tokio::sync::watch::channel(()).0),
             current_cache: [None, None],
             selection_cache: [None, None],
             native_cache: [None, None],
@@ -328,11 +330,28 @@ impl Owner2 {
         Ok(self.repository.snapshot(c)?)
     }
     pub(super) fn invalidate(&mut self) {
-        for lease in &mut self.leases {
-            if let Some(old) = lease.take() {
-                old.invalidate();
-            }
+        let mask = self.leases.iter().enumerate()
+            .filter(|(_, lease)| lease.is_some()).fold(0, |mask, (c, _)| mask | (1 << c));
+        timing::event(timing::Event::InvalidateAll, 255, mask);
+        for c in 0..2 {
+            self.invalidate_context(c);
         }
+    }
+    fn invalidate_context(&mut self, c: u8) {
+        // A superseded Hello must release its socket/slot immediately. Its
+        // transcript is already invalid; retaining it blocks a fresh attempt
+        // until the obsolete admission's original network deadline.
+        if let Some(old) = self.admissions[usize::from(c)].take() {
+            timing::event(timing::Event::AdmissionCancelled, c, old.generation);
+            old.connection.close(0u32.into(), b"policy/locator changed");
+        }
+        if let Some(old) = self.leases[usize::from(c)].take() {
+            timing::event(timing::Event::InvalidateContext, c, old.generation);
+            old.invalidate();
+        }
+        // A wake hint, never permission: the next attempt re-reads all current
+        // signed bindings. Also cancels TLS that has not reached begin_admission.
+        self.transport_changes[usize::from(c)].send_replace(());
     }
     pub(super) fn current(
         &mut self,
@@ -1007,7 +1026,19 @@ impl Owner2 {
             Some(c),
             serde_json::json!({"revision":locator.fields().revision,"endpoint":hex(&locator.fields().endpoint),"ips":locator.fields().ips,"relay":locator.fields().relay}),
         )?;
-        self.invalidate();
+        // A manual locator is scoped to c. Address discovery/refresh must not
+        // close the other context's independently authenticated live lease.
+        // Shared endpoint incarnation and Auto-LAN pair changes remain global.
+        timing::event(timing::Event::OwnLocator, c, locator.fields().revision);
+        if self.auto_discovery()
+            || self.endpoint.as_ref().is_none_or(|(old, endpoint)| {
+                *old != instance || endpoint.id != addr.id
+            })
+        {
+            self.invalidate();
+        } else {
+            self.invalidate_context(c);
+        }
         self.endpoint = Some((instance, addr.clone()));
         self.exported[usize::from(c)] = None;
         Ok(locator.raw().to_vec())
@@ -1101,8 +1132,12 @@ impl Owner2 {
         if s.spec.peer_locator.as_ref() == Some(&raw) {
             return Ok(());
         }
+        let revision = loc.fields().revision;
         self.commit_peer_locator(&s, c, raw, wall, Purpose2::Local)?;
-        self.invalidate();
+        timing::event(timing::Event::PeerLocator, c, revision);
+        // The current permission/policy and the other signed context locator
+        // are unchanged. Its exact old binding/deadline is still authoritative.
+        self.invalidate_context(c);
         Ok(())
     }
     pub(super) fn check_peer_locator_revision(

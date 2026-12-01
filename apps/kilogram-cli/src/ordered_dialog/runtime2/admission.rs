@@ -491,6 +491,18 @@ impl Owner2 {
             valid: lease.valid.clone(),
             deadline: lease.deadline,
         };
+        // Path classification is numerical-only debug evidence at admission:
+        // 0 unavailable, 1 relay, 2 loopback, 3 private IPv4, 4 other direct.
+        let paths = lease.connection.paths();
+        let path_kind = paths.iter().find(|p| p.is_selected()).map_or(0, |p| {
+            if p.is_relay() { 1 } else { match p.remote_addr() {
+                iroh::TransportAddr::Ip(a) if a.ip().is_loopback() => 2,
+                iroh::TransportAddr::Ip(a) if matches!(a.ip(), std::net::IpAddr::V4(ip) if ip.is_private()) => 3,
+                _ => 4,
+            }}
+        });
+        timing::event(timing::Event::Admitted, c, generation);
+        timing::event(timing::Event::SelectedPath, c, path_kind);
         self.admissions[usize::from(c)] = None;
         self.leases[usize::from(c)] = Some(lease);
         self.stats.admissions += 1;
