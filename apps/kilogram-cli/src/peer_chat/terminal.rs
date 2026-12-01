@@ -171,7 +171,7 @@ async fn run_once(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
                 Ok(line) if line.as_str() == "/quit" => return Ok(false),
                 Ok(_) => ui.emit(
                     "notice",
-                    "Ожидаю принятие приглашения. /quit — выход.",
+                    "Переписка ещё не открыта. Этот текст не отправлен и не сохранён. Ожидаю принятие приглашения; /status /help /quit доступны.",
                     Value::Null,
                 ),
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(false),
@@ -211,12 +211,13 @@ async fn run_once(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
         ..ui.clone()
     };
     let ui = &scoped_ui;
+    ui.phase_silent(presentation::Phase::Connecting);
+    ui.permission(true,consent::period(&setup)?.0,expires);
     let mut repeat = false;
     let (mut owner, bridge) = start(setup, ui).await?;
     let connected = bridge.call("connect", json!({"mode":"start"})).await;
     let startup_error = connected.as_ref().err().map(|error| format!("{error:#}"));
     let replay = Arc::new(AtomicBool::new(false));
-    let presence: reader::Presence = Arc::new(Mutex::new(None));
     let reader = connected
         .as_ref()
         .ok()
@@ -226,9 +227,8 @@ async fn run_once(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
             let instance = instance.to_owned();
             let ui = ui.clone();
             let replay = replay.clone();
-            let presence = presence.clone();
             tokio::task::spawn_blocking(move || {
-                reader::run(home, instance, ui, replay, presence, expires)
+                reader::run(home, instance, ui, replay, expires)
             })
         });
     let mut network_task = None;
@@ -300,20 +300,15 @@ async fn run_once(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
             if line=="/quit"{break}
             if line=="/renew"{local.lock().map_err(|_|anyhow::anyhow!("Account unavailable"))?.renew_requested=true;repeat=true;break}
             if line=="/resync"{replay.store(true,Ordering::Release);ui.emit("notice","Повторно читаю сохранённую историю; уже показанные сообщения могут повториться.",Value::Null);continue}
-            if line=="/status" {
-                let current=presence.lock().ok().and_then(|p|p.as_ref().filter(|(at,_)|at.elapsed()<Duration::from_secs(2)).map(|(_,v)|v.clone()));
-                if let Some(current)=current{ui.emit("result",connection_notice(&current),current)}else{ui.emit("notice","Текущее состояние уточняется; сохранённые сообщения остаются локально.",Value::Null)}
-                continue;
-            }
             if line=="/use 1"||line=="/use 2" {slot=usize::from(line.ends_with('2'));ui.emit("notice",&format!("Выбран чат {}.",slot+1),Value::Null);continue}
             let reply=if line=="/history" || line=="/history more" {
                 if line=="/history more" && history_cursor[slot].is_none(){ui.emit("notice","Продолжения истории нет. /history — прочитать заново.",Value::Null);continue}
                 bridge.call("history",json!({"context":contexts[slot],"limit":16,"cursor":if line=="/history more"{history_cursor[slot].clone()}else{None}})).await
             }
-            else if line.starts_with('/') && !line.starts_with("/send ") {ui.emit("help","Пишите текст; /status /history /resync /quit.",Value::Null);continue}
+            else if line.starts_with('/') && !line.starts_with("/send ") {ui.readonly("/help");continue}
             else {
                 let text=line.strip_prefix("/send ").unwrap_or(&line);
-                if !kilogram_first_dialog::send_intent::valid_text(text){ui.emit("error","Пустое или слишком длинное сообщение.",Value::Null);continue}
+                if !kilogram_first_dialog::send_intent::valid_text(text){ui.emit("error","Сообщение не сохранено: пустой или слишком длинный текст.",Value::Null);continue}
                 let request=&artifact::id()?[..32];
                 bridge.call("send",json!({"context":contexts[slot],"request_id":request,"text":text})).await
             };
@@ -413,25 +408,11 @@ async fn run_once(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
 
 fn send_notice(value: &Value) -> &'static str {
     match value["state"].as_str() {
-        Some("delivered") => "Доставлено.",
+        Some("delivered") => "Доставлено на устройство собеседника.",
         Some("queued" | "materialized") => {
-            "Сохранено локально. Доставка выполняется автоматически."
+            "Сохранено на вашем устройстве. Доставка выполняется автоматически; повторять сообщение не нужно."
         }
-        _ => "Подтверждение сохранения пока не получено. Повторно сообщение не отправлялось.",
-    }
-}
-pub(super) fn connection_notice(value: &Value) -> &'static str {
-    if value["status"]["live_admitted"] != true {
-        return "Собеседник offline или переподключается. Сообщения сохраняются локально.";
-    }
-    match value["status"]["selected_routes"].as_array() {
-        Some(routes) if routes.len() == 2 && routes.iter().all(|r| r == "direct") => {
-            "Соединение установлено напрямую."
-        }
-        Some(routes) if routes.iter().any(|r| r == "relay") => {
-            "Соединение установлено через relay. Сквозное шифрование сохранено."
-        }
-        _ => "Соединение подтверждено; текущий путь ещё проверяется.",
+        _ => "Подтверждение сохранения пока не получено. Проверьте /history и не создавайте повтор сообщения.",
     }
 }
 
@@ -443,9 +424,9 @@ mod tests {
         for state in ["unknown", "unconfirmed", "retry_available"] {
             assert_eq!(
                 send_notice(&json!({"state":state})),
-                "Подтверждение сохранения пока не получено. Повторно сообщение не отправлялось."
+                "Подтверждение сохранения пока не получено. Проверьте /history и не создавайте повтор сообщения."
             );
         }
-        assert_eq!(send_notice(&json!({"state":"delivered"})), "Доставлено.");
+        assert_eq!(send_notice(&json!({"state":"delivered"})), "Доставлено на устройство собеседника.");
     }
 }

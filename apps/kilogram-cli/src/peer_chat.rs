@@ -30,6 +30,8 @@ use zeroize::Zeroizing;
 mod continuity;
 #[path = "peer_chat/decision.rs"]
 mod decision;
+#[path = "peer_chat/presentation.rs"]
+mod presentation;
 #[path = "peer_chat/reader.rs"]
 mod reader;
 #[path = "peer_chat/terminal.rs"]
@@ -52,7 +54,9 @@ struct Ui {
     jsonl: bool,
     input: Arc<Mutex<mpsc::Receiver<decision::Input>>>,
     stop: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     prompts: Arc<decision::Prompts>,
+    progress: Arc<Mutex<presentation::Progress>>,
 }
 #[derive(Debug)]
 struct UserClosed;
@@ -115,7 +119,7 @@ impl Ui {
         let result = if self.jsonl {
             writeln!(out, "{}", json!({"type":kind,"text":text,"value":value}))
         } else {
-            writeln!(out, "{}", terminal_text(text))
+            writeln!(out, "{}", terminal_text(presentation::normal_notice(kind,text,&value)))
         };
         let written = result.and_then(|()| out.flush()).is_ok();
         if !written {
@@ -129,6 +133,7 @@ impl Ui {
             .lock()
             .map_err(|_| anyhow::anyhow!("Input unavailable"))?;
         self.check_open()?;
+        let _waiting = self.human_wait(command)?;
         self.emit(
             "confirm",
             &format!("{text} Введите {command} для подтверждения или /quit."),
@@ -145,7 +150,7 @@ impl Ui {
                     self.stop.store(true, Ordering::Release);
                     bail!(UserClosed)
                 }
-                Ok(_) => self.emit("notice", "Подтверждение не принято.", Value::Null),
+                Ok(_) => self.emit("notice", &format!("Для решения введите {command}; /help — подсказка, /quit — выход. Этот ввод ничего не подтвердил."), Value::Null),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(_) => {
                     self.stop.store(true, Ordering::Release);
@@ -155,7 +160,7 @@ impl Ui {
         }
     }
     fn check_open(&self) -> Result<()> {
-        if self.stop.load(Ordering::Acquire) {
+        if self.stop.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
             bail!(UserClosed)
         }
         Ok(())
@@ -163,7 +168,7 @@ impl Ui {
     async fn network<T>(&self, future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
         tokio::select! {
             result=future=>result,
-            _=async {while !self.stop.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(50)).await;}}=>bail!(UserClosed),
+            _=async {while !self.stop.load(Ordering::Acquire) && !self.shutdown.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(50)).await;}}=>bail!(UserClosed),
         }
     }
 }
@@ -504,6 +509,7 @@ fn create_account(
     }
     .map_err(|e| anyhow::anyhow!("Account unavailable: {e:?}; preserve existing profile"))?;
     if setup.incomplete {
+        ui.phase_silent(presentation::Phase::Preparing);
         ui.emit(
             "notice",
             "Создаётся защищённый локальный аккаунт…",
@@ -875,6 +881,10 @@ pub async fn run(
     relay: Option<String>,
     jsonl: bool,
 ) -> Result<()> {
+    let result=run_scoped(home,join,relay,jsonl).await;
+    if jsonl {result}else{result.map_err(presentation::human_failure)}
+}
+async fn run_scoped(home:PathBuf,join:Option<String>,relay:Option<String>,jsonl:bool)->Result<()> {
     #[cfg(windows)]
     let job = {
         let mut info = win32job::ExtendedLimitInfo::new();
@@ -897,9 +907,8 @@ pub async fn run(
                 break;
             }
             if std::time::Instant::now() >= until {
-                eprintln!(
-                    "peer_cleanup_unconfirmed owned_descendants={children:?}; own Job closes with process"
-                );
+                if jsonl {eprintln!("peer_cleanup_unconfirmed owned_descendants={children:?}; own Job closes with process");}
+                else {eprintln!("Завершение дочерних процессов не подтверждено. Дождитесь закрытия окна; не удаляйте профиль.");}
                 bail!("Owned peer descendants remain; normal cleanup was not confirmed");
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -915,6 +924,7 @@ async fn run_inner(
     jsonl: bool,
 ) -> Result<()> {
     let ui = Ui::new(jsonl);
+    ui.phase(presentation::Phase::Opening);
     let diagnostic = diagnostic_mode(std::env::var_os("KILOGRAM_TEST_PEER_ROUTE"), jsonl)?;
     ensure!(
         cfg!(windows),
@@ -924,6 +934,7 @@ async fn run_inner(
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             interrupt_ui.stop.store(true, Ordering::Release);
+            interrupt_ui.phase(presentation::Phase::Closing);
         }
     });
     let home = if home.is_absolute() {
@@ -936,7 +947,8 @@ async fn run_inner(
         // Refuse locked/reparse/conflicting personal profiles before opening a
         // technical endpoint or reading its separate protected network state.
         let selected = Setup::open_terminal(&home).map_err(|e| {
-            anyhow::anyhow!("Close the existing account window first; profile preserved: {e:?}")
+            let fact=if matches!(e,model::SetupAccessError::Locked){presentation::PublicError::Locked}else{presentation::PublicError::Opening};
+            anyhow::anyhow!("Close the existing account window first; profile preserved: {e:?}").context(fact)
         })?;
         Some(selected)
     } else {
@@ -952,6 +964,7 @@ async fn run_inner(
         "Relay diagnostic requires a fresh disposable profile; existing profile preserved"
     );
     let join = if (!existing || !saved_network) && join.is_none() {
+        ui.phase_silent(presentation::Phase::Choice);
         ui.emit("welcome",if existing {"Существующий аккаунт сохранён. Enter — создать ссылку для прежнего собеседника; или вставьте его приглашение."}else{"Kilogram. Нажмите Enter, чтобы создать приглашение, или вставьте приглашение собеседника."},Value::Null);
         let line = {
             let input = ui.input.lock().map_err(|_| anyhow::anyhow!("Input"))?;
@@ -976,7 +989,7 @@ async fn run_inner(
     } else {
         join
     };
-    let invitation = join.as_deref().map(Invitation::decode).transpose()?;
+    let invitation = join.as_deref().map(Invitation::decode).transpose().context(presentation::PublicError::Invitation)?;
     let mut state = if saved_network {
         NetworkState::load(&home)?
     } else {
@@ -1030,6 +1043,9 @@ async fn run_inner(
         state.relay.starts_with("https://"),
         "Peer rendezvous/relay requires HTTPS"
     );
+    ui.check_open()?;
+    ui.arm_progress();
+    ui.phase(if invitation.is_some(){presentation::Phase::CheckingInvitation}else if existing{presentation::Phase::Opening}else{presentation::Phase::PreparingLink});
     let policy = if diagnostic {
         RoutePolicy::RelayOnly
     } else {
@@ -1073,7 +1089,7 @@ async fn run_inner(
                 policy,
                 &ui,
             ))
-            .await?;
+            .await.context(presentation::PublicError::InvitationExchange)?;
         ensure!(
             hash(&public.artifact.encode()?) == invite.digest,
             "Invitation fingerprint mismatch"
@@ -1164,6 +1180,7 @@ async fn run_inner(
         .peer
         .is_none()
     {
+        ui.phase(presentation::Phase::PreparingLink);
         ui.network(async {
             let _ = timeout(Duration::from_secs(15), endpoint.online()).await;
             Ok(())
@@ -1186,6 +1203,7 @@ async fn run_inner(
             Value::Null,
         );
         ui.emit("invitation", &link, json!({"invitation":link}));
+        ui.phase(presentation::Phase::WaitingPeer);
         ui.emit("notice", "Ожидаю подключение…", Value::Null);
     }
     let client = tokio::spawn({

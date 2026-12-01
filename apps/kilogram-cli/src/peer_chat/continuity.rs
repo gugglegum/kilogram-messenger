@@ -197,6 +197,9 @@ fn show_prompt(
         .as_ref()
         .and_then(|s| s.pending.as_ref())
         .context("Pending prompt")?;
+    let (nb,end)=consent::period(setup)?;
+    let wall=consent::now()?;
+    ui.permission(nb<=wall && wall<end,nb,end);
     if pending.approved != prompt.approved {
         return Ok(());
     }
@@ -208,17 +211,24 @@ fn show_prompt(
         approved,
         subject,
     } = prompt;
-    let valid = consent::valid_interval(*nb, *end, consent::now()?).is_ok();
+    let valid = consent::valid_interval(*nb, *end, wall).is_ok();
     if !*approved && valid {
+        ui.phase_silent(presentation::Phase::RenewalApproval);
         ui.prompts.publish(subject.clone(),||ui.emitted("renewal",&format!("Восстановить разрешение на переписку с аккаунтом {peer}? С {} до {}. /renew-accept — подтвердить, /renew-decline — отказаться; /history и /quit доступны.",utc(*nb),utc(*end)),json!({"id":id,"peer":peer,"not_before":nb,"expires":end,"command":"/renew-accept"})))?;
     } else {
         ui.prompts.clear();
-        let key = format!("{id}:{approved}:{valid}");
+        let window=if wall<*nb{"not-yet-current"}else if wall>=*end{"expired"}else{"current"};
+        let key = format!("{id}:{approved}:{window}");
         if *shown != key {
-            if *approved {
-                ui.emit("renewal_pending","Ваше подтверждение сохранено. Ожидаю собеседника и завершение технического обмена. Можно выйти; история и операция сохранятся.",json!({"id":id,"expires":end}));
+            if !valid && wall<*nb {
+                ui.phase_silent(presentation::Phase::RenewalWaiting);
+                ui.emit("renewal_waiting","Показанный запрос продления ещё не действует. Проверьте указанные даты; решение пока недоступно. /status /history /quit доступны.",json!({"id":id,"not_before":nb,"expires":end}));
+            } else if !valid {
+                ui.phase_silent(presentation::Phase::RenewalExpired);
+                ui.emit("renewal_expired","Срок показанного запроса истёк. /renew — посмотреть новые условия; прежнее подтверждение к ним не переносится. /history и /quit доступны.",json!({"id":id,"expires":end}));
             } else {
-                ui.emit("renewal_expired","Срок показанного запроса истёк. /renew — предложить новые условия; /history и /quit доступны.",json!({"id":id,"expires":end}));
+                ui.phase_silent(presentation::Phase::RenewalPending);
+                ui.emit("renewal_pending","Ваше подтверждение сохранено. Ожидаю собеседника и завершение технического обмена. Можно выйти; история и операция сохранятся.",json!({"id":id,"expires":end}));
             }
             *shown = key;
         }
@@ -268,6 +278,7 @@ pub(super) async fn wait_current(local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
         initial = false;
         let wall = consent::now()?;
         report.current = report.interval.0 <= wall && wall < report.interval.1;
+        ui.permission(report.current,report.interval.0,report.interval.1);
         cached = Some(Report {
             error: None,
             replaced: false,
@@ -277,7 +288,7 @@ pub(super) async fn wait_current(local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
             ui.emit(
                 "ready",
                 "Прежняя переписка открыта для чтения. Отправка ждёт действующего разрешения.",
-                json!({"permission":"expired"}),
+                json!({"permission":if wall>=report.interval.1{"expired"}else{"not-current"}}),
             );
             ready = true;
         }
@@ -290,6 +301,7 @@ pub(super) async fn wait_current(local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
         if let Some(prompt) = &report.prompt {
             show_prompt(local, ui, prompt, &mut shown)?;
         } else if report.current {
+            ui.phase_silent(presentation::Phase::Connecting);
             ui.prompts.clear();
             ui.emit(
                 "permission",
@@ -297,10 +309,12 @@ pub(super) async fn wait_current(local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
                 json!({"state":"current"}),
             );
             return Ok(true);
-        } else if shown != "expired" {
+        } else if shown != "permission-unavailable" {
+            let expired=wall>=report.interval.1;
+            ui.phase_silent(if expired{presentation::Phase::Expired}else{presentation::Phase::PermissionWaiting});
             ui.prompts.clear();
-            ui.emit("permission","Срок разрешения на отправку истёк. Это прежний аккаунт и прежняя история. /history — читать; /renew — восстановить разрешение с собеседником; /quit — выход.",json!({"state":"expired"}));
-            shown = "expired".into();
+            ui.emit("permission",if expired{"Срок разрешения на отправку истёк. Это прежний аккаунт и прежняя история. /history — читать; /renew — восстановить разрешение с собеседником; /quit — выход."}else{"Разрешение на отправку сейчас не действует. Проверьте показанные даты. /history — читать; /status — состояние; /quit — выход."},json!({"state":if expired{"expired"}else{"not-current"}}));
+            shown = "permission-unavailable".into();
         }
         let line = ui
             .input
@@ -312,14 +326,13 @@ pub(super) async fn wait_current(local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
                 "/quit"=>return Ok(false),
                 "/renew"|"/renew-accept"|"/renew-decline"=>action=Some(line),
                 "/use 1"=>slot=0,"/use 2"=>slot=1,
-                "/status"=>ui.emit("permission",if report.current{"Разрешение действует; завершаю продление."}else{"Отправка недоступна: срок разрешения истёк. История сохранена; /renew — восстановить."},json!({"state":if report.current{"current"}else{"expired"}})),
                 "/history"|"/history more"=>{
                     if line.as_str()=="/history" {cursor[slot]=None;}else if cursor[slot].is_none(){ui.emit("notice","Продолжения истории нет.",Value::Null);continue}
                     let local=local.clone();let cancel=ui.stop.clone();let old=cursor[slot].clone();
                     let page=tokio::task::spawn_blocking(move ||->Result<Value>{let mut l=local.lock().map_err(|_|anyhow::anyhow!("Account unavailable"))?;renewal::history(l.setup.as_mut().context("Setup ownership")?,&std::env::current_exe()?,slot as u8,old.as_deref(),cancel)}).await?;
                     match page {Ok(page)=>{cursor[slot]=page["cursor"].as_str().map(str::to_owned);for row in page["items"].as_array().into_iter().flatten(){ui.emit("history",row["text"].as_str().unwrap_or_default(),row.clone());}ui.emit("history_page","История прочитана.",json!({"has_more":cursor[slot].is_some()}));},Err(e)=>ui.emit("history_gap",&format!("Историю не удалось проверить: {e}"),Value::Null)}
                 }
-                _=>ui.emit("operation_error","Сообщение не отправлено и не материализовано. Для переписки нужно действующее разрешение; /renew — восстановить, /history — читать.",json!({"code":"permission_required"})),
+                _=>{let(text,value)=presentation::paused_message(report.current);ui.emit("operation_error",text,value);},
             }
         }
         tokio::select! {_=tokio::time::sleep(Duration::from_millis(100))=>{},_=tokio::signal::ctrl_c()=>{ui.stop.store(true,Ordering::Release);return Ok(false)}}

@@ -13,9 +13,8 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 fn image(name: &str) -> PathBuf {
-    root()
-        .join(".tmp/usable-peer-chat/manual-kit-pc/app")
-        .join(name)
+    std::env::var_os("KILOGRAM_CS_TEST_IMAGE_ROOT").map(PathBuf::from)
+        .unwrap_or_else(||root().join(".tmp/usable-peer-chat/manual-kit-pc/app")).join(name)
 }
 fn cancel() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
@@ -250,6 +249,8 @@ fn continuity_decision_ingress_dispatcher_replacements_require_fresh_action() ->
                 seed(&l, x.clone(), baseline.0.clone())?;
                 display(&l, &ui)?;
                 ingress.line(command.into())?;
+                ingress.line("/status".into())?;
+                ingress.line("/help".into())?;
                 let acquired_input = if acquired { Some(take(&ui)?) } else { None };
                 if expired {
                     while consent::now()? < x.body.expires {
@@ -278,6 +279,8 @@ fn continuity_decision_ingress_dispatcher_replacements_require_fresh_action() ->
                     let replaced = dispatch(&l, &ui, None)?;
                     ensure!(replaced.replaced);
                     display(&l, &ui)?; // Y is even published before old queued X is read.
+                    ingress.line("/help".into())?;
+                    ingress.line("/status".into())?;
                     dispatch(&l, &ui, Some(&take(&ui)?))?
                 };
                 ensure!(
@@ -292,6 +295,8 @@ fn continuity_decision_ingress_dispatcher_replacements_require_fresh_action() ->
                 // A distinct action following the actually emitted Y prompt is allowed.
                 display(&l, &ui)?;
                 ingress.line(command.into())?;
+                ingress.line("/status".into())?;
+                ingress.line("/help".into())?;
                 let fresh = take(&ui)?;
                 let accepted = dispatch(&l, &ui, Some(&fresh))?;
                 ensure!(

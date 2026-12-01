@@ -116,6 +116,7 @@ pub(super) struct Ingress {
     sender: mpsc::SyncSender<Input>,
     prompts: Arc<Prompts>,
     stop: Arc<AtomicBool>,
+    ui: Ui,
 }
 impl Ingress {
     /// Production ingress is also used by controlled-interleaving regressions.
@@ -125,6 +126,10 @@ impl Ingress {
             return Ok(());
         }
         ensure!(!self.stop.load(Ordering::Acquire), UserClosed);
+        // Read-only commands never enter the decision queue or capture/revoke a ticket.
+        if self.ui.readonly(&text) {
+            return Ok(());
+        }
         let input = self.prompts.capture(text);
         self.sender
             .send(input)
@@ -133,6 +138,7 @@ impl Ingress {
     pub fn close(&self) {
         self.stop.store(true, Ordering::Release);
         self.prompts.clear();
+        self.ui.phase(presentation::Phase::Closing);
     }
 }
 pub(super) struct Scope(Arc<Prompts>);
@@ -153,17 +159,21 @@ impl Ui {
         let (sender, receiver) = mpsc::sync_channel(16);
         let prompts = Arc::new(Prompts::default());
         let stop = Arc::new(AtomicBool::new(false));
+        let ui = Self {
+            jsonl,
+            input: Arc::new(Mutex::new(receiver)),
+            stop: stop.clone(),
+            shutdown: stop.clone(),
+            prompts: prompts.clone(),
+            progress: Arc::new(Mutex::new(presentation::Progress::new(jsonl))),
+        };
         (
-            Self {
-                jsonl,
-                input: Arc::new(Mutex::new(receiver)),
-                stop: stop.clone(),
-                prompts: prompts.clone(),
-            },
+            ui.clone(),
             Ingress {
                 sender,
                 prompts,
                 stop,
+                ui,
             },
         )
     }

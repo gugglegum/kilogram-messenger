@@ -49,13 +49,11 @@ impl Drop for Counts {
     }
 }
 
-pub(super) type Presence = Arc<Mutex<Option<(Instant, Value)>>>;
 pub(super) fn run(
     home: PathBuf,
     instance: String,
     ui: Ui,
     replay: Arc<AtomicBool>,
-    presence: Presence,
     expires:u64,
 ) -> Result<()> {
     let mut chat = Chat::new(home.clone(), std::env::current_exe()?);
@@ -97,7 +95,11 @@ pub(super) fn run(
         if consent::now()?>=expires{break}
         if Instant::now() >= next_status {
             if let Ok(status) = chat.status_controlled(Some(&control())) {
+                // The bounded IPC read may straddle the signed interval's end.
+                // Never publish its old live route after that known deadline.
+                if consent::now()? >= expires {break}
                 let value = json!({"status":status});
+                let notice=ui.runtime_status(&value);
                 let observed = (
                     value["status"]["live_admitted"].clone(),
                     value["status"]["selected_routes"].clone(),
@@ -105,13 +107,10 @@ pub(super) fn run(
                 if previous_presence.as_ref() != Some(&observed) {
                     ui.emit(
                         "connection",
-                        terminal::connection_notice(&value),
+                        notice,
                         value.clone(),
                     );
                     previous_presence = Some(observed);
-                }
-                if let Ok(mut current) = presence.lock() {
-                    *current = Some((Instant::now(), value));
                 }
             }
             next_status = Instant::now() + Duration::from_secs(1);
