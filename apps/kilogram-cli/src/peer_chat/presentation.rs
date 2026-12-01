@@ -11,6 +11,7 @@ pub(super) enum Phase {
     CheckingInvitation,
     WaitingPeer,
     Connecting,
+    LocalOnly,
     Offline,
     Reconnecting,
     Direct,
@@ -36,6 +37,7 @@ impl Phase {
             Self::CheckingInvitation => "checking-invitation",
             Self::WaitingPeer => "waiting-peer",
             Self::Connecting => "connecting",
+            Self::LocalOnly => "local-history-network-unavailable",
             Self::Offline => "offline",
             Self::Reconnecting => "reconnecting",
             Self::Direct => "connected-direct",
@@ -74,6 +76,9 @@ impl Phase {
             }
             Self::Connecting => {
                 "Устанавливаю защищённое подключение. /status — состояние, /quit — выход."
+            }
+            Self::LocalOnly => {
+                "Локальная история доступна. Сетевой запуск пока не удался; повторяю автоматически. Новые сообщения пока не принимаются и не сохраняются. /history /status /help /quit доступны."
             }
             Self::Offline => {
                 "Защищённое соединение с собеседником пока не подтверждено. Сообщения сохраняются локально; доставка выполняется автоматически."
@@ -251,9 +256,12 @@ impl Progress {
         let actions = if self.human.is_some() {
             "Решение ожидается отдельно; время на чтение подсказки его не заменяет. "
         } else {
-            match self.phase(Instant::now()) {
+            match if self.phase == Phase::LocalOnly { Phase::LocalOnly } else { self.phase(Instant::now()) } {
                 Phase::Choice => {
                     "Enter — создать приглашение; или вставьте приглашение собеседника. "
+                }
+                Phase::LocalOnly => {
+                    "/history — проверенная локальная история; /history more — продолжение; /use 1 или /use 2 — чат. Сеть запускается автоматически; отправка и продление пока недоступны, ввод не сохраняется. "
                 }
                 Phase::Expired
                 | Phase::PermissionWaiting
@@ -334,7 +342,7 @@ impl Ui {
             }
             if matches!(
                 phase,
-                Phase::Opening | Phase::Connecting | Phase::Expired | Phase::PermissionWaiting
+                Phase::Opening | Phase::Connecting | Phase::LocalOnly | Phase::Expired | Phase::PermissionWaiting
             ) {
                 p.runtime = None;
             }
@@ -413,6 +421,12 @@ impl Ui {
 
 pub(super) fn normal_notice<'a>(kind: &str, text: &'a str, value: &Value) -> &'a str {
     match kind {
+        "operation_error" if value["accepted"] == false && value["queue_admission"] == false && value["code"] == "network_unavailable" => {
+            "Операция не принята; текст и подтверждение не сохранены. Сетевой запуск ещё не завершён, повторяю его автоматически. /history — читать локально."
+        }
+        "operation_error" if value["accepted"] == false && value["queue_admission"] == false && value["code"] == "permission_required" => {
+            "Сообщение не принято и не сохранено: разрешение сейчас не действует. /history — читать; после восстановления сети /renew — посмотреть условия продления."
+        }
         "operation_error" if value["reason"] == "decision_pending" => {
             "Сообщение не отправлено и не сохранено: переписка ожидает завершения показанного решения. /status — состояние; /history — читать."
         }
@@ -493,6 +507,18 @@ pub(super) fn human_failure(error: anyhow::Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usable_peer_availability_refusal_and_expired_local_help_are_explicit() {
+        let value=json!({"code":"network_unavailable","accepted":false,"queue_admission":false});
+        let notice=normal_notice("operation_error","private low-level diagnostic",&value);
+        assert!(notice.contains("не принята") && notice.contains("не сохранены"));
+        assert!(!notice.contains("Подтверждение операции не получено") && !notice.contains("private"));
+        let mut p=Progress::new(true);p.phase=Phase::LocalOnly;
+        p.permission=Some((false,1,2));
+        assert_eq!(p.phase(Instant::now()),Phase::Expired);
+        assert!(p.help().contains("отправка и продление пока недоступны"));
+    }
 
     #[test]
     fn clarity_readonly_ingress_keeps_existing_input_and_human_wait() -> Result<()> {

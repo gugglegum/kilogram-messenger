@@ -32,6 +32,8 @@ mod continuity;
 mod decision;
 #[path = "peer_chat/presentation.rs"]
 mod presentation;
+#[path = "peer_chat/availability.rs"]
+mod availability;
 #[path = "peer_chat/reader.rs"]
 mod reader;
 #[path = "peer_chat/terminal.rs"]
@@ -943,7 +945,7 @@ async fn run_inner(
         std::env::current_dir()?.join(home)
     };
     let existing = home.join("setup.json").exists();
-    let selected = if existing {
+    let mut selected = if existing {
         // Refuse locked/reparse/conflicting personal profiles before opening a
         // technical endpoint or reading its separate protected network state.
         let selected = Setup::open_terminal(&home).map_err(|e| {
@@ -957,7 +959,6 @@ async fn run_inner(
     // Keep the same file object locked throughout existing-profile network/UI
     // work, and beyond a failed/closed chat-owner handoff too.
     let mut ownership = selected.as_ref().map(Setup::retain_ownership);
-    let existing_record = selected.as_ref().map(|s| &s.record);
     let saved_network = home.join("peer-network.sealed").exists();
     ensure!(
         !diagnostic || !existing || saved_network,
@@ -1051,14 +1052,7 @@ async fn run_inner(
     } else {
         RoutePolicy::Auto
     };
-    let endpoint =
-        kilogram_transport_iroh::endpoint_builder_with_relay(policy, Some(state.relay.parse()?))
-            .secret_key(SecretKey::from_bytes(&kilogram_runtime_ipc::ordered2::id(
-                &state.key,
-            )?))
-            .alpns(vec![ALPN.to_vec()])
-            .bind()
-            .await?;
+    let endpoint = availability::bind(&state, policy, jsonl, &mut selected, &ui).await?;
     if diagnostic {
         ui.network(async {
             timeout(Duration::from_secs(30), endpoint.online())
@@ -1079,6 +1073,7 @@ async fn run_inner(
             json!({"policy":"relay-only","advertised_ips":0,"relay":state.relay}),
         );
     }
+    let existing_record = selected.as_ref().map(|s| &s.record);
     let invite_artifact = if let Some(invite) = &invitation {
         let public = ui
             .network(exchange(
