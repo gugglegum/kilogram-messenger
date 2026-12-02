@@ -227,6 +227,7 @@ pub(crate) struct AccountDesktopApp {
     selection_input: bool,
     composer_at_ingress: bool,
     close_return: Option<ChoiceRef>,
+    composer_focus: Option<(String, u64)>,
     #[cfg(debug_assertions)]
     qualification: Option<qualification::Qualification>,
 }
@@ -338,12 +339,14 @@ impl AccountDesktopApp {
             selection_input: false,
             composer_at_ingress: false,
             close_return: None,
+            composer_focus: None,
             #[cfg(debug_assertions)]
             qualification: None,
         }
     }
     fn choose(&mut self, choice: &ChoiceRef) {
         self.advance_navigation();
+        self.composer_focus = None;
         self.decision_open = false;
         self.input_consumed = true;
         self.selection_input = true;
@@ -432,8 +435,14 @@ impl AccountDesktopApp {
                     );
                 }
                 let active = view.selected.as_ref().map(TargetOffer::key);
-                if self.active != active {
+                let changed = self.active != active;
+                let decision_finished = self.view.as_ref().is_some_and(|v| v.decision.is_some())
+                    && view.decision.is_none();
+                if changed {
                     self.advance_navigation();
+                }
+                if changed || decision_finished {
+                    self.composer_focus = active.clone().map(|key| (key, self.navigation_epoch));
                 }
                 self.active = active;
                 if view.lifecycle == Lifecycle::MigrationReview {
@@ -477,6 +486,7 @@ impl AccountDesktopApp {
         }
     }
     fn initiate_close(&mut self) {
+        self.composer_focus = None;
         self.ime.clear();
         self.cancel = None;
         self.gesture_cancel = None;
@@ -516,6 +526,9 @@ impl AccountDesktopApp {
         let Some(draft) = self.drafts.get(&key) else {
             return;
         };
+        if draft.is_empty() {
+            return; // A second Enter after the durable clear is an ordinary no-op.
+        }
         if let Some(handle) = &self.handle {
             match handle.send(target, draft.revision, draft.text.clone()) {
                 Ok(reference) => {
@@ -598,11 +611,14 @@ impl AccountDesktopApp {
                         .inner;
                     qualify_widget!(self, "copy-invitation", copy);
                     if copy.clicked() {
-                        ui.ctx().copy_text(invitation.as_str().to_owned());
                         #[cfg(debug_assertions)]
-                        if let Some(q) = &self.qualification {
+                        let private_channel = self.qualification.as_ref().is_some_and(|q| {
                             q.copied(invitation.as_str());
-                        }
+                            true
+                        });
+                        #[cfg(not(debug_assertions))]
+                        let private_channel = false;
+                        invitation_clipboard(ui.ctx(), invitation.as_str(), private_channel);
                     }
                     ui.small("Отправьте одну ссылку собеседнику");
                     ui.separator();
@@ -821,9 +837,10 @@ impl AccountDesktopApp {
             }
             let history=self.history.entry(key.clone()).or_default();
             history.unread=0;
-            if conversation.installed && !history.loaded && !history.loading && history.problem.is_none() {
+            if conversation.history_ready && !history.loaded && !history.loading && history.problem.is_none() {
                 if let Some(handle)=&self.handle {match handle.history(&conversation.choice,None){Ok(())=>history.loading=true,Err(e)=>history.problem=Some(e.to_string())}}
             }
+            if conversation.installed && !conversation.history_ready && !history.loaded && history.problem.is_none() {ui.label("Подготавливаю локальную историю…");}
             if history.loading{ui.label("Загружаю проверенную историю…");}
             if let Some(problem)=&history.problem{
                 ui.colored_label(ui.visuals().warn_fg_color,"История ещё не подтверждена. Сообщения и прежняя позиция сохранены.");
@@ -842,7 +859,7 @@ impl AccountDesktopApp {
             history_scroller(&key,ui.available_height()-composer_height).show(ui,|ui|{
                 for row in &history.rows {
                     let layout=if row.incoming{egui::Layout::left_to_right(egui::Align::TOP)}else{egui::Layout::right_to_left(egui::Align::TOP)};
-                    ui.with_layout(layout,|ui|{egui::Frame::group(ui.style()).show(ui,|ui|{ui.set_max_width(520.0);let response=ui.label(row.text.as_str());
+                    ui.with_layout(layout,|ui|{egui::Frame::group(ui.style()).show(ui,|ui|{let response=history_message(ui,row.text.as_str());
                         let _=&response;
                         #[cfg(debug_assertions)]
                         if let Some(q)=&mut self.qualification{q.message(ui,row,&response);}
@@ -850,7 +867,7 @@ impl AccountDesktopApp {
                     ui.add_space(4.0);
                 }
                 for pending in view.pending.iter().filter(|p|p.reference.context_key()==key && !history.rows.iter().any(|r|r.request_id==p.reference.request_id())) {
-                    egui::Frame::group(ui.style()).show(ui,|ui|{ui.label(pending.text.as_str());ui.small("Сохранено на этом устройстве; проверяю доставку");});
+                    egui::Frame::group(ui.style()).show(ui,|ui|{history_message(ui,pending.text.as_str());ui.small("Сохранено на этом устройстве; проверяю доставку");});
                 }
             });
             if let Some(current)=self.pending.get(&key).cloned(){
@@ -864,15 +881,18 @@ impl AccountDesktopApp {
             if !self.unbound.is_empty(){
                 ui.horizontal(|ui|{ui.label("Есть текст без адресата");let transfer=ui.push_id(("transfer-unbound",&key,self.unbound.revision,self.gesture_target.as_ref().map(PresentedTarget::generation)),|ui|ui.add_enabled(self.gesture_target.as_ref().is_some_and(|t|t.key()==key),egui::Button::new("Вставить этот черновик сюда"))).inner;if transfer.clicked(){let draft=self.drafts.entry(key.clone()).or_default();if draft.append(self.unbound.text.as_str()){self.unbound.clear_revision(self.unbound.revision);}}});
             }
-            let ready=conversation.installed && conversation.permission_is_current() && !view.network_waiting && !self.ime.waiting() && self.gesture_target.as_ref().is_some_and(|t|t.key()==key) && !self.input_consumed && !self.closing && !self.close_prompt && !self.add_open && !(self.decision_open && view.decision.is_some());
+            let target_ready=self.gesture_target.as_ref().is_some_and(|t|t.key()==key) && !self.input_consumed && !self.closing && !self.close_prompt && !self.add_open && !self.help_open && self.problem.is_none() && !(self.decision_open && view.decision.is_some());
+            let ready=conversation.installed && conversation.permission_is_current() && !view.network_waiting && !self.ime.waiting() && target_ready && self.pending.get(&key).is_none_or(|s|!s.state().blocks_new_message());
             let draft=self.drafts.entry(key.clone()).or_default();
             let response=draft.edit(ui,editor_id(&key));self.last_editor=Some(key.clone());
+            focus_composer(&mut self.composer_focus,&key,self.navigation_epoch,target_ready,&response);
             qualify_widget!(self,"composer",response);
             if draft.rejected{ui.colored_label(ui.visuals().warn_fg_color,"Предел4096 байт; предыдущий черновик сохранён");}
             if self.ime.matches(Some(&key),self.navigation_epoch) && !self.ime.preedit.is_empty(){ui.small(self.ime.preedit.as_str());}
-            let enter=ready && response.has_focus() && !self.ime.waiting() && self.send_key;
+            let send_ready=composer_can_send(ready,draft);
+            let enter=send_ready && response.has_focus() && !self.ime.waiting() && self.send_key;
             self.send_key=false;
-            let send=send_button(ui,ready && !draft.is_empty() && self.pending.get(&key).is_none_or(|s|!s.state().blocks_new_message()),&key,self.gesture_target.as_ref().map_or(0,PresentedTarget::generation),draft.revision);
+            let send=send_button(ui,send_ready,&key,self.gesture_target.as_ref().map_or(0,PresentedTarget::generation),draft.revision);
             qualify_widget!(self,"send",send);
             let clicked=send.clicked();
             ui.small("Enter — отправить · Shift+Enter — новая строка");
@@ -1039,6 +1059,40 @@ impl AccountDesktopApp {
 }
 fn editor_id(key: &str) -> egui::Id {
     egui::Id::new(("account-draft", key))
+}
+fn invitation_clipboard(ctx: &egui::Context, text: &str, private_qualification: bool) {
+    // The opt-in disposable adapter already delivers the exact invitation over
+    // its private pipe. It must not replace the human's system clipboard.
+    if !private_qualification {
+        ctx.copy_text(text.to_owned());
+    }
+}
+fn history_message(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.set_max_width(ui.available_width().min(520.0));
+    // Message rows inherit a horizontal layout for incoming/outgoing alignment.
+    // Explicit wrapping keeps that layout from extending a long label offscreen.
+    ui.add(egui::Label::new(text).wrap())
+}
+fn composer_can_send(ready: bool, draft: &Draft) -> bool {
+    ready && !draft.is_empty()
+}
+fn focus_composer(
+    pending: &mut Option<(String, u64)>,
+    key: &str,
+    epoch: u64,
+    displayed: bool,
+    response: &egui::Response,
+) {
+    match pending {
+        Some((wanted, generation)) if wanted == key && *generation == epoch => {
+            if displayed && !response.ctx.input(|i| i.pointer.any_down()) {
+                response.request_focus();
+                *pending = None;
+            }
+        }
+        Some(_) => *pending = None,
+        None => {}
+    }
 }
 fn contact_hit(
     ctx: &egui::Context,

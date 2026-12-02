@@ -313,7 +313,9 @@ impl Port {
         self.catalogue(ui, catalogue, false);
     }
     pub fn catalogue(&self, ui: &Ui, catalogue: &Value, _sampled: bool) {
-        let choices = ui.prompts.selection.listed();
+        let Ok(choices) = ui.prompts.selection.try_listed() else {
+            return;
+        };
         self.update(|s| {
             if let Some(waiting) = catalogue["network_waiting"].as_bool() {
                 s.view.network_waiting = waiting;
@@ -382,6 +384,11 @@ impl Port {
                                     .as_u64()
                                     .is_some_and(|n| n > 0)
                                     || old_context.is_some_and(|v| v.has_history),
+                                history_ready: if has_sample {
+                                    status["history_ready"] == true
+                                } else {
+                                    old_context.is_some_and(|v| v.history_ready)
+                                },
                                 permission_current: if has_sample {
                                     status["permission_current"] == true
                                 } else {

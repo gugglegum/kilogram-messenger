@@ -60,8 +60,11 @@ impl Selection {
     }
     pub fn defer_presentation(&self) { self.deferred_presentation.store(true, Ordering::Release); }
     pub fn listed(&self) -> Vec<Choice> {
-        let Ok(d) = self.display.try_lock() else { return Vec::new() };
-        d.choices.iter().map(|(label,binding)| Choice {origin:d.origin.clone(),generation:d.choices_generation,label:label.clone(),binding:binding.clone()}).collect()
+        self.try_listed().unwrap_or_default()
+    }
+    pub fn try_listed(&self) -> Result<Vec<Choice>> {
+        let d=self.display.try_lock().map_err(|_|anyhow::anyhow!("Choice observation unavailable"))?;
+        Ok(d.choices.iter().map(|(label,binding)| Choice {origin:d.origin.clone(),generation:d.choices_generation,label:label.clone(),binding:binding.clone()}).collect())
     }
     pub fn begin_choice(&self, choice: &Choice, revoke: impl FnOnce()) -> Result<Change> {
         let generation = self.revoke_visible()?;
@@ -75,8 +78,17 @@ impl Selection {
         Ok(Change {origin:d.origin.clone(),generation,choices:d.choices_generation,desired:valid.then(||choice.binding.clone())})
     }
     pub fn offered(&self) -> Option<Arc<Target>> {
-        if self.stopped.load(Ordering::Acquire){return None}
-        self.display.try_lock().ok()?.current.as_ref().filter(|t|self.barrier.load(Ordering::Acquire)==t.generation).cloned()
+        self.try_offered().ok().flatten()
+    }
+    pub fn try_offered(&self) -> Result<Option<Arc<Target>>> {
+        if self.stopped.load(Ordering::Acquire){return Ok(None)}
+        let display=self.display.try_lock().map_err(|_|anyhow::anyhow!("Selection observation unavailable"))?;
+        Ok(display.current.as_ref().filter(|t|self.barrier.load(Ordering::Acquire)==t.generation).cloned())
+    }
+    #[cfg(test)]
+    pub(in crate::peer_chat) fn while_observation_locked<T>(&self, inspect:impl FnOnce()->T)->Result<T> {
+        let _held=self.display.lock().map_err(|_|anyhow::anyhow!("Test selection lock"))?;
+        Ok(inspect())
     }
     pub fn present(&self, target: &Arc<Target>) -> Result<()> {
         ensure!(!self.stopped.load(Ordering::Acquire),UserClosed);

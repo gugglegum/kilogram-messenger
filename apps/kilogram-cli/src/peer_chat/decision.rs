@@ -187,11 +187,19 @@ impl Prompts {
         }
     }
     pub fn offer(&self) -> Option<Arc<Ticket>> {
-        let d = self.display.try_lock().ok()?;
-        d.current
+        self.try_offer().ok().flatten()
+    }
+    pub fn try_offer(&self) -> Result<Option<Arc<Ticket>>> {
+        let d = self.display.try_lock().map_err(|_|anyhow::anyhow!("Decision observation unavailable"))?;
+        Ok(d.current
             .as_ref()
             .filter(|t| t.revoked == self.revoked.load(Ordering::Acquire))
-            .cloned()
+            .cloned())
+    }
+    #[cfg(test)]
+    pub(in crate::peer_chat) fn while_observation_locked<T>(&self, inspect:impl FnOnce()->T)->Result<T> {
+        let _held=self.display.lock().map_err(|_|anyhow::anyhow!("Test decision lock"))?;
+        Ok(inspect())
     }
     pub fn present(&self, ticket: &Arc<Ticket>) -> Result<()> {
         let d = self

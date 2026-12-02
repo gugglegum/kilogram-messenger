@@ -171,22 +171,19 @@ impl AppHandle {
     }
     pub fn view(&self) -> Option<AccountView> {
         let mut view = self.port.state.try_lock().ok()?.view.clone();
-        if view.selected.as_ref().is_some_and(|offer| {
-            self.ui
-                .prompts
-                .selection
-                .offered()
-                .is_none_or(|t| !Arc::ptr_eq(&t, &offer.target))
-        }) {
-            view.selected = None;
+        if let Some(offer) = &view.selected {
+            // An inconclusive read is not a new observation of no recipient.
+            // Presentation/admission still use their original fail-closed locks.
+            let observed = self.ui.prompts.selection.try_offered().ok()?;
+            if observed.is_none_or(|t| !Arc::ptr_eq(&t, &offer.target)) {
+                view.selected = None;
+            }
         }
-        if view.decision.as_ref().is_some_and(|d| {
-            self.ui
-                .prompts
-                .offer()
-                .is_none_or(|t| !Arc::ptr_eq(&t, &d.offer.ticket))
-        }) {
-            view.decision = None;
+        if let Some(decision) = &view.decision {
+            let observed = self.ui.prompts.try_offer().ok()?;
+            if observed.is_none_or(|t| !Arc::ptr_eq(&t, &decision.offer.ticket)) {
+                view.decision = None;
+            }
         }
         Some(view)
     }

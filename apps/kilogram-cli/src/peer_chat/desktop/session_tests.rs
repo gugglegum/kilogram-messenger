@@ -76,6 +76,152 @@ fn decision(handle: &AppHandle, subject: &str, frame: u64) -> Result<PresentedDe
 }
 
 #[test]
+fn desktop_busy_observation_is_not_absence_and_never_grants_an_action() -> Result<()> {
+    let h = fixture()?;
+    let listed = choices(&h)?;
+    let catalogue = json!({"pairs":listed.iter().map(|c|json!({"relationship":artifact::hex(&c.binding.context.relationship),"label":c.label,"active":true,"approved":true,"status":[{}]})).collect::<Vec<_>>()});
+    h.port.catalogue(&h.ui, &catalogue, false);
+    ensure!(
+        h.port
+            .fixture_view()
+            .contacts
+            .iter()
+            .map(|c| c.conversations.len())
+            .sum::<usize>()
+            == listed.len()
+    );
+    let shown = target(&h, &listed[0], 1)?;
+    ensure!(h.view().context("initial view")?.selected.is_some());
+    h.ui.prompts
+        .selection
+        .while_observation_locked(|| -> Result<()> {
+            // The original view implementation conflated this with no selection.
+            ensure!(h.ui.prompts.selection.offered().is_none());
+            ensure!(h.ui.prompts.selection.listed().is_empty());
+            let before = h.port.fixture_view().revision;
+            h.port.catalogue(&h.ui, &catalogue, false);
+            let after = h.port.fixture_view();
+            ensure!(
+                after.revision == before
+                    && after
+                        .contacts
+                        .iter()
+                        .map(|c| c.conversations.len())
+                        .sum::<usize>()
+                        == listed.len(),
+                "Busy choice list must not publish zero conversations"
+            );
+            ensure!(
+                h.view().is_none(),
+                "Busy snapshot must be skipped, not publish selected=None"
+            );
+            ensure!(
+                h.send(&shown, 7, Zeroizing::new("busy must not admit".into()))
+                    .is_err()
+            );
+            ensure!(
+                h.ui.input
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("input"))?
+                    .try_recv()
+                    .is_err()
+            );
+            Ok(())
+        })??;
+    let observed = h
+        .view()
+        .context("after selection contention")?
+        .selected
+        .context("same selected")?;
+    ensure!(Arc::ptr_eq(&observed.target, &shown.offer.target));
+    h.send(&shown, 8, Zeroizing::new("normal exact B".into()))?;
+    let queued =
+        h.ui.input
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input"))?
+            .try_recv()?;
+    ensure!(
+        queued
+            .target
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(t, &shown.offer.target))
+    );
+    let pending = decision(&h, "X", 1)?;
+    ensure!(h.port.emit(
+        &h.ui,
+        "confirm",
+        "controlled X",
+        json!({"command":"/accept"})
+    ));
+    h.ui.prompts.while_observation_locked(|| -> Result<()> {
+        ensure!(h.ui.prompts.offer().is_none());
+        ensure!(h.view().is_none(), "Busy decision must not look finished");
+        ensure!(h.decide(&pending, Decision::Accept).is_err());
+        ensure!(
+            h.ui.input
+                .lock()
+                .map_err(|_| anyhow::anyhow!("input"))?
+                .try_recv()
+                .is_err()
+        );
+        Ok(())
+    })??;
+    ensure!(Arc::ptr_eq(
+        &h.view()
+            .context("after prompt contention")?
+            .decision
+            .context("same prompt")?
+            .offer
+            .ticket,
+        &pending.offer.ticket
+    ));
+    h.decide(&pending, Decision::Accept)?;
+    let accepted =
+        h.ui.input
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input"))?
+            .try_recv()?;
+    ensure!(
+        accepted
+            .ticket
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(t, &pending.offer.ticket))
+    );
+    h.ui.prompts.clear();
+    ensure!(
+        h.view()
+            .context("actual decision revocation")?
+            .decision
+            .is_none()
+    );
+    ensure!(h.decide(&pending, Decision::Accept).is_err());
+    h.ui.prompts.selection.suspend()?;
+    ensure!(
+        h.view()
+            .context("actual selection revocation")?
+            .selected
+            .is_none()
+    );
+    let replacement = target(&h, &listed[0], 2)?;
+    let stale = PresentedTarget {
+        offer: shown.offer.clone(),
+        frame: 2,
+    };
+    h.port
+        .try_update(|s| s.view.selected = Some(shown.offer.clone()))?;
+    ensure!(h.view().context("ABA stale snapshot")?.selected.is_none());
+    ensure!(
+        h.send(&stale, 9, Zeroizing::new("ABA must not admit".into()))
+            .is_err()
+    );
+    h.port.selected(replacement.offer.target.clone());
+    ensure!(h.view().context("fresh ABA snapshot")?.selected.is_some());
+    println!(
+        "DESKTOP_BUSY_OBSERVATION selection_and_decision_snapshots_skipped=true busy_actions_refused=true exact_after_unlock=true genuine_revocation_and_ABA_refused=true"
+    );
+    Ok(())
+}
+#[test]
 fn desktop_cancel_requires_exact_displayed_subject_and_never_uses_replacement_metadata()
 -> Result<()> {
     let h = fixture()?;

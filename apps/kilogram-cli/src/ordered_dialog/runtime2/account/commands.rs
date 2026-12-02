@@ -227,12 +227,41 @@ fn selected_record(
     );
     Ok(pair)
 }
+fn history_readiness<T>(read: std::result::Result<T, db::Error>, sources: u64) -> Result<bool> {
+    match read {
+        Ok(_) => Ok(true),
+        // A newly installed context can precede its authenticated history Init.
+        // Missing history with existing sources, corruption and bad cursors
+        // remain errors; this flag never invents an empty authenticated page.
+        Err(db::Error::HistoryUnavailable) if sources == 0 => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+#[test]
+fn desktop_history_readiness_waits_only_for_fresh_missing_index() -> Result<()> {
+    assert!(history_readiness(Ok(()), 0)?);
+    assert!(history_readiness(Ok(()), 1)?);
+    assert!(!history_readiness::<()>(
+        Err(db::Error::HistoryUnavailable),
+        0
+    )?);
+    for (error, sources) in [
+        (db::Error::HistoryUnavailable, 1),
+        (db::Error::Integrity("fixture corruption"), 0),
+        (db::Error::InvalidCursor, 0),
+    ] {
+        assert!(history_readiness::<()>(Err(error), sources).is_err());
+    }
+    Ok(())
+}
 fn status(owner: &mut owner::Owner2, c: u8) -> Result<Json> {
     if !owner.repository.installed(c)? {
         return Ok(json!({"installed":false,"active":false,"connected":false}));
     }
     let s = owner.snapshot(c)?;
     let counts = owner.repository.counts(c)?;
+    let history_ready =
+        history_readiness(owner.repository.history_position(c, None), counts.sources)?;
     let current = owner.require(c, false);
     let connected = if let Ok((snapshot, _)) = &current {
         owner.live_lease(c, snapshot).is_ok()
@@ -257,7 +286,7 @@ fn status(owner: &mut owner::Owner2, c: u8) -> Result<Json> {
     let permission = wire::ParsedConsent2::parse(&s.spec.consent)?;
     let (not_before, expires) = permission.interval();
     Ok(
-        json!({"installed":true,"context":hex(&s.head.context),"role":s.head.role,"active":s.head.active,"phase":s.head.phase,
+        json!({"installed":true,"history_ready":history_ready,"context":hex(&s.head.context),"role":s.head.role,"active":s.head.active,"phase":s.head.phase,
         "connected":connected,"permission_current":current.is_ok(),"permission_error":current.err().map(|e|format!("{e:#}")),
         "counts":counts,"selected_route":path,"native_generation":s.head.native_generation,
         "consent":hex(&permission.reference()),"not_before":not_before,"expires":expires,"generation":s.head.generation}),

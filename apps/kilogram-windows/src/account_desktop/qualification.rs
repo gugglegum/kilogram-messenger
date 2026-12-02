@@ -295,6 +295,7 @@ impl Qualification {
         }
         ensure!(!self.failed(), "Qualification IO failure");
         if let Some((seq, tag, id, pos)) = self.release.take() {
+            isolate_modeled_motion(input);
             input.events.extend([
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -333,6 +334,7 @@ impl Qualification {
                     "Widget changed or disabled"
                 );
                 let pos = widget.rect.center();
+                isolate_modeled_motion(input);
                 self.press_report = Some(seq);
                 self.release = Some((seq, tag, widget.id, pos));
                 input.events.extend([
@@ -502,6 +504,167 @@ impl Qualification {
             "Qualification IO did not close normally"
         );
         Ok(true)
+    }
+}
+
+fn isolate_modeled_motion(input: &mut egui::RawInput) {
+    // Only the two frames of an explicitly requested synthetic click own its
+    // motion. Inspect/native frames, keys (including Escape), physical button
+    // events and viewport close requests remain untouched.
+    input.events.retain(|event| {
+        !matches!(
+            event,
+            egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::PointerGone
+        )
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (Qualification, mpsc::SyncSender<Result<Input, String>>) {
+        let (sender, input) = mpsc::sync_channel(16);
+        let (output, _receiver) = mpsc::sync_channel(32);
+        (
+            Qualification {
+                scope: "own-fixture".into(),
+                input,
+                output: Some(output),
+                readers: vec![],
+                fault: Arc::new(AtomicBool::new(false)),
+                widgets: BTreeMap::new(),
+                inspect: None,
+                press_report: None,
+                watch: None,
+                pending_capture: false,
+                drawn_watch: None,
+                last_seq: 0,
+                finishing: false,
+                joined: false,
+                release: None,
+            },
+            sender,
+        )
+    }
+    fn raw(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 720.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+    fn draw(ctx: &egui::Context, q: &mut Qualification, input: egui::RawInput) -> bool {
+        let mut clicked = false;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.button("Create account");
+                clicked = response.clicked();
+                q.record("create-account", &response);
+            });
+        });
+        clicked
+    }
+    #[test]
+    fn desktop_modelled_click_owns_motion_but_keeps_native_inspect_and_escape() -> Result<()> {
+        for corrected in [false, true] {
+            let ctx = egui::Context::default();
+            let (mut q, sender) = fixture();
+            draw(&ctx, &mut q, raw(vec![]));
+            draw(&ctx, &mut q, raw(vec![]));
+            let id = q.widgets["create-account"].id.value();
+            sender.send(Ok(Input {
+                scope: q.scope.clone(),
+                seq: 1,
+                command: Command::Click {
+                    widget: "create-account".into(),
+                    id,
+                },
+            }))?;
+            let mut press = raw(vec![]);
+            q.begin(&ctx, &mut press, false)?;
+            draw(&ctx, &mut q, press);
+            // Exact extra motion observed in failed public07's release frame.
+            let motion = egui::Event::PointerMoved(egui::pos2(543.0, 191.0));
+            let escape = egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            let mut release = raw(vec![motion.clone(), escape]);
+            release
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+            q.begin(&ctx, &mut release, false)?;
+            assert!(release.events.iter().any(|e| matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    ..
+                }
+            )));
+            assert!(release.viewports[&egui::ViewportId::ROOT].close_requested());
+            if !corrected {
+                release.events.insert(0, motion);
+            }
+            let clicked = draw(&ctx, &mut q, release);
+            assert_eq!(
+                clicked, corrected,
+                "Actual begin/widget replay; corrected={corrected}"
+            );
+            sender.send(Ok(Input {
+                scope: q.scope.clone(),
+                seq: 2,
+                command: Command::Inspect,
+            }))?;
+            let mut native = raw(vec![egui::Event::PointerMoved(egui::pos2(543.0, 191.0))]);
+            q.begin(&ctx, &mut native, false)?;
+            assert!(matches!(
+                native.events.as_slice(),
+                [egui::Event::PointerMoved(_)]
+            ));
+            println!(
+                "QUALIFIED_POINTER_REPLAY corrected={corrected} clicked={clicked} Escape_and_Close_retained=true native_Inspect_unchanged=true"
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn desktop_modelled_pointer_still_refuses_wrong_scope_and_widget() -> Result<()> {
+        for wrong_scope in [false, true] {
+            let ctx = egui::Context::default();
+            let (mut q, sender) = fixture();
+            draw(&ctx, &mut q, raw(vec![]));
+            let id = q.widgets["create-account"].id.value();
+            sender.send(Ok(Input {
+                scope: if wrong_scope {
+                    "another-window".into()
+                } else {
+                    q.scope.clone()
+                },
+                seq: 1,
+                command: Command::Click {
+                    widget: "create-account".into(),
+                    id: if wrong_scope { id } else { id ^ 1 },
+                },
+            }))?;
+            let mut input = raw(vec![egui::Event::PointerMoved(egui::pos2(543.0, 191.0))]);
+            assert!(q.begin(&ctx, &mut input, false).is_err());
+            assert!(q.release.is_none());
+            assert!(matches!(
+                input.events.as_slice(),
+                [egui::Event::PointerMoved(_)]
+            ));
+        }
+        Ok(())
     }
 }
 

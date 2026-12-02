@@ -493,6 +493,167 @@ fn desktop_early_contact_hit_uses_the_actual_egui_layer_not_a_covered_rectangle(
 fn shell() -> AccountDesktopApp {
     AccountDesktopApp::shell(None, None, Arc::new(AtomicBool::new(false)))
 }
+#[test]
+fn desktop_composer_focus_is_one_shot_after_exact_display_and_not_after_aba() -> anyhow::Result<()>
+{
+    let ctx = egui::Context::default();
+    let mut pending = Some(("B".to_owned(), 4));
+    let mut draft = Draft::default();
+    let draw = |pending: &mut Option<(String, u64)>, draft: &mut Draft, epoch, displayed, input| {
+        let mut contact_center = egui::Pos2::ZERO;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                contact_center = ui.button("Select contact").rect.center();
+                let response = draft.edit(ui, editor_id("B"));
+                focus_composer(pending, "B", epoch, displayed, &response);
+                let _ = ui.button("Next control");
+            });
+        });
+        contact_center
+    };
+    let press = draw(&mut pending, &mut draft, 4, false, raw(vec![]));
+    assert!(pending.is_some());
+    assert_ne!(ctx.memory(|m| m.focused()), Some(editor_id("B")));
+    draw(
+        &mut pending,
+        &mut draft,
+        4,
+        true,
+        raw(vec![egui::Event::PointerMoved(press), pointer(press, true)]),
+    );
+    assert!(
+        pending.is_some(),
+        "Keep the hint until contact mouse release; do not focus under a held click"
+    );
+    assert_ne!(ctx.memory(|m| m.focused()), Some(editor_id("B")));
+    draw(
+        &mut pending,
+        &mut draft,
+        4,
+        true,
+        raw(vec![pointer(press, false)]),
+    );
+    assert!(pending.is_none());
+    assert_eq!(ctx.memory(|m| m.focused()), Some(editor_id("B")));
+    draw(
+        &mut pending,
+        &mut draft,
+        4,
+        true,
+        raw(vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]),
+    );
+    draw(&mut pending, &mut draft, 4, true, raw(vec![]));
+    assert_ne!(
+        ctx.memory(|m| m.focused()),
+        Some(editor_id("B")),
+        "One-shot focus must not steal Tab navigation"
+    );
+    pending = Some(("B".into(), 4));
+    draw(&mut pending, &mut draft, 6, true, raw(vec![]));
+    assert!(pending.is_none());
+    assert_ne!(
+        ctx.memory(|m| m.focused()),
+        Some(editor_id("B")),
+        "ABA must discard the old focus hint"
+    );
+    Ok(())
+}
+#[test]
+fn desktop_empty_or_unresolved_composer_does_not_offer_another_send() {
+    let mut draft = Draft::default();
+    assert!(!composer_can_send(true, &draft));
+    assert!(draft.append("native literal /accept"));
+    assert!(composer_can_send(true, &draft));
+    assert!(!composer_can_send(false, &draft));
+    draft.clear_revision(draft.revision);
+    assert!(!composer_can_send(true, &draft));
+    // Both Enter and the actual button consume this same eligibility value.
+    let ctx = egui::Context::default();
+    let _ = ctx.run(raw(vec![]), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            assert!(
+                !send_button(ui, composer_can_send(true, &draft), "B", 1, draft.revision).enabled()
+            );
+        });
+    });
+}
+#[test]
+fn desktop_actual_message_bubbles_wrap_both_directions_inside_available_width() -> anyhow::Result<()>
+{
+    let body = "Длинный текст: проверка прокрутки, фокуса и доступности кнопок. ".repeat(22);
+    for width in [360.0, 900.0] {
+        for incoming in [false, true] {
+            for corrected in [false, true] {
+                let ctx = egui::Context::default();
+                let mut rect = None;
+                let mut input = raw(vec![]);
+                input.screen_rect = Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 720.0),
+                ));
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let layout = if incoming {
+                            egui::Layout::left_to_right(egui::Align::TOP)
+                        } else {
+                            egui::Layout::right_to_left(egui::Align::TOP)
+                        };
+                        ui.with_layout(layout, |ui| {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                let response = if corrected {
+                                    history_message(ui, &body)
+                                } else {
+                                    ui.set_max_width(520.0);
+                                    ui.label(&body)
+                                };
+                                rect = Some(response.rect);
+                            });
+                        });
+                    });
+                });
+                let rect = rect.ok_or_else(|| anyhow::anyhow!("Actual message label absent"))?;
+                let wrapped = rect.width() < width && rect.height() > 40.0;
+                assert_eq!(
+                    wrapped, corrected,
+                    "width={width} incoming={incoming} corrected={corrected} rect={rect:?}"
+                );
+                println!(
+                    "NATIVE_BUBBLE_LAYOUT width={width} incoming={incoming} corrected={corrected} wrapped={wrapped} rect={rect:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn desktop_private_invitation_channel_does_not_emit_os_clipboard_command() {
+    for private in [false, true] {
+        let ctx = egui::Context::default();
+        let output = ctx.run(raw(vec![]), |ctx| {
+            invitation_clipboard(ctx, "controlled-public-fixture", private)
+        });
+        let copies: Vec<_> = output
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        if private {
+            assert!(copies.is_empty());
+        } else {
+            assert_eq!(copies, vec!["controlled-public-fixture"]);
+        }
+    }
+}
 fn raw(events: Vec<egui::Event>) -> egui::RawInput {
     egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(

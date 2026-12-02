@@ -113,6 +113,7 @@ pub enum Lifecycle {
 pub struct ConversationView {
     pub choice: ChoiceRef,
     pub installed: bool,
+    pub history_ready: bool,
     pub has_history: bool,
     pub permission_current: bool,
     pub permission_expires: Option<u64>,
