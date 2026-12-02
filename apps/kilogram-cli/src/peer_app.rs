@@ -1,0 +1,51 @@
+//! Typed product application boundary. Presenters never own an account writer.
+pub use crate::peer_chat::desktop::{
+    AccountView, ActionReceipt, AppHandle, CancelOffer, ChoiceRef, CloseReport, ContactRef,
+    ContactView, ConversationView, Decision, DecisionKind, DecisionOffer, DecisionView,
+    HistoryBatch, HistoryRow, Lifecycle, OpenOptions, OwnerView, PageRef, PendingSend,
+    PresentedCancel, PresentedDecision, PresentedTarget, RecoveryWords, SendPresentation, SendRef,
+    SendState, SendUpdate, TargetOffer,
+};
+use anyhow::{Result, ensure};
+use std::path::{Path, PathBuf};
+
+/// Fixed helper siblings, validated before the account worker starts.
+#[derive(Clone, Debug)]
+pub struct ToolPaths {
+    pub(crate) cli: PathBuf,
+    pub(crate) bootstrap: PathBuf,
+}
+impl ToolPaths {
+    pub fn from_directory(directory: &Path) -> Result<Self> {
+        ensure!(directory.is_absolute(), "Helper directory must be absolute");
+        let paths = Self {
+            cli: directory.join("kilogram-cli.exe"),
+            bootstrap: directory.join("kilogram-bootstrap.exe"),
+        };
+        for path in [&paths.cli, &paths.bootstrap] {
+            let metadata = std::fs::symlink_metadata(path)?;
+            ensure!(
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                "Helper is not a regular file"
+            );
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(
+                    metadata.file_attributes() & 0x400 == 0,
+                    "Reparse helper refused"
+                );
+            }
+        }
+        Ok(paths)
+    }
+}
+
+pub async fn run_terminal(
+    home: PathBuf,
+    join: Option<String>,
+    relay: Option<String>,
+    jsonl: bool,
+) -> Result<()> {
+    Box::pin(crate::peer_chat::run(home, join, relay, jsonl)).await
+}

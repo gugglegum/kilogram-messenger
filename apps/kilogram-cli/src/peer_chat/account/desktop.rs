@@ -1,0 +1,358 @@
+//! Typed GUI presenter scheduling over the SAME Host and semantic operations.
+//! No profile, writer, signer, consent engine or network endpoint is duplicated.
+use super::super::decision::selection::Binding;
+use super::super::decision::{Input, Intent};
+use super::super::desktop::{Port, Read};
+use super::*;
+use kilogram_first_dialog::send_recovery::RequestOperation;
+use std::collections::BTreeSet;
+
+// One production rejection boundary for both new sends and inquiries. The Port
+// retains the admitted operation kind; an inquiry cannot refuse its original.
+pub(super) fn bound_action(
+    host: &Host,
+    port: &Port,
+    input: &Input,
+    known: &BTreeMap<String, Binding>,
+    busy: &BTreeSet<String>,
+) -> Option<(String, Arc<Pair>, usize)> {
+    let result = display::bound(host, input.target.as_ref(), known).and_then(|bound| {
+        ensure!(
+            !busy.contains(&bound.0),
+            "Действие этой переписки ещё выполняется"
+        );
+        Ok(bound)
+    });
+    match result {
+        Ok(bound) => Some(bound),
+        Err(e) => {
+            port.send_problem(
+                input.action,
+                matches!(input.intent, Intent::Message { .. }),
+                e.to_string(),
+            );
+            port.complete(input.action, Some(e.to_string()));
+            None
+        }
+    }
+}
+
+fn join_readers(workers: Vec<std::thread::JoinHandle<()>>) -> Result<()> {
+    let mut failed = false;
+    for worker in workers {
+        // Join every lane even if a preceding one panicked.
+        failed |= worker.join().is_err();
+    }
+    ensure!(!failed, "History lane panicked");
+    Ok(())
+}
+
+fn spawn_readers(
+    stop: &AtomicBool,
+    mut spawn: impl FnMut(usize) -> std::io::Result<std::thread::JoinHandle<()>>,
+) -> Result<Vec<std::thread::JoinHandle<()>>> {
+    let mut workers = Vec::new();
+    for lane in 0..2 {
+        match spawn(lane) {
+            Ok(worker) => workers.push(worker),
+            Err(primary) => {
+                stop.store(true, Ordering::Release);
+                let cleanup = join_readers(workers);
+                return match cleanup {
+                    Ok(()) => Err(primary.into()),
+                    Err(cleanup) => Err(anyhow::anyhow!(
+                        "{primary}; separate history cleanup: {cleanup}"
+                    )),
+                };
+            }
+        }
+    }
+    Ok(workers)
+}
+
+fn readers(host: &Arc<Host>, port: &Arc<Port>) -> Result<Vec<std::thread::JoinHandle<()>>> {
+    let (sender, receiver) = mpsc::sync_channel::<Read>(8);
+    port.install_reads(sender)?;
+    let receiver = Arc::new(Mutex::new(receiver));
+    spawn_readers(&host.ui.stop, |lane| {
+        let weak_host = Arc::downgrade(host);
+        let port = port.clone();
+        let receiver = receiver.clone();
+        std::thread::Builder::new()
+            .name(format!("kilogram-history-{lane}"))
+            .spawn(move || {
+                loop {
+                    let Some(host) = weak_host.upgrade() else {
+                        break;
+                    };
+                    if host.ui.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    drop(host);
+                    let request = receiver
+                        .lock()
+                        .ok()
+                        .and_then(|r| r.recv_timeout(Duration::from_millis(50)).ok());
+                    let Some(request) = request else { continue };
+                    let Some(host) = weak_host.upgrade() else {
+                        break;
+                    };
+                    let context = artifact::hex(&request.target.context.context);
+                    let result = (|| -> Result<(Value, u64)> {
+                        host.ui.check_open()?;
+                        let choices = display::choices(&host.catalogue()?)?;
+                        ensure!(
+                            choices.values().any(|b| b == &request.target),
+                            "Conversation identity changed"
+                        );
+                        let target = ContextRef3 {
+                            relationship: artifact::hex(&request.target.context.relationship),
+                            context: context.clone(),
+                        };
+                        let status = host
+                            .client
+                            .blocking(json!({"op":"context-status","target":target}))?;
+                        let role = status["role"].as_u64().context("History author role")?;
+                        let page = host.client.blocking(
+                        json!({"op":"history","target":target,"cursor":request.cursor,"limit":8}),
+                    )?;
+                        ensure!(
+                            page["target"] == serde_json::to_value(&target)?,
+                            "History target response mismatch"
+                        );
+                        Ok((page, role))
+                    })();
+                    port.read_result(request.id, &context, result);
+                }
+            })
+    })
+}
+pub(super) async fn run(host: Arc<Host>) -> Result<()> {
+    let port = host
+        .ui
+        .desktop
+        .as_ref()
+        .context("Typed presenter port")?
+        .clone();
+    let readers = readers(&host, &port)?;
+    let mut jobs = tokio::task::JoinSet::<(String, Option<u64>, bool, Result<()>)>::new();
+    let mut busy = BTreeSet::<String>::new();
+    let mut known = BTreeMap::new();
+    let mut catalogue_generation = None;
+    let mut auto_selected = false;
+    let mut renewal_initialized = BTreeSet::new();
+    let mut next_renewal = tokio::time::Instant::now();
+    let result:Result<()>=async {
+        let initial=host.client.command(json!({"op":"catalogue"})).await?;
+        known=display::choices(&initial)?;
+        host.ui.prompts.selection.choices(known.clone())?;
+        port.catalogue(&host.ui,&initial,false);
+        *host.ui.account_status.lock().map_err(|_|anyhow::anyhow!("Account presentation"))?=Some(initial);
+        host.ui.emit("ready","Аккаунт открыт.",json!({"account":host.doc.public.account_id.to_string(),"device":host.doc.public.device_id.to_string(),"local_ready":true,"single_owner":true}));
+        loop {
+            while let Some(joined)=jobs.try_join_next(){
+                let (key,action,send,result)=joined.context("Joined account action")?;
+                busy.remove(&key);
+                if let Err(e)=result {if send{port.send_problem(action,false,format!("Исходная отправка не подтверждена: {e}"));}else{port.complete(action,Some(e.to_string()));}}
+                else if !send{port.complete(action,None);}
+            }
+            if host.ui.stop.load(Ordering::Acquire){return Ok(())}
+            let catalogue=host.ui.account_status.lock().map_err(|_|anyhow::anyhow!("Account status"))?.clone();
+            if let Some(catalogue)=catalogue {
+                let updated=display::choices(&catalogue)?;
+                if updated!=known || catalogue_generation!=catalogue["generation"].as_u64(){
+                    host.ui.prompts.selection.choices(updated.clone())?;known=updated;
+                    catalogue_generation=catalogue["generation"].as_u64();
+                    port.catalogue(&host.ui,&catalogue,false);
+                    if !auto_selected && let Some(choice)=host.ui.prompts.selection.listed().into_iter().find(|c|!c.label.ends_with("/2")) {
+                        let change=host.ui.prompts.selection.begin_choice(&choice,||host.ui.prompts.clear())?;
+                        display::publish(&host,&change,&known)?;auto_selected=true;
+                    }
+                    if host.ui.prompts.selection.offered().is_none() && let Some(wanted)=port.preferred_contact()
+                        && let Some(choice)=host.ui.prompts.selection.listed().into_iter().find(|c|!c.label.ends_with("/2") && artifact::hex(&c.binding.context.relationship)==wanted){
+                        let change=host.ui.prompts.selection.begin_choice(&choice,||host.ui.prompts.clear())?;display::publish(&host,&change,&known)?;
+                    }
+                }
+            }
+            let preferred=port.preferred_contact();
+            let observations:Vec<_>=host.snapshot()?.into_iter().filter_map(|(id,pair)|pair.local.try_lock().ok().map(|l|(id,l.approval.is_some()))).collect();
+            port.decision_contacts(&observations);
+            display::show_initial_for(&host,preferred.as_deref())?;
+            if tokio::time::Instant::now()>=next_renewal && !port.confirming.load(Ordering::Acquire) {
+                for (id,pair) in host.snapshot()? {
+                    if busy.contains(&id){continue}
+                    let first=!renewal_initialized.contains(&id);
+                    let needs=pair.local.try_lock().is_ok_and(|l|l.ready && (first || l.incoming_renewal.is_some() || l.renew_requested));
+                    let selected=preferred.as_ref()==Some(&id) && host.ui.prompts.selection.capture().is_some_and(|t|artifact::hex(&t.binding.context.relationship)==id);
+                    let pending=selected && pair.local.try_lock().is_ok_and(|l|l.setup.as_ref().and_then(|s|s.record.renewal.as_ref()).is_some_and(|s|s.pending.is_some()));
+                    if !needs && !pending{continue}
+                    renewal_initialized.insert(id.clone());busy.insert(id.clone());
+                    let h=host.clone();
+                    let selected_id=id.clone();
+                    jobs.spawn(async move {
+                        let result=tokio::task::spawn_blocking(move||->Result<()> {
+                            let report=display::continuity(&h,&pair,None,first)?;
+                            if selected && h.ui.desktop.as_ref().is_some_and(|p|p.preferred_contact().as_ref()==Some(&selected_id)) && let Some(prompt)=&report.prompt {super::super::continuity::show_prompt(&pair.local,&h.ui,prompt,&mut String::new())?;}
+                            Ok(())
+                        }).await.map_err(anyhow::Error::from).and_then(|r|r);
+                        (id,None,false,result)
+                    });
+                }
+                next_renewal=tokio::time::Instant::now()+Duration::from_secs(1);
+            }
+            let input=host.ui.input.try_lock().ok().and_then(|r|r.try_recv().ok());
+            let Some(input)=input else{tokio::time::sleep(Duration::from_millis(20)).await;continue};
+            if let Some(change)=&input.selection {
+                let result=display::publish(&host,change,&known);
+                port.complete(input.action,result.err().map(|e|e.to_string()));continue;
+            }
+            let action=input.action;
+            if let Intent::Add{label,invitation}=&input.intent {
+                if busy.contains("add") || port.confirming.load(Ordering::Acquire){port.complete(action,Some("Текущее добавление ещё не завершено".into()));continue}
+                busy.insert("add".into());let h=host.clone();let label=label.clone();let invitation=invitation.clone();
+                jobs.spawn(async move {let result=display::add_contact(&h,label,invitation).await;(String::from("add"),action,false,result)});continue;
+            }
+            if let Intent::CancelAdd{relationship,metadata,operation}=&input.intent {
+                let key=relationship.clone();
+                let pair=host.pairs.lock().map_err(|_|anyhow::anyhow!("Catalogue"))?.get(&key).cloned();
+                let Some(pair)=pair else{port.complete(action,Some("Приглашение уже изменилось".into()));continue};
+                if busy.contains(&key){port.complete(action,Some("Действие этой переписки ещё выполняется".into()));continue}
+                busy.insert(key.clone());let h=host.clone();let metadata=metadata.clone();let operation=operation.clone();let rel=key.clone();
+                jobs.spawn(async move {
+                    let result=tokio::task::spawn_blocking(move||display::cancel_bound(&h,&pair,&rel,&metadata,&operation)).await.map_err(anyhow::Error::from).and_then(|r|r);
+                    (key,action,false,result)
+                });continue;
+            }
+            if matches!(input.intent,Intent::Accept|Intent::Decline) {
+                let pair=display::initial_for_input(&host,&input)?.map(|(pair,_,_,_)|pair);
+                let key=host.snapshot()?.into_iter().find(|(_,p)|pair.as_ref().is_some_and(|candidate|Arc::ptr_eq(p,candidate))).map(|(id,_)|id);
+                let (Some(key),Some(pair))=(key,pair) else{port.complete(action,Some("Показанное решение изменилось; требуется новое действие".into()));continue};
+                if busy.contains(&key){port.complete(action,Some("Действие этой переписки ещё выполняется".into()));continue}
+                busy.insert(key.clone());let h=host.clone();
+                jobs.spawn(async move {
+                    let result=tokio::task::spawn_blocking(move||apply_initial(&h,&pair,&input)).await.map_err(anyhow::Error::from).and_then(|r|r);
+                    (key,action,false,result)
+                });continue;
+            }
+            let Some((id,pair,slot))=bound_action(&host,&port,&input,&known,&busy) else {continue};
+            busy.insert(id.clone());let h=host.clone();
+            let send=matches!(input.intent,Intent::Message{..}|Intent::Request{..});
+            let preferred_id=id.clone();
+            jobs.spawn(async move {
+                let result=match &input.intent {
+                    Intent::Message{request}=>display::send_message(&h,id.clone(),pair,slot,&input.text,Some(*request),None,action).await,
+                    Intent::Request{request,retry}=>display::send_message(&h,id.clone(),pair,slot,"",Some(*request),Some(if *retry{RequestOperation::Retry}else{RequestOperation::Status}),action).await,
+                    Intent::Renew|Intent::RenewAccept|Intent::RenewDecline=>tokio::task::spawn_blocking(move||->Result<()> {
+                        let report=display::continuity(&h,&pair,Some(&input),true)?;
+                        if h.ui.desktop.as_ref().is_some_and(|p|p.preferred_contact().as_ref()==Some(&preferred_id)) && let Some(prompt)=&report.prompt {super::super::continuity::show_prompt(&pair.local,&h.ui,prompt,&mut String::new())?;}
+                        Ok(())
+                    }).await.map_err(anyhow::Error::from).and_then(|r|r),
+                    _=>Err(anyhow::anyhow!("Неподдерживаемое типизированное действие")),
+                };
+                (id,action,send,result)
+            });
+        }
+    }.await;
+    host.ui.stop.store(true, Ordering::Release);
+    let mut cleanup = None;
+    while let Some(job) = jobs.join_next().await {
+        match job {
+            Ok((_, action, send, result)) => {
+                if let Err(e) = result {
+                    if send {
+                        port.send_problem(action, false, e.to_string())
+                    } else {
+                        port.complete(action, Some(e.to_string()))
+                    }
+                }
+            }
+            Err(e) => cleanup = Some(anyhow::anyhow!("Joined action failed: {e}")),
+        }
+    }
+    let joined =
+        tokio::task::spawn_blocking(move || -> Result<()> { join_readers(readers) }).await?;
+    if let Err(e) = joined {
+        cleanup = Some(e);
+    }
+    match (result, cleanup) {
+        (Err(primary), Some(cleanup)) => {
+            Err(primary.context(format!("Separate presenter cleanup: {cleanup:#}")))
+        }
+        (Err(e), None) => Err(e),
+        (Ok(()), Some(e)) => Err(e),
+        (Ok(()), None) => Ok(()),
+    }
+}
+pub(super) fn apply_initial(host: &Host, pair: &Arc<Pair>, input: &Input) -> Result<()> {
+    if matches!(input.intent, Intent::Decline) {
+        decline(host, pair, input)
+    } else {
+        ensure!(
+            matches!(input.intent, Intent::Accept),
+            "Initial decision intent"
+        );
+        display::approve_bound(host, input, pair, || Ok(()))
+    }
+}
+fn decline(host: &Host, pair: &Arc<Pair>, input: &Input) -> Result<()> {
+    let _signer = host.signer.lock().map_err(|_| anyhow::anyhow!("Signer"))?;
+    let l = pair.local.lock().map_err(|_| anyhow::anyhow!("Contact"))?;
+    let (peer, artifact) = l.approval.as_ref().context("Decision changed")?;
+    let subject = hash(&serde_json::to_vec(&(peer.to_string(), artifact))?);
+    let store = l.account_store.as_ref().context("Scoped store")?;
+    let id = store.relationship.clone();
+    host.ui.prompts.apply_confirmation(input,"/accept",&subject,&host.ui.stop,||->Result<()> {
+        let raw=host.client.blocking_pair(&id)?;
+        host.client.blocking(json!({"op":"cancel","relationship":id,"expected_hash":hash(&raw),"operation":artifact::id()?}))?;
+        host.pairs.lock().map_err(|_|anyhow::anyhow!("Catalogue"))?.remove(&id);
+        Ok(())
+    })?;
+    host.changes.notify_one();
+    Ok(())
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    #[test]
+    fn desktop_reader_partial_spawn_failure_stops_and_joins_started_lane() -> Result<()> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicBool::new(false));
+        let result = spawn_readers(&stop, |lane| {
+            if lane == 1 {
+                return Err(std::io::Error::other("controlled second-lane failure"));
+            }
+            let stop = stop.clone();
+            let completed = completed.clone();
+            std::thread::Builder::new().spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                completed.store(true, Ordering::Release);
+            })
+        });
+        ensure!(
+            result.is_err() && stop.load(Ordering::Acquire) && completed.load(Ordering::Acquire)
+        );
+        ensure!(
+            result
+                .err()
+                .is_some_and(|e| e.to_string().contains("second-lane failure"))
+        );
+        Ok(())
+    }
+    #[test]
+    fn desktop_reader_cleanup_joins_later_lane_after_first_panic() -> Result<()> {
+        let done = Arc::new(AtomicBool::new(false));
+        let first =
+            std::thread::Builder::new().spawn(|| assert!(false, "controlled reader panic"))?;
+        let completed = done.clone();
+        let second = std::thread::Builder::new().spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            completed.store(true, Ordering::Release);
+        })?;
+        ensure!(join_readers(vec![first, second]).is_err());
+        ensure!(done.load(Ordering::Acquire));
+        Ok(())
+    }
+}

@@ -1,0 +1,527 @@
+//! Opt-in disposable-window qualification. Compiled only with debug assertions.
+//! It injects egui RawInput into already rendered widgets, never business calls.
+//! No executable/file-update/admin commands and no recovery-secret export.
+use super::*;
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, Read as _, Write},
+    sync::mpsc,
+    thread::JoinHandle,
+};
+
+pub(super) struct Prepared {
+    directory: PathBuf,
+    scope: String,
+}
+impl Prepared {
+    pub fn load(directory: PathBuf, home: &std::path::Path) -> Result<Self> {
+        ensure!(
+            std::env::var("KILOGRAM_GUI_QUALIFICATION").is_ok_and(|v| v == "1"),
+            "Explicit disposable qualification environment required"
+        );
+        let allowed = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/usable-peer-chat")
+            .canonicalize()?;
+        let directory = directory.canonicalize()?;
+        let relative = directory
+            .strip_prefix(&allowed)
+            .context("Own workspace qualification only")?;
+        ensure!(
+            relative
+                .components()
+                .next()
+                .is_some_and(|p| p.as_os_str().to_string_lossy().starts_with("gui-public-")),
+            "Fresh GUI-public case required"
+        );
+        ensure!(
+            home.is_absolute() && home.file_name().is_some_and(|p| p == "profile"),
+            "Explicit disposable profile required"
+        );
+        let parent = home.parent().context("Profile parent")?.canonicalize()?;
+        ensure!(
+            parent == directory,
+            "Qualification directory must own the profile directly"
+        );
+        ensure!(
+            !std::fs::symlink_metadata(&directory)?
+                .file_type()
+                .is_symlink(),
+            "Plain case directory required"
+        );
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("Window nonce: {e}"))?;
+        Ok(Self {
+            directory,
+            scope: nonce.iter().map(|b| format!("{b:02x}")).collect(),
+        })
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    scope: String,
+    seq: u64,
+    command: Command,
+}
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+enum Command {
+    Inspect,
+    Click {
+        widget: String,
+        id: u64,
+    },
+    Text {
+        widget: String,
+        id: u64,
+        text: String,
+    },
+    Enter,
+    Escape,
+    Watch {
+        text: String,
+    },
+    Screenshot,
+    Close,
+}
+#[derive(Clone)]
+struct Widget {
+    id: egui::Id,
+    rect: egui::Rect,
+    enabled: bool,
+    interact_rect: egui::Rect,
+    eligible_center: bool,
+    clicked: bool,
+    hovered: bool,
+    pointer_down_on: bool,
+}
+#[derive(Clone)]
+struct Capture {
+    seq: u64,
+    marker: Option<(usize, usize, egui::Color32, String)>,
+    save: bool,
+}
+enum Output {
+    Json(Value),
+    Capture(Capture, Arc<egui::ColorImage>),
+}
+pub(super) struct Qualification {
+    scope: String,
+    input: mpsc::Receiver<Result<Input, String>>,
+    output: Option<mpsc::SyncSender<Output>>,
+    readers: Vec<JoinHandle<Result<()>>>,
+    fault: Arc<AtomicBool>,
+    widgets: BTreeMap<String, Widget>,
+    inspect: Option<u64>,
+    press_report: Option<u64>,
+    watch: Option<(u64, String)>,
+    pending_capture: bool,
+    drawn_watch: Option<Capture>,
+    last_seq: u64,
+    finishing: bool,
+    joined: bool,
+    release: Option<(u64, String, egui::Id, egui::Pos2)>,
+}
+impl Qualification {
+    pub fn start(prepared: Prepared, ctx: egui::Context) -> Result<Self> {
+        let (sender, input) = mpsc::sync_channel(16);
+        let (output, receiver) = mpsc::sync_channel(32);
+        let fault = Arc::new(AtomicBool::new(false));
+        let directory = prepared.directory;
+        let scope = prepared.scope;
+        let outgoing_scope = scope.clone();
+        let writer_fault = fault.clone();
+        let writer=std::thread::Builder::new().name("gui-qualification-output".into()).spawn(move||->Result<()> {
+            let result=(||->Result<()> {
+                let stdout=std::io::stdout();let mut stdout=stdout.lock();
+                let hello=json!({"kind":"hello","scope":outgoing_scope,"pid":std::process::id(),"real_eframe":true,"raw_input_only":true});
+                serde_json::to_writer(&mut stdout,&hello)?;stdout.write_all(b"\n")?;stdout.flush()?;
+                let mut message_proof_saved=false;
+                while let Ok(event)=receiver.recv(){
+                    let value=match event {
+                        Output::Json(value)=>value,
+                        Output::Capture(tag,image)=>{
+                            ensure!(image.size[0]<=4096 && image.size[1]<=4096,"Capture size bound");
+                            let mut hash=blake3::Hasher::new();for pixel in &image.pixels{hash.update(&pixel.to_array());}
+                            let witness=tag.marker.as_ref().map(|(x,y,color,event)|json!({"x":x,"y":y,"event_id":event,"expected":color.to_array(),"actual":image.pixels.get(y.saturating_mul(image.size[0]).saturating_add(*x)).map(|p|p.to_array()),"passed":image.pixels.get(y.saturating_mul(image.size[0]).saturating_add(*x))==Some(color)}));
+                            let save=tag.save || tag.marker.is_some() && (!message_proof_saved || witness.as_ref().is_some_and(|w|w["passed"]!=true));
+                            if tag.marker.is_some(){message_proof_saved=true;}
+                            let file=if save {
+                                let name=format!("capture-{}-{}.ppm",outgoing_scope,tag.seq);let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(directory.join(&name))?;
+                                write!(file,"P6\n{} {}\n255\n",image.size[0],image.size[1])?;
+                                let mut bytes=Vec::with_capacity(image.pixels.len()*3);for pixel in &image.pixels{bytes.extend_from_slice(&pixel.to_array()[..3]);}file.write_all(&bytes)?;file.sync_all()?;Some(name)
+                            }else{None};
+                            json!({"kind":"render","seq":tag.seq,"size":image.size,"rgba_blake3":hash.finalize().to_hex().to_string(),"witness":witness,"file":file,"meaning":if tag.marker.is_some(){"GPU readback after actual visible message widget; not queue/model ACK or DWM/physical-network proof"}else{"GPU readback of ordinary eframe frame; no message-delivery inference"}})
+                        }
+                    };
+                    let encoded=serde_json::to_vec(&value)?;ensure!(encoded.len()<=512*1024,"Qualification output bound");stdout.write_all(&encoded)?;stdout.write_all(b"\n")?;stdout.flush()?;
+                }Ok(())
+            })();if result.is_err(){writer_fault.store(true,Ordering::Release);}result
+        })?;
+        let reader_fault = fault.clone();
+        let reader = match std::thread::Builder::new()
+            .name("gui-qualification-input".into())
+            .spawn(move || -> Result<()> {
+                let result = (|| -> Result<()> {
+                    let stdin = std::io::stdin();
+                    let mut input = stdin.lock();
+                    loop {
+                        let mut raw = Vec::new();
+                        let count = input.by_ref().take(32769).read_until(b'\n', &mut raw)?;
+                        if count == 0 {
+                            return Ok(());
+                        }
+                        ensure!(
+                            count <= 32768 && raw.last() == Some(&b'\n'),
+                            "Qualification input bound"
+                        );
+                        let command =
+                            serde_json::from_slice::<Input>(&raw).map_err(|e| e.to_string());
+                        raw.zeroize();
+                        sender
+                            .send(command)
+                            .map_err(|_| anyhow::anyhow!("Window input closed"))?;
+                        ctx.request_repaint();
+                    }
+                })();
+                if result.is_err() {
+                    reader_fault.store(true, Ordering::Release);
+                }
+                result
+            }) {
+            Ok(reader) => reader,
+            Err(error) => {
+                drop(output);
+                let cleanup = writer.join();
+                ensure!(
+                    matches!(cleanup, Ok(Ok(()))),
+                    "Qualification writer startup cleanup"
+                );
+                return Err(error.into());
+            }
+        };
+        Ok(Self {
+            scope,
+            input,
+            output: Some(output),
+            readers: vec![reader, writer],
+            fault,
+            widgets: BTreeMap::new(),
+            inspect: None,
+            press_report: None,
+            watch: None,
+            pending_capture: false,
+            drawn_watch: None,
+            last_seq: 0,
+            finishing: false,
+            joined: false,
+            release: None,
+        })
+    }
+    fn emit(&self, value: Value) {
+        if self
+            .output
+            .as_ref()
+            .is_none_or(|sender| sender.try_send(Output::Json(value)).is_err())
+        {
+            self.fault.store(true, Ordering::Release);
+        }
+    }
+    pub fn record(&mut self, tag: impl Into<String>, response: &egui::Response) {
+        self.widgets.insert(
+            tag.into(),
+            Widget {
+                id: response.id,
+                rect: response.rect,
+                enabled: response.enabled(),
+                interact_rect: response.interact_rect,
+                eligible_center: response.interact_rect.contains(response.rect.center())
+                    && response.ctx.layer_id_at(response.rect.center()) == Some(response.layer_id),
+                clicked: response.clicked(),
+                hovered: response.hovered(),
+                pointer_down_on: response.is_pointer_button_down_on(),
+            },
+        );
+    }
+    pub fn copied(&self, link: &str) {
+        self.emit(json!({"kind":"private-copied-invitation","invitation":link}));
+    }
+    pub fn applied(&self, batch: &HistoryBatch, selected: bool) {
+        self.emit(json!({"kind":"history-applied","batch":batch.id,"context":batch.context,"background":batch.background,"selected":selected,"has_more":batch.continuation.is_some(),"problem":batch.problem,"items":batch.rows.iter().map(|r|json!({"event_id":r.event_id,"request_id":r.request_id,"role":r.role,"ordinal":r.ordinal,"incoming":r.incoming,"text":r.text.as_str()})).collect::<Vec<_>>()}));
+    }
+    pub fn failed(&self) -> bool {
+        self.fault.load(Ordering::Acquire)
+    }
+    pub fn joined(&self) -> bool {
+        self.joined
+    }
+    pub fn reject(&self, error: &str) {
+        self.fault.store(true, Ordering::Release);
+        self.emit(json!({"kind":"qualification-refused","error":error}));
+    }
+    pub fn begin(
+        &mut self,
+        ctx: &egui::Context,
+        input: &mut egui::RawInput,
+        secret_visible: bool,
+    ) -> Result<()> {
+        for event in &input.events {
+            if let egui::Event::Screenshot {
+                user_data, image, ..
+            } = event
+                && let Some(tag) = user_data
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.downcast_ref::<Capture>())
+            {
+                ensure!(!secret_visible, "Secret cannot be captured");
+                self.pending_capture = false;
+                if tag.marker.is_some() {
+                    self.watch = None;
+                }
+                if self.output.as_ref().is_none_or(|sender| {
+                    sender
+                        .try_send(Output::Capture(tag.clone(), image.clone()))
+                        .is_err()
+                }) {
+                    self.fault.store(true, Ordering::Release);
+                }
+            }
+        }
+        if self.finishing {
+            return Ok(());
+        }
+        ensure!(!self.failed(), "Qualification IO failure");
+        if let Some((seq, tag, id, pos)) = self.release.take() {
+            input.events.extend([
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]);
+            ensure!(
+                self.widgets.get(&tag).is_some_and(|widget| widget.id == id),
+                "Widget replaced during held pointer"
+            );
+            self.inspect = Some(seq);
+            ctx.request_repaint();
+            return Ok(());
+        }
+        let Ok(next) = self.input.try_recv() else {
+            return Ok(());
+        };
+        let next = next.map_err(anyhow::Error::msg)?;
+        ensure!(
+            next.scope == self.scope
+                && next.seq == self.last_seq.checked_add(1).context("Sequence exhausted")?,
+            "Window scope/replay mismatch"
+        );
+        self.last_seq = next.seq;
+        let seq = next.seq;
+        match next.command {
+            Command::Inspect => self.inspect = Some(seq),
+            Command::Click { widget, id } => {
+                let tag = widget;
+                let widget = self.widgets.get(&tag).context("No displayed widget")?;
+                ensure!(
+                    widget.id.value() == id && widget.enabled,
+                    "Widget changed or disabled"
+                );
+                let pos = widget.rect.center();
+                self.press_report = Some(seq);
+                self.release = Some((seq, tag, widget.id, pos));
+                input.events.extend([
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+            Command::Text { widget, id, text } => {
+                ensure!(text.len() <= 16383, "Text input bound");
+                let widget = self.widgets.get(&widget).context("No displayed editor")?;
+                ensure!(
+                    widget.id.value() == id
+                        && widget.enabled
+                        && ctx.memory(|m| m.focused()) == Some(widget.id),
+                    "Editor focus changed"
+                );
+                input.events.push(egui::Event::Paste(text));
+                self.inspect = Some(seq);
+            }
+            Command::Enter | Command::Escape => {
+                let key = if matches!(next.command, Command::Enter) {
+                    egui::Key::Enter
+                } else {
+                    egui::Key::Escape
+                };
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed,
+                        repeat: false,
+                        modifiers: Default::default(),
+                    });
+                }
+                self.inspect = Some(seq);
+            }
+            Command::Watch { text } => {
+                ensure!(
+                    text.len() <= 4096 && self.watch.is_none() && !self.pending_capture,
+                    "One bounded render watch"
+                );
+                self.watch = Some((seq, text));
+                self.emit(json!({"kind":"watching","seq":seq}));
+            }
+            Command::Screenshot => {
+                ensure!(
+                    !secret_visible && !self.pending_capture,
+                    "Capture not admissible"
+                );
+                self.pending_capture = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
+                    Capture {
+                        seq,
+                        marker: None,
+                        save: true,
+                    },
+                )));
+            }
+            Command::Close => {
+                input
+                    .viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .events
+                    .push(egui::ViewportEvent::Close);
+                self.inspect = Some(seq);
+            }
+        }
+        ctx.request_repaint();
+        Ok(())
+    }
+    pub fn message(&mut self, ui: &egui::Ui, row: &HistoryRow, response: &egui::Response) {
+        let Some((seq, text)) = &self.watch else {
+            return;
+        };
+        if row.text.as_str() != text {
+            return;
+        }
+        let rect = response.rect.intersect(ui.clip_rect());
+        if !ui.clip_rect().contains_rect(response.rect)
+            || rect.width() < 12.0
+            || rect.height() < 10.0
+        {
+            return;
+        }
+        // The marker is drawn only when the actual message label is visible.
+        // A fixed viewport position survives the one-frame-later GPU capture;
+        // scrolling the message out of view removes it and makes proof FAIL.
+        let viewport = ui.ctx().content_rect();
+        let point = egui::pos2(viewport.right() - 8.0, viewport.top() + 8.0);
+        let color =
+            egui::Color32::from_rgb(35, 64 + (*seq % 128) as u8, 64 + ((*seq / 128) % 128) as u8);
+        ui.ctx()
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("disposable-render-witness"),
+            ))
+            .rect_filled(
+                egui::Rect::from_center_size(point, egui::vec2(6.0, 6.0)),
+                0.0,
+                color,
+            );
+        let ppp = ui.ctx().pixels_per_point();
+        let marker = (
+            (point.x * ppp).round().max(0.0) as usize,
+            (point.y * ppp).round().max(0.0) as usize,
+            color,
+            row.event_id.clone(),
+        );
+        self.drawn_watch = Some(Capture {
+            seq: *seq,
+            marker: Some(marker),
+            save: false,
+        });
+    }
+    pub fn snapshot(&mut self, value: Value) {
+        if let Some(seq) = self.press_report.take() {
+            self.emit(json!({"kind":"pointer-press","seq":seq,"scope":self.scope,"view":value.clone(),"widgets":self.widgets.iter().map(|(tag,w)|json!({"tag":tag,"id":w.id.value(),"enabled":w.enabled,"clicked":w.clicked,"hovered":w.hovered,"pointer_down_on":w.pointer_down_on,"rect":[w.rect.min.x,w.rect.min.y,w.rect.max.x,w.rect.max.y]})).collect::<Vec<_>>()}));
+        }
+        if let Some(seq) = self.inspect.take() {
+            self.emit(json!({"kind":"frame","seq":seq,"scope":self.scope,"view":value,"widgets":self.widgets.iter().map(|(tag,w)|json!({"tag":tag,"id":w.id.value(),"enabled":w.enabled,"rect":[w.rect.min.x,w.rect.min.y,w.rect.max.x,w.rect.max.y],"interact_rect":[w.interact_rect.min.x,w.interact_rect.min.y,w.interact_rect.max.x,w.interact_rect.max.y],"eligible_center":w.eligible_center,"clicked":w.clicked,"hovered":w.hovered,"pointer_down_on":w.pointer_down_on})).collect::<Vec<_>>()}));
+        }
+    }
+    pub fn clear_widgets(&mut self) {
+        self.widgets.clear();
+        self.drawn_watch = None;
+    }
+    pub fn end_paint(&mut self, ctx: &egui::Context) {
+        if !ctx.will_discard()
+            && !self.pending_capture
+            && let Some(tag) = self.drawn_watch.take()
+        {
+            self.pending_capture = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(tag)));
+        }
+        // Glow applies viewport actions after painting and delivers readback
+        // as later input. Only this finite capture keeps repainting until then.
+        if self.pending_capture {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        }
+    }
+    pub fn finish(&mut self, report: &CloseReport) -> Result<bool> {
+        if !self.finishing {
+            self.emit(json!({"kind":"closed","clean":report.clean() && !self.failed(),"qualification_failed":self.failed(),"owner_started":report.owner_started,"primary":report.primary,"cleanup":report.cleanup,"graceful":report.graceful,"forced":report.forced,"reaped":report.reaped,"eof":report.eof,"empty_owned_job":report.empty_owned_job,"worker_joined":report.worker_joined,"lease_released":report.lease_released,"helper_cleanup_confirmed":report.helper_cleanup_confirmed}));
+            self.output.take();
+            self.finishing = true;
+        }
+        if self.readers.iter().any(|reader| !reader.is_finished()) {
+            return Ok(false);
+        }
+        if !self.joined {
+            for reader in self.readers.drain(..) {
+                match reader.join() {
+                    Ok(Ok(())) => {}
+                    _ => self.fault.store(true, Ordering::Release),
+                }
+            }
+            self.joined = true;
+        }
+        ensure!(
+            !self.fault.load(Ordering::Acquire),
+            "Qualification IO did not close normally"
+        );
+        Ok(true)
+    }
+}
+
+impl AccountDesktopApp {
+    pub(super) fn qualify_snapshot(&mut self, ctx: &egui::Context, view: &AccountView) {
+        let Some(q) = &mut self.qualification else {
+            return;
+        };
+        let active = self.active.as_ref().and_then(|c| self.history.get(c));
+        let history:Vec<_>=active.into_iter().flat_map(|h|h.rows.iter()).map(|r|json!({"event_id":r.event_id,"request_id":r.request_id,"role":r.role,"ordinal":r.ordinal,"incoming":r.incoming,"text":r.text.as_str()})).collect();
+        let pointer=ctx.input(|i|json!({"down":i.pointer.any_down(),"click":i.pointer.primary_clicked(),"dragging":i.pointer.is_decidedly_dragging(),"position":i.pointer.latest_pos().map(|p|[p.x,p.y]),"events":i.events.iter().filter_map(|e|match e {egui::Event::PointerMoved(p)=>Some(json!({"move":[p.x,p.y]})),egui::Event::PointerButton{pos,pressed,..}=>Some(json!({"button":[pos.x,pos.y],"pressed":pressed})),egui::Event::PointerGone=>Some(json!({"gone":true})),_=>None}).collect::<Vec<_>>()}));
+        let hits =
+            ctx.interaction_snapshot(|s| s.contains_pointer.iter().copied().collect::<Vec<_>>());
+        let hit_details:Vec<_>=hits.into_iter().filter_map(|id|ctx.read_response(id).map(|r|json!({"id":id.value(),"rect":[r.rect.min.x,r.rect.min.y,r.rect.max.x,r.rect.max.y],"sense":format!("{:?}",r.sense),"enabled":r.enabled(),"down":r.is_pointer_button_down_on()}))).collect();
+        let interaction=ctx.interaction_snapshot(|s|json!({"clicked":s.clicked.map(|id|id.value()),"dragged":s.dragged.map(|id|id.value()),"hits":hit_details}));
+        q.snapshot(json!({"frame":self.frame,"lifecycle":format!("{:?}",view.lifecycle),"native_focused":ctx.input(|i|i.focused),"qualification_pointer":pointer,"qualification_interaction":interaction,"ime_pending":self.ime.waiting(),"account":view.account,"device":view.device,"owner":view.owner.as_ref().map(|o|json!({"pid":o.pid,"instance":o.instance,"incarnation":o.incarnation})),"selected":self.active,"notice":view.notice,"network_issue":view.network_issue,"problem":self.problem,"network_waiting":view.network_waiting,"control_network_ready":view.control_network_ready,
+            "contacts":view.contacts.iter().map(|c|json!({"label":c.label,"relationship":c.relationship,"peer_account":c.peer_account,"approved":c.approved,"can_cancel":c.cancel.is_some(),"needs_decision":c.needs_decision,"contexts":c.conversations.iter().map(|v|json!({"context":v.choice.key(),"installed":v.installed,"permission_current":v.permission_is_current(),"permission_id":v.permission_id,"expires":v.permission_expires,"connected":v.connected,"route":v.route_label(),"unread":self.history.get(&v.choice.key()).map_or(0,|h|h.unread)})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+            "decision":view.decision.as_ref().map(|d|json!({"generation":d.offer.generation(),"renewal":d.renewal,"presented":self.decision.as_ref().is_some_and(|p|p.generation()==d.offer.generation())})),"invitation_available":view.invitation.is_some(),"history":history,
+            "history_model":self.history.iter().map(|(context,h)|json!({"context":context,"loaded":h.loaded,"loading":h.loading,"has_more":h.continuation.is_some(),"problem":h.problem,"last_query":h.last_query,"rows":h.rows.len()})).collect::<Vec<_>>(),
+            "pending":view.pending.iter().map(|p|json!({"request_id":p.reference.request_id(),"context":p.reference.context_key(),"state":format!("{:?}",p.state),"event_id":p.event_id,"text":p.text.as_str()})).collect::<Vec<_>>(),
+            "send_states":self.pending.values().map(|p|json!({"request_id":p.reference().request_id(),"context":p.reference().context_key(),"state":format!("{:?}",p.state())})).collect::<Vec<_>>(),"draft_bytes":self.drafts.iter().map(|(k,d)|(k.clone(),d.text.len())).collect::<BTreeMap<_,_>>(),"unbound_bytes":self.unbound.text.len()}));
+    }
+}

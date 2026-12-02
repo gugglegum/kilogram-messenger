@@ -1,0 +1,881 @@
+//! In-process typed presenter port. No account keys, writer or lease is exposed.
+use super::*;
+use std::collections::BTreeMap;
+use std::sync::Condvar;
+use std::thread::JoinHandle;
+
+#[path = "desktop/types.rs"]
+mod types;
+pub use types::*;
+#[path = "desktop/session.rs"]
+mod session;
+pub use session::AppHandle;
+
+pub(in crate::peer_chat) struct Port {
+    pub scope: Arc<()>,
+    state: Mutex<State>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+    create: (Mutex<bool>, Condvar),
+    confirmation: Mutex<Option<decision::Input>>,
+    pub confirming: AtomicBool,
+    secret: Mutex<Option<RecoveryWords>>,
+    reads: Mutex<Option<mpsc::SyncSender<Read>>>,
+}
+struct State {
+    view: AccountView,
+    next: u64,
+    presented_frame: u64,
+    queries: BTreeMap<String, u64>,
+    applied: BTreeMap<String, String>,
+    send_refs: BTreeMap<u64, SendAction>,
+    // At most eight displayed contexts. Receipt ACK must not forget an
+    // ambiguous business request, nor may an older projection replace it.
+    sends: BTreeMap<String, SendUpdate>,
+    samples: BTreeMap<String, std::time::Instant>,
+    preferred_contact: Option<String>,
+    invitation_contact: Option<String>,
+}
+struct SendAction {
+    reference: SendRef,
+    new_message: bool,
+}
+impl State {
+    fn observe_send(&mut self, update: SendUpdate, adopt: bool) {
+        let key = update.reference.context_key();
+        if self.sends.get(&key).is_some_and(|s| {
+            s.reference.same_request(&update.reference)
+                && s.state.is_saved()
+                && matches!(update.state, SendState::Checking | SendState::Unconfirmed)
+        }) {
+            return;
+        }
+        if self
+            .sends
+            .get(&key)
+            .is_some_and(|s| s.reference.same_request(&update.reference))
+            || adopt && !self.sends.contains_key(&key) && self.sends.len() < 8
+        {
+            self.sends.insert(key, update);
+        }
+    }
+}
+impl Port {
+    #[cfg(test)]
+    pub(in crate::peer_chat) fn fixture() -> Self {
+        Self::new(Arc::new(|| {}))
+    }
+    #[cfg(test)]
+    pub(in crate::peer_chat) fn fixture_admit(
+        &self,
+        ingress: &decision::Ingress,
+        input: decision::Input,
+        revision: u64,
+    ) -> Result<SendRef> {
+        let id = self.admit(ingress, input, Some(revision), false)?;
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Test port"))?
+            .send_refs[&id]
+            .reference
+            .clone())
+    }
+    #[cfg(test)]
+    pub(in crate::peer_chat) fn fixture_view(&self) -> AccountView {
+        self.state.lock().unwrap().view.clone()
+    }
+    fn new(repaint: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            scope: Arc::new(()),
+            state: Mutex::new(State {
+                next: 0,
+                presented_frame: 0,
+                queries: BTreeMap::new(),
+                applied: BTreeMap::new(),
+                send_refs: BTreeMap::new(),
+                sends: BTreeMap::new(),
+                samples: BTreeMap::new(),
+                preferred_contact: None,
+                invitation_contact: None,
+                view: AccountView {
+                    revision: 0,
+                    lifecycle: Lifecycle::Opening,
+                    account: None,
+                    device: None,
+                    owner: None,
+                    notice: "Открываю аккаунт…".into(),
+                    network_waiting: false,
+                    network_issue: None,
+                    control_network_ready: false,
+                    problem: None,
+                    contacts: Vec::new(),
+                    selected: None,
+                    decision: None,
+                    invitation: None,
+                    invitation_for: None,
+                    invitation_label: None,
+                    receipts: Vec::new(),
+                    pending: Vec::new(),
+                    history: Vec::new(),
+                    close: None,
+                },
+            }),
+            repaint,
+            create: (Mutex::new(false), Condvar::new()),
+            confirmation: Mutex::new(None),
+            confirming: AtomicBool::new(false),
+            secret: Mutex::new(None),
+            reads: Mutex::new(None),
+        }
+    }
+    fn update(&self, apply: impl FnOnce(&mut State)) {
+        if let Ok(mut state) = self.state.lock() {
+            apply(&mut state);
+            if let Some(next) = state.view.revision.checked_add(1) {
+                state.view.revision = next;
+            } else {
+                state.view.lifecycle = Lifecycle::Failed;
+                state.view.problem = Some("Счётчик представления исчерпан".into());
+            }
+        }
+        (self.repaint)();
+    }
+    fn allocate(state: &mut State) -> Result<u64> {
+        state.next = state
+            .next
+            .checked_add(1)
+            .context("Action generation exhausted")?;
+        Ok(state.next)
+    }
+    fn try_update(&self, apply: impl FnOnce(&mut State)) -> Result<()> {
+        let mut state = self
+            .state
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Представление занято"))?;
+        let revision = state
+            .view
+            .revision
+            .checked_add(1)
+            .context("View generation exhausted")?;
+        apply(&mut state);
+        state.view.revision = revision;
+        drop(state);
+        (self.repaint)();
+        Ok(())
+    }
+    fn admit(
+        &self,
+        ingress: &decision::Ingress,
+        mut input: decision::Input,
+        draft_revision: Option<u64>,
+        confirmation: bool,
+    ) -> Result<u64> {
+        let mut state = self
+            .state
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Представление занято; действие не принято"))?;
+        ensure!(
+            state.view.receipts.len() < 16,
+            "Очередь действий занята; текст сохранён в черновике"
+        );
+        let id = Self::allocate(&mut state)?;
+        let revision = state
+            .view
+            .revision
+            .checked_add(1)
+            .context("View generation exhausted")?;
+        if let Some(draft_revision) = draft_revision {
+            let request = match &input.intent {
+                decision::Intent::Message { request }
+                | decision::Intent::Request { request, .. } => *request,
+                _ => bail!("No original send"),
+            };
+            let reference = SendRef {
+                scope: self.scope.clone(),
+                target: input.target.clone().context("No captured conversation")?,
+                request,
+                action: id,
+                draft_revision,
+            };
+            let new_message = matches!(input.intent, decision::Intent::Message { .. });
+            if new_message {
+                let key = reference.context_key();
+                ensure!(
+                    state
+                        .sends
+                        .get(&key)
+                        .is_none_or(|s| !s.state.blocks_new_message()),
+                    "Сначала проверьте исходную отправку; повтор не создан"
+                );
+                ensure!(
+                    state.sends.contains_key(&key) || state.sends.len() < 8,
+                    "Send context bound"
+                );
+            }
+            state.send_refs.insert(
+                id,
+                SendAction {
+                    reference,
+                    new_message,
+                },
+            );
+        }
+        state.view.receipts.push(ActionReceipt {
+            scope: self.scope.clone(),
+            id,
+            completed: false,
+            problem: None,
+            send: None,
+        });
+        input.action = Some(id);
+        let queued = if confirmation {
+            self.confirmation
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Decision input busy"))
+                .and_then(|mut slot| {
+                    ensure!(slot.is_none(), "Decision already queued");
+                    *slot = Some(input);
+                    Ok(())
+                })
+        } else {
+            ingress.submit(input)
+        };
+        if let Err(e) = queued {
+            state.view.receipts.retain(|r| r.id != id);
+            state.send_refs.remove(&id);
+            return Err(e);
+        }
+        state.view.revision = revision;
+        if let Some(action) = state.send_refs.get(&id).filter(|s| s.new_message) {
+            let update = SendUpdate {
+                reference: action.reference.clone(),
+                state: SendState::Checking,
+                protected: None,
+                event_id: None,
+            };
+            state.sends.insert(update.reference.context_key(), update);
+        }
+        drop(state);
+        (self.repaint)();
+        Ok(id)
+    }
+    pub fn complete(&self, id: Option<u64>, problem: Option<String>) {
+        let Some(id) = id else { return };
+        self.update(|s| {
+            if let Some(r) = s.view.receipts.iter_mut().find(|r| r.id == id) {
+                r.completed = true;
+                r.problem = problem;
+            }
+        });
+    }
+    pub fn send_problem(&self, id: Option<u64>, known_refusal: bool, problem: String) {
+        let Some(id) = id else { return };
+        self.update(|s| {
+            if let Some(action) = s.send_refs.get(&id) {
+                // A failed inquiry says NOTHING about the original admission.
+                let update = action.new_message.then(|| SendUpdate {
+                    reference: action.reference.clone(),
+                    state: if known_refusal {
+                        SendState::Refused
+                    } else {
+                        SendState::Unconfirmed
+                    },
+                    protected: known_refusal.then_some(false),
+                    event_id: None,
+                });
+                if let Some(update) = &update {
+                    s.observe_send(update.clone(), false);
+                }
+                if let Some(r) = s.view.receipts.iter_mut().find(|r| r.id == id) {
+                    r.completed = true;
+                    r.problem = Some(problem);
+                    r.send = update;
+                }
+            }
+        });
+    }
+    pub fn selected(&self, target: Arc<decision::selection::Target>) {
+        self.update(|s| {
+            s.preferred_contact = Some(artifact::hex(&target.binding.context.relationship));
+            s.view.selected = Some(TargetOffer {
+                scope: self.scope.clone(),
+                target,
+            })
+        });
+    }
+    pub fn observed_catalogue(
+        &self,
+        ui: &Ui,
+        catalogue: &Value,
+        samples: BTreeMap<String, std::time::Instant>,
+    ) {
+        self.update(|s| s.samples = samples);
+        self.catalogue(ui, catalogue, false);
+    }
+    pub fn catalogue(&self, ui: &Ui, catalogue: &Value, _sampled: bool) {
+        let choices = ui.prompts.selection.listed();
+        self.update(|s| {
+            if let Some(waiting) = catalogue["network_waiting"].as_bool() {
+                s.view.network_waiting = waiting;
+            }
+            if let Some(ready) = catalogue["control_network_ready"].as_bool() {
+                s.view.control_network_ready = ready;
+            }
+            if let (Some(pid), Some(instance), Some(incarnation)) = (
+                catalogue["pid"]
+                    .as_u64()
+                    .and_then(|p| u32::try_from(p).ok()),
+                catalogue["instance"].as_str(),
+                catalogue["incarnation"].as_str(),
+            ) {
+                s.view.owner = Some(OwnerView {
+                    pid,
+                    instance: instance.into(),
+                    incarnation: incarnation.into(),
+                });
+            }
+            if s.invitation_contact.as_ref().is_some_and(|id| {
+                catalogue["pairs"].as_array().is_some_and(|pairs| {
+                    pairs
+                        .iter()
+                        .find(|p| p["relationship"].as_str() == Some(id.as_str()))
+                        .is_none_or(|p| !p["peer"].is_null())
+                })
+            }) {
+                s.view.invitation = None;
+                s.view.invitation_for = None;
+                s.view.invitation_label = None;
+                s.invitation_contact = None;
+            }
+            let old = std::mem::take(&mut s.view.contacts);
+            s.view.contacts = catalogue["pairs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(4)
+                .map(|p| {
+                    let relationship = p["relationship"].as_str().unwrap_or_default().to_owned();
+                    let previous = old.iter().find(|c| c.relationship == relationship);
+                    let conversations = choices
+                        .iter()
+                        .filter(|c| artifact::hex(&c.binding.context.relationship) == relationship)
+                        .enumerate()
+                        .map(|(slot, choice)| {
+                            let status = &p["status"][slot];
+                            let old_context = previous.and_then(|c| {
+                                c.conversations.iter().find(|v| {
+                                    v.choice.key() == artifact::hex(&choice.binding.context.context)
+                                })
+                            });
+                            let has_sample = status.is_object();
+                            ConversationView {
+                                choice: ChoiceRef {
+                                    scope: self.scope.clone(),
+                                    choice: choice.clone(),
+                                },
+                                installed: if has_sample {
+                                    status["installed"] == true
+                                } else {
+                                    old_context.is_some_and(|v| v.installed)
+                                },
+                                has_history: status["counts"]["sources"]
+                                    .as_u64()
+                                    .is_some_and(|n| n > 0)
+                                    || old_context.is_some_and(|v| v.has_history),
+                                permission_current: if has_sample {
+                                    status["permission_current"] == true
+                                } else {
+                                    old_context.is_some_and(|v| v.permission_current)
+                                },
+                                permission_expires: status["expires"]
+                                    .as_u64()
+                                    .or_else(|| old_context.and_then(|v| v.permission_expires)),
+                                permission_id: if has_sample {
+                                    status["consent"].as_str().map(str::to_owned)
+                                } else {
+                                    old_context.and_then(|v| v.permission_id.clone())
+                                },
+                                connected: if has_sample {
+                                    status["connected"] == true
+                                } else {
+                                    old_context.is_some_and(|v| v.connected)
+                                },
+                                route: status["selected_route"]
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .or_else(|| old_context.and_then(|v| v.route.clone())),
+                                observed_at: s
+                                    .samples
+                                    .get(&artifact::hex(&choice.binding.context.context))
+                                    .copied()
+                                    .or_else(|| old_context.and_then(|v| v.observed_at)),
+                            }
+                        })
+                        .collect();
+                    ContactView {
+                        reference: ContactRef {
+                            scope: self.scope.clone(),
+                            relationship: relationship.clone(),
+                        },
+                        cancel: if p["active"] == false
+                            && p["irreversible"] == false
+                            && p["retired"] == false
+                            && p["approved"] == false
+                        {
+                            p["metadata_hash"]
+                                .as_str()
+                                .filter(|h| {
+                                    h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit())
+                                })
+                                .and_then(|metadata| {
+                                    if let Some(old) = previous
+                                        .and_then(|c| c.cancel.as_ref())
+                                        .filter(|old| old.metadata == metadata)
+                                    {
+                                        Some(old.clone())
+                                    } else {
+                                        catalogue["generation"].as_u64().map(|generation| {
+                                            CancelOffer {
+                                                scope: self.scope.clone(),
+                                                relationship: relationship.clone(),
+                                                metadata: metadata.into(),
+                                                generation,
+                                            }
+                                        })
+                                    }
+                                })
+                        } else {
+                            None
+                        },
+                        relationship,
+                        label: p["label"].as_str().unwrap_or("Собеседник").into(),
+                        peer_account: p["peer"]["account"].as_str().map(str::to_owned),
+                        active: p["active"] == true,
+                        approved: p["approved"] == true,
+                        needs_decision: previous.is_some_and(|c| c.needs_decision),
+                        conversations,
+                    }
+                })
+                .collect();
+        });
+    }
+    pub fn emit(&self, ui: &Ui, kind: &str, text: &str, value: Value) -> bool {
+        if kind == "recovery" {
+            if let Ok(mut secret) = self.secret.lock() {
+                if secret.is_none() {
+                    *secret = Some(RecoveryWords(Zeroizing::new(text.to_owned())));
+                } else {
+                    return false;
+                }
+            }
+            self.update(|s| {
+                s.view.lifecycle = Lifecycle::SavingRecovery;
+                s.view.notice = "Сохраните слова восстановления".into();
+            });
+            return true;
+        }
+        self.update(|s| {
+            if matches!(s.view.lifecycle, Lifecycle::Closing | Lifecycle::Closed)
+                && !matches!(kind, "account_closed" | "result" | "operation_error")
+            {
+                return;
+            }
+            match kind {
+                "ready" => {
+                    s.view.lifecycle = Lifecycle::Ready;
+                    s.view.account = value["account"].as_str().map(str::to_owned);
+                    s.view.device = value["device"].as_str().map(str::to_owned);
+                    s.view.notice = "Аккаунт открыт. История доступна на этом устройстве.".into();
+                }
+                "confirm" | "renewal" => {
+                    let decision_kind = if kind == "renewal" {
+                        DecisionKind::Renewal
+                    } else {
+                        match value["command"].as_str() {
+                            Some("/saved") => DecisionKind::Recovery,
+                            Some("/upgrade") => DecisionKind::Migration,
+                            _ => DecisionKind::Peer,
+                        }
+                    };
+                    if decision_kind == DecisionKind::Recovery {
+                        s.view.lifecycle = Lifecycle::SavingRecovery;
+                    }
+                    if decision_kind == DecisionKind::Migration {
+                        s.view.lifecycle = Lifecycle::MigrationReview;
+                    }
+                    if let Some(ticket) = ui.prompts.offer() {
+                        s.view.decision = Some(DecisionView {
+                            offer: DecisionOffer {
+                                scope: self.scope.clone(),
+                                ticket,
+                            },
+                            text: text
+                                .split(" Введите ")
+                                .next()
+                                .unwrap_or(text)
+                                .split(" /accept")
+                                .next()
+                                .unwrap_or(text)
+                                .split(" /renew-accept")
+                                .next()
+                                .unwrap_or(text)
+                                .into(),
+                            renewal: kind == "renewal",
+                            kind: decision_kind,
+                            not_before: value["not_before"].as_u64(),
+                            expires: value["expires"].as_u64(),
+                        });
+                    }
+                }
+                "invitation" => {
+                    if let Some(link) = value["invitation"].as_str() {
+                        s.view.invitation = Some(Zeroizing::new(link.to_owned()));
+                        s.invitation_contact = value["relationship"].as_str().map(str::to_owned);
+                        s.view.invitation_for = s.invitation_contact.clone();
+                        s.view.invitation_label = value["label"].as_str().map(str::to_owned);
+                        s.view.notice =
+                            "Приглашение готово. Отправьте одну ссылку собеседнику.".into();
+                    }
+                }
+                "operation_error" | "renewal_error" | "history_gap" => {
+                    s.view.problem =
+                        Some(text.split(" /history").next().unwrap_or(text).to_owned());
+                }
+                "account_closed" => {
+                    s.view.close = Some(CloseReport {
+                        owner_started: true,
+                        primary: None,
+                        cleanup: None,
+                        graceful: value["graceful"] == true,
+                        forced: value["forced"] == true,
+                        reaped: value["reaped"] == true,
+                        eof: value["eof"] == true,
+                        empty_owned_job: false,
+                        worker_joined: false,
+                        lease_released: false,
+                        helper_cleanup_confirmed: value["helper_cleanup_confirmed"] == true,
+                    });
+                }
+                "result" => {
+                    if let Some(request) = value["request_id"].as_str() {
+                        let refs: Vec<_> = s
+                            .send_refs
+                            .values()
+                            .map(|a| &a.reference)
+                            .filter(|r| {
+                                r.request_id() == request
+                                    && value["context"].as_str() == Some(r.context_key().as_str())
+                                    && value["relationship"].as_str()
+                                        == Some(
+                                            artifact::hex(&r.target.binding.context.relationship)
+                                                .as_str(),
+                                        )
+                            })
+                            .cloned()
+                            .collect();
+                        for reference in refs {
+                            let state = match value["state"].as_str() {
+                                Some("queued") => SendState::Queued,
+                                Some("materialized") => SendState::Materialized,
+                                Some("delivered") => SendState::Delivered,
+                                Some("retry_available") => SendState::RetryAvailable,
+                                _ => SendState::Unconfirmed,
+                            };
+                            let update = SendUpdate {
+                                reference: reference.clone(),
+                                state,
+                                protected: value["protected"].as_bool(),
+                                event_id: value["event_id"].as_str().map(str::to_owned),
+                            };
+                            s.observe_send(update.clone(), false);
+                            if let Some(receipt) = s
+                                .view
+                                .receipts
+                                .iter_mut()
+                                .find(|r| r.id == reference.action)
+                            {
+                                receipt.completed = true;
+                                receipt.send = Some(update);
+                            }
+                        }
+                    }
+                }
+                "network_unavailable" => {
+                    s.view.network_issue = Some(text.into());
+                    s.view.notice = text.into();
+                }
+                "network_restored" | "network_ready" => {
+                    s.view.network_issue = None;
+                    s.view.notice = text.into();
+                }
+                "notice" | "contact_added" | "contact_cancelled" | "renewal_pending"
+                | "renewal_expired" => {
+                    s.view.notice = text.split(" /chats").next().unwrap_or(text).into();
+                }
+                _ => {}
+            }
+        });
+        true
+    }
+    pub fn preferred_contact(&self) -> Option<String> {
+        self.state.try_lock().ok()?.preferred_contact.clone()
+    }
+    pub fn decision_contacts(&self, observations: &[(String, bool)]) {
+        if self.state.lock().is_ok_and(|s| {
+            observations.iter().all(|(id, pending)| {
+                s.view
+                    .contacts
+                    .iter()
+                    .find(|c| &c.relationship == id)
+                    .is_none_or(|c| c.needs_decision == *pending)
+            })
+        }) {
+            return;
+        }
+        self.update(|s| {
+            for (id, pending) in observations {
+                if let Some(contact) = s.view.contacts.iter_mut().find(|c| &c.relationship == id) {
+                    contact.needs_decision = *pending;
+                }
+            }
+        });
+    }
+    pub fn confirm(&self, ui: &Ui, text: &str, command: &str) -> Result<()> {
+        ensure!(
+            !self.confirming.swap(true, Ordering::AcqRel),
+            "Another human decision is already pending"
+        );
+        let subject = hash(&serde_json::to_vec(&(command, text))?);
+        let result = (|| -> Result<()> {
+            ui.check_open()?;
+            ui.prompts.reserve_confirmation(command, &subject)?;
+            ui.prompts.publish_confirmation(command, &subject, || {
+                self.emit(ui, "confirm", text, json!({"command":command}))
+            })?;
+            loop {
+                ui.check_open()?;
+                if ui.prompts.offer().is_none() {
+                    ui.prompts.publish_confirmation(command, &subject, || {
+                        self.emit(ui, "confirm", text, json!({"command":command}))
+                    })?;
+                }
+                let input = self
+                    .confirmation
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Decision input"))?
+                    .take();
+                if let Some(input) = input {
+                    let result =
+                        ui.prompts
+                            .apply_confirmation(&input, command, &subject, &ui.stop, || {
+                                ensure!(
+                                    !matches!(input.intent, decision::Intent::Decline),
+                                    "Приглашение отклонено"
+                                );
+                                Ok(())
+                            });
+                    self.complete(input.action, result.as_ref().err().map(|e| e.to_string()));
+                    result?;
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })();
+        self.confirming.store(false, Ordering::Release);
+        ui.prompts.release_confirmation(command, &subject);
+        self.update(|s| s.view.decision = None);
+        result
+    }
+    pub fn observer_page(
+        &self,
+        context: &str,
+        rows: &[Value],
+        cursor: &str,
+        role: u64,
+    ) -> Result<bool> {
+        let fingerprint = hash(&serde_json::to_vec(&(context, rows, cursor))?);
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("History presentation"))?;
+        if state.applied.get(context) == Some(&fingerprint) {
+            return Ok(true);
+        }
+        if state
+            .view
+            .history
+            .iter()
+            .any(|b| b.background && b.context == context)
+        {
+            return Ok(false);
+        }
+        ensure!(
+            state.view.history.iter().filter(|b| b.background).count() < 8,
+            "History display capacity"
+        );
+        let revision = state
+            .view
+            .revision
+            .checked_add(1)
+            .context("View generation exhausted")?;
+        let id = Self::allocate(&mut state)?;
+        state.view.history.push(HistoryBatch {
+            id,
+            context: context.into(),
+            rows: rows
+                .iter()
+                .map(|r| history_row(r, role))
+                .collect::<Result<_>>()?,
+            continuation: None,
+            background: true,
+            problem: None,
+            scope: self.scope.clone(),
+            fingerprint,
+        });
+        state.view.revision = revision;
+        drop(state);
+        (self.repaint)();
+        Ok(false)
+    }
+    pub fn observer_checkpointed(&self, context: &str) {
+        self.update(|s| {
+            s.applied.remove(context);
+        });
+    }
+    pub fn pending(
+        &self,
+        ui: &Ui,
+        relationship: &str,
+        projection: kilogram_first_dialog::send_recovery::Projection,
+    ) {
+        use kilogram_first_dialog::send_recovery::Progress;
+        let Some(item) = projection.item else { return };
+        let Some(choice) = ui.prompts.selection.listed().into_iter().find(|c| {
+            c.binding.context.context == item.context
+                && artifact::hex(&c.binding.context.relationship) == relationship
+        }) else {
+            return;
+        };
+        let state = match projection.progress {
+            Progress::Queued => SendState::Queued,
+            Progress::Materialized => SendState::Materialized,
+            Progress::Delivered => SendState::Delivered,
+            Progress::RetryAvailable => SendState::RetryAvailable,
+            Progress::Conflict | Progress::StorageBlocked => SendState::Blocked,
+            _ => SendState::Unconfirmed,
+        };
+        let event_id = projection.event.map(|e| artifact::hex(&e));
+        let reference = SendRef {
+            scope: self.scope.clone(),
+            target: Arc::new(decision::selection::Target {
+                binding: choice.binding,
+                generation: 0,
+            }),
+            request: item.request,
+            action: 0,
+            draft_revision: 0,
+        };
+        if self.state.lock().is_ok_and(|s| {
+            s.view.pending.iter().any(|p| {
+                p.reference.request == item.request && p.state == state && p.event_id == event_id
+            })
+        }) {
+            return;
+        }
+        self.update(|s| {
+            s.observe_send(
+                SendUpdate {
+                    reference: reference.clone(),
+                    state: state.clone(),
+                    protected: None,
+                    event_id: event_id.clone(),
+                },
+                true,
+            );
+            s.view.pending.retain(|p| {
+                p.reference.target.binding.context.relationship
+                    != reference.target.binding.context.relationship
+            });
+            s.view.pending.push(PendingSend {
+                reference,
+                text: item.text.clone(),
+                state,
+                event_id,
+            });
+        });
+    }
+    pub fn observer_applied(&self, context: &str, rows: &[Value], cursor: &str) -> bool {
+        let Ok(fingerprint) = serde_json::to_vec(&(context, rows, cursor)).map(|v| hash(&v)) else {
+            return false;
+        };
+        self.state
+            .lock()
+            .is_ok_and(|s| s.applied.get(context) == Some(&fingerprint))
+    }
+    pub fn install_reads(&self, sender: mpsc::SyncSender<Read>) -> Result<()> {
+        let mut slot = self
+            .reads
+            .lock()
+            .map_err(|_| anyhow::anyhow!("History lane"))?;
+        ensure!(slot.is_none(), "Duplicate history lane");
+        *slot = Some(sender);
+        Ok(())
+    }
+    pub fn read_result(&self, id: u64, context: &str, result: Result<(Value, u64)>) {
+        self.update(|s| {
+            if s.queries.get(context) != Some(&id) {
+                return;
+            }
+            let (rows, continuation, problem) = match result.and_then(|(page, role)| {
+                let raw = page["items"].as_array().context("History page")?;
+                ensure!(raw.len() <= 32, "History page bound");
+                let rows = raw
+                    .iter()
+                    .map(|r| history_row(r, role))
+                    .collect::<Result<Vec<_>>>()?;
+                let cursor = page["cursor"].as_str().context("History cursor")?;
+                kilogram_runtime_ipc::ordered2::HistoryCursor2::from_checkpoint(cursor)?;
+                let more = (page["finished"] == false).then(|| PageRef {
+                    scope: self.scope.clone(),
+                    context: context.into(),
+                    cursor: cursor.into(),
+                });
+                Ok((rows, more))
+            }) {
+                Ok((rows, more)) => (rows, more, None),
+                Err(e) => (
+                    Vec::new(),
+                    None,
+                    Some(format!("Не удалось проверить страницу истории: {e}")),
+                ),
+            };
+            s.view.history.push(HistoryBatch {
+                id,
+                context: context.into(),
+                rows,
+                continuation,
+                background: false,
+                problem,
+                scope: self.scope.clone(),
+                fingerprint: String::new(),
+            });
+        });
+    }
+}
+pub(in crate::peer_chat) struct Read {
+    pub id: u64,
+    pub target: decision::selection::Binding,
+    pub cursor: Option<String>,
+}
+fn history_row(value: &Value, role: u64) -> Result<HistoryRow> {
+    let text = value["text"].as_str().context("History text")?;
+    ensure!(text.len() <= 4096, "History text cap");
+    Ok(HistoryRow {
+        event_id: value["event_id"].as_str().context("History ID")?.into(),
+        request_id: value["request_id"].as_str().unwrap_or_default().into(),
+        role: value["role"].as_u64().context("History role")?,
+        ordinal: value["ordinal"].as_u64().unwrap_or(0),
+        text: Zeroizing::new(text.into()),
+        incoming: value["role"].as_u64() != Some(role),
+    })
+}

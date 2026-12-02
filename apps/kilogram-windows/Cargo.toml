@@ -13,6 +13,7 @@ blake3.workspace = true
 eframe.workspace = true
 getrandom.workspace = true
 kilogram-bootstrap-contract = { path = "../../crates/kilogram-bootstrap-contract" }
+kilogram-cli = { path = "../kilogram-cli" }
 kilogram-first-dialog = { path = "../../crates/kilogram-first-dialog" }
 kilogram-identity = { path = "../../crates/kilogram-identity" }
 kilogram-protocol = { path = "../../crates/kilogram-protocol" }

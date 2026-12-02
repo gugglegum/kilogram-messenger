@@ -44,6 +44,8 @@ mod presentation;
 mod reader;
 #[path = "peer_chat/terminal.rs"]
 mod terminal;
+#[path = "peer_chat/desktop.rs"]
+pub(crate) mod desktop;
 use account_network::PeerNetwork;
 const ALPN: &[u8] = b"kilogram/peer-setup/1";
 const CAP: usize = 1024 * 1024;
@@ -68,6 +70,10 @@ struct Ui {
     progress: Arc<Mutex<presentation::Progress>>,
     upgrade: Arc<Mutex<Option<String>>>,
     account_status: Arc<Mutex<Option<Value>>>,
+    tools: Option<crate::peer_app::ToolPaths>,
+    desktop: Option<Arc<desktop::Port>>,
+    #[cfg(debug_assertions)]
+    qualification: bool,
 }
 #[derive(Debug)]
 struct UserClosed;
@@ -90,6 +96,18 @@ fn user_result(result: Result<()>) -> Result<()> {
     }
 }
 impl Ui {
+    fn diagnostic_input(&self)->bool {
+        #[cfg(debug_assertions)]
+        {self.jsonl || self.qualification}
+        #[cfg(not(debug_assertions))]
+        {self.jsonl}
+    }
+    fn cli_exe(&self) -> Result<PathBuf> {
+        self.tools.as_ref().map(|t| Ok(t.cli.clone())).unwrap_or_else(cli_exe)
+    }
+    fn bootstrap_exe(&self) -> Result<PathBuf> {
+        self.tools.as_ref().map(|t| Ok(t.bootstrap.clone())).unwrap_or_else(||Ok(std::env::current_exe()?.with_file_name("kilogram-bootstrap.exe")))
+    }
     fn new(jsonl: bool) -> Self {
         let (ui, ingress) = Self::channel(jsonl);
         std::thread::spawn(move || {
@@ -110,6 +128,7 @@ impl Ui {
         }
     }
     fn emitted(&self, kind: &str, text: &str, value: Value) -> bool {
+        if let Some(port) = &self.desktop { return port.emit(self, kind, text, value); }
         let stdout = io::stdout();
         let mut out = stdout.lock();
         let result = if self.jsonl {
@@ -128,6 +147,7 @@ impl Ui {
         written
     }
     fn confirm(&self, text: &str, command: &str) -> Result<()> {
+        if let Some(port) = &self.desktop { return port.confirm(self, text, command); }
         let input = self
             .input
             .lock()
@@ -549,7 +569,7 @@ fn create_account(
         );
         let generation = setup.record.local_id.clone();
         let output = helper::run(
-            &std::env::current_exe()?.with_file_name("kilogram-bootstrap.exe"),
+            &ui.bootstrap_exe()?,
             &setup.record.workspace,
             &setup.record.contexts,
             ui.stop.clone(),
@@ -773,7 +793,7 @@ impl Local {
         {
             consent::execute(
                 setup,
-                &cli_exe()?,
+                &self.ui.cli_exe()?,
                 consent::Action::Propose,
                 self.ui.stop.clone(),
             )?;
@@ -787,7 +807,7 @@ impl Local {
         {
             consent::execute(
                 setup,
-                &cli_exe()?,
+                &self.ui.cli_exe()?,
                 consent::Action::Cosign,
                 self.ui.stop.clone(),
             )?;
@@ -800,7 +820,7 @@ impl Local {
         {
             consent::execute(
                 setup,
-                &cli_exe()?,
+                &self.ui.cli_exe()?,
                 consent::Action::Import,
                 self.ui.stop.clone(),
             )?;

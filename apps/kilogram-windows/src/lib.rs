@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use eframe::egui;
 use kilogram_bootstrap_contract::{DesktopBootstrapOutput, MAX_DESKTOP_BOOTSTRAP_OUTPUT_BYTES};
 mod fresh_onboarding;
+mod account_desktop;
 use kilogram_identity::{AccountDeviceListSnapshot, AccountId, AccountRecoveryPhrase, DeviceId};
 use kilogram_runtime_ipc::{
     MAX_RUNTIME_IPC_CONVERSATION_PAGE_SIZE, MAX_RUNTIME_IPC_PEER_CAPABILITY_PAGE_SIZE,
@@ -79,7 +80,12 @@ const RUNTIME_DEVICE_LIST_DIGEST_DOMAIN: &[u8] = b"kilogram:runtime-device-list-
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 
 pub fn run() -> eframe::Result {
-    let options = DesktopOptions::from_arguments(std::env::args_os().skip(1));
+    let arguments:Vec<_>=std::env::args_os().skip(1).collect();
+    let legacy=arguments.iter().any(|a|matches!(a.to_str(),Some("--legacy-ui"|"--fresh-home"|"--ipc-file"|"--runtime-profile"|"--runtime-exe"|"--bootstrap-exe"|"--rollout-dir"|"--trusted-policy-dir"|"--release-trust-root"))) && !arguments.iter().any(|a|a=="--profile");
+    let account_options=if legacy{None}else{Some(account_desktop::Options::parse(&arguments))};
+    let options=if legacy{Some(DesktopOptions::from_arguments(arguments.into_iter().filter(|a|a!="--legacy-ui")))}else{None};
+    let outcome=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app_outcome=outcome.clone();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Kilogram")
@@ -88,11 +94,18 @@ pub fn run() -> eframe::Result {
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    eframe::run_native(
+    let result=eframe::run_native(
         "Kilogram",
         native_options,
-        Box::new(move |creation_context| Ok(Box::new(KilogramApp::new(creation_context, options)))),
-    )
+        Box::new(move |creation_context| {
+            if let Some(account_options)=account_options{Ok(Box::new(account_desktop::AccountDesktopApp::new(creation_context,account_options,app_outcome)))}
+            else if let Some(options)=options{Ok(Box::new(KilogramApp::new(creation_context,options)))}
+            else{Err("Missing desktop mode".into())}
+        }),
+    );
+    result?;
+    if !legacy && !outcome.load(std::sync::atomic::Ordering::Acquire){return Err(eframe::Error::AppCreation(Box::new(std::io::Error::other("Account application did not close cleanly"))))}
+    Ok(())
 }
 
 #[derive(Clone, Debug)]

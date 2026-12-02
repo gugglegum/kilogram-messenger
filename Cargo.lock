@@ -3805,6 +3805,7 @@ dependencies = [
  "eframe",
  "getrandom 0.4.3",
  "kilogram-bootstrap-contract",
+ "kilogram-cli",
  "kilogram-first-dialog",
  "kilogram-identity",
  "kilogram-protocol",

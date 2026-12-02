@@ -1,0 +1,1531 @@
+//! Ordinary graphical presenter. The shared peer_app owns all account work.
+use eframe::egui;
+use kilogram_cli::peer_app::*;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use zeroize::{Zeroize, Zeroizing};
+mod draft;
+mod ime;
+#[cfg(debug_assertions)]
+mod qualification;
+use draft::Draft;
+#[cfg(test)]
+mod tests;
+macro_rules! qualify_widget {
+    ($app:expr,$tag:expr,$response:expr) => {
+        #[cfg(debug_assertions)]
+        if let Some(q) = &mut $app.qualification {
+            q.record($tag, &$response);
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = &$response;
+    };
+}
+
+pub(crate) struct Options {
+    home: PathBuf,
+    helpers: PathBuf,
+    relay: Option<String>,
+    #[cfg(debug_assertions)]
+    qualification: Option<qualification::Prepared>,
+}
+impl Options {
+    pub(crate) fn parse(arguments: &[std::ffi::OsString]) -> Result<Self, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        Self::for_executable(arguments, &exe)
+    }
+    fn for_executable(
+        arguments: &[std::ffi::OsString],
+        exe: &std::path::Path,
+    ) -> Result<Self, String> {
+        if !exe.is_absolute() {
+            return Err("Неизвестный путь приложения; профиль не выбран".into());
+        }
+        let helpers = exe
+            .parent()
+            .ok_or("Не удалось определить папку приложения")?
+            .to_path_buf();
+        let mut home = None;
+        let mut relay = None;
+        #[cfg(debug_assertions)]
+        let mut qualification_case = None;
+        let mut args = arguments.iter();
+        while let Some(arg) = args.next() {
+            if arg == "--profile" {
+                home = Some(PathBuf::from(
+                    args.next().ok_or("После --profile нужен абсолютный путь")?,
+                ));
+            } else if arg == "--relay" {
+                relay = Some(
+                    args.next()
+                        .ok_or("После --relay нужен адрес")?
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            } else if arg == "--qualification-case" {
+                #[cfg(debug_assertions)]
+                {
+                    qualification_case = Some(PathBuf::from(
+                        args.next().ok_or("Qualification case missing")?,
+                    ));
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    return Err("Qualification is unavailable in this build".into());
+                }
+            } else {
+                return Err(format!(
+                    "Неизвестный параметр запуска: {}",
+                    arg.to_string_lossy()
+                ));
+            }
+        }
+        let home = if let Some(home) = home {
+            if !home.is_absolute() {
+                return Err("Путь профиля должен быть абсолютным; данные не изменены".into());
+            }
+            home
+        } else if helpers.file_name().is_some_and(|s| s == "app") {
+            helpers
+                .parent()
+                .ok_or("Неизвестная структура комплекта")?
+                .join("profile")
+        } else {
+            return Err("Запустите Kilogram из папки app готового комплекта. Для отдельного теста укажите --profile с абсолютным путём.".into());
+        };
+        #[cfg(debug_assertions)]
+        let qualification = qualification_case
+            .map(|case| qualification::Prepared::load(case, &home))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            home,
+            helpers,
+            relay,
+            #[cfg(debug_assertions)]
+            qualification,
+        })
+    }
+}
+#[derive(Default)]
+struct History {
+    rows: VecDeque<HistoryRow>,
+    continuation: Option<PageRef>,
+    loaded: bool,
+    loading: bool,
+    problem: Option<String>,
+    unread: u64,
+    last_background: Option<u64>,
+    last_query: Option<u64>,
+    reset_on_page: bool,
+}
+impl History {
+    fn apply(&mut self, batch: &HistoryBatch, selected: bool) -> Result<bool, String> {
+        if batch.background && self.last_background.is_some_and(|id| id >= batch.id) {
+            return Ok(false);
+        }
+        if !batch.background && self.last_query == Some(batch.id) {
+            return Ok(false);
+        }
+        if let Some(problem) = &batch.problem {
+            self.problem = Some(problem.clone());
+            self.loading = false;
+            self.last_query = Some(batch.id);
+            return Ok(true);
+        }
+        // Validate the entire batch before changing the bounded model.
+        for row in &batch.rows {
+            if let Some(old) = self.rows.iter().find(|r| r.event_id == row.event_id) {
+                if old.text != row.text
+                    || old.request_id != row.request_id
+                    || old.role != row.role
+                    || old.ordinal != row.ordinal
+                {
+                    return Err("Сохранённое сообщение изменилось; история не объединена".into());
+                }
+            }
+        }
+        let mut rows = if !batch.background && self.reset_on_page {
+            VecDeque::new()
+        } else {
+            self.rows.clone()
+        };
+        let mut unread = self.unread;
+        for row in &batch.rows {
+            if !rows.iter().any(|r| r.event_id == row.event_id) {
+                if row.incoming && batch.background && !selected {
+                    unread = unread.saturating_add(1);
+                }
+                rows.push_back(row.clone());
+            }
+        }
+        while rows.len() > 64 {
+            rows.pop_front();
+        }
+        self.rows = rows;
+        self.unread = unread;
+        if !batch.background {
+            self.continuation = batch.continuation.clone();
+            self.loaded = true;
+            self.loading = false;
+            self.last_query = Some(batch.id);
+            self.reset_on_page = false;
+        } else {
+            self.last_background = Some(batch.id);
+        }
+        Ok(true)
+    }
+}
+pub(crate) struct AccountDesktopApp {
+    handle: Option<AppHandle>,
+    view: Option<AccountView>,
+    frame: u64,
+    target: Option<PresentedTarget>,
+    decision: Option<PresentedDecision>,
+    cancel: Option<PresentedCancel>,
+    drawn_cancel: Option<CancelOffer>,
+    // Frozen once at RawInput ingress; layout retries cannot grant that input
+    // authority over a newly received view or a newly presented card.
+    gesture_target: Option<PresentedTarget>,
+    gesture_decision: Option<PresentedDecision>,
+    gesture_cancel: Option<PresentedCancel>,
+    input_consumed: bool,
+    active: Option<String>,
+    drafts: BTreeMap<String, Draft>,
+    unbound: Draft,
+    history: BTreeMap<String, History>,
+    pending: BTreeMap<String, SendPresentation>,
+    contact_rects: Vec<(egui::Rect, egui::LayerId, ChoiceRef)>,
+    displayed_contacts: Vec<String>,
+    drawn_contacts: Vec<String>,
+    pointer_selected: Option<String>,
+    last_editor: Option<String>,
+    ime: ime::Composition,
+    navigation_epoch: u64,
+    add_open: bool,
+    add_label: String,
+    add_invite: Zeroizing<String>,
+    decision_open: bool,
+    help_open: bool,
+    secret: Option<RecoveryWords>,
+    reveal: bool,
+    saved: bool,
+    close_prompt: bool,
+    closing: bool,
+    exit_requested: bool,
+    close_report: Option<CloseReport>,
+    problem: Option<String>,
+    outcome: Arc<AtomicBool>,
+    send_key: bool,
+    selection_input: bool,
+    composer_at_ingress: bool,
+    close_return: Option<ChoiceRef>,
+    #[cfg(debug_assertions)]
+    qualification: Option<qualification::Qualification>,
+}
+impl AccountDesktopApp {
+    pub(crate) fn new(
+        cc: &eframe::CreationContext<'_>,
+        options: Result<Options, String>,
+        outcome: Arc<AtomicBool>,
+    ) -> Self {
+        cc.egui_ctx.style_mut(|style| {
+            style
+                .text_styles
+                .insert(egui::TextStyle::Body, egui::FontId::proportional(16.0));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(16.0));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Heading, egui::FontId::proportional(24.0));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Small, egui::FontId::proportional(13.0));
+            style.spacing.button_padding = egui::vec2(10.0, 6.0);
+            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        });
+        #[cfg(debug_assertions)]
+        let mut options = options;
+        #[cfg(debug_assertions)]
+        let qualification = match options
+            .as_mut()
+            .ok()
+            .and_then(|o| o.qualification.take())
+            .map(|prepared| qualification::Qualification::start(prepared, cc.egui_ctx.clone()))
+            .transpose()
+        {
+            Ok(q) => q,
+            Err(e) => {
+                options = Err(e.to_string());
+                None
+            }
+        };
+        let repaint = cc.egui_ctx.clone();
+        let opened = options.and_then(|o| {
+            AppHandle::open(
+                OpenOptions {
+                    home: o.home,
+                    helper_directory: o.helpers,
+                    relay: o.relay,
+                    #[cfg(debug_assertions)]
+                    qualification: qualification.is_some(),
+                },
+                Arc::new(move || repaint.request_repaint()),
+            )
+            .map_err(|e| e.to_string())
+        });
+        let (handle, problem) = match opened {
+            Ok(h) => (Some(h), None),
+            Err(e) => (None, Some(e)),
+        };
+        let app = Self::shell(handle, problem, outcome);
+        #[cfg(debug_assertions)]
+        let mut app = app;
+        #[cfg(debug_assertions)]
+        {
+            app.qualification = qualification;
+        }
+        app
+    }
+    fn shell(handle: Option<AppHandle>, problem: Option<String>, outcome: Arc<AtomicBool>) -> Self {
+        Self {
+            handle,
+            view: None,
+            frame: 0,
+            target: None,
+            decision: None,
+            cancel: None,
+            drawn_cancel: None,
+            gesture_target: None,
+            gesture_decision: None,
+            gesture_cancel: None,
+            input_consumed: false,
+            active: None,
+            drafts: BTreeMap::new(),
+            unbound: Draft::default(),
+            history: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            contact_rects: Vec::new(),
+            displayed_contacts: Vec::new(),
+            drawn_contacts: Vec::new(),
+            pointer_selected: None,
+            last_editor: None,
+            ime: ime::Composition::default(),
+            navigation_epoch: 0,
+            add_open: false,
+            add_label: String::new(),
+            add_invite: Zeroizing::new(String::new()),
+            decision_open: false,
+            help_open: false,
+            secret: None,
+            reveal: false,
+            saved: false,
+            close_prompt: false,
+            closing: false,
+            exit_requested: false,
+            close_report: None,
+            problem,
+            outcome,
+            send_key: false,
+            selection_input: false,
+            composer_at_ingress: false,
+            close_return: None,
+            #[cfg(debug_assertions)]
+            qualification: None,
+        }
+    }
+    fn choose(&mut self, choice: &ChoiceRef) {
+        self.advance_navigation();
+        self.decision_open = false;
+        self.input_consumed = true;
+        self.selection_input = true;
+        self.target = None;
+        self.decision = None;
+        self.gesture_target = None;
+        self.gesture_decision = None;
+        self.active = None;
+        if let Some(handle) = &self.handle
+            && let Err(e) = handle.choose(choice)
+        {
+            self.problem = Some(e.to_string());
+        }
+    }
+    fn receive(&mut self, ctx: &egui::Context) {
+        let Some(handle) = self.handle.as_mut() else {
+            return;
+        };
+        if self.secret.is_none() {
+            self.secret = handle.take_recovery_words();
+        }
+        if let Some(report) = handle.poll_closed() {
+            let success = report.clean();
+            #[cfg(debug_assertions)]
+            let success = success && self.qualification.as_ref().is_none_or(|q| !q.failed());
+            self.outcome.store(success, Ordering::Release);
+            self.close_report = Some(report);
+        }
+        if let Some(view) = handle.view() {
+            if self
+                .view
+                .as_ref()
+                .is_none_or(|v| v.revision != view.revision)
+            {
+                if view.problem.is_some()
+                    && self.view.as_ref().and_then(|v| v.problem.as_ref()) != view.problem.as_ref()
+                {
+                    self.problem = view.problem.clone();
+                }
+                for batch in &view.history {
+                    let history = self.history.entry(batch.context.clone()).or_default();
+                    match history.apply(batch, self.active.as_ref() == Some(&batch.context)) {
+                        Ok(new) => {
+                            #[cfg(debug_assertions)]
+                            if new && let Some(q) = &self.qualification {
+                                q.applied(batch, self.active.as_ref() == Some(&batch.context));
+                            }
+                            #[cfg(not(debug_assertions))]
+                            let _ = new;
+                            if let Err(e) = handle.acknowledge_history(batch) {
+                                self.problem = Some(e.to_string());
+                            }
+                        }
+                        Err(e) => self.problem = Some(e),
+                    }
+                }
+                for receipt in &view.receipts {
+                    if !receipt.completed {
+                        continue;
+                    }
+                    if let Some(send) = &receipt.send {
+                        Self::observe_send(
+                            &mut self.pending,
+                            &mut self.drafts,
+                            &send.reference,
+                            &send.state,
+                            send.protected,
+                            false,
+                        );
+                    }
+                    if let Some(problem) = &receipt.problem {
+                        self.problem = Some(problem.clone());
+                    }
+                    if let Err(e) = handle.acknowledge_receipt(receipt) {
+                        self.problem = Some(e.to_string());
+                    }
+                }
+                for pending in &view.pending {
+                    Self::observe_send(
+                        &mut self.pending,
+                        &mut self.drafts,
+                        &pending.reference,
+                        &pending.state,
+                        None,
+                        true,
+                    );
+                }
+                let active = view.selected.as_ref().map(TargetOffer::key);
+                if self.active != active {
+                    self.advance_navigation();
+                }
+                self.active = active;
+                if view.lifecycle == Lifecycle::MigrationReview {
+                    self.decision_open = true;
+                }
+                self.view = Some(view);
+                ctx.request_repaint();
+            }
+        }
+    }
+    fn observe_send(
+        pending: &mut BTreeMap<String, SendPresentation>,
+        drafts: &mut BTreeMap<String, Draft>,
+        reference: &SendRef,
+        state: &SendState,
+        protected: Option<bool>,
+        adopt: bool,
+    ) {
+        let key = reference.context_key();
+        // A stored predecessor or a late action receipt is not the current
+        // draft's operation. On reopen only an empty slot adopts a projection.
+        if adopt && !pending.contains_key(&key) && pending.len() < 8 {
+            pending.insert(
+                key.clone(),
+                SendPresentation::new(reference.clone(), state.clone()),
+            );
+        }
+        let Some(current) = pending.get_mut(&key) else {
+            return;
+        };
+        let update = SendUpdate {
+            reference: reference.clone(),
+            state: state.clone(),
+            protected,
+            event_id: None,
+        };
+        if let Some(revision) = current.observe(&update) {
+            if let Some(draft) = drafts.get_mut(&key) {
+                draft.clear_revision(revision);
+            }
+        }
+    }
+    fn initiate_close(&mut self) {
+        self.ime.clear();
+        self.cancel = None;
+        self.gesture_cancel = None;
+        self.drawn_cancel = None;
+        self.target = None;
+        self.decision = None;
+        self.gesture_target = None;
+        self.gesture_decision = None;
+        self.closing = true;
+        self.close_prompt = false;
+        self.secret = None;
+        self.add_invite.zeroize();
+        if let Some(handle) = &self.handle {
+            handle.begin_close();
+        }
+    }
+    fn send(&mut self) {
+        if self.input_consumed {
+            return;
+        }
+        self.input_consumed = true;
+        let Some(key) = self.active.clone() else {
+            self.problem = Some("Текст остаётся в черновике без адресата".into());
+            return;
+        };
+        let Some(target) = self.gesture_target.as_ref().filter(|t| t.key() == key) else {
+            return;
+        };
+        if self
+            .pending
+            .get(&key)
+            .is_some_and(|s| s.state().blocks_new_message())
+        {
+            self.problem = Some("Сначала проверьте исходную отправку; повтор не создан".into());
+            return;
+        }
+        let Some(draft) = self.drafts.get(&key) else {
+            return;
+        };
+        if let Some(handle) = &self.handle {
+            match handle.send(target, draft.revision, draft.text.clone()) {
+                Ok(reference) => {
+                    self.pending
+                        .insert(key, SendPresentation::new(reference, SendState::Checking));
+                }
+                Err(e) => self.problem = Some(e.to_string()),
+            }
+        }
+    }
+    fn advance_navigation(&mut self) {
+        if let Some(next) = self.navigation_epoch.checked_add(1) {
+            self.navigation_epoch = next;
+        } else {
+            self.initiate_close();
+        }
+    }
+    fn help_panel(&mut self, ctx: &egui::Context) -> Option<egui::Response> {
+        if !self.help_open {
+            return None;
+        }
+        let mut open = true;
+        let mut close_response = None;
+        egui::Window::new("Помощь и состояние").id(egui::Id::new("account-help")).open(&mut open).show(ctx,|ui|{
+            ui.label("Добавьте человека одной ссылкой-приглашением. Имя контакта видно только вам.");
+            ui.label("Новая переписка и новые условия разрешения требуют отдельного явного решения. Открытие помощи или истории ничего не разрешает.");
+            ui.label("Enter отправляет сообщение, Shift+Enter добавляет строку. Текст, начинающийся с /, остаётся обычным сообщением.");
+            ui.label("В очереди — сохранено на этом устройстве. На устройстве собеседника — доставка подтверждена, но прочтение неизвестно.");
+            ui.label("После возврата связи сохранённые отправки доставляются автоматически. При неопределённом исходе проверяйте прежнюю отправку кнопкой в чате.");
+            if let Some(view)=&self.view {ui.separator();ui.label(safe(&view.notice));
+                ui.collapsing("Данные для сверки аккаунта",|ui|{if let Some(account)=&view.account{ui.label(format!("Ваш аккаунт: {account}"));}for contact in &view.contacts{if let Some(account)=&contact.peer_account{ui.label(format!("{}: {account}",safe(&contact.label)));}}});
+            }
+            let close=ui.button("Закрыть подсказку");qualify_widget!(self,"help-close",close);
+            if close.clicked(){self.input_consumed=true;}
+            close_response=Some(close);
+        });
+        self.help_open = open && !close_response.as_ref().is_some_and(|r| r.clicked());
+        close_response
+    }
+    fn sidebar(&mut self, ctx: &egui::Context, view: &AccountView) {
+        let mut rectangles = Vec::new();
+        egui::SidePanel::left("contacts")
+            .default_width(230.0)
+            .min_width(170.0)
+            .show(ctx, |ui| {
+                ui.heading("Собеседники");
+                let add = ui.add_enabled(
+                    !self.closing && view.contacts.len() < 4,
+                    egui::Button::new("+ Добавить"),
+                );
+                qualify_widget!(self, "add-open", add);
+                if add.clicked() {
+                    self.input_consumed = true;
+                    self.add_open = true;
+                    self.decision_open = false;
+                    self.decision = None;
+                    self.gesture_decision = None;
+                    if let Some(handle) = &self.handle {
+                        handle.hide_decision();
+                    }
+                }
+                if view.contacts.len() >= 4 {
+                    ui.small("В этой версии — до4 контактов");
+                }
+                ui.separator();
+                if let Some(invitation) = &view.invitation {
+                    ui.label(format!(
+                        "Приглашение для {}",
+                        safe(view.invitation_label.as_deref().unwrap_or("собеседника"))
+                    ));
+                    let copy = ui
+                        .push_id(
+                            (
+                                "copy-invitation",
+                                &view.invitation_for,
+                                blake3::hash(invitation.as_bytes()),
+                            ),
+                            |ui| ui.button("Скопировать приглашение"),
+                        )
+                        .inner;
+                    qualify_widget!(self, "copy-invitation", copy);
+                    if copy.clicked() {
+                        ui.ctx().copy_text(invitation.as_str().to_owned());
+                        #[cfg(debug_assertions)]
+                        if let Some(q) = &self.qualification {
+                            q.copied(invitation.as_str());
+                        }
+                    }
+                    ui.small("Отправьте одну ссылку собеседнику");
+                    ui.separator();
+                }
+                for contact in &view.contacts {
+                    ui.push_id(&contact.relationship, |ui| {
+                        let unread: u64 = contact
+                            .conversations
+                            .iter()
+                            .map(|c| self.history.get(&c.choice.key()).map_or(0, |h| h.unread))
+                            .sum();
+                        let label = if unread > 0 {
+                            format!("{}  · {unread}", safe(&contact.label))
+                        } else {
+                            safe(&contact.label)
+                        };
+                        if let Some(conversation) = contact.conversations.first() {
+                            let key = conversation.choice.key();
+                            let response = ui
+                                .push_id(("choice", &key, conversation.choice.generation()), |ui| {
+                                    ui.add_enabled(
+                                        !self.closing
+                                            && !self.close_prompt
+                                            && self.displayed_contacts.contains(&key),
+                                        egui::Button::new(label)
+                                            .selected(self.active.as_ref() == Some(&key)),
+                                    )
+                                })
+                                .inner;
+                            qualify_widget!(
+                                self,
+                                format!("contact:{}", contact.relationship),
+                                response
+                            );
+                            if ui.is_rect_visible(response.rect) {
+                                self.drawn_contacts.push(key.clone());
+                            }
+                            rectangles.push((
+                                response.rect,
+                                response.layer_id,
+                                conversation.choice.clone(),
+                            ));
+                            if response.clicked() {
+                                if self.pointer_selected.as_ref() != Some(&key) {
+                                    self.choose(&conversation.choice);
+                                }
+                                self.pointer_selected = None;
+                            }
+                            if contact.conversations.len() > 1
+                                && (self
+                                    .history
+                                    .get(&contact.conversations[1].choice.key())
+                                    .is_some_and(|h| !h.rows.is_empty())
+                                    || contact.conversations[1].has_history)
+                            {
+                                let extra = ui.collapsing(
+                                    "Дополнительная история",
+                                    |ui| {
+                                        let second = &contact.conversations[1];
+                                        let key = second.choice.key();
+                                        let response = ui
+                                            .push_id(
+                                                ("choice", &key, second.choice.generation()),
+                                                |ui| {
+                                                    ui.add_enabled(
+                                                        !self.closing
+                                                            && !self.close_prompt
+                                                            && self
+                                                                .displayed_contacts
+                                                                .contains(&key),
+                                                        egui::Button::new(
+                                                            "Открыть вторую переписку",
+                                                        )
+                                                        .small(),
+                                                    )
+                                                },
+                                            )
+                                            .inner;
+                                        qualify_widget!(
+                                            self,
+                                            format!("secondary:{}", contact.relationship),
+                                            response
+                                        );
+                                        if ui.is_rect_visible(response.rect) {
+                                            self.drawn_contacts.push(key.clone());
+                                        }
+                                        rectangles.push((
+                                            response.rect,
+                                            response.layer_id,
+                                            second.choice.clone(),
+                                        ));
+                                        if response.clicked() {
+                                            if self.pointer_selected.as_ref() != Some(&key) {
+                                                self.choose(&second.choice);
+                                            }
+                                            self.pointer_selected = None;
+                                        }
+                                    },
+                                );
+                                qualify_widget!(
+                                    self,
+                                    format!("secondary-toggle:{}", contact.relationship),
+                                    extra.header_response
+                                );
+                            }
+                        } else {
+                            let response = ui.add_enabled(
+                                !self.closing
+                                    && !self.close_prompt
+                                    && self
+                                        .displayed_contacts
+                                        .contains(&format!("contact:{}", contact.relationship)),
+                                egui::Button::new(label),
+                            );
+                            if ui.is_rect_visible(response.rect) {
+                                self.drawn_contacts
+                                    .push(format!("contact:{}", contact.relationship));
+                            }
+                            qualify_widget!(
+                                self,
+                                format!("contact:{}", contact.relationship),
+                                response
+                            );
+                            if response.clicked() {
+                                self.advance_navigation();
+                                self.target = None;
+                                self.decision = None;
+                                self.gesture_target = None;
+                                self.gesture_decision = None;
+                                self.active = None;
+                                self.selection_input = true;
+                                self.decision_open = true;
+                                if let Some(handle) = &self.handle
+                                    && let Err(e) = handle.focus_contact(&contact.reference)
+                                {
+                                    self.problem = Some(e.to_string());
+                                }
+                            }
+                            ui.small("Обмен ещё не завершён");
+                        }
+                        if let Some(offer) = &contact.cancel {
+                            let response = cancel_button(
+                                ui,
+                                offer.generation(),
+                                self.gesture_cancel
+                                    .as_ref()
+                                    .map(PresentedCancel::generation),
+                                self.closing
+                                    || self.close_prompt
+                                    || self.input_consumed
+                                    || self.help_open
+                                    || self.add_open,
+                            );
+                            qualify_widget!(self, "cancel-invitation", response);
+                            if ui.is_rect_visible(response.rect) {
+                                self.drawn_cancel = Some(offer.clone());
+                            }
+                            if response.clicked()
+                                && let (Some(handle), Some(shown)) =
+                                    (&self.handle, &self.gesture_cancel)
+                            {
+                                self.input_consumed = true;
+                                match handle.cancel_unresolved(shown) {
+                                    Ok(_) => {
+                                        self.decision = None;
+                                        self.gesture_decision = None;
+                                        self.decision_open = false;
+                                    }
+                                    Err(e) => self.problem = Some(e.to_string()),
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+                ui.separator();
+                if view.decision.is_some() || view.contacts.iter().any(|c| c.needs_decision) {
+                    let response = ui.button("Требуется ваше решение");
+                    qualify_widget!(self, "decision-open", response);
+                    if response.clicked() {
+                        if view.decision.is_none()
+                            && let Some(contact) = view.contacts.iter().find(|c| c.needs_decision)
+                            && let Some(handle) = &self.handle
+                        {
+                            if let Err(e) = handle.focus_contact(&contact.reference) {
+                                self.problem = Some(e.to_string());
+                            }
+                        }
+                        self.decision_open = true;
+                    }
+                }
+                if !self.unbound.is_empty() {
+                    ui.label("Есть черновик без адресата");
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.small("E2EE · сообщения на ваших устройствах");
+                });
+            });
+        self.contact_rects = rectangles;
+    }
+    fn chat(&mut self, ctx: &egui::Context, view: &AccountView) {
+        egui::CentralPanel::default().show(ctx,|ui|{
+            let conversation=self.active.as_ref().and_then(|key|view.contacts.iter().flat_map(|c|c.conversations.iter().map(move|v|(c,v))).find(|(_,v)|v.choice.key()==*key));
+            let Some((contact,conversation))=conversation else{
+                ui.heading(if view.contacts.is_empty(){"Добро пожаловать в Kilogram"}else{"Выберите переписку"});
+                ui.label("История хранится на ваших устройствах. Добавьте собеседника одним приглашением.");
+                if !self.unbound.is_empty(){ui.separator();ui.label("Черновик пока без адресата; он не отправлен.");self.unbound.edit(ui,egui::Id::new("unbound-draft"));}
+                return;
+            };
+            let key=conversation.choice.key();
+            ui.horizontal(|ui|{ui.heading(safe(&contact.label));ui.label(conversation.route_label());});
+            if let Some(issue)=&view.network_issue{ui.colored_label(ui.visuals().warn_fg_color,safe(issue));}
+            ui.small("История доступна локально. Доставка на устройство не означает прочтение.");
+            if conversation.installed && !conversation.permission_is_current() {
+                ui.horizontal(|ui|{ui.label("Разрешение на отправку сейчас недоступно");let renew=ui.push_id(("renew",&key,self.gesture_target.as_ref().map(PresentedTarget::generation)),|ui|ui.button("Посмотреть новые условия")).inner;qualify_widget!(self,"renew",renew);if renew.clicked(){if let(Some(handle),Some(target))=(&self.handle,&self.gesture_target){match handle.renew(target){Ok(_)=>{self.decision_open=true;self.decision=None;self.gesture_decision=None;},Err(e)=>self.problem=Some(e.to_string())}}}});
+            }
+            let history=self.history.entry(key.clone()).or_default();
+            history.unread=0;
+            if conversation.installed && !history.loaded && !history.loading && history.problem.is_none() {
+                if let Some(handle)=&self.handle {match handle.history(&conversation.choice,None){Ok(())=>history.loading=true,Err(e)=>history.problem=Some(e.to_string())}}
+            }
+            if history.loading{ui.label("Загружаю проверенную историю…");}
+            if let Some(problem)=&history.problem{
+                ui.colored_label(ui.visuals().warn_fg_color,"История ещё не подтверждена. Сообщения и прежняя позиция сохранены.");
+                ui.collapsing("Подробности проверки истории",|ui|{ui.label(safe(problem));});
+                let retry=history_button(ui,"Проверить историю заново",&key,"first",None,!history.loading);qualify_widget!(self,"history-first",retry);
+                if retry.clicked() && let Some(handle)=&self.handle {
+                    match handle.history(&conversation.choice,None){Ok(())=>{history.loading=true;history.reset_on_page=true;history.problem=None;},Err(e)=>history.problem=Some(e.to_string())}
+                }
+            }
+            else if history.loaded {
+                let first=history_button(ui,"К началу истории",&key,"first",None,!history.loading);qualify_widget!(self,"history-first",first);
+                if first.clicked() && let Some(handle)=&self.handle{match handle.history(&conversation.choice,None){Ok(())=>{history.loading=true;history.reset_on_page=true;},Err(e)=>history.problem=Some(e.to_string())}}
+            }
+            if history.continuation.is_some(){let next=history_button(ui,"Следующая страница истории",&key,"next",history.last_query,!history.loading);qualify_widget!(self,"history-next",next);if next.clicked(){if let Some(handle)=&self.handle{match handle.history(&conversation.choice,history.continuation.as_ref()){Ok(())=>history.loading=true,Err(e)=>history.problem=Some(e.to_string())}}}}
+            let composer_height=160.0;
+            history_scroller(&key,ui.available_height()-composer_height).show(ui,|ui|{
+                for row in &history.rows {
+                    let layout=if row.incoming{egui::Layout::left_to_right(egui::Align::TOP)}else{egui::Layout::right_to_left(egui::Align::TOP)};
+                    ui.with_layout(layout,|ui|{egui::Frame::group(ui.style()).show(ui,|ui|{ui.set_max_width(520.0);let response=ui.label(row.text.as_str());
+                        let _=&response;
+                        #[cfg(debug_assertions)]
+                        if let Some(q)=&mut self.qualification{q.message(ui,row,&response);}
+                    });});
+                    ui.add_space(4.0);
+                }
+                for pending in view.pending.iter().filter(|p|p.reference.context_key()==key && !history.rows.iter().any(|r|r.request_id==p.reference.request_id())) {
+                    egui::Frame::group(ui.style()).show(ui,|ui|{ui.label(pending.text.as_str());ui.small("Сохранено на этом устройстве; проверяю доставку");});
+                }
+            });
+            if let Some(current)=self.pending.get(&key).cloned(){
+                let reference=current.reference();let state=current.state().clone();
+                ui.horizontal(|ui|{
+                    ui.label(match state{SendState::Checking=>"Сохраняю…",SendState::Queued=>"В очереди на этом устройстве",SendState::Materialized=>"В локальной истории; доставка не подтверждена",SendState::Delivered=>"На устройстве собеседника",SendState::Refused=>"Не отправлено; черновик сохранён",SendState::Blocked=>"Отправка заблокирована; данные сохранены",_=>"Проверяю исходную отправку"});
+                    if matches!(state,SendState::Unconfirmed|SendState::RetryAvailable) && ui.button("Проверить отправку").clicked(){if let Some(handle)=&self.handle{if let Err(e)=handle.inspect_send(&reference,false){self.problem=Some(e.to_string());}}}
+                    if state==SendState::RetryAvailable && ui.button("Повторить исходную операцию").clicked(){if let Some(handle)=&self.handle{if let Err(e)=handle.inspect_send(&reference,true){self.problem=Some(e.to_string());}}}
+                });
+            }
+            if !self.unbound.is_empty(){
+                ui.horizontal(|ui|{ui.label("Есть текст без адресата");let transfer=ui.push_id(("transfer-unbound",&key,self.unbound.revision,self.gesture_target.as_ref().map(PresentedTarget::generation)),|ui|ui.add_enabled(self.gesture_target.as_ref().is_some_and(|t|t.key()==key),egui::Button::new("Вставить этот черновик сюда"))).inner;if transfer.clicked(){let draft=self.drafts.entry(key.clone()).or_default();if draft.append(self.unbound.text.as_str()){self.unbound.clear_revision(self.unbound.revision);}}});
+            }
+            let ready=conversation.installed && conversation.permission_is_current() && !view.network_waiting && !self.ime.waiting() && self.gesture_target.as_ref().is_some_and(|t|t.key()==key) && !self.input_consumed && !self.closing && !self.close_prompt && !self.add_open && !(self.decision_open && view.decision.is_some());
+            let draft=self.drafts.entry(key.clone()).or_default();
+            let response=draft.edit(ui,editor_id(&key));self.last_editor=Some(key.clone());
+            qualify_widget!(self,"composer",response);
+            if draft.rejected{ui.colored_label(ui.visuals().warn_fg_color,"Предел4096 байт; предыдущий черновик сохранён");}
+            if self.ime.matches(Some(&key),self.navigation_epoch) && !self.ime.preedit.is_empty(){ui.small(self.ime.preedit.as_str());}
+            let enter=ready && response.has_focus() && !self.ime.waiting() && self.send_key;
+            self.send_key=false;
+            let send=send_button(ui,ready && !draft.is_empty() && self.pending.get(&key).is_none_or(|s|!s.state().blocks_new_message()),&key,self.gesture_target.as_ref().map_or(0,PresentedTarget::generation),draft.revision);
+            qualify_widget!(self,"send",send);
+            let clicked=send.clicked();
+            ui.small("Enter — отправить · Shift+Enter — новая строка");
+            if enter || clicked{self.send();}
+        });
+    }
+    fn add_panel(&mut self, ctx: &egui::Context) {
+        if !self.add_open {
+            return;
+        }
+        let mut open = self.add_open;
+        egui::Window::new("Добавить собеседника")
+            .id(egui::Id::new("add-contact"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Имя хранится только у вас и не подтверждает личность.");
+                let label = ui.add(
+                    egui::TextEdit::singleline(&mut self.add_label)
+                        .id(egui::Id::new("contact-label"))
+                        .char_limit(64)
+                        .hint_text("Имя собеседника"),
+                );
+                qualify_widget!(self, "add-label", label);
+                ui.label("Если собеседник уже прислал приглашение, вставьте его сюда:");
+                let previous = self.add_invite.clone();
+                let invite = ui.add(
+                    egui::TextEdit::singleline(&mut *self.add_invite)
+                        .id(egui::Id::new("invitation-input"))
+                        .password(true)
+                        .char_limit(16383)
+                        .hint_text("Одно приглашение"),
+                );
+                qualify_widget!(self, "add-invitation", invite);
+                if self.add_invite.len() >= 16 * 1024 {
+                    self.add_invite = previous;
+                    self.problem = Some("Приглашение слишком длинное".into());
+                }
+                ui.horizontal(|ui| {
+                    let join_button = ui.button("Добавить по приглашению");
+                    let invite_button = ui.button("Создать приглашение");
+                    qualify_widget!(self, "add-join", join_button);
+                    qualify_widget!(self, "add-create", invite_button);
+                    let join = join_button.clicked();
+                    let invite = invite_button.clicked();
+                    if join || invite {
+                        if join && self.add_invite.is_empty() {
+                            self.problem = Some("Вставьте приглашение собеседника".into());
+                            return;
+                        }
+                        if let Some(handle) = &self.handle {
+                            let label =
+                                (!self.add_label.is_empty()).then(|| self.add_label.clone());
+                            match handle.add(label, join.then(|| self.add_invite.clone())) {
+                                Ok(_) => {
+                                    self.add_open = false;
+                                    self.add_invite.zeroize();
+                                    self.add_label.clear();
+                                    self.decision_open = true;
+                                }
+                                Err(e) => self.problem = Some(e.to_string()),
+                            }
+                        }
+                    }
+                });
+            });
+        self.add_open &= open;
+    }
+    fn decision_panel(&mut self, ctx: &egui::Context, view: &AccountView) {
+        let Some(card) = &view.decision else { return };
+        if !self.decision_open {
+            return;
+        }
+        let shown = self
+            .gesture_decision
+            .as_ref()
+            .filter(|d| d.generation() == card.offer.generation())
+            .cloned();
+        let mut open = true;
+        egui::Window::new(if card.renewal {
+            "Новые условия переписки"
+        } else {
+            if card.kind == DecisionKind::Migration {
+                "Открытие прежнего аккаунта"
+            } else {
+                "Решение о собеседнике"
+            }
+        })
+        .id(egui::Id::new(("decision-card", card.offer.generation())))
+        .open(&mut open)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            ui.label(safe(&card.text));
+            ui.small("Имя не подтверждает личность. Сверьте аккаунт по известному вам каналу.");
+            let (action, responses) = decision_buttons(
+                ui,
+                card.offer.generation(),
+                shown.as_ref().map(PresentedDecision::generation),
+                self.input_consumed || self.closing,
+                card.kind == DecisionKind::Migration,
+            );
+            qualify_widget!(self, "decision-accept", responses[0]);
+            qualify_widget!(self, "decision-decline", responses[1]);
+            if let Some(action) = action
+                && let (Some(handle), Some(shown)) = (&self.handle, &shown)
+            {
+                self.input_consumed = true;
+                match handle.decide(shown, action) {
+                    Ok(_) => {
+                        self.decision = None;
+                        self.decision_open = false;
+                    }
+                    Err(e) => self.problem = Some(e.to_string()),
+                }
+            }
+        });
+        if !open {
+            self.decision_open = false;
+            self.decision = None;
+            if let Some(handle) = &self.handle {
+                handle.hide_decision();
+            }
+        }
+    }
+    fn recovery(&mut self, ctx: &egui::Context, view: &AccountView) {
+        egui::CentralPanel::default().show(ctx,|ui|{
+            ui.heading("Сохраните слова восстановления");
+            ui.label("Это один аккаунт для всех собеседников. Запишите слова отдельно от компьютера.");
+            ui.label("Повторного показа не будет. Не отправляйте слова другим людям.");
+            ui.add_space(12.0);
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(),180.0),egui::Layout::top_down(egui::Align::LEFT),|ui|{
+                if let Some(secret)=&self.secret {
+                    if self.reveal{ui.label(secret.as_str());}
+                    else{ui.label("Слова скрыты");let response=ui.button("Показать слова");qualify_widget!(self,"recovery-reveal",response);if response.clicked(){self.reveal=true;}}
+                }else{ui.label("Аккаунт уже создан. Слова не показываются повторно; продолжайте, только если сохранили их при создании.");}
+            });
+            ui.add_enabled_ui(self.reveal || self.secret.is_none(),|ui|{let response=ui.checkbox(&mut self.saved,"Я сохранил слова отдельно");qualify_widget!(self,"recovery-saved",response);});
+            let shown=view.decision.as_ref().and_then(|d|self.gesture_decision.as_ref().filter(|s|s.generation()==d.offer.generation())).cloned();
+            let response=ui.push_id(("recovery-continue",view.decision.as_ref().map(|d|d.offer.generation())),|ui|ui.add_enabled(self.saved && shown.is_some() && !self.input_consumed && !self.closing,egui::Button::new("Продолжить"))).inner;
+            qualify_widget!(self,"recovery-continue",response);
+            if response.clicked()
+                && let (Some(handle),Some(shown))=(&self.handle,shown) {
+                self.input_consumed=true;
+                match handle.decide(&shown,Decision::Accept){Ok(_)=>{self.secret=None;self.reveal=false;self.decision=None;},Err(e)=>self.problem=Some(e.to_string())}
+            }
+        });
+    }
+    fn close_dialog(&mut self, ctx: &egui::Context) {
+        if !self.close_prompt {
+            return;
+        }
+        egui::Window::new("Закрыть Kilogram?").id(egui::Id::new("close-review")).collapsible(false).resizable(false).show(ctx,|ui|{
+            ui.label("Неотправленные черновики останутся только до закрытия окна. Сохранённые отправки и история сохранятся.");
+            if self.secret.is_some(){ui.label("Сохранение слов восстановления не подтверждено. Повторного показа не будет.");}
+            ui.horizontal(|ui|{
+                let back=ui.button("Вернуться");let close=ui.button("Закрыть и убрать черновики");
+                qualify_widget!(self,"close-back",back);qualify_widget!(self,"close-confirm",close);
+                if back.clicked(){self.close_prompt=false;if let Some(choice)=self.close_return.take(){self.choose(&choice);}}
+                if close.clicked(){self.initiate_close();}
+            });
+        });
+    }
+}
+fn editor_id(key: &str) -> egui::Id {
+    egui::Id::new(("account-draft", key))
+}
+fn contact_hit(
+    ctx: &egui::Context,
+    pos: egui::Pos2,
+    rect: egui::Rect,
+    layer: egui::LayerId,
+) -> bool {
+    rect.contains(pos) && ctx.layer_id_at(pos) == Some(layer)
+}
+fn send_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    context: &str,
+    generation: u64,
+    revision: u64,
+) -> egui::Response {
+    ui.push_id(("send", context, generation, revision), |ui| {
+        ui.add_enabled(enabled, egui::Button::new("Отправить"))
+    })
+    .inner
+}
+fn cancel_button(
+    ui: &mut egui::Ui,
+    generation: u64,
+    shown: Option<u64>,
+    blocked: bool,
+) -> egui::Response {
+    ui.push_id(("cancel-unresolved", generation), |ui| {
+        ui.add_enabled(
+            !blocked && shown == Some(generation),
+            egui::Button::new("Отменить приглашение"),
+        )
+    })
+    .inner
+}
+fn history_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    context: &str,
+    action: &str,
+    page: Option<u64>,
+    enabled: bool,
+) -> egui::Response {
+    ui.scope_builder(
+        egui::UiBuilder::new().id(("account-history-action", context, action, page)),
+        |ui| ui.add_enabled(enabled, egui::Button::new(label)),
+    )
+    .inner
+}
+fn history_scroller(context: &str, height: f32) -> egui::ScrollArea {
+    // egui 0.33 uses its PREVIOUS interact_rect for content dragging. When
+    // history controls appear above a shrinking viewport, that drag surface
+    // can cover their current buttons. Desktop wheel/bar scrolling avoids
+    // this stale content-drag capture; it changes no history/cursor predicate.
+    egui::ScrollArea::vertical()
+        .id_salt(("history", context))
+        .max_height(height.max(100.0))
+        .stick_to_bottom(true)
+        .scroll_source(
+            egui::scroll_area::ScrollSource::SCROLL_BAR
+                | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+        )
+}
+// Used by the real decision card and RawInput interleaving tests. A number is
+// only a rendering eligibility check; the facade still consumes the full opaque
+// ticket under the current Local/CAS boundary.
+fn decision_buttons(
+    ui: &mut egui::Ui,
+    generation: u64,
+    shown: Option<u64>,
+    blocked: bool,
+    migration: bool,
+) -> (Option<Decision>, [egui::Response; 2]) {
+    let fresh = ui.input(|i| {
+        !i.events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Key { repeat: true, .. }))
+    });
+    let eligible = shown == Some(generation) && fresh && !blocked;
+    ui.push_id(("exact-decision-actions", generation), |ui| {
+        ui.horizontal(|ui| {
+            let accept = ui.add_enabled(
+                eligible,
+                egui::Button::new(if migration {
+                    "Открыть прежнюю переписку"
+                } else {
+                    "Разрешить переписку"
+                }),
+            );
+            let decline = ui.add_enabled(eligible, egui::Button::new("Отклонить"));
+            let action = if accept.clicked() {
+                Some(Decision::Accept)
+            } else if decline.clicked() {
+                Some(Decision::Decline)
+            } else {
+                None
+            };
+            (action, [accept, decline])
+        })
+        .inner
+    })
+    .inner
+}
+fn safe(text: &str) -> String {
+    text.chars().flat_map(|c|if c.is_control() || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'){c.escape_default().collect::<Vec<_>>()}else{vec![c]}).collect()
+}
+
+impl eframe::App for AccountDesktopApp {
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        #[cfg(debug_assertions)]
+        if let Some(q) = &mut self.qualification {
+            let sensitive = self.secret.is_some()
+                || self
+                    .view
+                    .as_ref()
+                    .is_some_and(|v| v.lifecycle == Lifecycle::SavingRecovery);
+            if let Err(e) = q.begin(ctx, input, sensitive) {
+                q.reject(&e.to_string());
+                self.problem = Some(format!("Qualification refused: {e}"));
+                self.initiate_close();
+            }
+        }
+        let Some(next) = self.frame.checked_add(1) else {
+            self.initiate_close();
+            input.events.clear();
+            return;
+        };
+        self.frame = next;
+        self.gesture_target = self.target.clone();
+        self.gesture_decision = self.decision.clone();
+        self.gesture_cancel = self.cancel.clone();
+        self.input_consumed = false;
+        let focused = ctx.memory(|m| m.focused());
+        let prior_editor = self
+            .last_editor
+            .clone()
+            .filter(|key| focused == Some(editor_id(key)));
+        self.composer_at_ingress = prior_editor.is_some();
+        self.send_key = false;
+        let ime_frame = self.ime.waiting()
+            || input
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Ime(_)));
+        let mut retained = Vec::with_capacity(input.events.len());
+        for event in std::mem::take(&mut input.events) {
+            if let egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                ..
+            } = &event
+            {
+                if let Some(choice) = self
+                    .contact_rects
+                    .iter()
+                    .find(|(rect, layer, _)| {
+                        !self.closing && !self.close_prompt && contact_hit(ctx, *pos, *rect, *layer)
+                    })
+                    .map(|(_, _, choice)| choice.clone())
+                {
+                    let key = choice.key();
+                    self.choose(&choice);
+                    self.pointer_selected = Some(key);
+                }
+            }
+            match &event {
+                egui::Event::Ime(event) if prior_editor.is_some() || self.ime.waiting() => {
+                    match event {
+                        egui::ImeEvent::Enabled => {}
+                        egui::ImeEvent::Disabled => self.ime.clear(),
+                        egui::ImeEvent::Preedit(text) => {
+                            self.ime
+                                .preedit(text, prior_editor.as_deref(), self.navigation_epoch)
+                        }
+                        egui::ImeEvent::Commit(text) => {
+                            let same = self
+                                .ime
+                                .commit(prior_editor.as_deref(), self.navigation_epoch)
+                                && self.active == prior_editor;
+                            if text != "\n" && text != "\r" {
+                                if same {
+                                    retained.push(egui::Event::Text(text.clone()));
+                                } else {
+                                    self.unbound.append(text);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                egui::Event::Text(text) | egui::Event::Paste(text) => {
+                    self.ime.clear();
+                    if prior_editor.is_some()
+                        && (self.target.is_none() || prior_editor != self.active)
+                    {
+                        self.unbound.append(text);
+                        continue;
+                    }
+                }
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } => {
+                    if prior_editor.is_some() {
+                        if ime_frame {
+                            continue;
+                        }
+                        if !modifiers.shift {
+                            self.send_key = !*repeat && self.target.is_some();
+                            continue;
+                        }
+                    }
+                }
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } => self.ime.clear(),
+                egui::Event::Key {
+                    key:
+                        egui::Key::ArrowUp
+                        | egui::Key::ArrowDown
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight
+                        | egui::Key::Backspace
+                        | egui::Key::Delete,
+                    ..
+                } if ime_frame && prior_editor.is_some() => continue,
+                _ => {}
+            }
+            retained.push(event);
+        }
+        input.events = retained;
+    }
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.paint(ctx);
+    }
+}
+impl AccountDesktopApp {
+    fn paint(&mut self, ctx: &egui::Context) {
+        self.drawn_contacts.clear();
+        self.drawn_cancel = None;
+        #[cfg(debug_assertions)]
+        if let Some(q) = &mut self.qualification {
+            q.clear_widgets();
+        }
+        egui::TopBottomPanel::top("account-header").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Kilogram");
+                let help = ui.button("Помощь и состояние");
+                qualify_widget!(self, "help-open", help);
+                if help.clicked() {
+                    self.input_consumed = true;
+                    self.help_open = true;
+                }
+            });
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.help_open = false;
+            if self.decision_open {
+                self.decision_open = false;
+                self.decision = None;
+                self.gesture_decision = None;
+                if let Some(handle) = &self.handle {
+                    handle.hide_decision();
+                }
+            }
+            if self.add_open {
+                self.add_open = false;
+                self.add_invite.zeroize();
+            }
+            if self.close_prompt {
+                self.close_prompt = false;
+                if let Some(choice) = self.close_return.take() {
+                    self.choose(&choice);
+                }
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.close_report.is_none() && self.handle.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if !self.closing {
+                    self.advance_navigation();
+                    self.target = None;
+                    self.decision = None;
+                    self.gesture_target = None;
+                    self.gesture_decision = None;
+                    self.close_return = self
+                        .view
+                        .as_ref()
+                        .and_then(|v| {
+                            v.contacts
+                                .iter()
+                                .flat_map(|c| &c.conversations)
+                                .find(|c| self.active.as_ref() == Some(&c.choice.key()))
+                        })
+                        .map(|c| c.choice.clone());
+                    if let Some(handle) = &self.handle {
+                        if let Err(e) = handle.revoke_views() {
+                            self.problem = Some(e.to_string());
+                        }
+                    }
+                    if self.secret.is_some()
+                        || !self.unbound.is_empty()
+                        || self.drafts.values().any(|d| !d.is_empty())
+                    {
+                        self.close_prompt = true;
+                    } else {
+                        self.initiate_close();
+                    }
+                }
+            } else {
+                let ready = self.exit_requested;
+                #[cfg(debug_assertions)]
+                let ready = ready && self.qualification.as_ref().is_none_or(|q| q.joined());
+                self.exit_requested = true;
+                if self.handle.is_some() && !ready {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.closing = true;
+                }
+            }
+        }
+        let view = self.view.clone();
+        if let Some(view) = &view {
+            match view.lifecycle {
+                Lifecycle::Welcome => {
+                    egui::CentralPanel::default().show(ctx,|ui|{ui.heading("Добро пожаловать в Kilogram");ui.label("Ваши сообщения хранятся на ваших устройствах. Один аккаунт для всех собеседников.");let response=ui.add_enabled(!self.closing,egui::Button::new("Создать аккаунт"));qualify_widget!(self,"create-account",response);if response.clicked(){if let Some(handle)=&self.handle{if let Err(e)=handle.create_account(){self.problem=Some(e.to_string());}}}});
+                }
+                Lifecycle::SavingRecovery => self.recovery(ctx, view),
+                Lifecycle::MigrationReview => {
+                    egui::CentralPanel::default().show(ctx,|ui|{ui.heading("Открытие прежнего аккаунта");ui.label("Прежние ключи и переписка сохранятся. Переход возможен только для поддержанного и корректно закрытого профиля.");});
+                    self.decision_panel(ctx, view);
+                }
+                Lifecycle::Ready => {
+                    self.sidebar(ctx, view);
+                    if self.selection_input && self.composer_at_ingress {
+                        let text = ctx.input_mut(|i| {
+                            let mut text = Vec::new();
+                            i.events.retain(|e| match e {
+                                egui::Event::Text(s) | egui::Event::Paste(s) => {
+                                    text.push(s.clone());
+                                    false
+                                }
+                                _ => true,
+                            });
+                            text
+                        });
+                        for text in text {
+                            self.unbound.append(&text);
+                        }
+                        self.send_key = false;
+                    }
+                    self.chat(ctx, view);
+                    self.add_panel(ctx);
+                    self.decision_panel(ctx, view);
+                }
+                Lifecycle::Opening | Lifecycle::Creating => {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.heading("Kilogram");
+                        ui.spinner();
+                        ui.label(safe(&view.notice));
+                    });
+                }
+                Lifecycle::Closing => {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.heading("Завершаю работу…");
+                        ui.spinner();
+                        ui.label("Сохраняю состояние и закрываю собственные процессы.");
+                    });
+                }
+                Lifecycle::Closed | Lifecycle::Failed => {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.heading(if view.lifecycle == Lifecycle::Closed {
+                            "Работа завершена"
+                        } else {
+                            "Операция не завершена"
+                        });
+                        ui.label("Данные сохранены. Профиль не пересоздавался.");
+                        if ui.button("Закрыть окно").clicked() {
+                            self.exit_requested = true;
+                            self.closing = true;
+                        }
+                    });
+                }
+            }
+            if !self.close_prompt
+                && !self.closing
+                && (view.lifecycle == Lifecycle::SavingRecovery || self.decision_open)
+                && let Some(card) = &view.decision
+                && let Some(handle) = &self.handle
+            {
+                if let Ok(presented) = handle.present_decision(&card.offer, self.frame) {
+                    self.decision = Some(presented);
+                } else {
+                    self.decision = None;
+                }
+            } else {
+                self.decision = None;
+            }
+            if !self.close_prompt
+                && !self.closing
+                && view.lifecycle == Lifecycle::Ready
+                && let Some(target) = &view.selected
+                && self.active.as_ref() == Some(&target.key())
+                && let Some(handle) = &self.handle
+            {
+                if let Ok(presented) = handle.present_target(target, self.frame) {
+                    self.target = Some(presented);
+                } else {
+                    self.target = None;
+                }
+            }
+            self.displayed_contacts = std::mem::take(&mut self.drawn_contacts);
+            self.cancel = if !self.closing
+                && !self.close_prompt
+                && !self.help_open
+                && !self.add_open
+                && self.problem.is_none()
+            {
+                self.drawn_cancel.take().and_then(|offer| {
+                    self.handle
+                        .as_ref()
+                        .and_then(|handle| handle.present_cancel(&offer, self.frame).ok())
+                })
+            } else {
+                None
+            };
+        } else {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.heading("Kilogram");
+                ui.label("Открываю приложение…");
+            });
+        }
+        self.close_dialog(ctx);
+        let _ = self.help_panel(ctx);
+        if let Some(problem) = self.problem.clone() {
+            egui::Window::new("Состояние операции").id(egui::Id::new("operation-problem")).collapsible(true).show(ctx,|ui|{ui.label("Операция не подтверждена. Сохранённая история и прежние отправки не заменены.");ui.collapsing("Подробности",|ui|{ui.label(safe(&problem));});let acknowledge=ui.button("Понятно");qualify_widget!(self,"problem-ack",acknowledge);if acknowledge.clicked(){self.problem=None;self.input_consumed=true;}});
+        }
+        // Consume views AFTER this frame's widgets/gestures. New offers cannot
+        // acquire the input that was delivered for the previous frame.
+        #[cfg(debug_assertions)]
+        {
+            if let Some(view) = &view {
+                self.qualify_snapshot(ctx, view);
+            }
+            if let Some(q) = &mut self.qualification {
+                q.end_paint(ctx);
+            }
+        }
+        self.receive(ctx);
+        self.selection_input = false;
+        if self.closing {
+            if let Some(report) = &self.close_report {
+                if report.clean() || self.exit_requested {
+                    #[cfg(debug_assertions)]
+                    if let Some(q) = &mut self.qualification {
+                        match q.finish(report) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                ctx.request_repaint_after(Duration::from_millis(20));
+                                return;
+                            }
+                            Err(e) => {
+                                self.outcome.store(false, Ordering::Release);
+                                self.problem = Some(e.to_string());
+                            }
+                        }
+                    }
+                    self.exit_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(20));
+            }
+        } else if self
+            .view
+            .as_ref()
+            .is_some_and(|v| v.lifecycle == Lifecycle::Ready)
+        {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+    }
+}

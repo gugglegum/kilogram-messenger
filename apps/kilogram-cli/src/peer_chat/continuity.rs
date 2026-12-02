@@ -55,7 +55,7 @@ async fn step(
             &ui,
             action.as_ref(),
             initial,
-            &std::env::current_exe()?,
+            &ui.cli_exe()?,
         )
     })
     .await?
@@ -183,6 +183,7 @@ pub(super) fn show_prompt(
     prompt: &Prompt,
     shown: &mut String,
 ) -> Result<()> {
+    if ui.desktop.as_ref().is_some_and(|p|p.confirming.load(Ordering::Acquire)){return Ok(())}
     // Publish only while this is still the exact state whose terms are emitted.
     let l = local
         .lock()
@@ -216,7 +217,7 @@ pub(super) fn show_prompt(
         ui.phase_silent(presentation::Phase::RenewalApproval);
         ui.prompts.publish(subject.clone(),||ui.emitted("renewal",&format!("Восстановить разрешение на переписку с аккаунтом {peer}? С {} до {}. /renew-accept — подтвердить, /renew-decline — отказаться; /history и /quit доступны.",utc(*nb),utc(*end)),json!({"id":id,"peer":peer,"not_before":nb,"expires":end,"command":"/renew-accept"})))?;
     } else {
-        ui.prompts.clear();
+        ui.prompts.clear_background();
         let window=if wall<*nb{"not-yet-current"}else if wall>=*end{"expired"}else{"current"};
         let key = format!("{id}:{approved}:{window}");
         if *shown != key {

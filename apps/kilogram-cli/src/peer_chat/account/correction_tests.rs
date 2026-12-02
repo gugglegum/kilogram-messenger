@@ -1,12 +1,125 @@
 //! Disposable real owner/IPC, production restore/decision dispatcher, and the
 //! production control loop. Controlled I/O is labelled; no physical crash claim.
 use super::*;
+use std::collections::BTreeSet;
 
 fn image(name: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(
         std::env::var_os("KILOGRAM_CS_TEST_IMAGE_ROOT").context("Explicit candidate images")?,
     )
     .join(name))
+}
+
+/// Explicit opt-in post-public-run fixture. The profile was created by the
+/// actual GUI, is reopened in place (never cloned), and belongs to this task.
+#[tokio::test]
+async fn desktop_send_durable_ambiguous_reply_uses_original_request_after_inquiry_refusal()
+-> Result<()> {
+    use super::super::decision::selection::Target;
+    use super::super::desktop::{Port, SendPresentation, SendState};
+    let Some(home) = std::env::var_os("KILOGRAM_GUI_SEND_RECOVERY_PROFILE") else {
+        println!(
+            "NOT_EXERCISED actual durable send fixture requires explicit completed GUI profile"
+        );
+        return Ok(());
+    };
+    let home = PathBuf::from(home).canonicalize()?;
+    let allowed = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/usable-peer-chat")
+        .canonicalize()?;
+    let relative = home.strip_prefix(allowed)?;
+    ensure!(
+        relative
+            .components()
+            .next()
+            .is_some_and(|p| p.as_os_str().to_string_lossy().starts_with("gui-public-"))
+            && home.file_name().is_some_and(|p| p == "profile"),
+        "Own disposable GUI account required"
+    );
+    let profile = Profile::acquire(&home)?;
+    let mut f = Fixture::open(profile, false).await?;
+    let result=async {
+        let catalogue=f.host.client.command(json!({"op":"catalogue"})).await?;
+        let known=display::choices(&catalogue)?;
+        let binding=known.values().next().context("Installed GUI contact")?.clone();
+        let target=Arc::new(Target{binding:binding.clone(),generation:1});
+        let relationship=artifact::hex(&binding.context.relationship);
+        let context=artifact::hex(&binding.context.context);
+        let pair=f.host.pairs.lock().map_err(|_|anyhow::anyhow!("Pairs"))?.get(&relationship).cloned().context("Pair")?;
+        let slot=pair.contexts.iter().position(|c|c==&context).context("Slot")?;
+        let port=Port::fixture();
+        let request:[u8;16]=kilogram_runtime_ipc::ordered2::id(&artifact::id()?)?[..16].try_into()?;
+        let body=format!("actual durable ambiguous reply {}",artifact::hex(&request));
+        let input=decision::Input{text:body.clone(),ticket:None,target:Some(target.clone()),selection:None,intent:decision::Intent::Message{request},action:None};
+        let target_doc=ContextRef3{relationship:relationship.clone(),context:context.clone()};
+        let ready_by=tokio::time::Instant::now()+Duration::from_secs(30);
+        loop {
+            let status=f.host.client.command(json!({"op":"context-status","target":target_doc})).await?;
+            if status["installed"]==true && status["active"]==true && status["phase"]==3 && status["permission_current"]==true {break}
+            ensure!(tokio::time::Instant::now()<ready_by,"Native fixture context not send-ready: {status}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let reference=port.fixture_admit(&f.ingress,input,17)?;
+        let action=take(&f.host)?;
+        let resolved=desktop::bound_action(&f.host,&port,&action,&known,&BTreeSet::new()).context("New message bound")?;
+        ensure!(resolved.0==relationship && resolved.2==slot);
+        let mut shown=SendPresentation::new(reference.clone(),SendState::Checking);
+        // ACTUAL durable owner/IPC send. This fixture has no desktop Port on
+        // host.ui: deliberately withhold its successful reply from our presenter.
+        // There is no process crash or loss of the runtime's durable commit.
+        display::send_message(&f.host,relationship.clone(),pair,slot,&body,Some(request),None,Some(reference.action_id())).await?;
+        let mut durable=None;
+        for _ in 0..100 {
+            let found=f.host.client.command(json!({"op":"request","target":target_doc,"request":artifact::hex(&request)})).await?;
+            if found["accepted"]==true && found["event_id"].is_string(){durable=Some(found);break}
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let durable=durable.context("Actual durable materialization")?;
+        let history=f.host.client.command(json!({"op":"history","target":target_doc,"limit":8})).await?;
+        // The new row may be after the first page. Request lookup is exact;
+        // enumerate verified pages independently to establish same-ID history.
+        let mut page=history;let mut rows=Vec::new();
+        loop {
+            rows.extend(page["items"].as_array().context("History")?.iter().cloned());
+            if page["finished"]==true{break}
+            page=f.host.client.command(json!({"op":"history","target":target_doc,"limit":8,"cursor":page["cursor"]})).await?;
+            ensure!(rows.len()<256,"Bounded disposable history");
+        }
+        ensure!(rows.iter().filter(|r|r["request_id"]==artifact::hex(&request) && r["text"]==body && r["event_id"]==durable["event_id"]).count()==1,"Original row not unique");
+        port.send_problem(Some(reference.action_id()),false,"modelled withheld presenter reply after actual durable commit".into());
+        let ambiguous=port.fixture_view().receipts[0].send.clone().context("Ambiguous result")?;
+        ensure!(shown.observe(&ambiguous).is_none() && shown.state().blocks_new_message());
+        for (retry,busy) in [(false,true),(true,false)] {
+            let input=decision::Input{text:String::new(),ticket:None,target:Some(target.clone()),selection:None,intent:decision::Intent::Request{request,retry},action:None};
+            let inquiry=port.fixture_admit(&f.ingress,input,17)?;let input=take(&f.host)?;
+            let busy_set=if busy{BTreeSet::from([relationship.clone()])}else{BTreeSet::new()};
+            let catalogue=if busy{known.clone()}else{BTreeMap::new()};
+            ensure!(desktop::bound_action(&f.host,&port,&input,&catalogue,&busy_set).is_none());
+            let reply=port.fixture_view().receipts.into_iter().find(|r|r.id==inquiry.action_id()).context("Inquiry reply")?;
+            ensure!(reply.completed && reply.send.is_none() && reply.problem.is_some(),"Rejected inquiry reclassified original");
+            ensure!(shown.state().blocks_new_message());
+            let input=decision::Input{text:body.clone(),ticket:None,target:Some(target.clone()),selection:None,intent:decision::Intent::Message{request:[0x42;16]},action:None};
+            ensure!(port.fixture_admit(&f.ingress,input,18).is_err(),"Duplicate admitted after failed inquiry");
+        }
+        // An actual same-ID lookup now supplies authoritative recovery evidence.
+        for retry in [false, true] {
+            let input=decision::Input{text:String::new(),ticket:None,target:Some(target.clone()),selection:None,intent:decision::Intent::Request{request,retry},action:None};
+            let inquiry=port.fixture_admit(&f.ingress,input,17)?;let input=take(&f.host)?;
+            let (rel,pair,slot)=desktop::bound_action(&f.host,&port,&input,&known,&BTreeSet::new()).context("Valid inquiry")?;
+            display::send_message(&f.host,rel,pair,slot,"",Some(request),Some(if retry{kilogram_first_dialog::send_recovery::RequestOperation::Retry}else{kilogram_first_dialog::send_recovery::RequestOperation::Status}),Some(inquiry.action_id())).await?;
+        }
+        let status=f.host.client.command(json!({"op":"request","target":target_doc,"request":artifact::hex(&request)})).await?;
+        ensure!(status["event_id"]==durable["event_id"] && status["queue_sequence"]==durable["queue_sequence"]);
+        let state=if status["delivery"]==2{"delivered"}else{"materialized"};
+        port.emit(&f.host.ui,"result","actual request lookup",json!({"request_id":artifact::hex(&request),"relationship":relationship,"context":context,"state":state,"event_id":status["event_id"],"protected":true}));
+        let recovered=port.fixture_view().receipts.into_iter().find(|r|r.id==reference.action_id()).and_then(|r|r.send).context("Recovered original")?;
+        ensure!(shown.observe(&recovered)==Some(17) && !shown.state().blocks_new_message());
+        println!("DURABLE_SEND_AMBIGUITY_PASS actual_owner_IPC=true actual_unique_history=true request={} event={} reply_loss=modelled_presenter_only busy_and_stale_inquiry_refused=true original_not_replaced=true",artifact::hex(&request),status["event_id"]);
+        Ok::<_,anyhow::Error>(())
+    }.await;
+    let cleanup = f.close().await;
+    result?;
+    cleanup
 }
 fn create_blocking(home: &Path) -> Result<Profile> {
     let mut profile = Profile::acquire(home)?;
@@ -191,6 +304,124 @@ fn take(host: &Host) -> Result<decision::Input> {
         .map_err(|_| anyhow::anyhow!("Input"))?
         .try_recv()
         .map_err(Into::into)
+}
+fn desktop_initial_input(fixture: &Fixture, intent: decision::Intent) -> Result<decision::Input> {
+    let prompts = &fixture.host.ui.prompts;
+    let ticket = prompts.offer().context("Displayed initial offer")?;
+    // Same typed capture/submit boundary as AppHandle::decide; the actual GUI
+    // presentation/receipt wrapper is separately exercised by session tests.
+    let input = prompts.captured(&ticket, intent, None, 0)?;
+    fixture.ingress.submit(input)?;
+    take(&fixture.host)
+}
+
+#[tokio::test]
+async fn desktop_cancel_real_owner_requires_exact_pending_metadata_before_cas() -> Result<()> {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/usable-peer-chat/native-gui-cancel-binding");
+    std::fs::create_dir_all(&base)?;
+    let dir = tempfile::Builder::new()
+        .prefix("cancel-")
+        .tempdir_in(&base)?;
+    let own = create(&dir.path().join("A")).await?;
+    let remote = create(&dir.path().join("B")).await?;
+    let mut fixture = Fixture::open(own, false).await?;
+    let result=async {
+        let h=fixture.host.clone();
+        let record=pair_record(&h,&remote,false,SecretKey::generate().public())?;
+        let id=record.relationship.clone();
+        let generation=h.client.command(json!({"op":"catalogue"})).await?["generation"].as_u64().context("Generation")?;
+        let pair=display::persist_pair(&h,record,generation).await?;
+        let old=tokio::task::spawn_blocking({let h=h.clone();let id=id.clone();move||h.client.blocking_pair(&id).map(|raw|hash(&raw))}).await??;
+        {
+            let mut l=pair.local.lock().map_err(|_|anyhow::anyhow!("Local"))?;
+            l.state.token=artifact::id()?;
+            l.save_network()?;
+        }
+        let refused=tokio::task::spawn_blocking({let h=h.clone();let pair=pair.clone();let id=id.clone();move||display::cancel_bound(&h,&pair,&id,&old,&artifact::id()?)}).await?;
+        ensure!(refused.is_err(),"Old displayed cancellation deleted replacement metadata");
+        let saved=h.client.command(json!({"op":"catalogue"})).await?;
+        ensure!(saved["pairs"].as_array().context("Pairs")?.iter().any(|p|p["relationship"]==id && p["approved"]==false),"Refusal changed pending pair");
+        let current=tokio::task::spawn_blocking({let h=h.clone();let id=id.clone();move||h.client.blocking_pair(&id).map(|raw|hash(&raw))}).await??;
+        tokio::task::spawn_blocking({let h=h.clone();let pair=pair.clone();let id=id.clone();move||display::cancel_bound(&h,&pair,&id,&current,&artifact::id()?)}).await??;
+        ensure!(h.client.command(json!({"op":"catalogue"})).await?["pairs"].as_array().context("Pairs")?.is_empty(),"Exact pending cancellation not committed");
+        ensure!(h.snapshot()?.is_empty(),"Cancelled pair remained in Host");
+        println!("GUI_CANCEL_CAS_PASS actual_owner=true replacement_refused=true exact_pending_cancelled=true no_signature_or_history_deleted=true");
+        Ok::<_,anyhow::Error>(())
+    }.await;
+    let cleanup = fixture.close().await;
+    result?;
+    cleanup
+}
+
+#[tokio::test]
+async fn desktop_initial_worker_retains_exact_pair_across_local_contention() -> Result<()> {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/usable-peer-chat/native-gui-approval-contention");
+    std::fs::create_dir_all(&base)?;
+    let dir = tempfile::Builder::new()
+        .prefix("worker-")
+        .tempdir_in(&base)?;
+    let profile = create(&dir.path().join("A")).await?;
+    let remote = create(&dir.path().join("B")).await?;
+    let mut fixture = Fixture::open(profile, false).await?;
+    let result = async {
+        let record = pair_record(&fixture.host, &remote, true, SecretKey::generate().public())?;
+        let id = record.relationship.clone();
+        let generation = fixture.host.client.command(json!({"op":"catalogue"})).await?["generation"].as_u64().context("Generation")?;
+        let pair = display::persist_pair(&fixture.host, record, generation).await?;
+        let h = fixture.host.clone();
+        // Production ingress and resolver run before the asynchronous worker.
+        display::show_initial(&h)?;
+        let old = desktop_initial_input(&fixture, decision::Intent::Accept)?;
+        let resolved = display::initial_for_input(&h, &old)?.context("Displayed pair")?.0;
+        {
+            let _held = pair.local.lock().map_err(|_| anyhow::anyhow!("Local"))?;
+            // The previous GUI worker did a second try_lock catalogue search.
+            ensure!(display::approve(&h, &old).is_err(), "Original contention refusal not reproduced");
+        }
+        // Controlled replacement of that same pending subject, with the old
+        // typed action already captured. No extra unresolved relationship is
+        // introduced merely to test this worker boundary.
+        {
+            let mut l=pair.local.lock().map_err(|_|anyhow::anyhow!("Local"))?;
+            let (_,artifact)=l.approval.clone().context("Pending")?;
+            l.approval=Some((SecretKey::generate().public(),artifact));
+        }
+        let refused=tokio::task::spawn_blocking({let h=h.clone();let pair=resolved.clone();move||desktop::apply_initial(&h,&pair,&old)}).await?;
+        ensure!(refused.is_err(),"Replaced subject inherited the old action");
+        let store=scoped_store(&h,&id).await?;
+        let before=tokio::task::spawn_blocking(move||store.load()).await??;
+        ensure!(!before.approved && before.record.consent.is_none(),"Replacement was approved or signed");
+        // Separate explicit action: never retry a consumed/uncertain decision.
+        h.ui.prompts.clear();
+        display::show_initial(&h)?;
+        let fresh = desktop_initial_input(&fixture, decision::Intent::Accept)?;
+        let (started, waiting) = std::sync::mpsc::sync_channel(1);
+        let (done, completed) = std::sync::mpsc::sync_channel(1);
+        let held = pair.local.lock().map_err(|_| anyhow::anyhow!("Local"))?;
+        let work = std::thread::spawn({ let h=h.clone(); let pair=resolved.clone(); move || {
+            let _ = started.send(());
+            let result = desktop::apply_initial(&h, &pair, &fresh);
+            let _ = done.send(result);
+        }});
+        waiting.recv_timeout(Duration::from_secs(2))?;
+        let waited=matches!(completed.recv_timeout(Duration::from_millis(100)),Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        drop(held);
+        let outcome = completed.recv_timeout(Duration::from_secs(30));
+        ensure!(work.join().is_ok(), "Approval worker panic");
+        ensure!(waited,"Worker did not wait for the resolved Local");
+        outcome??;
+        let store = scoped_store(&h, &id).await?;
+        let actual = tokio::task::spawn_blocking(move || store.load()).await??;
+        ensure!(actual.approved && actual.record.peer == Some(identity(&remote)?), "Exact durable approval not committed");
+
+        println!("DESKTOP_APPROVAL_CONTENTION_PASS original_worker_refuses=true corrected_waits=true actual_owner_CAS=true replacement_refused=true exact_fresh_approval=true");
+        Ok::<_,anyhow::Error>(())
+    }.await;
+    let cleanup = fixture.close().await;
+    result?;
+    cleanup
 }
 
 #[tokio::test]

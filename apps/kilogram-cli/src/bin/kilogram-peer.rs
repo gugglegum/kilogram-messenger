@@ -1,10 +1,7 @@
 //! Small product frontend, built separately from the protocol administration CLI.
 #![forbid(unsafe_code)]
 use clap::{Parser, Subcommand};
-use kilogram_cli::terminal_chat;
 use std::path::PathBuf;
-#[path = "../peer_chat.rs"]
-mod peer_chat;
 
 #[derive(Parser)]
 #[command(about = "Kilogram: одно приглашение, автоматическое подключение и сохранённая переписка")]
@@ -76,5 +73,5 @@ async fn main() -> anyhow::Result<()> {
         }
         None => {}
     }
-    Box::pin(peer_chat::run(options.profile, options.join, options.relay, options.jsonl)).await
+    Box::pin(kilogram_cli::peer_app::run_terminal(options.profile, options.join, options.relay, options.jsonl)).await
 }

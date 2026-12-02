@@ -5,31 +5,79 @@ use kilogram_first_dialog::renewal::DecisionSubject;
 use std::sync::atomic::AtomicU64;
 
 #[derive(Clone, Debug)]
-struct Ticket {
-    generation: u64,
-    subject: Subject,
+pub(in crate::peer_chat) struct Ticket {
+    pub generation: u64,
+    pub subject: Subject,
+    revoked: u64,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum Subject {
+pub(in crate::peer_chat) enum Subject {
     Renewal(DecisionSubject),
     Confirmation { command: String, subject: String },
 }
-#[derive(Debug)]
 pub(super) struct Input {
     pub text: String,
-    ticket: Option<Arc<Ticket>>,
+    pub(in crate::peer_chat) ticket: Option<Arc<Ticket>>,
     pub target: Option<Arc<selection::Target>>,
     pub selection: Option<selection::Change>,
+    pub intent: Intent,
+    pub action: Option<u64>,
+}
+impl std::fmt::Debug for Input {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Input")
+            .field("bytes", &self.text.len())
+            .field("ticket", &self.ticket.as_ref().map(|t| t.generation))
+            .field("action", &self.action)
+            .finish()
+    }
+}
+#[derive(Default)]
+pub(in crate::peer_chat) enum Intent {
+    #[default]
+    Terminal,
+    Message {
+        request: [u8; 16],
+    },
+    Request {
+        request: [u8; 16],
+        retry: bool,
+    },
+    Add {
+        label: Option<String>,
+        invitation: Option<String>,
+    },
+    CancelAdd {
+        relationship: String,
+        metadata: String,
+        operation: String,
+    },
+    Select,
+    Accept,
+    Decline,
+    Renew,
+    RenewAccept,
+    RenewDecline,
+    Saved,
 }
 impl Input {
     pub fn as_str(&self) -> &str {
-        &self.text
+        match self.intent {
+            Intent::Accept => "/accept",
+            Intent::Decline => "/decline",
+            Intent::Renew => "/renew",
+            Intent::RenewAccept => "/renew-accept",
+            Intent::RenewDecline => "/renew-decline",
+            Intent::Saved => "/saved",
+            _ => &self.text,
+        }
     }
 }
 #[derive(Default)]
 struct Display {
     next: u64,
     current: Option<Arc<Ticket>>,
+    exclusive: Option<Subject>,
 }
 #[derive(Default)]
 pub(super) struct Prompts {
@@ -39,6 +87,7 @@ pub(super) struct Prompts {
     rejected: AtomicU64,
     display: Mutex<Display>,
     pub selection: selection::Selection,
+    deferred_presentation: AtomicBool,
 }
 impl Prompts {
     pub fn take_rejected(&self) -> u64 {
@@ -53,7 +102,7 @@ impl Prompts {
         {
             self.exhausted.store(true, Ordering::Release);
         }
-        if let Ok(mut d) = self.display.lock() {
+        if let Ok(mut d) = self.display.try_lock() {
             d.current = None;
         }
     }
@@ -86,7 +135,99 @@ impl Prompts {
             ticket,
             target,
             selection: None,
+            intent: Intent::Terminal,
+            action: None,
         }
+    }
+    pub fn defer_presentation(&self) {
+        self.deferred_presentation.store(true, Ordering::Release);
+        self.selection.defer_presentation();
+    }
+    pub fn reserve_confirmation(&self, command: &str, subject: &str) -> Result<()> {
+        self.clear();
+        let mut d = self
+            .display
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Decision scope"))?;
+        ensure!(
+            d.exclusive.is_none(),
+            "Another exact decision scope is active"
+        );
+        d.exclusive = Some(Subject::Confirmation {
+            command: command.into(),
+            subject: subject.into(),
+        });
+        Ok(())
+    }
+    pub fn release_confirmation(&self, command: &str, subject: &str) {
+        if let Ok(mut d) = self.display.lock()
+            && d.exclusive.as_ref()
+                == Some(&Subject::Confirmation {
+                    command: command.into(),
+                    subject: subject.into(),
+                })
+        {
+            d.exclusive = None;
+        }
+        self.clear();
+    }
+    pub fn clear_background(&self) {
+        if let Ok(mut d) = self.display.try_lock()
+            && d.exclusive.is_none()
+        {
+            self.visible.store(0, Ordering::Release);
+            d.current = None;
+            if self
+                .revoked
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+                .is_err()
+            {
+                self.exhausted.store(true, Ordering::Release);
+            }
+        }
+    }
+    pub fn offer(&self) -> Option<Arc<Ticket>> {
+        let d = self.display.try_lock().ok()?;
+        d.current
+            .as_ref()
+            .filter(|t| t.revoked == self.revoked.load(Ordering::Acquire))
+            .cloned()
+    }
+    pub fn present(&self, ticket: &Arc<Ticket>) -> Result<()> {
+        let d = self
+            .display
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Decision presentation busy"))?;
+        ensure!(
+            ticket.revoked == self.revoked.load(Ordering::Acquire)
+                && d.current.as_ref().is_some_and(|t| Arc::ptr_eq(t, ticket))
+                && !self.exhausted.load(Ordering::Acquire),
+            "Decision changed before presentation"
+        );
+        self.visible.store(ticket.generation, Ordering::Release);
+        Ok(())
+    }
+    pub fn captured(
+        &self,
+        ticket: &Arc<Ticket>,
+        intent: Intent,
+        target: Option<Arc<selection::Target>>,
+        action: u64,
+    ) -> Result<Input> {
+        let current = self.offer().context("No current decision")?;
+        ensure!(
+            Arc::ptr_eq(&current, ticket)
+                && self.visible.load(Ordering::Acquire) == ticket.generation,
+            "Decision is not presented"
+        );
+        Ok(Input {
+            text: String::new(),
+            ticket: Some(ticket.clone()),
+            target,
+            selection: None,
+            intent,
+            action: Some(action),
+        })
     }
     pub fn publish(&self, subject: DecisionSubject, emit: impl FnOnce() -> bool) -> Result<bool> {
         self.publish_subject(Subject::Renewal(subject), emit)
@@ -115,8 +256,14 @@ impl Prompts {
             .display
             .lock()
             .map_err(|_| anyhow::anyhow!("Prompt unavailable"))?;
-        if d.current.as_ref().is_some_and(|t| t.subject == subject)
-            && self.visible.load(Ordering::Acquire) != 0
+        if d.exclusive.as_ref().is_some_and(|s| s != &subject) {
+            return Ok(false);
+        }
+        if d.current
+            .as_ref()
+            .is_some_and(|t| t.subject == subject && t.revoked == revoked)
+            && (self.visible.load(Ordering::Acquire) != 0
+                || self.deferred_presentation.load(Ordering::Acquire))
         {
             return Ok(false);
         }
@@ -127,14 +274,28 @@ impl Prompts {
             .checked_add(1)
             .context("Prompt generation exhausted")?;
         let generation = d.next;
+        let ticket = Arc::new(Ticket {
+            generation,
+            subject,
+            revoked,
+        });
+        d.current = Some(ticket.clone());
+        drop(d);
         if !emit() || revoked != self.revoked.load(Ordering::Acquire) {
             return Ok(false);
         }
-        d.current = Some(Arc::new(Ticket {
-            generation,
-            subject,
-        }));
-        self.visible.store(generation, Ordering::Release);
+        if !self.deferred_presentation.load(Ordering::Acquire) {
+            let d = self
+                .display
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Prompt unavailable"))?;
+            if ticket.revoked != self.revoked.load(Ordering::Acquire)
+                || !d.current.as_ref().is_some_and(|t| Arc::ptr_eq(t, &ticket))
+            {
+                return Ok(false);
+            }
+            self.visible.store(generation, Ordering::Release);
+        }
         Ok(true)
     }
     /// Caller holds the SAME Local/Setup mutex used for receive/replacement.
@@ -198,6 +359,7 @@ impl Prompts {
         );
         self.visible.store(0, Ordering::Release);
         d.current = None;
+        drop(d);
         apply()
     }
 }
@@ -210,6 +372,17 @@ pub(super) struct Ingress {
     ui: Ui,
 }
 impl Ingress {
+    pub fn stop_out_of_band(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.prompts.clear();
+        self.prompts.selection.close();
+    }
+    pub fn submit(&self, input: Input) -> Result<()> {
+        ensure!(!self.stop.load(Ordering::Acquire), UserClosed);
+        self.sender
+            .try_send(input)
+            .map_err(|e| anyhow::anyhow!("Input not queued: {e}"))
+    }
     pub fn read_lines(&self, input: &mut impl BufRead) {
         loop {
             let mut line = String::new();
@@ -276,9 +449,7 @@ impl Ingress {
         Ok(())
     }
     pub fn close(&self) {
-        self.stop.store(true, Ordering::Release);
-        self.prompts.clear();
-        self.prompts.selection.close();
+        self.stop_out_of_band();
         self.ui.phase(presentation::Phase::Closing);
     }
 }
@@ -312,6 +483,10 @@ impl Ui {
             progress: Arc::new(Mutex::new(presentation::Progress::new(jsonl))),
             upgrade: Arc::new(Mutex::new(None)),
             account_status: Arc::new(Mutex::new(None)),
+            tools: None,
+            desktop: None,
+            #[cfg(debug_assertions)]
+            qualification: false,
         };
         (
             ui.clone(),

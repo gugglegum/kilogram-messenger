@@ -1,0 +1,36 @@
+param([Parameter(Mandatory)][string]$Exe,[Parameter(Mandatory)][string]$Evidence,[ValidateRange(1,100)][int]$Samples=62,[switch]$Smoke,[switch]$SendFixture,[switch]$Continuity,[string]$MigrationFixture)
+$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
+$repo=Split-Path $PSScriptRoot -Parent;$Evidence=[IO.Path]::GetFullPath($Evidence);$Exe=[IO.Path]::GetFullPath($Exe)
+if($SendFixture -and ($Smoke -or $Continuity -or $MigrationFixture)){throw 'Isolated send fixture preparation only'}
+if(!(Split-Path $Evidence -Parent).Equals([IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat')),[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $Evidence) -or !(Split-Path $Evidence -Leaf).StartsWith('gui-public-')){throw 'Fresh direct disposable GUI evidence required'}
+if($Exe -ine [IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat/gui-bin/kilogram-windows.exe'))){throw 'Use the chosen stable GUI executable path'}
+[void][IO.Directory]::CreateDirectory($Evidence)
+$pins=[ordered]@{};foreach($p in @($PSCommandPath,(Join-Path $PSScriptRoot 'test-peer-chat-desktop.py'),(Join-Path $PSScriptRoot 'migration-s5-l1-deadline.ps1'),$Exe,(Join-Path (Split-Path $Exe) 'kilogram-cli.exe'),(Join-Path (Split-Path $Exe) 'kilogram-bootstrap.exe'))){$pins[$p]=(Get-FileHash -LiteralPath $p).Hash.ToLowerInvariant()}
+$pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8
+Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $Evidence 'runner.ps1');Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'test-peer-chat-desktop.py') -Destination (Join-Path $Evidence 'driver.py')
+$work=if($Smoke -or $SendFixture){300}else{1500};$whole=$work+60;$active=$work-60
+@{samples=$Samples;send_fixture=[bool]$SendFixture;smoke=[bool]$Smoke;continuity=[bool]$Continuity;active_seconds=$active;work_seconds=$work;whole_seconds=$whole;physical_network=$false;latency='one causal pointer-down controller clock to actual receiver GPU widget readback; no native keyboard-focus claim';p95_ms=500;minimum_qualifying_samples=62;p95_gate_applied=($Samples -ge 62 -and !$SendFixture);max_ms=2000}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $Evidence 'invocation.json') -Encoding UTF8
+. (Join-Path $PSScriptRoot 'migration-s5-l1-deadline.ps1');$guard=[KilogramS5Deadline]::new($work,$whole,[KilogramS5Deadline]::TickNow());$p=$null;$exit=$null;$primary=$null;$oeof=$false;$eeof=$false;$same=$false
+try {
+ $si=[Diagnostics.ProcessStartInfo]::new();$si.FileName='C:/Users/Paul/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe'
+ $si.Arguments='-X utf8 -B "'+(Join-Path $PSScriptRoot 'test-peer-chat-desktop.py')+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples+$(if($Smoke){' --smoke'}else{''})
+ if($Continuity){$si.Arguments+=' --continuity'}
+ if($SendFixture){$si.Arguments+=' --send-fixture'}
+ if($MigrationFixture){
+  $MigrationFixture=[IO.Path]::GetFullPath($MigrationFixture)
+  $fixtureRoot=[IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat'))+'\'
+  if(!$MigrationFixture.StartsWith($fixtureRoot,[StringComparison]::OrdinalIgnoreCase) -or $Smoke -or $Continuity){throw 'Explicit disposable migration fixture only'}
+  $si.Arguments+=' --migration-fixture "'+$MigrationFixture+'"'
+ }
+ $si.UseShellExecute=$false;$si.CreateNoWindow=$true;$si.WorkingDirectory=$repo;$si.RedirectStandardOutput=$true;$si.RedirectStandardError=$true
+ $p=[Diagnostics.Process]::Start($si);$guard.VerifyChild($p)
+ $o=[IO.File]::Create((Join-Path $Evidence 'stdout.log'));$e=[IO.File]::Create((Join-Path $Evidence 'stderr.log'))
+ try{$ot=$p.StandardOutput.BaseStream.CopyToAsync($o);$et=$p.StandardError.BaseStream.CopyToAsync($e);while(!$p.WaitForExit(200)){$guard.CheckWork()};$exit=$p.ExitCode;$oeof=$ot.Wait(2000);$eeof=$et.Wait(2000)}finally{$o.Dispose();$e.Dispose()}
+ $same=$true;foreach($path in $pins.Keys){if((Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant() -cne $pins[$path]){$same=$false}}
+}catch{$primary=$_.Exception.Message}finally{
+ $first=@($guard.Children());$details=@(foreach($childId in $first){try{$proc=Get-Process -Id $childId -ErrorAction Stop;@{pid=$childId;name=$proc.ProcessName;path=$proc.Path;started=$proc.StartTime.ToUniversalTime().ToFileTimeUtc()}}catch{@{pid=$childId;error=$_.Exception.Message}}});@{ticks=[KilogramS5Deadline]::TickNow();pids=$first;details=$details}|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $Evidence 'descendants-first.json') -Encoding UTF8
+ $drain=[Diagnostics.Stopwatch]::StartNew();while(@($guard.Children()).Count -gt 0 -and $drain.ElapsedMilliseconds -lt 2000){Start-Sleep -Milliseconds 20}
+ $last=@($guard.Children());$forced=$last.Count -gt 0;if($forced){$guard.CleanupChildren(6000)};$empty=@($guard.Children()).Count -eq 0;$guard.Finish();if($p){$p.Dispose()}
+ @{passed=($exit -eq 0 -and !$primary -and !$forced -and $empty -and $same -and $oeof -and $eeof);exit=$exit;error=$primary;forced=$forced;empty_owned_job=$empty;inputs_unchanged=$same;stdout_eof=$oeof;stderr_eof=$eeof;first=$first;last=$last;work_seconds=$work;whole_seconds=$whole}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'outer.json') -Encoding UTF8
+}
+if($exit -ne 0 -or $primary -or $forced -or !$empty -or !$same -or !$oeof -or !$eeof){throw 'Public GUI qualification failed; preserve evidence'}

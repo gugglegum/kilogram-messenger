@@ -249,7 +249,7 @@ async fn run_open(host: Arc<Host>, network: account_network::HostNetwork) -> Res
                     &network.key,
                     &network.relay,
                     host.policy,
-                    host.ui.jsonl,
+                    host.ui.diagnostic_input(),
                 )?
                 .bind()
                 .await?)

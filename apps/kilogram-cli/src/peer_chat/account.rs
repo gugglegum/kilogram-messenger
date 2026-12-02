@@ -16,6 +16,8 @@ mod control_budget;
 mod correction_tests;
 #[path = "account/display.rs"]
 mod display;
+#[path = "account/desktop.rs"]
+mod desktop;
 #[path = "account/following.rs"]
 mod following;
 fn trace(stage: &str) {
@@ -267,7 +269,7 @@ impl Host {
 // the sole conversion commit and startup of the new account owner.
 pub(super) async fn convert(setup: Setup, state: PeerNetwork) -> Result<Profile> {
     tokio::task::spawn_blocking(move || {
-        let generation = kilogram_cli::ordered_dialog::runtime2::account::legacy_preflight(&setup)?;
+        let generation = crate::ordered_dialog::runtime2::account::legacy_preflight(&setup)?;
         let info = kilogram_bootstrap_contract::AccountBootstrapPublic::from_pair(&setup.ready()?)?;
         let relationship = kilogram_first_dialog::account::relationship(
             &setup.record.invitation,
@@ -292,7 +294,7 @@ pub(super) async fn convert(setup: Setup, state: PeerNetwork) -> Result<Profile>
             16 * 1024,
         )?);
         let mut profile = Profile::from_legacy(setup, digest, pair, generation)?;
-        kilogram_cli::ordered_dialog::runtime2::account::migrate(&mut profile)?;
+        crate::ordered_dialog::runtime2::account::migrate(&mut profile)?;
         Ok(profile)
     })
     .await?
@@ -343,7 +345,7 @@ pub(super) async fn run(
     };
     if profile.header.migration.is_some() {
         profile = tokio::task::spawn_blocking(move || -> Result<Profile> {
-            kilogram_cli::ordered_dialog::runtime2::account::migrate(&mut profile)?;
+            crate::ordered_dialog::runtime2::account::migrate(&mut profile)?;
             Ok(profile)
         })
         .await??;
@@ -352,13 +354,14 @@ pub(super) async fn run(
         let path = profile.header.workspace.clone();
         let claim = profile.header.local_id.clone();
         let cancel = ui.stop.clone();
+        let bootstrap = ui.bootstrap_exe()?;
         if path.try_exists()? {
             profile.reconcile_created()?;
         } else {
             ui.emit("notice", "Создаётся ваш защищённый аккаунт…", Value::Null);
             let output = tokio::task::spawn_blocking(move || {
                 helper::run_account(
-                    &std::env::current_exe()?.with_file_name("kilogram-bootstrap.exe"),
+                    &bootstrap,
                     &path,
                     &claim,
                     cancel,
@@ -429,8 +432,8 @@ pub(super) async fn run(
     // neither ordinary Auto nor strict RelayOnly can silently enter it.
     if let Some(raw) = std::env::var_os("KILOGRAM_TEST_PEER_DATA_BIND_ADDRESS") {
         ensure!(
-            ui.jsonl && !diagnostic,
-            "Data bind fixture requires JSONL/Auto"
+            ui.diagnostic_input() && !diagnostic,
+            "Data bind fixture requires JSONL or qualified disposable GUI, and Auto"
         );
         let address: std::net::SocketAddr =
             raw.to_str().context("Test data bind encoding")?.parse()?;
@@ -443,8 +446,9 @@ pub(super) async fn run(
     doc.validate()?;
     let start_doc = doc.clone();
     let cancel = ui.stop.clone();
+    let runtime_cli = ui.cli_exe()?;
     let mut session =
-        tokio::task::spawn_blocking(move || AccountSession::start(start_doc, &cli_exe()?, cancel))
+        tokio::task::spawn_blocking(move || AccountSession::start(start_doc, &runtime_cli, cancel))
             .await??;
     let host = Arc::new(Host {
         doc,
@@ -507,7 +511,7 @@ pub(super) async fn run(
             let host = host.clone();
             move || following::run(host)
         });
-        let foreground = display::run(host.clone(), join, first_command).await;
+        let foreground = if ui.desktop.is_some(){Box::pin(desktop::run(host.clone())).await}else{Box::pin(display::run(host.clone(), join, first_command)).await};
         ui.stop.store(true, Ordering::Release);
         let network = network.await.context("Account control task")?;
         let follower = follower.await.context("Account history reader")?;

@@ -58,9 +58,9 @@ impl Draft {
     }
 }
 
-struct BoundedEdit<'a> {
-    text: &'a mut String,
-    rejected: bool,
+pub(crate) struct BoundedEdit<'a> {
+    pub(crate) text: &'a mut String,
+    pub(crate) rejected: bool,
 }
 impl TextBuffer for BoundedEdit<'_> {
     fn is_mutable(&self) -> bool {

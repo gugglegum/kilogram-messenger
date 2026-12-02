@@ -1,0 +1,380 @@
+use super::*;
+
+#[derive(Clone)]
+pub struct ChoiceRef {
+    pub(super) scope: Arc<()>,
+    pub(super) choice: decision::selection::Choice,
+}
+#[derive(Clone)]
+pub struct ContactRef {
+    pub(super) scope: Arc<()>,
+    pub(super) relationship: String,
+}
+#[derive(Clone)]
+pub struct CancelOffer {
+    pub(super) scope: Arc<()>,
+    pub(super) relationship: String,
+    pub(super) metadata: String,
+    pub(super) generation: u64,
+}
+impl CancelOffer {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+#[derive(Clone)]
+pub struct PresentedCancel {
+    pub(super) offer: CancelOffer,
+    pub(super) frame: u64,
+}
+impl PresentedCancel {
+    pub fn generation(&self) -> u64 {
+        self.offer.generation
+    }
+}
+impl ChoiceRef {
+    pub fn generation(&self) -> u64 {
+        self.choice.generation()
+    }
+    pub fn key(&self) -> String {
+        artifact::hex(&self.choice.binding.context.context)
+    }
+    pub fn relationship_key(&self) -> String {
+        artifact::hex(&self.choice.binding.context.relationship)
+    }
+    pub fn label(&self) -> &str {
+        &self.choice.label
+    }
+}
+#[derive(Clone)]
+pub struct TargetOffer {
+    pub(super) scope: Arc<()>,
+    pub(super) target: Arc<decision::selection::Target>,
+}
+impl TargetOffer {
+    pub fn key(&self) -> String {
+        artifact::hex(&self.target.binding.context.context)
+    }
+    pub fn generation(&self) -> u64 {
+        self.target.generation
+    }
+}
+#[derive(Clone)]
+pub struct PresentedTarget {
+    pub(super) offer: TargetOffer,
+    pub(super) frame: u64,
+}
+impl PresentedTarget {
+    pub fn key(&self) -> String {
+        self.offer.key()
+    }
+    pub fn generation(&self) -> u64 {
+        self.offer.generation()
+    }
+}
+#[derive(Clone)]
+pub struct DecisionOffer {
+    pub(super) scope: Arc<()>,
+    pub(super) ticket: Arc<decision::Ticket>,
+}
+impl DecisionOffer {
+    pub fn generation(&self) -> u64 {
+        self.ticket.generation
+    }
+}
+#[derive(Clone)]
+pub struct PresentedDecision {
+    pub(super) offer: DecisionOffer,
+    pub(super) frame: u64,
+}
+impl PresentedDecision {
+    pub fn generation(&self) -> u64 {
+        self.offer.generation()
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Accept,
+    Decline,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifecycle {
+    Opening,
+    Welcome,
+    Creating,
+    SavingRecovery,
+    MigrationReview,
+    Ready,
+    Closing,
+    Closed,
+    Failed,
+}
+#[derive(Clone)]
+pub struct ConversationView {
+    pub choice: ChoiceRef,
+    pub installed: bool,
+    pub has_history: bool,
+    pub permission_current: bool,
+    pub permission_expires: Option<u64>,
+    pub permission_id: Option<String>,
+    pub connected: bool,
+    pub route: Option<String>,
+    pub observed_at: Option<std::time::Instant>,
+}
+impl ConversationView {
+    pub fn permission_is_current(&self) -> bool {
+        self.permission_current
+            && self.permission_expires.is_none_or(|expires| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .is_ok_and(|now| now.as_secs() < expires)
+            })
+    }
+    pub fn route_label(&self) -> &'static str {
+        if !self.permission_is_current() {
+            return "Нет действующего разрешения";
+        }
+        if self
+            .observed_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            return "Проверяю соединение";
+        }
+        if !self.connected {
+            return "Соединяюсь с собеседником";
+        }
+        match self.route.as_deref() {
+            Some("direct") => "Напрямую",
+            Some("relay") => "Через ретранслятор",
+            _ => "Связь установлена",
+        }
+    }
+}
+#[derive(Clone)]
+pub struct ContactView {
+    pub reference: ContactRef,
+    pub cancel: Option<CancelOffer>,
+    pub relationship: String,
+    pub label: String,
+    pub peer_account: Option<String>,
+    pub active: bool,
+    pub approved: bool,
+    pub needs_decision: bool,
+    pub conversations: Vec<ConversationView>,
+}
+#[derive(Clone)]
+pub struct DecisionView {
+    pub offer: DecisionOffer,
+    pub text: String,
+    pub renewal: bool,
+    pub kind: DecisionKind,
+    pub not_before: Option<u64>,
+    pub expires: Option<u64>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DecisionKind {
+    Peer,
+    Renewal,
+    Recovery,
+    Migration,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendState {
+    Checking,
+    Queued,
+    Materialized,
+    Delivered,
+    RetryAvailable,
+    Refused,
+    Unconfirmed,
+    Blocked,
+}
+impl SendState {
+    pub fn is_saved(&self) -> bool {
+        matches!(self, Self::Queued | Self::Materialized | Self::Delivered)
+    }
+    /// Only request-specific evidence can release an uncertain original send.
+    pub fn blocks_new_message(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking | Self::Unconfirmed | Self::RetryAvailable | Self::Blocked
+        )
+    }
+}
+#[derive(Clone)]
+pub struct PendingSend {
+    pub reference: SendRef,
+    pub text: Zeroizing<String>,
+    pub state: SendState,
+    pub event_id: Option<String>,
+}
+#[derive(Clone)]
+pub struct SendRef {
+    pub(super) scope: Arc<()>,
+    pub(super) target: Arc<decision::selection::Target>,
+    pub(super) request: [u8; 16],
+    pub(super) action: u64,
+    pub draft_revision: u64,
+}
+impl SendRef {
+    pub fn same_request(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.scope, &other.scope)
+            && self.target.binding == other.target.binding
+            && self.request == other.request
+    }
+    pub fn request_id(&self) -> String {
+        artifact::hex(&self.request)
+    }
+    pub fn context_key(&self) -> String {
+        artifact::hex(&self.target.binding.context.context)
+    }
+    pub fn action_id(&self) -> u64 {
+        self.action
+    }
+}
+#[derive(Clone)]
+pub struct SendUpdate {
+    pub reference: SendRef,
+    pub state: SendState,
+    pub protected: Option<bool>,
+    pub event_id: Option<String>,
+}
+/// One presenter's CURRENT attempt, independent of stored predecessor snapshots
+/// and short-lived inquiry actions. A presenter keeps at most one per context.
+#[derive(Clone)]
+pub struct SendPresentation {
+    reference: SendRef,
+    state: SendState,
+}
+impl SendPresentation {
+    pub fn new(reference: SendRef, state: SendState) -> Self {
+        Self { reference, state }
+    }
+    pub fn reference(&self) -> &SendRef {
+        &self.reference
+    }
+    pub fn state(&self) -> &SendState {
+        &self.state
+    }
+    /// Returns only the matching draft revision eligible for a durable ACK.
+    /// Rejected predecessor updates never change either the slot or the draft.
+    pub fn observe(&mut self, update: &SendUpdate) -> Option<u64> {
+        if !self.reference.same_request(&update.reference) {
+            return None;
+        }
+        if self.state.is_saved()
+            && matches!(update.state, SendState::Checking | SendState::Unconfirmed)
+        {
+            return None; // A lost/late reply cannot undo prior same-ID evidence.
+        }
+        self.state = update.state.clone();
+        (update.protected == Some(true) || update.state.is_saved())
+            .then_some(self.reference.draft_revision)
+    }
+}
+#[derive(Clone)]
+pub struct ActionReceipt {
+    pub(super) scope: Arc<()>,
+    pub id: u64,
+    pub completed: bool,
+    pub problem: Option<String>,
+    pub send: Option<SendUpdate>,
+}
+#[derive(Clone)]
+pub struct HistoryRow {
+    pub event_id: String,
+    pub request_id: String,
+    pub role: u64,
+    pub ordinal: u64,
+    pub text: Zeroizing<String>,
+    pub incoming: bool,
+}
+#[derive(Clone)]
+pub struct PageRef {
+    pub(super) scope: Arc<()>,
+    pub(super) context: String,
+    pub(super) cursor: String,
+}
+#[derive(Clone)]
+pub struct HistoryBatch {
+    pub id: u64,
+    pub context: String,
+    pub rows: Vec<HistoryRow>,
+    pub continuation: Option<PageRef>,
+    pub background: bool,
+    pub problem: Option<String>,
+    pub(super) scope: Arc<()>,
+    pub(super) fingerprint: String,
+}
+#[derive(Clone)]
+pub struct CloseReport {
+    pub owner_started: bool,
+    pub primary: Option<String>,
+    pub cleanup: Option<String>,
+    pub graceful: bool,
+    pub forced: bool,
+    pub reaped: bool,
+    pub eof: bool,
+    pub empty_owned_job: bool,
+    pub worker_joined: bool,
+    pub lease_released: bool,
+    pub helper_cleanup_confirmed: bool,
+}
+impl CloseReport {
+    pub fn clean(&self) -> bool {
+        self.primary.is_none()
+            && self.cleanup.is_none()
+            && !self.forced
+            && (!self.owner_started
+                || self.graceful && self.reaped && self.eof && self.helper_cleanup_confirmed)
+            && self.empty_owned_job
+            && self.worker_joined
+            && self.lease_released
+    }
+}
+#[derive(Clone)]
+pub struct AccountView {
+    pub revision: u64,
+    pub lifecycle: Lifecycle,
+    pub account: Option<String>,
+    pub device: Option<String>,
+    pub owner: Option<OwnerView>,
+    pub notice: String,
+    pub network_waiting: bool,
+    pub network_issue: Option<String>,
+    pub control_network_ready: bool,
+    pub problem: Option<String>,
+    pub contacts: Vec<ContactView>,
+    pub selected: Option<TargetOffer>,
+    pub decision: Option<DecisionView>,
+    pub invitation: Option<Zeroizing<String>>,
+    pub invitation_for: Option<String>,
+    pub invitation_label: Option<String>,
+    pub receipts: Vec<ActionReceipt>,
+    pub pending: Vec<PendingSend>,
+    pub history: Vec<HistoryBatch>,
+    pub close: Option<CloseReport>,
+}
+#[derive(Clone)]
+pub struct OwnerView {
+    pub pid: u32,
+    pub instance: String,
+    pub incarnation: String,
+}
+// Intentionally neither Debug nor Clone: one consumer owns this secret.
+pub struct RecoveryWords(pub(super) Zeroizing<String>);
+impl RecoveryWords {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+pub struct OpenOptions {
+    pub home: PathBuf,
+    pub helper_directory: PathBuf,
+    pub relay: Option<String>,
+    /// Only permits the existing loopback availability fixtures, after the
+    /// worker independently verifies the repository's disposable GUI case.
+    #[cfg(debug_assertions)]
+    pub qualification: bool,
+}

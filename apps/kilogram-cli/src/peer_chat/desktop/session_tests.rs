@@ -1,0 +1,824 @@
+//! Production typed ingress/receipts. No account, OS desktop, network or keys.
+use super::*;
+use decision::selection::{Binding, Choice};
+use kilogram_state::indexed_dialog::contacts::ContextRef;
+
+fn fixture() -> Result<AppHandle> {
+    let port = Arc::new(Port::new(Arc::new(|| {})));
+    let (mut ui, ingress) = Ui::channel(false);
+    ui.desktop = Some(port.clone());
+    ui.prompts.defer_presentation();
+    Ok(AppHandle {
+        port,
+        ingress,
+        ui,
+        worker: None,
+        // An unassigned, unlimited Job cannot terminate this test harness.
+        job: ShellJob {
+            #[cfg(windows)]
+            job: win32job::Job::create()?,
+            released: true,
+        },
+        joined: Some(Ok(())),
+        drain_started: None,
+        finished: false,
+        final_report: None,
+        panicked: false,
+    })
+}
+fn choices(handle: &AppHandle) -> Result<Vec<Choice>> {
+    let binding = |n| Binding {
+        account: [1; 32],
+        incarnation: [2; 32],
+        context: ContextRef {
+            relationship: [n; 32],
+            context: [n + 2; 32],
+        },
+        peer_account: [8; 32],
+        peer_device: [9; 32],
+        peer_certificate: [10; 32],
+    };
+    handle.ui.prompts.selection.choices(BTreeMap::from([
+        ("B".into(), binding(3)),
+        ("C".into(), binding(4)),
+    ]))?;
+    Ok(handle.ui.prompts.selection.listed())
+}
+fn target(handle: &AppHandle, choice: &Choice, frame: u64) -> Result<PresentedTarget> {
+    let change = handle
+        .ui
+        .prompts
+        .selection
+        .begin_choice(choice, || handle.ui.prompts.clear())?;
+    let target = handle.ui.prompts.selection.publish(&change, |_| true)?;
+    handle.port.selected(target.clone());
+    handle.present_target(
+        &TargetOffer {
+            scope: handle.port.scope.clone(),
+            target,
+        },
+        frame,
+    )
+}
+fn decision(handle: &AppHandle, subject: &str, frame: u64) -> Result<PresentedDecision> {
+    handle
+        .ui
+        .prompts
+        .publish_confirmation("/accept", subject, || true)?;
+    let ticket = handle.ui.prompts.offer().context("offered")?;
+    handle.present_decision(
+        &DecisionOffer {
+            scope: handle.port.scope.clone(),
+            ticket,
+        },
+        frame,
+    )
+}
+
+#[test]
+fn desktop_cancel_requires_exact_displayed_subject_and_never_uses_replacement_metadata()
+-> Result<()> {
+    let h = fixture()?;
+    let catalogue = |generation, metadata: &str| json!({"generation":generation,"pairs":[{"relationship":"pending","label":"C","metadata_hash":metadata,"active":false,"irreversible":false,"retired":false,"approved":false}]});
+    h.port
+        .catalogue(&h.ui, &catalogue(1, &"a".repeat(64)), false);
+    let first = h.view().context("View")?.contacts[0]
+        .cancel
+        .clone()
+        .context("Cancel offer")?;
+    ensure!(h.present_cancel(&first, 0).is_err());
+    let shown = h.present_cancel(&first, 1)?;
+    h.cancel_unresolved(&shown)?;
+    let queued =
+        h.ui.input
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Input"))?
+            .try_recv()?;
+    h.port
+        .catalogue(&h.ui, &catalogue(2, &"b".repeat(64)), false);
+    ensure!(
+        h.cancel_unresolved(&shown).is_err(),
+        "Old gesture transferred to a replacement"
+    );
+    ensure!(
+        matches!(queued.intent,decision::Intent::CancelAdd{metadata,..} if metadata=="a".repeat(64)),
+        "Queued cancellation was retargeted"
+    );
+    h.port
+        .catalogue(&h.ui, &catalogue(3, &"a".repeat(64)), false);
+    ensure!(
+        h.cancel_unresolved(&shown).is_err(),
+        "ABA inherited the old presentation"
+    );
+    let fresh = h.view().context("View")?.contacts[0]
+        .cancel
+        .clone()
+        .context("Fresh offer")?;
+    h.cancel_unresolved(&h.present_cancel(&fresh, 3)?)?;
+    let other = fixture()?;
+    ensure!(
+        other.present_cancel(&fresh, 3).is_err(),
+        "Cross-window cancel"
+    );
+    Ok(())
+}
+
+#[test]
+fn desktop_exact_decision_requires_presentation_and_never_transfers_to_replacement() -> Result<()> {
+    let h = fixture()?;
+    h.ui.prompts.publish_confirmation("/accept", "X", || true)?;
+    let offer = DecisionOffer {
+        scope: h.port.scope.clone(),
+        ticket: h.ui.prompts.offer().context("offer")?,
+    };
+    let unseen = PresentedDecision {
+        offer: offer.clone(),
+        frame: 1,
+    };
+    ensure!(h.decide(&unseen, Decision::Accept).is_err());
+    let shown = h.present_decision(&offer, 1)?;
+    h.decide(&shown, Decision::Accept)?;
+    let queued =
+        h.ui.input
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input"))?
+            .try_recv()?;
+    let replacement = decision(&h, "Y", 2)?;
+    let applied = AtomicBool::new(false);
+    ensure!(
+        h.ui.prompts
+            .apply_confirmation(&queued, "/accept", "Y", &h.ui.stop, || {
+                applied.store(true, Ordering::Release);
+                Ok(())
+            })
+            .is_err()
+    );
+    ensure!(!applied.load(Ordering::Acquire));
+    ensure!(h.decide(&shown, Decision::Accept).is_err());
+    h.decide(&replacement, Decision::Accept)?;
+    let fresh =
+        h.ui.input
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input"))?
+            .try_recv()?;
+    h.ui.prompts
+        .apply_confirmation(&fresh, "/accept", "Y", &h.ui.stop, || {
+            applied.store(true, Ordering::Release);
+            Ok(())
+        })?;
+    ensure!(applied.load(Ordering::Acquire));
+    // Same subject reopened is another generation, including ABA.
+    let reopened = decision(&h, "X", 3)?;
+    ensure!(h.decide(&shown, Decision::Decline).is_err());
+    h.decide(&reopened, Decision::Decline)?;
+    Ok(())
+}
+
+#[test]
+fn desktop_selection_full_queue_revokes_before_failure_and_literal_slash_stays_message()
+-> Result<()> {
+    let h = fixture()?;
+    let listed = choices(&h)?;
+    let shown = target(&h, &listed[0], 1)?;
+    let request = h.send(&shown, 7, Zeroizing::new("/accept".into()))?;
+    let captured =
+        h.ui.input
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input"))?
+            .try_recv()?;
+    ensure!(
+        matches!(captured.intent, decision::Intent::Message { .. }) && captured.text == "/accept"
+    );
+    ensure!(
+        captured
+            .target
+            .as_ref()
+            .is_some_and(|t| t.binding == listed[0].binding)
+    );
+    ensure!(request.context_key() == artifact::hex(&listed[0].binding.context.context));
+    let mut admitted = 0;
+    loop {
+        let input = decision::Input {
+            text: String::new(),
+            ticket: None,
+            target: None,
+            selection: None,
+            intent: decision::Intent::Terminal,
+            action: None,
+        };
+        if h.ingress.submit(input).is_err() {
+            break;
+        }
+        admitted += 1;
+        ensure!(admitted <= 64, "bounded input channel");
+    }
+    ensure!(admitted > 0);
+    ensure!(
+        h.choose(&ChoiceRef {
+            scope: h.port.scope.clone(),
+            choice: listed[1].clone()
+        })
+        .is_err()
+    );
+    ensure!(h.ui.prompts.selection.capture().is_none());
+    ensure!(
+        h.send(&shown, 8, Zeroizing::new("must remain draft".into()))
+            .is_err()
+    );
+    {
+        let input = h.ui.input.lock().map_err(|_| anyhow::anyhow!("input"))?;
+        while input.try_recv().is_ok() {}
+    }
+    h.ingress.line("following unbound text".into())?;
+    let following =
+        h.ui.input
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input"))?
+            .try_recv()?;
+    ensure!(following.target.is_none());
+    let c = target(&h, &listed[1], 2)?;
+    h.send(&c, 9, Zeroizing::new("C only".into()))?;
+    let fresh =
+        h.ui.input
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input"))?
+            .try_recv()?;
+    ensure!(fresh.target.is_some_and(|t| t.binding == listed[1].binding));
+    // The earlier accepted operation retains its B binding across navigation.
+    ensure!(
+        captured
+            .target
+            .is_some_and(|t| t.binding == listed[0].binding)
+    );
+    Ok(())
+}
+
+#[test]
+fn desktop_history_enqueue_repaints_but_checkpoint_waits_for_exact_applied_ack() -> Result<()> {
+    let h = fixture()?;
+    let rows = vec![
+        json!({"event_id":"11".repeat(32),"request_id":"22".repeat(16),"role":1,"ordinal":1,"text":"visible"}),
+    ];
+    let before = h.view().context("view")?.revision;
+    ensure!(!h.port.observer_page("context", &rows, "cursor", 0)?);
+    let offered = h.view().context("view")?;
+    ensure!(offered.revision > before && offered.history.len() == 1);
+    ensure!(!h.port.observer_applied("context", &rows, "cursor"));
+    ensure!(!h.port.observer_page("context", &rows, "cursor", 0)?);
+    ensure!(h.view().context("view")?.history.len() == 1);
+    let other = fixture()?;
+    ensure!(other.acknowledge_history(&offered.history[0]).is_err());
+    h.acknowledge_history(&offered.history[0])?;
+    ensure!(h.port.observer_page("context", &rows, "cursor", 0)?);
+    ensure!(h.port.observer_applied("context", &rows, "cursor"));
+    h.port.observer_checkpointed("context");
+    ensure!(!h.port.observer_applied("context", &rows, "cursor"));
+    Ok(())
+}
+
+#[test]
+fn desktop_receipts_stay_until_ack_and_close_bypasses_locked_full_presentation() -> Result<()> {
+    let h = fixture()?;
+    for _ in 0..16 {
+        h.add(None, None)?;
+    }
+    ensure!(h.add(None, None).is_err());
+    let receipts = h.view().context("view")?.receipts;
+    ensure!(receipts.len() == 16);
+    h.acknowledge_receipt(&receipts[0])?;
+    ensure!(
+        h.view().context("view")?.receipts.len() == 16,
+        "uncompleted receipt retained"
+    );
+    h.port.complete(Some(receipts[0].id), None);
+    let done = h.view().context("view")?.receipts[0].clone();
+    ensure!(fixture()?.acknowledge_receipt(&done).is_err());
+    h.acknowledge_receipt(&done)?;
+    ensure!(h.view().context("view")?.receipts.len() == 15);
+    let state = h.port.state.lock().map_err(|_| anyhow::anyhow!("view"))?;
+    let started = std::time::Instant::now();
+    h.begin_close();
+    ensure!(started.elapsed() < Duration::from_millis(100));
+    ensure!(h.ui.stop.load(Ordering::Acquire));
+    drop(state);
+    ensure!(h.add(None, None).is_err());
+    Ok(())
+}
+
+fn send_result(h: &AppHandle, original: &SendRef, state: &str) {
+    h.port.emit(
+        &h.ui,
+        "result",
+        "fixture authoritative request evidence",
+        json!({
+            "request_id":original.request_id(), "context":original.context_key(),
+            "relationship":artifact::hex(&original.target.binding.context.relationship),
+            "state":state,"protected":true,"event_id":"aa".repeat(32)
+        }),
+    );
+}
+#[test]
+fn desktop_saved_original_is_not_downgraded_by_late_uncertain_reply() -> Result<()> {
+    let h = fixture()?;
+    let listed = choices(&h)?;
+    let b = target(&h, &listed[0], 1)?;
+    let original = h.send(&b, 1, Zeroizing::new("saved".into()))?;
+    let mut shown = SendPresentation::new(original.clone(), SendState::Checking);
+    projection(
+        &h,
+        &original,
+        kilogram_first_dialog::send_recovery::Progress::Materialized,
+    );
+    let pending = h.view().context("view")?.pending[0].clone();
+    ensure!(
+        shown.observe(&SendUpdate {
+            reference: pending.reference,
+            state: pending.state,
+            protected: None,
+            event_id: pending.event_id
+        }) == Some(1)
+    );
+    h.port.send_problem(
+        Some(original.action),
+        false,
+        "late lost reply after matched durable projection".into(),
+    );
+    let uncertain = h.view().context("view")?.receipts[0]
+        .send
+        .clone()
+        .context("reply")?;
+    ensure!(shown.observe(&uncertain).is_none() && shown.state().is_saved());
+    ensure!(
+        h.send(&b, 2, Zeroizing::new("next independent".into()))
+            .is_ok(),
+        "Port and GUI disagreed after same-ID saved evidence"
+    );
+    Ok(())
+}
+fn projection(
+    h: &AppHandle,
+    original: &SendRef,
+    progress: kilogram_first_dialog::send_recovery::Progress,
+) {
+    use kilogram_first_dialog::send_recovery::{Projection, Submitted};
+    h.port.pending(
+        &h.ui,
+        &artifact::hex(&original.target.binding.context.relationship),
+        Projection {
+            busy: false,
+            progress,
+            event: Some([0xaa; 32]),
+            item: Some(Arc::new(Submitted {
+                slot: 0,
+                context: original.target.binding.context.context,
+                request: original.request,
+                text: Zeroizing::new("stored predecessor".into()),
+            })),
+        },
+    );
+}
+#[test]
+fn desktop_send_current_request_survives_old_projection_late_receipt_and_failed_inquiry()
+-> Result<()> {
+    use kilogram_first_dialog::send_recovery::Progress;
+    let h = fixture()?;
+    let listed = choices(&h)?;
+    let b = target(&h, &listed[0], 1)?;
+    let first = h.send(&b, 7, Zeroizing::new("M1".into()))?;
+    send_result(&h, &first, "delivered");
+    let late = h.view().context("view")?.receipts[0]
+        .send
+        .clone()
+        .context("M1 reply")?;
+    projection(&h, &first, Progress::Delivered);
+    let second = h.send(&b, 8, Zeroizing::new("M2".into()))?;
+    let mut shown = SendPresentation::new(second.clone(), SendState::Checking);
+    // This is the SAME value reducer used by GUI receive and its Send guard.
+    // The full typed facade/ingress is real, while response timing is controlled.
+    let old = &h.view().context("view")?.pending[0];
+    ensure!(
+        shown
+            .observe(&SendUpdate {
+                reference: old.reference.clone(),
+                state: old.state.clone(),
+                protected: None,
+                event_id: old.event_id.clone()
+            })
+            .is_none()
+    );
+    ensure!(shown.observe(&late).is_none());
+    ensure!(shown.reference().same_request(&second) && shown.state().blocks_new_message());
+    ensure!(
+        h.send(&b, 8, Zeroizing::new("M2 duplicate".into()))
+            .is_err()
+    );
+    // Model a lost business reply. ACKing the incomplete-result diagnostic
+    // must not remove the original request's separate admission guard.
+    h.port
+        .send_problem(Some(second.action), false, "modelled lost reply".into());
+    let reply = h
+        .view()
+        .context("view")?
+        .receipts
+        .into_iter()
+        .find(|r| r.id == second.action)
+        .context("M2")?;
+    ensure!(
+        shown
+            .observe(reply.send.as_ref().context("uncertain")?)
+            .is_none()
+    );
+    h.acknowledge_receipt(&reply)?;
+    for (retry, reason) in [(false, "busy"), (true, "stale binding")] {
+        let action = h.inspect_send(&second, retry)?;
+        h.port.send_problem(Some(action), true, reason.into());
+        let rejected = h
+            .view()
+            .context("view")?
+            .receipts
+            .into_iter()
+            .find(|r| r.id == action)
+            .context("inquiry")?;
+        ensure!(
+            rejected.completed && rejected.problem.is_some() && rejected.send.is_none(),
+            "Inquiry claimed original Refused"
+        );
+        h.acknowledge_receipt(&rejected)?;
+        ensure!(
+            h.send(&b, 8, Zeroizing::new("new request forbidden".into()))
+                .is_err()
+        );
+        ensure!(
+            h.port
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("state"))?
+                .sends[&second.context_key()]
+                .state
+                == SendState::Unconfirmed
+        );
+    }
+    // Contact switching keeps B uncertain, while C has its own independent slot.
+    let c = target(&h, &listed[1], 2)?;
+    let third = h.send(&c, 9, Zeroizing::new("C".into()))?;
+    h.port.send_problem(
+        Some(third.action),
+        true,
+        "positively refused new message".into(),
+    );
+    ensure!(h.view().context("view")?.receipts.iter().any(|r| {
+        r.id == third.action
+            && r.send
+                .as_ref()
+                .is_some_and(|s| s.state == SendState::Refused && s.protected == Some(false))
+    }));
+    let b = target(&h, &listed[0], 3)?;
+    ensure!(
+        h.send(&b, 8, Zeroizing::new("B duplicate after navigation".into()))
+            .is_err()
+    );
+    // Authoritative SAME-ID status resolves M2; late M1 still cannot clear M2
+    // or a newly edited draft. A subsequent independent message is usable.
+    let status = h.inspect_send(&second, false)?;
+    send_result(&h, &second, "materialized");
+    let receipt = h
+        .view()
+        .context("view")?
+        .receipts
+        .into_iter()
+        .find(|r| r.id == status)
+        .context("status")?;
+    ensure!(shown.observe(receipt.send.as_ref().context("M2 proof")?) == Some(8));
+    ensure!(shown.observe(&late).is_none());
+    ensure!(!shown.state().blocks_new_message());
+    let next = h.send(&b, 10, Zeroizing::new("independent M3".into()))?;
+    ensure!(!next.same_request(&second));
+    // Reopen adoption is explicit and bounded, with a window-local reference.
+    let reopened = fixture()?;
+    let _ = choices(&reopened)?;
+    let restored = SendRef {
+        scope: reopened.port.scope.clone(),
+        ..second.clone()
+    };
+    projection(&reopened, &restored, Progress::RetryAvailable);
+    ensure!(
+        reopened
+            .port
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("state"))?
+            .sends[&restored.context_key()]
+            .state
+            .blocks_new_message()
+    );
+    ensure!(reopened.inspect_send(&second, false).is_err());
+    ensure!(reopened.inspect_send(&restored, true).is_ok());
+    println!(
+        "SEND_LIFECYCLE_PASS real_ingress=true production_GUI_reducer=true predecessor_ignored=true inquiry_is_not_original_refusal=true unresolved_after_ACK=true consecutive_and_reopen=true response_timing=modelled"
+    );
+    Ok(())
+}
+
+#[test]
+fn desktop_history_full_lane_bad_cursor_and_late_error_remain_bound_to_original_query() -> Result<()>
+{
+    let h = fixture()?;
+    let listed = choices(&h)?;
+    let b = ChoiceRef {
+        scope: h.port.scope.clone(),
+        choice: listed[0].clone(),
+    };
+    let c = ChoiceRef {
+        scope: h.port.scope.clone(),
+        choice: listed[1].clone(),
+    };
+    let (sender, reads) = mpsc::sync_channel(1);
+    h.port.install_reads(sender)?;
+    h.history(&b, None)?;
+    ensure!(
+        h.history(&c, None).is_err(),
+        "full lane refuses, no orphan query"
+    );
+    ensure!(
+        !h.port
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("state"))?
+            .queries
+            .contains_key(&c.key())
+    );
+    let pending_b = reads.try_recv()?;
+    let _c_target = target(&h, &listed[1], 3)?;
+    h.history(&c, None)?;
+    let pending_c = reads.try_recv()?;
+    ensure!(pending_b.target == listed[0].binding && pending_c.target == listed[1].binding);
+    // Controlled malformed backend result exercises the actual production
+    // parser. It is an error page for B after the user has selected C.
+    h.port.read_result(
+        pending_b.id,
+        &b.key(),
+        Ok((json!({"items":[],"cursor":"bad","finished":false}), 0)),
+    );
+    let late = h
+        .view()
+        .context("view")?
+        .history
+        .into_iter()
+        .find(|p| p.id == pending_b.id)
+        .context("late B result")?;
+    ensure!(
+        late.context == b.key()
+            && late.rows.is_empty()
+            && late.continuation.is_none()
+            && late.problem.is_some()
+    );
+    ensure!(
+        h.view()
+            .context("view")?
+            .selected
+            .context("selected")?
+            .key()
+            == c.key()
+    );
+    ensure!(
+        h.history(&b, None).is_err(),
+        "unapplied error remains outstanding"
+    );
+    h.acknowledge_history(&late)?;
+    let wrong = PageRef {
+        scope: h.port.scope.clone(),
+        context: b.key(),
+        cursor: "not sent to IO".into(),
+    };
+    ensure!(h.history(&c, Some(&wrong)).is_err());
+    let other = fixture()?;
+    let foreign = PageRef {
+        scope: other.port.scope.clone(),
+        context: b.key(),
+        cursor: "not sent to IO".into(),
+    };
+    ensure!(h.history(&b, Some(&foreign)).is_err());
+    ensure!(
+        reads.try_recv().is_err(),
+        "invalid continuation never reaches reader"
+    );
+    // A reply for an unknown/retired query cannot replace C's outstanding work.
+    h.port
+        .read_result(pending_b.id, &c.key(), Err(anyhow::anyhow!("retired")));
+    ensure!(h.view().context("view")?.history.is_empty());
+    h.port.read_result(
+        pending_c.id,
+        &c.key(),
+        Err(anyhow::anyhow!("controlled read failure")),
+    );
+    let page = h
+        .view()
+        .context("view")?
+        .history
+        .into_iter()
+        .next()
+        .context("C error")?;
+    ensure!(page.context == c.key() && page.problem.is_some());
+    h.acknowledge_history(&page)?;
+    h.history(&b, None)?;
+    h.begin_close();
+    ensure!(
+        h.ui.stop.load(Ordering::Acquire),
+        "close bypasses a full read lane"
+    );
+    Ok(())
+}
+
+#[test]
+fn desktop_recovery_is_one_consumer_and_false_cleanup_never_becomes_clean() -> Result<()> {
+    let mut h = fixture()?;
+    ensure!(h.ui.emitted("recovery", "disposable words", Value::Null));
+    let view = h.view().context("view")?;
+    ensure!(view.lifecycle == Lifecycle::SavingRecovery && view.notice != "disposable words");
+    ensure!(h.take_recovery_words().is_some() && h.take_recovery_words().is_none());
+    h.panicked = true;
+    let failed = h.poll_closed().context("closed report")?;
+    ensure!(!failed.clean() && !failed.lease_released && failed.cleanup.is_some());
+    let report = CloseReport {
+        owner_started: true,
+        primary: None,
+        cleanup: None,
+        graceful: true,
+        forced: false,
+        reaped: true,
+        eof: true,
+        empty_owned_job: true,
+        worker_joined: true,
+        lease_released: true,
+        helper_cleanup_confirmed: true,
+    };
+    ensure!(report.clean());
+    let mut bad = report.clone();
+    bad.forced = true;
+    ensure!(!bad.clean());
+    bad = report.clone();
+    bad.eof = false;
+    ensure!(!bad.clean());
+    bad = report.clone();
+    bad.reaped = false;
+    ensure!(!bad.clean());
+    bad = report.clone();
+    bad.empty_owned_job = false;
+    ensure!(!bad.clean());
+    bad = report.clone();
+    bad.worker_joined = false;
+    ensure!(!bad.clean());
+    bad = report;
+    bad.helper_cleanup_confirmed = false;
+    ensure!(!bad.clean());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_owned_job_fixture_child() {
+    if std::env::var("KILOGRAM_GUI_NATIVE_OWNED_CHILD").is_ok_and(|v| v == "1") {
+        std::thread::sleep(Duration::from_secs(10));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_actual_nonempty_job_keeps_failed_close_after_own_child_cleanup() -> Result<()> {
+    use std::os::windows::{io::AsRawHandle, process::CommandExt};
+    struct OwnChild(std::process::Child);
+    impl Drop for OwnChild {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+    let exe = std::env::current_exe()?;
+    let mut child = OwnChild(
+        std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "peer_chat::desktop::session::tests::desktop_owned_job_fixture_child",
+            ])
+            .env("KILOGRAM_GUI_NATIVE_OWNED_CHILD", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()?,
+    );
+    let mut limits = win32job::ExtendedLimitInfo::new();
+    limits.limit_kill_on_job_close();
+    let job = win32job::Job::create_with_limit_info(&limits)?;
+    job.assign_process(child.0.as_raw_handle() as isize)?;
+    let mut h = fixture()?;
+    // This inner fixture Job owns only its new retained child, never the
+    // harness/current process or an installed actor. The real close boundary
+    // observes it after actually joining a worker and its two-second drain.
+    h.job = ShellJob {
+        job,
+        released: false,
+    };
+    h.joined = None;
+    h.worker = Some(std::thread::spawn(|| Ok(())));
+    let start = std::time::Instant::now();
+    let report = loop {
+        if let Some(report) = h.poll_closed() {
+            break report;
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(4),
+            "bounded native close observation"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    ensure!(start.elapsed() >= Duration::from_secs(2));
+    ensure!(
+        report.worker_joined
+            && !report.empty_owned_job
+            && !report.lease_released
+            && report.cleanup.is_some()
+            && !report.clean()
+    );
+    ensure!(
+        child.0.try_wait()?.is_none(),
+        "actual descendant remains live"
+    );
+    let first = h.job.job.query_process_id_list()?;
+    ensure!(first.contains(&(child.0.id() as usize)));
+    child.0.kill()?;
+    child.0.wait()?;
+    let drain = std::time::Instant::now();
+    while !h.job.release_if_empty()? {
+        ensure!(
+            drain.elapsed() < Duration::from_secs(2),
+            "owned fixture child closure"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ensure!(!h.poll_closed().context("immutable failed verdict")?.clean());
+    println!(
+        "GUI_NATIVE_SCOPE_NEGATIVE child={} nonempty_failed=true worker_joined=true lease_unproven=true retained_handle_fixture_cleanup=true final_job_empty=true failed_verdict_preserved=true",
+        child.0.id()
+    );
+    Ok(())
+}
+
+#[test]
+fn desktop_invitation_copy_slot_follows_canonical_pending_relationship() -> Result<()> {
+    let h = fixture()?;
+    h.port.update(|s| {
+        s.invitation_contact = Some("pending".into());
+        s.view.invitation = Some(Zeroizing::new("disposable link".into()));
+    });
+    h.port.catalogue(
+        &h.ui,
+        &json!({"pairs":[{"relationship":"pending","peer":null}]}),
+        false,
+    );
+    ensure!(h.view().context("view")?.invitation.is_some());
+    h.port.catalogue(&h.ui, &json!({"pairs":[]}), false);
+    ensure!(h.view().context("view")?.invitation.is_none());
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn desktop_availability_fixture_requires_own_disposable_profile() -> Result<()> {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/usable-peer-chat")
+        .canonicalize()?;
+    let own = tempfile::Builder::new()
+        .prefix("gui-public-validation-")
+        .tempdir_in(&base)?;
+    let actor = own.path().join("A");
+    std::fs::create_dir(&actor)?;
+    qualification_home(&actor.join("profile"))?;
+    ensure!(qualification_home(&base.join("manual-pilot-pc/profile")).is_err());
+    ensure!(qualification_home(Path::new("relative/profile")).is_err());
+    Ok(())
+}
+
+#[test]
+fn desktop_typed_control_outage_is_not_lost_when_local_ready_arrives_later() -> Result<()> {
+    let h = fixture()?;
+    ensure!(h.ui.emitted(
+        "network_unavailable",
+        "Typed control bind unavailable",
+        json!({"boundary":"control-bind"})
+    ));
+    ensure!(h.ui.emitted("ready", "ready", json!({"account":"test","device":"test"})));
+    ensure!(
+        h.view().context("view")?.network_issue.as_deref()
+            == Some("Typed control bind unavailable")
+    );
+    ensure!(h.ui.emitted(
+        "network_ready",
+        "restored",
+        json!({"boundary":"control-bind"})
+    ));
+    ensure!(h.view().context("view")?.network_issue.is_none());
+    Ok(())
+}

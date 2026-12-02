@@ -70,6 +70,23 @@ fn parse_add(command: &str) -> Result<(Option<String>, Option<String>)> {
 }
 async fn add(host: &Arc<Host>, command: &str) -> Result<()> {
     let (label, link) = parse_add(command)?;
+    add_contact(host, label, link).await
+}
+pub(super) async fn add_contact(
+    host: &Arc<Host>,
+    label: Option<String>,
+    link: Option<String>,
+) -> Result<()> {
+    if let Some(label) = &label {
+        ensure!(
+            !label.is_empty()
+                && label.len() <= 120
+                && label.chars().count() <= 64
+                && !label.contains('/')
+                && !label.chars().any(char::is_control),
+            "Invalid contact label"
+        );
+    }
     let invite = link.as_deref().map(Invitation::decode).transpose()?;
     if let Some(invite) = &invite {
         for (_, pair) in host.snapshot()? {
@@ -302,8 +319,42 @@ async fn cancel_add(host: &Arc<Host>, label: &str) -> Result<()> {
     );
     Ok(())
 }
+pub(super) fn cancel_bound(
+    host: &Host,
+    pair: &Pair,
+    relationship: &str,
+    metadata: &str,
+    operation: &str,
+) -> Result<()> {
+    let _signer = host.signer.lock().map_err(|_| anyhow::anyhow!("Signer"))?;
+    let l = pair.local.lock().map_err(|_| anyhow::anyhow!("Contact"))?;
+    host.ui.check_open()?;
+    host.helper_outcome(&l)?;
+    ensure!(
+        l.account_approved == Some(false),
+        "Подтверждённый контакт не отменяется этой кнопкой"
+    );
+    let raw = host.client.blocking_pair(relationship)?;
+    ensure!(
+        hash(&raw) == metadata,
+        "Приглашение изменилось; требуется новое действие"
+    );
+    host.ui.check_open()?;
+    host.client.blocking(json!({"op":"cancel","relationship":relationship,"expected_hash":metadata,"operation":operation}))?;
+    host.pairs
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Catalogue"))?
+        .remove(relationship);
+    host.changes.notify_one();
+    host.ui.emit(
+        "contact_cancelled",
+        "Неподписанное приглашение отменено. Прежние переписки сохранены.",
+        Value::Null,
+    );
+    Ok(())
+}
 
-fn choices(catalogue: &Value) -> Result<BTreeMap<String, Binding>> {
+pub(super) fn choices(catalogue: &Value) -> Result<BTreeMap<String, Binding>> {
     let account = id(catalogue["account"].as_str().context("Account")?)?;
     let incarnation = id(catalogue["incarnation"].as_str().context("Incarnation")?)?;
     let mut choices = BTreeMap::new();
@@ -344,18 +395,21 @@ fn choices(catalogue: &Value) -> Result<BTreeMap<String, Binding>> {
     }
     Ok(choices)
 }
-fn publish(
+pub(super) fn publish(
     host: &Host,
     change: &decision::selection::Change,
     known: &BTreeMap<String, Binding>,
 ) -> Result<()> {
-    host.ui.prompts.selection.publish(change,|binding|{
+    let target=host.ui.prompts.selection.publish(change,|binding|{
         let label=known.iter().find(|(_,b)|*b==binding).map(|(name,_)|name.as_str()).unwrap_or("Переписка");
         host.ui.emitted("selected",&format!("Выбрана переписка: {label}."),json!({"label":label,"relationship":artifact::hex(&binding.context.relationship),"context":artifact::hex(&binding.context.context)}))
     })?;
+    if let Some(port) = &host.ui.desktop {
+        port.selected(target);
+    }
     Ok(())
 }
-fn bound(
+pub(super) fn bound(
     host: &Host,
     target: Option<&Arc<Target>>,
     known: &BTreeMap<String, Binding>,
@@ -390,25 +444,65 @@ fn bound(
 pub(super) fn initial_prompt(
     host: &Host,
 ) -> Result<Option<(Arc<Pair>, EndpointId, Artifact, String)>> {
-    for (_, pair) in host.snapshot()? {
+    initial_matching(host, None, None)
+}
+fn initial_matching(
+    host: &Host,
+    relationship: Option<&str>,
+    expected: Option<&str>,
+) -> Result<Option<(Arc<Pair>, EndpointId, Artifact, String)>> {
+    for (id, pair) in host.snapshot()? {
+        if relationship.is_some_and(|wanted| wanted != id) {
+            continue;
+        }
         let Ok(l) = pair.local.try_lock() else {
             continue;
         };
         if let Some((peer, artifact)) = &l.approval {
             let subject = hash(&serde_json::to_vec(&(peer.to_string(), artifact))?);
+            if expected.is_some_and(|wanted| wanted != subject) {
+                continue;
+            }
             return Ok(Some((pair.clone(), *peer, artifact.clone(), subject)));
         }
     }
     Ok(None)
 }
+pub(super) fn initial_for_input(
+    host: &Host,
+    input: &decision::Input,
+) -> Result<Option<(Arc<Pair>, EndpointId, Artifact, String)>> {
+    let subject = input.ticket.as_ref().and_then(|t| match &t.subject {
+        decision::Subject::Confirmation { command, subject } if command == "/accept" => {
+            Some(subject.as_str())
+        }
+        _ => None,
+    });
+    if let Some(subject) = subject {
+        initial_matching(host, None, Some(subject))
+    } else {
+        Ok(None)
+    }
+}
 pub(super) fn show_initial(host: &Host) -> Result<()> {
-    if let Some((pair, _, artifact, subject)) = initial_prompt(host)? {
+    show_initial_for(host, None)
+}
+pub(super) fn show_initial_for(host: &Host, relationship: Option<&str>) -> Result<()> {
+    if host
+        .ui
+        .desktop
+        .as_ref()
+        .is_some_and(|p| p.confirming.load(Ordering::Acquire))
+    {
+        return Ok(());
+    }
+    if let Some((pair, _, artifact, subject)) = initial_matching(host, relationship, None)? {
         host.ui.prompts.publish_confirmation("/accept",&subject,||host.ui.emitted("confirm",
             &format!("{}: разрешить переписку с аккаунтом {}? Сверьте identity. /accept — подтвердить.",pair.label,artifact.sender.account),json!({"command":"/accept","label":pair.label})))?;
     }
     Ok(())
 }
-fn approve(host: &Host, input: &decision::Input) -> Result<()> {
+pub(super) fn approve(host: &Host, input: &decision::Input) -> Result<()> {
     approve_action(host, input, || Ok(()))
 }
 pub(super) fn approve_action(
@@ -416,10 +510,41 @@ pub(super) fn approve_action(
     input: &decision::Input,
     after_save: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let (pair, peer, artifact, subject) =
-        initial_prompt(host)?.context("Сейчас нет показанного запроса")?;
+    let (pair, _, _, _) =
+        initial_for_input(host, input)?.context("Сейчас нет показанного запроса")?;
+    approve_bound(host, input, &pair, after_save)
+}
+// The GUI resolves the exact pair before scheduling its blocking action. A
+// second try_lock-based catalogue search could mistake ordinary contention for
+// a missing decision. Wait on that same pair, then revalidate the ticket and
+// current subject under the existing Local/signer boundary before any CAS.
+pub(super) fn approve_bound(
+    host: &Host,
+    input: &decision::Input,
+    pair: &Arc<Pair>,
+    after_save: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let expected = input
+        .ticket
+        .as_ref()
+        .and_then(|t| match &t.subject {
+            decision::Subject::Confirmation { command, subject } if command == "/accept" => {
+                Some(subject)
+            }
+            _ => None,
+        })
+        .context("No exact initial decision ticket")?;
     let _signer = host.signer.lock().map_err(|_| anyhow::anyhow!("Signer"))?;
     let mut l = pair.local.lock().map_err(|_| anyhow::anyhow!("Contact"))?;
+    let (peer, artifact) = l
+        .approval
+        .clone()
+        .context("Initial decision changed before application")?;
+    let subject = hash(&serde_json::to_vec(&(peer.to_string(), &artifact))?);
+    ensure!(
+        &subject == expected,
+        "Initial decision changed before application"
+    );
     host.ui
         .prompts
         .apply_confirmation(input, "/accept", &subject, &host.ui.stop, || {
@@ -430,7 +555,7 @@ pub(super) fn approve_action(
     Ok(())
 }
 
-fn continuity(
+pub(super) fn continuity(
     host: &Host,
     pair: &Pair,
     action: Option<&decision::Input>,
@@ -443,10 +568,97 @@ fn continuity(
         &host.ui,
         action,
         initial,
-        &std::env::current_exe()?,
+        &host.ui.cli_exe()?,
     );
     host.helper_outcome(&l)?;
     result
+}
+
+/// Shared terminal/GUI operation. The request is generated once at admission,
+/// retained on uncertainty, and never replaced inside the retry loop.
+pub(super) async fn send_message(
+    host: &Arc<Host>,
+    rel: String,
+    pair: Arc<Pair>,
+    slot: usize,
+    text: &str,
+    original: Option<[u8; 16]>,
+    operation: Option<RequestOperation>,
+    action: Option<u64>,
+) -> Result<()> {
+    let target = host.target(&rel, slot, &pair)?;
+    let request = if let Some(request) = original {
+        request
+    } else {
+        id(&artifact::id()?)?[..16]
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Request ID"))?
+    };
+    let new_message = operation.is_none();
+    let operation =
+        operation.unwrap_or_else(|| RequestOperation::Send(Zeroizing::new(text.to_owned())));
+    let h = host.clone();
+    let relationship = rel.clone();
+    let report = tokio::task::spawn_blocking(move || -> Result<_> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let result = pair.with_messenger(&h, &relationship, |m| {
+                let operation = match &operation {
+                    RequestOperation::Send(text) => RequestOperation::Send(text.clone()),
+                    RequestOperation::Status => RequestOperation::Status,
+                    RequestOperation::Retry => RequestOperation::Retry,
+                };
+                Ok(m.request(slot as u8, request, operation))
+            })?;
+            if matches!(result, Err("pending_request")) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            return Ok(result);
+        }
+    })
+    .await??;
+    match report {
+        Ok(report) => {
+            let mut value = serde_json::to_value(report)?;
+            value["relationship"] = json!(rel);
+            value["context"] = json!(target.context);
+            value["request_id"] = json!(artifact::hex(&request));
+            host.ui
+                .emit("result", super::super::terminal::send_notice(&value), value);
+        }
+        Err(code)
+            if matches!(
+                code,
+                "send_unavailable"
+                    | "pending_request"
+                    | "invalid_text"
+                    | "invalid_context"
+                    | "context_conflict"
+            ) =>
+        {
+            let notice = if new_message {
+                "Сообщение не принято; черновик сохранён. Проверьте прежнюю отправку и разрешение."
+            } else {
+                "Проверка исходной отправки не выполнена. Её результат не изменён; проверьте позже."
+            };
+            error(&host.ui, code, notice);
+            if let Some(port) = &host.ui.desktop {
+                port.send_problem(action, new_message, notice.into());
+            }
+        }
+        Err(code) => {
+            host.ui.emit("operation_error","Исход отправки не подтверждён. Исходная операция сохранена, если запись успела завершиться; /pending и /history — проверить. Не создавайте новое сообщение вместо неё.",json!({"code":code,"state":"unconfirmed","accepted":null,"queue_admission":null,"request_id":artifact::hex(&request),"relationship":rel,"context":target.context}));
+            if let Some(port) = &host.ui.desktop {
+                port.send_problem(
+                    action,
+                    false,
+                    "Проверяю исходную отправку; повтор новым сообщением не создан.".into(),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn run(
@@ -817,33 +1029,6 @@ pub(super) async fn run(
             );
             continue;
         }
-        let request: [u8; 16] = id(&artifact::id()?)?[..16]
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Request ID"))?;
-        let text = Zeroizing::new(text.to_owned());
-        let p = pair.clone();
-        let h = host.clone();
-        let relationship = rel.clone();
-        let report = tokio::task::spawn_blocking(move || -> Result<_> {
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                let result = p.with_messenger(&h, &relationship, |m| {
-                    Ok(m.request(slot as u8, request, RequestOperation::Send(text.clone())))
-                })?;
-                if matches!(result, Err("pending_request")) && std::time::Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
-                return Ok(result);
-            }
-        })
-        .await??;
-        match report {
-            Ok(report)=>{let mut value=serde_json::to_value(report)?;value["relationship"]=json!(rel);value["context"]=json!(target.context);value["request_id"]=json!(artifact::hex(&request));host.ui.emit("result",super::super::terminal::send_notice(&value),value);}
-            Err(code) if matches!(code,"send_unavailable"|"pending_request"|"invalid_text"|"invalid_context"|"context_conflict")=>error(&host.ui,code,"Сообщение не принято. Проверьте /pending и /status; прежнюю отправку не повторяйте новым текстом."),
-            Err(code)=>host.ui.emit("operation_error","Исход отправки не подтверждён. Исходная операция сохранена, если запись успела завершиться; /pending и /history — проверить. Не создавайте новое сообщение вместо неё.",
-                json!({"code":code,"state":"unconfirmed","accepted":null,"queue_admission":null,"request_id":artifact::hex(&request),"relationship":rel,"context":target.context})),
-        }
+        send_message(&host, rel, pair, slot, text, None, None, None).await?;
     }
 }

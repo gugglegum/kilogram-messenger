@@ -1,5 +1,6 @@
 //! Explicit first-dialog pilot for a single peer.
 mod dialog;
+pub(crate) use dialog::BoundedEdit;
 #[cfg(test)]
 mod tests;
 
