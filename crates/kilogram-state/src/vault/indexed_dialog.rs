@@ -16,6 +16,13 @@ macro_rules! profiled {
 }
 #[path = "indexed_dialog/backend.rs"]
 mod backend;
+#[path = "indexed_dialog/contacts.rs"]
+pub mod contacts;
+#[path = "indexed_dialog/contacts_root.rs"]
+mod contacts_root;
+#[path = "indexed_dialog/contacts_runtime.rs"]
+mod contacts_runtime;
+pub use contacts_runtime::*;
 #[path = "indexed_dialog/credits.rs"]
 mod credits;
 #[path = "indexed_dialog/history.rs"]
@@ -117,62 +124,118 @@ pub(crate) fn has_indexed_anchor(
     Ok(false)
 }
 
-struct Crypto {
+struct CryptoKeys {
     node: Zeroizing<Id>,
     value: Zeroizing<Id>,
     integrity: Zeroizing<Id>,
     lookup: Zeroizing<Id>,
     cursor: Zeroizing<Id>,
+}
+#[derive(Clone)]
+struct Crypto {
+    keys: std::sync::Arc<CryptoKeys>,
     incarnation: Id,
     contexts: [Id; 2],
     account: Id,
+    contacts: Option<(contacts::Directory, bool)>,
+}
+impl std::ops::Deref for Crypto {
+    type Target = CryptoKeys;
+    fn deref(&self) -> &Self::Target {
+        &self.keys
+    }
 }
 impl Crypto {
     fn new(master: &Id, incarnation: Id, contexts: [Id; 2], account: Id) -> Self {
         Self {
-            node: Zeroizing::new(blake3::derive_key("kilogram a3 v5 node encryption", master)),
-            value: Zeroizing::new(blake3::derive_key(
-                "kilogram a3 v5 value encryption",
-                master,
-            )),
-            integrity: Zeroizing::new(blake3::derive_key("kilogram a3 v5 integrity", master)),
-            lookup: Zeroizing::new(blake3::derive_key("kilogram a3 v5 lookup", master)),
-            cursor: Zeroizing::new(blake3::derive_key("kilogram a3 v5 cursor", master)),
+            keys: std::sync::Arc::new(CryptoKeys {
+                node: Zeroizing::new(blake3::derive_key("kilogram a3 v5 node encryption", master)),
+                value: Zeroizing::new(blake3::derive_key(
+                    "kilogram a3 v5 value encryption",
+                    master,
+                )),
+                integrity: Zeroizing::new(blake3::derive_key("kilogram a3 v5 integrity", master)),
+                lookup: Zeroizing::new(blake3::derive_key("kilogram a3 v5 lookup", master)),
+                cursor: Zeroizing::new(blake3::derive_key("kilogram a3 v5 cursor", master)),
+            }),
             incarnation,
             contexts,
             account,
+            contacts: None,
         }
     }
-    fn aad(&self, scope: u8, kind: &[u8], address: Id) -> Vec<u8> {
-        let mut aad = b"kilogram:a3:v5\0".to_vec();
-        aad.extend(self.incarnation);
-        aad.push(scope);
-        aad.extend(if scope < 48 {
-            self.contexts[usize::from(scope) / 24]
+    fn with_contacts(
+        mut self,
+        directory: contacts::Directory,
+        legacy_origin: bool,
+    ) -> Result<Self> {
+        directory.validate()?;
+        if legacy_origin
+            && directory
+                .relationships
+                .first()
+                .is_none_or(|r| r.contexts != self.contexts)
+        {
+            return Err(Error::Integrity("legacy crypto directory binding"));
+        }
+        self.contacts = Some((directory, legacy_origin));
+        Ok(self)
+    }
+    fn scope(&self, scope: u8) -> Result<contacts::Scope> {
+        let Some((directory, legacy)) = &self.contacts else {
+            return if scope < 64 {
+                Ok(contacts::Scope::Legacy(scope))
+            } else {
+                Err(Error::Bound("legacy crypto scope"))
+            };
+        };
+        if (48..64).contains(&scope) {
+            return Ok(if *legacy && (scope < 56 || scope == 63) {
+                contacts::Scope::Legacy(scope)
+            } else {
+                contacts::Scope::Account(scope)
+            });
+        }
+        let (ordinal, namespace) = if scope < 48 {
+            (scope / 24, scope % 24)
         } else {
-            self.account
-        });
+            (2 + (scope - 64) / 24, (scope - 64) % 24)
+        };
+        let context = directory.context(ordinal)?;
+        Ok(if *legacy && ordinal < 2 {
+            contacts::Scope::Legacy(scope)
+        } else {
+            contacts::Scope::Contact {
+                reference: context.reference(),
+                namespace,
+            }
+        })
+    }
+    fn aad(&self, scope: u8, kind: &[u8], address: Id) -> Result<Vec<u8>> {
+        let mut aad = self
+            .scope(scope)?
+            .prefix(self.incarnation, self.account, self.contexts)?;
         aad.extend((kind.len() as u16).to_be_bytes());
         aad.extend(kind);
         aad.extend(address);
-        aad
+        Ok(aad)
     }
-    fn address(&self, scope: u8, kind: &[u8], key: &[u8]) -> Id {
+    fn address(&self, scope: u8, kind: &[u8], key: &[u8]) -> Result<Id> {
         let mut h = blake3::Hasher::new_keyed(&self.lookup);
-        h.update(&self.aad(scope, kind, [0; 32]));
+        h.update(&self.aad(scope, kind, [0; 32])?);
         h.update(key);
-        *h.finalize().as_bytes()
+        Ok(*h.finalize().as_bytes())
     }
-    fn hash(&self, scope: u8, kind: &[u8], bytes: &[u8]) -> Id {
+    fn hash(&self, scope: u8, kind: &[u8], bytes: &[u8]) -> Result<Id> {
         let mut h = blake3::Hasher::new_keyed(&self.integrity);
-        h.update(&self.aad(scope, kind, [0; 32]));
+        h.update(&self.aad(scope, kind, [0; 32])?);
         h.update(bytes);
-        *h.finalize().as_bytes()
+        Ok(*h.finalize().as_bytes())
     }
     fn seal_node(&self, scope: u8, address: Id, plain: &[u8]) -> Result<Vec<u8>> {
         profiled!(
             NodeSeal,
-            seal(&self.node, &self.aad(scope, b"node", address), plain)
+            seal(&self.node, &self.aad(scope, b"node", address)?, plain)
         )
     }
     fn open_node(&self, scope: u8, address: Id, raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
@@ -180,9 +243,13 @@ impl Crypto {
             NodeOpen,
             open(
                 &self.node,
-                &self.aad(scope, b"node", address),
+                &self.aad(scope, b"node", address)?,
                 raw,
-                NODE_CAP,
+                if self.contacts.is_some() {
+                    types::CONTACT_NODE_CAP
+                } else {
+                    NODE_CAP
+                },
             )
         )
     }
@@ -222,6 +289,7 @@ enum RootLayout {
     Component5,
     Runtime6,
     Migrated7,
+    RuntimeContacts8,
 }
 
 #[derive(Clone)]
@@ -236,16 +304,21 @@ struct Root {
     generation: u64,
     commit_id: Id,
     request_digest: Id,
-    roots: [Summary; ROOTS],
+    roots: Box<[Summary; ROOTS]>,
     ledger: [credits::Ledger; 2],
+    contacts: Option<Box<contacts_root::ContactsRoot>>,
 }
 impl Root {
     fn encode(&self) -> Zeroizing<Vec<u8>> {
+        if self.layout == RootLayout::RuntimeContacts8 {
+            return self.encode_contacts();
+        }
         let mut out = Zeroizing::new(Vec::with_capacity(8192));
         match self.layout {
             RootLayout::Component5 => out.push(5),
             RootLayout::Runtime6 => out.extend_from_slice(b"\x06KGOD2RT\0\x00\x01"),
             RootLayout::Migrated7 => out.extend_from_slice(b"\x07KGOD2MG\0\x00\x01"),
+            RootLayout::RuntimeContacts8 => return self.encode_contacts(),
         }
         for id in [
             self.incarnation,
@@ -261,7 +334,7 @@ impl Root {
         out.extend(self.generation.to_be_bytes());
         out.extend(self.commit_id);
         out.extend(self.request_digest);
-        for summary in self.roots {
+        for summary in &self.roots[..types::LEGACY_ROOTS] {
             summary.encode(&mut out);
         }
         for ledger in &self.ledger {
@@ -272,6 +345,9 @@ impl Root {
     fn decode(raw: &[u8]) -> Result<Self> {
         if raw.len() > 32 * 1024 {
             return Err(Error::Integrity("anchor cap"));
+        }
+        if raw.first() == Some(&8) {
+            return Self::decode_contacts(raw);
         }
         let mut r = Reader::new(raw);
         let layout = match r.byte()? {
@@ -289,8 +365,8 @@ impl Root {
         let generation = r.u64()?;
         let commit_id = r.id()?;
         let request_digest = r.id()?;
-        let mut roots = [Summary::default(); ROOTS];
-        for s in &mut roots {
+        let mut roots = empty_roots()?;
+        for s in &mut roots[..types::LEGACY_ROOTS] {
             *s = Summary::decode(&mut r)?;
             if s.count == 0 && *s != Summary::default() {
                 return Err(Error::Integrity("empty root"));
@@ -314,6 +390,7 @@ impl Root {
             request_digest,
             roots,
             ledger,
+            contacts: None,
         };
         result.check()?;
         Ok(result)
@@ -321,7 +398,7 @@ impl Root {
     fn totals(&self) -> Result<([u64; 2], [u64; 2])> {
         let mut used = [0u64; 2];
         let mut reserved = [0u64; 2];
-        for summary in self.roots {
+        for summary in self.roots.iter() {
             for c in 0..2 {
                 used[c] = used[c]
                     .checked_add(summary.used[c])
@@ -334,6 +411,19 @@ impl Root {
         Ok((used, reserved))
     }
     fn check(&self) -> Result<()> {
+        if self.layout == RootLayout::RuntimeContacts8 {
+            return self.check_contacts();
+        }
+        // Legacy codecs/owners must never silently discard extended accounting.
+        if self.contacts.is_some() || self.roots.iter().any(Summary::extended) {
+            return Err(Error::Integrity("contacts accounting in legacy layout"));
+        }
+        if self.roots[types::LEGACY_ROOTS..]
+            .iter()
+            .any(|s| *s != Summary::default())
+        {
+            return Err(Error::Integrity("contact roots in legacy layout"));
+        }
         if self.contexts[0] == self.contexts[1]
             || self.account == [0; 32]
             || self.claim == [0; 32]
@@ -377,6 +467,7 @@ impl Root {
                     return Err(Error::Integrity("migrated root layout"));
                 }
             }
+            RootLayout::RuntimeContacts8 => return Err(Error::UnsupportedRuntimeProfile),
         }
         let (used, reserved) = self.totals()?;
         for c in 0..2 {
@@ -476,6 +567,7 @@ struct LoadedCore {
     backend: backend::BackendControl,
 }
 enum CommitInput {
+    Contacts(Box<contacts_runtime::AccountOperation>),
     Existing7(Box<migration7::live1::ExistingOperation7>),
     Legacy1(Box<migration7::live1::L1Operation>),
     Runtime2(Box<RuntimeOperation>),
@@ -500,7 +592,7 @@ enum CommitInput {
 }
 impl IndexedDialogVault {
     pub fn create(lease: StateDirectoryLock, claim: CreationClaim, config: Config) -> Result<Self> {
-        Self::create_inner(lease, claim, config, None, None)
+        Self::create_inner(lease, claim, config, None, None, false)
     }
     fn create_inner(
         lease: StateDirectoryLock,
@@ -508,6 +600,7 @@ impl IndexedDialogVault {
         config: Config,
         enrollment: Option<RuntimeEnrollment>,
         mut bootstrap_hook: Option<&mut dyn FnMut(RuntimeBootstrapPoint) -> Result<()>>,
+        contacts_account: bool,
     ) -> Result<Self> {
         for entry in fs::read_dir(lease.root())? {
             if entry?.file_name() != crate::LOCK_FILE {
@@ -516,7 +609,8 @@ impl IndexedDialogVault {
         }
         if claim.account == [0; 32]
             || claim.claim == [0; 32]
-            || claim.contexts[0] == claim.contexts[1]
+            || (!contacts_account && claim.contexts[0] == claim.contexts[1])
+            || (contacts_account && (claim.contexts != [[0; 32]; 2] || enrollment.is_none()))
         {
             return Err(Error::Bound("explicit owner/context claim"));
         }
@@ -538,7 +632,9 @@ impl IndexedDialogVault {
         let mut incarnation = [0; 32];
         getrandom::fill(&mut incarnation).map_err(|_| Error::Bound("random"))?;
         let root = Root {
-            layout: if enrollment.is_some() {
+            layout: if contacts_account {
+                RootLayout::RuntimeContacts8
+            } else if enrollment.is_some() {
                 RootLayout::Runtime6
             } else {
                 RootLayout::Component5
@@ -552,16 +648,25 @@ impl IndexedDialogVault {
             generation: 1,
             commit_id: [0; 32],
             request_digest: [0; 32],
-            roots: [Summary::default(); ROOTS],
-            ledger: [
-                credits::Ledger::new(config.logical_quota[0])?,
-                credits::Ledger::new(config.logical_quota[1])?,
-            ],
+            roots: empty_roots()?,
+            ledger: if contacts_account {
+                [
+                    credits::Ledger::migration_unfunded(0),
+                    credits::Ledger::migration_unfunded(0),
+                ]
+            } else {
+                [
+                    credits::Ledger::new(config.logical_quota[0])?,
+                    credits::Ledger::new(config.logical_quota[1])?,
+                ]
+            },
+            contacts: contacts_account
+                .then(|| Box::new(contacts_root::ContactsRoot::empty(config.logical_quota))),
         };
         if root.layout == RootLayout::Component5 {
             root.check()?;
         }
-        let crypto = Crypto::new(&key.master_key.0, incarnation, root.contexts, root.account);
+        let crypto = root.crypto(&key.master_key.0)?;
         let vault = EncryptedStateVault {
             root: lease.root().to_path_buf(),
             database,
@@ -584,8 +689,13 @@ impl IndexedDialogVault {
             tx.open_table(VALUES).map_err(db)?;
         }
         if let Some(enrollment) = enrollment {
-            result.root = result.bootstrap_runtime(&tx, enrollment)?;
+            result.root = if contacts_account {
+                result.bootstrap_account(&tx, enrollment)?
+            } else {
+                result.bootstrap_runtime(&tx, enrollment)?
+            };
         }
+        result.backend.contacts_reserve(result.root.contacts_physical_reserve()?)?;
         result.write_anchor(&tx, &result.root)?;
         if let Some(hook) = bootstrap_hook.as_mut() {
             hook(RuntimeBootstrapPoint::Staged)?;
@@ -659,24 +769,32 @@ impl IndexedDialogVault {
         if root.account != owner.account || root.claim != owner.claim {
             return Err(Error::OwnerMismatch);
         }
-        if root.layout != expected_layout {
+        if root.layout != expected_layout
+            && !(expected_layout == RootLayout::Runtime6
+                && root.layout == RootLayout::RuntimeContacts8)
+        {
             return Err(Error::UnsupportedRuntimeProfile);
+        }
+        if root
+            .contacts
+            .as_ref()
+            .is_some_and(|r| r.context_quotas != config.logical_quota)
+        {
+            return Err(Error::PolicyRejected(
+                "contacts quota configuration differs from committed allocation",
+            ));
         }
         // Configuration cannot confiscate previously committed obligations.
         let mut checked = root.clone();
         if root.layout != RootLayout::Migrated7 {
-            for c in 0..2 {
-                checked.ledger[c].quota = config.logical_quota[c];
+            for c in 0..root.context_count() {
+                checked.ledger_mut(c as u8)?.quota = config.logical_quota[c % 2];
             }
         }
         checked.check()?;
+        control.contacts_reserve(checked.contacts_physical_reserve()?)?;
         let root = checked;
-        let crypto = Crypto::new(
-            &key.master_key.0,
-            root.incarnation,
-            root.contexts,
-            root.account,
-        );
+        let crypto = root.crypto(&key.master_key.0)?;
         let vault = EncryptedStateVault {
             root: lease.root().to_path_buf(),
             database,
@@ -845,7 +963,7 @@ impl IndexedDialogVault {
             postcard::to_allocvec(&(expected, &mutations, &credits))
                 .map_err(|_| Error::Bound("request codec"))?,
         );
-        let digest = self.crypto.hash(0, b"commit-request", &request);
+        let digest = self.crypto.hash(0, b"commit-request", &request)?;
         self.commit_with(
             expected,
             id,
@@ -889,11 +1007,17 @@ impl IndexedDialogVault {
             RootLayout::Component5 => !matches!(
                 &input,
                 CommitInput::Runtime2(_)
+                    | CommitInput::Contacts(_)
                     | CommitInput::Migration7(_)
                     | CommitInput::Legacy1(_)
                     | CommitInput::Existing7(_)
             ),
-            RootLayout::Runtime6 => matches!(&input, CommitInput::Runtime2(_)),
+            RootLayout::Runtime6 => {
+                matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
+            }
+            RootLayout::RuntimeContacts8 => {
+                matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
+            }
             RootLayout::Migrated7 => {
                 matches!(
                     &input,
@@ -918,6 +1042,7 @@ impl IndexedDialogVault {
         let values = tx.open_table(VALUES).map_err(db)?;
         let mut w = Work::new(&nodes, &values, &self.crypto, self.root.clone());
         match &input {
+            CommitInput::Contacts(op) => w.account_check(op, id == self.root.commit_id)?,
             CommitInput::Existing7(op) => w.existing_check7(op, id == self.root.commit_id)?,
             CommitInput::Legacy1(op) => w.l1_check(op, id == self.root.commit_id)?,
             CommitInput::Runtime2(op) => w.runtime_check(op, id == self.root.commit_id)?,
@@ -974,6 +1099,7 @@ impl IndexedDialogVault {
             return Err(Error::StaleGeneration);
         }
         match input {
+            CommitInput::Contacts(op) => w.account_apply(*op)?,
             CommitInput::Existing7(op) => w.existing_apply7(*op)?,
             CommitInput::Legacy1(op) => w.l1_apply(*op)?,
             CommitInput::Runtime2(op) => w.runtime_apply(*op)?,
@@ -1031,12 +1157,13 @@ impl IndexedDialogVault {
             }
         }
         w.root.check()?;
+        self.backend.contacts_reserve(w.root.contacts_physical_reserve()?)?;
         w.tree.seal_changes()?;
         // Runtime's bounded IPC/QUIC queues, two prefetch windows and crypto caches
         // retain a separate 32 MiB arena while this single writer is in flight.
         let runtime_buffers = if matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::Migrated7
+            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8
         ) {
             32 * 1024 * 1024
         } else {
@@ -1051,8 +1178,9 @@ impl IndexedDialogVault {
         {
             return Err(Error::Bound("history app-owned buffers"));
         }
-        let duplicate =
-            w.tree.changed.is_empty() && w.changed.is_empty() && w.root.ledger == self.root.ledger;
+        let duplicate = w.tree.changed.is_empty()
+            && w.changed.is_empty()
+            && w.root.encode() == self.root.encode();
         let mut report = CommitReport {
             generation: self.root.generation,
             commit_id: self.root.commit_id,
@@ -1104,8 +1232,8 @@ impl IndexedDialogVault {
         if Root::decode(&plain)?.encode() != self.root.encode() {
             // A configured quota change is applied below, not a second writer's state.
             let mut old = Root::decode(&plain)?;
-            for c in 0..2 {
-                old.ledger[c].quota = self.root.ledger[c].quota;
+            for c in 0..self.root.context_count() {
+                old.ledger_mut(c as u8)?.quota = self.root.ledger(c as u8)?.quota;
             }
             if old.encode() != self.root.encode() {
                 return Err(Error::StaleGeneration);
@@ -1243,6 +1371,7 @@ impl IndexedDialogVault {
             return Err(e);
         }
         self.root = new_root;
+        self.crypto = self.crypto.rebind(&self.root)?;
         report.generation = self.root.generation;
         report.commit_id = id;
         report.encoded_plan_bytes = plan as u64;
@@ -1307,7 +1436,7 @@ struct Work<
 > {
     tree: tree::Tree<'a, N>,
     values: &'a V,
-    crypto: &'a Crypto,
+    crypto: Crypto,
     root: Root,
     changed: BTreeMap<Id, Option<Vec<u8>>>,
     // First mutation captures the committed charge, never an intermediate overlay.
@@ -1321,7 +1450,8 @@ struct Work<
     verified_values: verified_values::VerifiedValues,
     #[cfg(test)]
     profile_work: u64,
-    settled: [bool; 2],
+    settled: [bool; types::OWNERS],
+    runtime_scope: Option<u8>,
 }
 impl<
     'a,
@@ -1329,11 +1459,11 @@ impl<
     V: ReadableTable<&'static [u8], &'static [u8]>,
 > Work<'a, N, V>
 {
-    fn new(nodes: &'a N, values: &'a V, crypto: &'a Crypto, root: Root) -> Self {
+    fn new(nodes: &'a N, values: &'a V, crypto: &Crypto, root: Root) -> Self {
         Self {
             tree: tree::Tree::new(nodes, crypto),
             values,
-            crypto,
+            crypto: crypto.clone(),
             root,
             changed: BTreeMap::new(),
             baseline_charge: BTreeMap::new(),
@@ -1346,7 +1476,8 @@ impl<
             verified_values: verified_values::VerifiedValues::default(),
             #[cfg(test)]
             profile_work: profile::new_work(),
-            settled: [false; 2],
+            settled: [false; types::OWNERS],
+            runtime_scope: None,
         }
     }
     fn get(&mut self, key: Key) -> Result<Option<Vec<u8>>> {
@@ -1354,8 +1485,34 @@ impl<
         profile::get(self.profile_work, key.slot()? as u8, key.bytes);
         profiled!(ValueGet, self.get_verified(key))
     }
+    fn check_key(&self, key: Key) -> Result<()> {
+        if key.namespace == Namespace::Account {
+            if self.root.layout != RootLayout::RuntimeContacts8
+                || usize::from(key.context) != contacts::MAX_CONTEXTS
+            {
+                return Err(Error::Bound("account metadata layout"));
+            }
+        } else {
+            self.root.context_id(key.context)?;
+            if self.root.layout != RootLayout::RuntimeContacts8
+                && (key.slot()? >= types::LEGACY_ROOTS
+                    || matches!(
+                        key.namespace,
+                        Namespace::Author3 | Namespace::Author4 | Namespace::GlobalRequest
+                    ))
+            {
+                return Err(Error::Bound("contacts key in legacy layout"));
+            }
+        }
+        self.crypto.scope(key.slot()? as u8)?;
+        Ok(())
+    }
+    fn value_charge(&self, length: usize) -> u64 {
+        length as u64 + 41 + 32 + 2 * self.tree.node_cap() as u64
+    }
     fn get_verified(&mut self, key: Key) -> Result<Option<Vec<u8>>> {
         let slot = key.slot()?;
+        self.check_key(key)?;
         if self.root.incarnation != self.crypto.incarnation
             || self.root.contexts != self.crypto.contexts
             || self.root.account != self.crypto.account
@@ -1395,7 +1552,7 @@ impl<
         else {
             return Err(Error::Integrity("value leaf"));
         };
-        let address = self.crypto.address(slot as u8, b"value", &key.bytes);
+        let address = self.crypto.address(slot as u8, b"value", &key.bytes)?;
         let raw = if let Some(value) = self.changed.get(&address) {
             value.clone().ok_or(Error::Integrity("removed value"))?
         } else {
@@ -1416,18 +1573,18 @@ impl<
             ValueOpen,
             open(
                 &self.crypto.value,
-                &self.crypto.aad(slot as u8, b"value", address),
+                &self.crypto.aad(slot as u8, b"value", address)?,
                 &raw,
                 MAX_VALUE + 41,
             )
         )?;
         if plain.len() as u64 != length
-            || profiled!(ValueCheck, self.crypto.hash(slot as u8, b"value", &plain)) != hash
+            || profiled!(ValueCheck, self.crypto.hash(slot as u8, b"value", &plain))? != hash
         {
             return Err(Error::Integrity("value digest/length"));
         }
-        if key.namespace.author()
-            && (plain.len() != 64 || plain[..32] != self.root.contexts[usize::from(owner)])
+        if (key.namespace.author() || key.namespace == Namespace::GlobalRequest)
+            && (plain.len() != 64 || plain[..32] != self.root.context_id(owner)?)
         {
             return Err(Error::Integrity("author scope"));
         }
@@ -1446,10 +1603,8 @@ impl<
             .verified_values
             .copy(key.slot()? as u8, key.bytes, root)?;
         if let (Some(version), Some(value)) = (version, value.as_ref())
-            && key.namespace.author()
-            && (value.len() != 64
-                || version.owner > 1
-                || value[..32] != self.root.contexts[usize::from(version.owner)])
+            && (key.namespace.author() || key.namespace == Namespace::GlobalRequest)
+            && (value.len() != 64 || value[..32] != self.root.context_id(version.owner)?)
         {
             return Err(Error::Integrity("cached Author scope"));
         }
@@ -1473,6 +1628,7 @@ impl<
                 .map(Vec::capacity)
                 .sum::<usize>()
             + std::mem::size_of::<Root>()
+            + std::mem::size_of::<Summary>() * ROOTS
             + 3 * (MAX_VALUE + 41)
     }
     fn change_value(&mut self, address: Id, value: Option<Vec<u8>>) -> Result<()> {
@@ -1519,6 +1675,9 @@ impl<
         if key.namespace == Namespace::Admission && (value.len() != 65 || value[0] != 5) {
             return Err(Error::Bound("admission value"));
         }
+        if key.namespace == Namespace::GlobalRequest && value.len() != 64 {
+            return Err(Error::Bound("global request value"));
+        }
         if key.namespace == Namespace::Projection {
             ProjectionValue::decode(value)?;
         }
@@ -1551,8 +1710,8 @@ impl<
                 return Err(Error::Conflict);
             }
         }
-        if key.namespace.author()
-            && (value.len() != 64 || value[..32] != self.root.contexts[usize::from(key.context)])
+        if (key.namespace.author() || key.namespace == Namespace::GlobalRequest)
+            && (value.len() != 64 || value[..32] != self.root.context_id(key.context)?)
         {
             return Err(Error::Bound("author context/EventId value"));
         }
@@ -1563,22 +1722,29 @@ impl<
             tree::Body::Leaf { charge, .. } => charge,
             _ => 0,
         });
-        let leaf = tree::leaf(
+        let charge = self.value_charge(value.len());
+        let mut leaf = tree::leaf(
             key.bytes,
-            self.crypto.hash(slot as u8, b"value", value),
+            self.crypto.hash(slot as u8, b"value", value)?,
             value.len() as u64,
             key.context,
             reserved,
         );
-        let charge = value.len() as u64 + 41 + 32 + 2 * NODE_CAP as u64;
+        if let tree::Body::Leaf {
+            charge: ref mut paid,
+            ..
+        } = leaf.body
+        {
+            *paid = charge;
+        }
         let baseline = *self.baseline_charge.entry(key).or_insert(old_charge);
         self.new_charge.insert(key, charge.saturating_sub(baseline));
-        let address = self.crypto.address(slot as u8, b"value", &key.bytes);
+        let address = self.crypto.address(slot as u8, b"value", &key.bytes)?;
         let encrypted = profiled!(
             ValueSeal,
             seal(
                 &self.crypto.value,
-                &self.crypto.aad(slot as u8, b"value", address),
+                &self.crypto.aad(slot as u8, b"value", address)?,
                 value,
             )
         )?;
@@ -1611,11 +1777,20 @@ impl<
         self.root.roots[slot] = self
             .tree
             .remove(slot as u8, self.root.roots[slot], key.bytes)?;
-        self.change_value(self.crypto.address(slot as u8, b"value", &key.bytes), None)?;
+        self.change_value(self.crypto.address(slot as u8, b"value", &key.bytes)?, None)?;
         self.verified_values
             .insert(slot as u8, key.bytes, self.root.roots[slot], None, None);
         Ok(())
     }
+}
+fn empty_roots() -> Result<Box<[Summary; ROOTS]>> {
+    // Allocate the fixed bounded array directly on the heap. Putting the
+    // enlarged value inside every Root/Work/async move exhausts Windows' small
+    // default stacks before the single-owner operation can run.
+    vec![Summary::default(); ROOTS]
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| Error::Bound("fixed root storage"))
 }
 
 #[cfg(test)]

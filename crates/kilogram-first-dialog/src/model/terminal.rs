@@ -87,6 +87,17 @@ fn lock(home: &Path) -> AccessResult<File> {
         Ok(file)
     }
 }
+pub(super) fn account_lock(home: &Path) -> anyhow::Result<(std::path::PathBuf, File)> {
+    directory(home).map_err(|_| anyhow::anyhow!("Account directory conflict"))?;
+    fs::create_dir_all(home)?;
+    directory(home).map_err(|_| anyhow::anyhow!("Account directory conflict"))?;
+    let home = fs::canonicalize(home)?;
+    if metadata(&home.join("setup.json")).map_err(|_|anyhow::anyhow!("Account header conflict"))?.is_some_and(|m|!m.is_file()) {
+        anyhow::bail!("Account header is not a regular file");
+    }
+    let file = lock(&home).map_err(|e| anyhow::anyhow!("Account ownership: {e:?}"))?;
+    Ok((home, file))
+}
 
 impl Setup {
     pub fn begin_terminal(home: &Path) -> AccessResult<Self> {

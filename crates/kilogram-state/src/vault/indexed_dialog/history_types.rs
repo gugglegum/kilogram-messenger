@@ -85,7 +85,7 @@ impl PreparedReadable {
 
 impl HistoryExtras {
     pub(super) fn check_bound(&self) -> Result<()> {
-        if self.auth.len() > 2 || self.author_slot.is_some_and(|s| s > 2) {
+        if self.auth.len() > 2 || self.author_slot.is_some_and(|s| s > 4) {
             return Err(Error::Bound("history extras"));
         }
         for auth in &self.auth {

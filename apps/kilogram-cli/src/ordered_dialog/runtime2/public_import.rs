@@ -8,6 +8,7 @@ pub(super) struct PublicImport2 {
     length: usize,
     bytes: Vec<u8>,
     deadline: Instant,
+    account_command: bool,
 }
 impl Owner2 {
     pub(super) fn expire_public_import(&mut self) {
@@ -20,6 +21,12 @@ impl Owner2 {
         }
     }
     pub(super) fn public_import_begin(&mut self, length: usize, expected: Id) -> Result<Id> {
+        self.bounded_import_begin(length,expected,false)
+    }
+    pub(super) fn account_import_begin(&mut self,length:usize,expected:Id)->Result<Id>{
+        self.bounded_import_begin(length,expected,true)
+    }
+    fn bounded_import_begin(&mut self, length: usize, expected: Id, account_command:bool) -> Result<Id> {
         ensure!((1..=96 * 1024).contains(&length), "context artifact cap");
         ensure!(
             self.public_import
@@ -34,6 +41,7 @@ impl Owner2 {
             length,
             bytes: Vec::with_capacity(length),
             deadline: Instant::now() + Duration::from_secs(30),
+            account_command,
         });
         Ok(id)
     }
@@ -59,22 +67,28 @@ impl Owner2 {
         Ok(())
     }
     pub(super) fn public_import_finish(&mut self, id: Id) -> Result<()> {
+        let bytes=self.import_take(id,false)?;
+        let before = self.repository.generation();
+        admin::install(&mut self.repository, &bytes)?;
+        if self.repository.generation() != before {
+            self.invalidate();
+        }
+        Ok(())
+    }
+    pub(super) fn account_import_take(&mut self,id:Id)->Result<Vec<u8>>{self.import_take(id,true)}
+    fn import_take(&mut self,id:Id,account_command:bool)->Result<Vec<u8>>{
         let p = self
             .public_import
             .take()
             .context("public artifact transfer missing")?;
         ensure!(
             p.id == id
+                && p.account_command==account_command
                 && Instant::now() < p.deadline
                 && p.bytes.len() == p.length
                 && wire::hash(b"", &p.bytes) == p.expected,
             "public artifact complete/hash/deadline"
         );
-        let before = self.repository.generation();
-        admin::install(&mut self.repository, &p.bytes)?;
-        if self.repository.generation() != before {
-            self.invalidate();
-        }
-        Ok(())
+        Ok(p.bytes)
     }
 }

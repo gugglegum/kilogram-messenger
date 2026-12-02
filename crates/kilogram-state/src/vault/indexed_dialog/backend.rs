@@ -31,12 +31,36 @@ struct Control {
     stats: BackendStats,
     write_epoch: u64,
     grown_since_sync: bool,
+    contacts_reserve: u64,
+    retained_external: u64,
     #[cfg(any(test, debug_assertions))]
     fault: Option<(&'static str, u64)>,
 }
 #[derive(Clone, Debug, Default)]
 pub(super) struct BackendControl(Arc<Mutex<Control>>);
 impl BackendControl {
+    /// Budget reservation, not an OS allocation or a free-space promise. The
+    /// SAME backend enforces it for every subsequent file growth.
+    pub fn contacts_reserve(&self, bytes: u64) -> Result<()> {
+        let mut c = self
+            .0
+            .lock()
+            .map_err(|_| Error::Integrity("backend lock"))?;
+        if c.stats
+            .length
+            .checked_add(c.retained_external)
+            .and_then(|n| n.checked_add(HEADROOM))
+            .and_then(|n| n.checked_add(bytes))
+            .is_none_or(|n| n > c.stats.physical_quota)
+        {
+            return Err(Error::ConfiguredCapacity {
+                requested: c.stats.length,
+                quota: c.stats.physical_quota,
+            });
+        }
+        c.contacts_reserve = bytes;
+        Ok(())
+    }
     pub fn stats(&self) -> Result<BackendStats> {
         Ok(self
             .0
@@ -136,6 +160,7 @@ impl Backend {
             .stats
             .length = file.metadata()?.len();
         control.lock()?.stats.physical_quota = config.physical_quota;
+        control.lock()?.retained_external = config.retained_external_bytes;
         Ok((
             Self {
                 file: Mutex::new(file),
@@ -173,7 +198,8 @@ impl StorageBackend for Backend {
             c.stats.last_requested_length = len;
             let total = len
                 .checked_add(self.config.retained_external_bytes)
-                .and_then(|v| v.checked_add(HEADROOM));
+                .and_then(|v| v.checked_add(HEADROOM))
+                .and_then(|v| v.checked_add(c.contacts_reserve));
             if total.is_none_or(|v| v > self.config.physical_quota) {
                 c.stats.last_failure = Some("ConfiguredCapacity".into());
                 return Err(io::Error::other(format!(
@@ -183,7 +209,10 @@ impl StorageBackend for Backend {
             }
         }
         let t = Instant::now();
-        if len > old && free_space(&self.root)? < len - old + HEADROOM {
+        let protected = HEADROOM
+            .checked_add(self.control.lock()?.contacts_reserve)
+            .ok_or_else(|| io::Error::other("protected physical reserve overflow"))?;
+        if len > old && free_space(&self.root)? < len - old + protected {
             self.control.lock()?.stats.last_failure = Some("ObservedFreeSpace".into());
             return Err(io::Error::other("ObservedFreeSpace; not an OS reservation"));
         }

@@ -146,7 +146,7 @@ fn migration_s5_budget_authentication_and_scratch_digest() -> TestResult {
     );
     w.migration_budget_put(&profile, MigrationStage::Copying)?;
     let digest = w.migration_output_digest(profile.mid)?;
-    let parent = w.root.roots;
+    let parent = w.root.roots.clone();
     for kind in [2, 3] {
         w.put(
             migration_key(profile.mid, kind, b"")?,

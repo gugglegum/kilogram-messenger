@@ -1,0 +1,530 @@
+//! Disposable real owner/IPC, production restore/decision dispatcher, and the
+//! production control loop. Controlled I/O is labelled; no physical crash claim.
+use super::*;
+
+fn image(name: &str) -> Result<PathBuf> {
+    Ok(PathBuf::from(
+        std::env::var_os("KILOGRAM_CS_TEST_IMAGE_ROOT").context("Explicit candidate images")?,
+    )
+    .join(name))
+}
+fn create_blocking(home: &Path) -> Result<Profile> {
+    let mut profile = Profile::acquire(home)?;
+    let output = helper::run_account(
+        &image("kilogram-bootstrap.exe")?,
+        &profile.header.workspace,
+        &profile.header.local_id,
+        Arc::new(AtomicBool::new(false)),
+    )?;
+    profile.accept(output)?;
+    profile.acknowledge()?;
+    Ok(profile)
+}
+async fn create(home: &Path) -> Result<Profile> {
+    let home = home.to_owned();
+    tokio::task::spawn_blocking(move || create_blocking(&home)).await?
+}
+async fn scoped_store(host: &Host, id: &str) -> Result<Arc<RuntimePairStore>> {
+    let (client, doc, id) = (host.client.clone(), host.doc.clone(), id.to_owned());
+    tokio::task::spawn_blocking(move || RuntimePairStore::new(client, doc, id)).await?
+}
+struct Fixture {
+    profile: Profile,
+    host: Arc<Host>,
+    session: Option<AccountSession>,
+    ingress: decision::Ingress,
+}
+impl Fixture {
+    async fn open(profile: Profile, legacy_budget: bool) -> Result<Self> {
+        let relay = if let Some(digest) = &profile.header.network_digest {
+            account_network::HostNetwork::load(&profile.home, &profile.ready()?, digest)?
+                .relay
+                .clone()
+        } else {
+            "https://relay.example/".into()
+        };
+        let doc = route(&profile.home, profile.ready()?, &relay, false);
+        let start = doc.clone();
+        let session = tokio::task::spawn_blocking(move || {
+            AccountSession::start(
+                start,
+                &image("kilogram-cli.exe")?,
+                Arc::new(AtomicBool::new(false)),
+            )
+        })
+        .await??;
+        let (ui, ingress) = Ui::channel(true);
+        let host = Arc::new(Host {
+            doc,
+            client: session.client.clone().context("IPC")?,
+            ownership: profile.ownership.clone(),
+            pairs: Mutex::new(BTreeMap::new()),
+            signer: Mutex::new(()),
+            changes: Arc::new(tokio::sync::Notify::new()),
+            endpoint: Mutex::new(None),
+            permits: if legacy_budget {
+                control_budget::ControlBudget::legacy()
+            } else {
+                control_budget::ControlBudget::new()
+            },
+            policy: RoutePolicy::Auto,
+            ui,
+            helper_failed: AtomicBool::new(false),
+        });
+        let mut fixture = Self {
+            profile,
+            host,
+            session: Some(session),
+            ingress,
+        };
+        let work = fixture.host.clone();
+        let loaded = tokio::task::spawn_blocking(move || -> Result<()> {
+            for entry in work.catalogue()?["pairs"].as_array().context("Catalogue")? {
+                let id = entry["relationship"].as_str().context("Relationship")?;
+                let pair = work.load_pair(id)?;
+                work.pairs
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Pairs"))?
+                    .insert(id.into(), pair);
+            }
+            Ok(())
+        })
+        .await
+        .context("Fixture catalogue join")
+        .and_then(|v| v);
+        if let Err(primary) = loaded {
+            let cleanup = fixture.close().await;
+            return Err(primary.context(format!("Fixture startup cleanup: {cleanup:?}")));
+        }
+        Ok(fixture)
+    }
+    async fn close(&mut self) -> Result<()> {
+        self.host.ui.stop.store(true, Ordering::Release);
+        if let Some(mut session) = self.session.take() {
+            let stop = tokio::task::spawn_blocking(move || {
+                let stop = session.finish();
+                drop(session);
+                stop
+            })
+            .await?;
+            ensure!(
+                stop.graceful && !stop.forced && stop.reaped && stop.eof,
+                "Fixture ordinary closure {stop:?}"
+            );
+        }
+        Ok(())
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(mut session) = self.session.take() {
+            let _ = std::thread::spawn(move || {
+                let stop = session.finish();
+                eprintln!("FIXTURE_FALLBACK_CLOSE {stop:?}");
+                drop(session);
+            })
+            .join();
+        }
+    }
+}
+fn identity(profile: &Profile) -> Result<artifact::Identity> {
+    let info = profile.ready()?;
+    artifact::Identity::new(
+        &model::read(&info.credential_file, 16 * 1024)?,
+        &model::read(&info.authority_file, 16 * 1024)?,
+    )
+}
+fn pair_record(
+    host: &Host,
+    remote: &Profile,
+    joined: bool,
+    endpoint: EndpointId,
+) -> Result<PairRecord> {
+    let invitation = artifact::id()?;
+    let contexts = [artifact::id()?, artifact::id()?];
+    let relationship = kilogram_first_dialog::account::relationship(&invitation, &contexts)?;
+    let state = PeerNetwork {
+        version: 2,
+        initiator: joined,
+        token: artifact::id()?,
+        relay: host.doc.route.relay.clone().context("Relay")?,
+        peer: joined.then(|| endpoint.to_string()),
+        peer_address: None,
+        diagnostic_relay_only: false,
+    };
+    Ok(PairRecord {
+        version: 1,
+        relationship: relationship.clone(),
+        label: "Pending".into(),
+        home: host.doc.home.join("contacts").join(&relationship),
+        record: model::Record {
+            version: 1,
+            local_id: host.doc.public.claim.clone(),
+            invitation,
+            contexts: contexts.clone(),
+            workspace: host.doc.public.workspace_dir.clone(),
+            peer: if joined {
+                Some(identity(remote)?)
+            } else {
+                None
+            },
+            joined,
+            acknowledged: true,
+            public: Some(host.doc.public.pair(contexts.clone())?),
+            consent: None,
+            renewal: None,
+            connection: None,
+        },
+        approved: false,
+        sealed_network: account_network::seal_pair(
+            &host.doc.public,
+            &relationship,
+            &contexts,
+            &state,
+        )?,
+    })
+}
+fn take(host: &Host) -> Result<decision::Input> {
+    host.ui
+        .input
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Input"))?
+        .try_recv()
+        .map_err(Into::into)
+}
+
+#[tokio::test]
+async fn multi_contact_correction_approval_gaps_restore_fresh_exact_decision() -> Result<()> {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/usable-peer-chat/native-approval-correction");
+    std::fs::create_dir_all(&base)?;
+    for joined in [true, false] {
+        let dir = tempfile::Builder::new().prefix("gap-").tempdir_in(&base)?;
+        let a = create(&dir.path().join("A")).await?;
+        let remote = create(&dir.path().join("B")).await?;
+        let home = a.home.clone();
+        let mut fixture = Fixture::open(a, false).await?;
+        let result=async{
+            let endpoint=SecretKey::generate().public();
+            let record=pair_record(&fixture.host,&remote,joined,endpoint)?;let id=record.relationship.clone();
+            let generation=fixture.host.client.command(json!({"op":"catalogue"})).await?["generation"].as_u64().context("Generation")?;
+            let pair=display::persist_pair(&fixture.host,record,generation).await?;
+            if !joined{
+                let remote=identity(&remote)?;let own=&fixture.host.doc.public;
+                let mut local=pair.local.lock().map_err(|_|anyhow::anyhow!("Local"))?;
+                let setup=local.setup.as_ref().context("Setup")?;
+                let candidate=Artifact{version:1,kind:Kind::Reply,mode:"ordered-dialog-v2".into(),invitation:setup.record.invitation.clone(),contexts:setup.record.contexts.clone(),sender:remote,
+                    recipient:Some(artifact::Recipient{account:own.account_id,device:own.device_id})};
+                local.request_approval(endpoint,&candidate)?;
+            }
+            display::show_initial(&fixture.host)?;fixture.ingress.line("/accept".into())?;let old=take(&fixture.host)?;
+            fixture.ingress.line("/accept".into())?;let stale=take(&fixture.host)?;
+            if !joined{
+                let h=fixture.host.clone();
+                let interrupted=tokio::task::spawn_blocking(move||display::approve_action(&h,&old,||bail!("controlled interruption after actual peer/network CAS"))).await?;
+                ensure!(interrupted.is_err(),"Gap not exercised");
+            }
+            let store=scoped_store(&fixture.host,&id).await?;
+            let h=fixture.host.clone();let s=store.clone();
+            let before=tokio::task::spawn_blocking(move||->Result<_>{
+                let before=s.load()?;ensure!(!before.approved&&before.record.peer.is_some(),"Real unapproved gap missing");
+                ensure!(before.record.consent.is_none(),"Signing before approval");
+                let record_hash=hash(&serde_json::to_vec(&before.record)?);
+                ensure!(h.client.blocking(json!({"op":"begin-install","relationship":before.relationship,"record_hash":record_hash})).is_err(),"Install before approval");Ok(before)
+            }).await??;
+            drop(pair);drop(store);
+            // Close the actual writer and release every retained Setup object.
+            fixture.close().await?;drop(fixture);
+            let profile=Profile::acquire(&home)?;let mut reopened=Fixture::open(profile,false).await?;
+            let h=reopened.host.clone();let restored=display::initial_prompt(&h)?.context("Fresh restored decision missing")?;
+            ensure!(restored.1==endpoint&&restored.2.sender==before.record.peer.clone().context("Peer")?&&restored.2.contexts==before.record.contexts,"Restored subject changed");
+            let pair=restored.0;drop(restored.2);
+            let s=scoped_store(&h,&id).await?;
+            let current=tokio::task::spawn_blocking({let s=s.clone();move||s.load()}).await??;
+            ensure!(!current.approved&&current.record.invitation==before.record.invitation&&current.sealed_network==before.sealed_network,"Reopen altered durable subject");
+            display::show_initial(&h)?;
+            let reached=Arc::new(AtomicBool::new(false));let marker=reached.clone();
+            let rejected=tokio::task::spawn_blocking({let h=h.clone();move||display::approve_action(&h,&stale,||{marker.store(true,Ordering::Release);Ok(())})}).await?;
+            ensure!(rejected.is_err()&&!reached.load(Ordering::Acquire),"Old UI decision reached a durable transition after reopen");
+            display::show_initial(&h)?;reopened.ingress.line("/accept".into())?;let fresh=take(&h)?;
+            tokio::task::spawn_blocking({let h=h.clone();move||display::approve_action(&h,&fresh,||Ok(()))}).await??;
+            let actual=tokio::task::spawn_blocking(move||s.load()).await??;
+            ensure!(actual.approved&&actual.record.peer==before.record.peer&&actual.record.contexts==before.record.contexts,"Exact approval not committed");
+            ensure!(pair.local.lock().map_err(|_|anyhow::anyhow!("Local"))?.account_approved==Some(true),"Durable approval not cached");
+            drop(pair);drop(h);reopened.close().await?;
+            println!("APPROVAL_GAP_PASS joined={joined} real_owner_CAS=true real_writer_reopen=true exact_fresh_dispatch=true no_implicit_sign_or_install=true");
+            Ok::<_,anyhow::Error>(())
+        }.await;
+        result?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_contact_correction_production_control_loop_reserves_incoming_progress() -> Result<()>
+{
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/usable-peer-chat/native-control-correction");
+    std::fs::create_dir_all(&base)?;
+    for legacy in [true, false] {
+        let dir = tempfile::Builder::new()
+            .prefix("control-")
+            .tempdir_in(&base)?;
+        let profile = create(&dir.path().join("A")).await?;
+        let mut fixture = Fixture::open(profile, legacy).await?;
+        let mut endpoints = Vec::new();
+        let mut slow = tokio::task::JoinSet::new();
+        let (release, released) = tokio::sync::watch::channel(false);
+        let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut token = None;
+        for n in 0..2 {
+            let endpoint =
+                kilogram_transport_iroh::endpoint_builder_with_relay(RoutePolicy::DirectOnly, None)
+                    .alpns(vec![ALPN.to_vec()])
+                    .bind()
+                    .await?;
+            let state = PeerNetwork {
+                version: 2,
+                initiator: false,
+                token: artifact::id()?,
+                relay: "https://relay.example/".into(),
+                peer: Some(endpoint.id().to_string()),
+                peer_address: Some(endpoint.addr()),
+                diagnostic_relay_only: false,
+            };
+            if n == 0 {
+                token = Some(state.token.clone());
+            }
+            // These key-free pair projections isolate ONLY control I/O, not
+            // storage or consent acceptance. The public triangle test supplies
+            // real installed two-contact accounts separately.
+            let contexts = [artifact::id()?, artifact::id()?];
+            let invitation = artifact::id()?;
+            let artifact = Artifact {
+                version: 1,
+                kind: Kind::Invite,
+                mode: "ordered-dialog-v2".into(),
+                invitation,
+                contexts: contexts.clone(),
+                sender: identity(&fixture.profile)?,
+                recipient: None,
+            };
+            let id = hash(&artifact.encode()?);
+            let local = Local {
+                _ownership: fixture.profile.ownership.clone(),
+                home: fixture.profile.home.clone(),
+                setup: None,
+                state,
+                legacy_key: None,
+                account_store: None,
+                account_approved: None,
+                public: Public {
+                    artifact,
+                    consent: None,
+                    locators: None,
+                    address: None,
+                    renewal: None,
+                },
+                changes: fixture.host.changes.clone(),
+                ui: fixture.host.ui.clone(),
+                ready: false,
+                chat_started: false,
+                incoming: None,
+                peer_identity: None,
+                approval: None,
+                incoming_renewal: None,
+                renew_requested: false,
+            };
+            fixture
+                .host
+                .pairs
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Pairs"))?
+                .insert(
+                    id.clone(),
+                    Arc::new(Pair {
+                        label: format!("slow{n}"),
+                        invitation_digest: id,
+                        contexts,
+                        home: fixture.profile.home.clone(),
+                        local: Arc::new(Mutex::new(local)),
+                        messenger: Mutex::new(None),
+                    }),
+                );
+            let server = endpoint.clone();
+            let seen = held.clone();
+            let mut stop = released.clone();
+            slow.spawn(async move {
+                let incoming=tokio::select!{_=stop.wait_for(|v|*v)=>return Ok::<_,anyhow::Error>(()),incoming=server.accept()=>incoming.context("Slow server closed")?};
+                let connection=timeout(Duration::from_secs(5),incoming).await??;
+                let (_send,mut recv)=timeout(Duration::from_secs(5),connection.accept_bi()).await??;
+                let _:Request=serde_json::from_slice(&receive(&mut recv).await?)?;
+                seen.fetch_add(1,Ordering::AcqRel);
+                tokio::select!{_=stop.wait_for(|v|*v)=>{},_=connection.closed()=>{}};
+                connection.close(0u32.into(),b"controlled slow IO finished");Ok(())
+            });
+            endpoints.push(endpoint);
+        }
+        let network = account_network::HostNetwork::fresh(
+            &fixture.host.doc.public,
+            "https://relay.example/".into(),
+            false,
+        )?;
+        let task = tokio::spawn(control::run(fixture.host.clone(), network));
+        let result=async {
+            let goal=if legacy{2}else{1};let until=std::time::Instant::now()+Duration::from_secs(8);
+            while held.load(Ordering::Acquire)<goal {ensure!(std::time::Instant::now()<until,"Outgoing fixture did not become held");tokio::time::sleep(Duration::from_millis(10)).await;}
+            ensure!(fixture.host.permits.active()==goal,"Unexpected control work count");
+            let target=fixture.host.endpoint.lock().map_err(|_|anyhow::anyhow!("Endpoint"))?.as_ref().context("Own endpoint")?.addr();
+            let began=std::time::Instant::now();
+            let incoming=timeout(Duration::from_millis(1500),exchange(&endpoints[0],target,token.context("Token")?,None,RoutePolicy::Auto,&fixture.host.ui)).await;
+            if legacy{ensure!(incoming.is_err(),"Legacy all-outgoing gate unexpectedly serviced incoming");}
+            else{incoming.context("Incoming starved by held outgoing")??;ensure!(began.elapsed()<Duration::from_millis(1500),"Incoming needed original10s deadline");}
+            ensure!(fixture.host.permits.active()<=2,"Total quota increased");
+            println!("CONTROL_ADMISSION_PASS legacy={legacy} held_outgoing={goal} eligible_incoming_replied={} observation_ms={} original_network_deadline_s=10 total_limit=2",!legacy,began.elapsed().as_millis());
+            Ok::<_,anyhow::Error>(())
+        }.await;
+        fixture.host.ui.stop.store(true, Ordering::Release);
+        release.send_replace(true);
+        let joined = task.await.context("Production control join")?;
+        for endpoint in &endpoints {
+            endpoint.close().await;
+        }
+        let mut slow_error = None;
+        while let Some(done) = slow.join_next().await {
+            if let Err(error) = done.context("Slow peer join").and_then(|v| v) {
+                slow_error = Some(error);
+            }
+        }
+        let closed = fixture.close().await;
+        result?;
+        joined?;
+        if let Some(error) = slow_error {
+            return Err(error);
+        }
+        closed?;
+    }
+    Ok(())
+}
+
+/// Prepare real partial writer commits for a separate, source-bound PUBLIC PE
+/// reopen check. This fixture never edits a DB or clones keys. Each profile is
+/// created once; failure injection is at the same actual dispatcher boundary.
+#[tokio::test]
+async fn multi_contact_prepare_public_approval_gap_profiles() -> Result<()> {
+    let Some(output) = std::env::var_os("KILOGRAM_MULTI_CONTACT_GAP_OUT") else {
+        println!("PUBLIC_APPROVAL_GAPS NOT_EXERCISED explicit fresh fixture output required");
+        return Ok(());
+    };
+    let output = PathBuf::from(output);
+    let out = output
+        .parent()
+        .context("Output parent")?
+        .canonicalize()?
+        .join(output.file_name().context("Output name")?);
+    let seed = PathBuf::from(
+        std::env::var_os("KILOGRAM_MULTI_CONTACT_GAP_SEED")
+            .context("Explicit public seed profiles")?,
+    );
+    let seed = seed.canonicalize()?;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/usable-peer-chat")
+        .canonicalize()?;
+    ensure!(
+        out.is_absolute()
+            && out.starts_with(&base)
+            && !out.try_exists()?
+            && seed.starts_with(&base),
+        "Fresh disposable profiles only"
+    );
+    let baseline: Value =
+        serde_json::from_slice(&model::read(&seed.join("approval-seed.json"), 256 * 1024)?)?;
+    std::fs::create_dir(&out)?;
+    let mut proof = Vec::new();
+    for joined in [true, false] {
+        let case = out.join(if joined { "joined" } else { "inviter" });
+        std::fs::create_dir(&case)?;
+        let name = if joined { "joined" } else { "inviter" };
+        let mut a = Profile::acquire(&seed.join(name).join("A/profile"))?;
+        ensure!(
+            serde_json::to_value(a.ready()?)? == baseline[name]["A_public"],
+            "Seed account identity drift"
+        );
+        let mut b = create(&case.join("C/profile")).await?;
+        let relay = account_network::HostNetwork::load(
+            &a.home,
+            &a.ready()?,
+            a.header
+                .network_digest
+                .as_ref()
+                .context("Original endpoint")?,
+        )?
+        .relay
+        .clone();
+        let mut endpoints = Vec::new();
+        for profile in [&mut a, &mut b] {
+            let existing = profile.header.network_digest.clone();
+            let network = if let Some(digest) = existing.as_ref() {
+                account_network::HostNetwork::load(&profile.home, &profile.ready()?, digest)?
+            } else {
+                account_network::HostNetwork::fresh(&profile.ready()?, relay.clone(), false)?
+            };
+            let raw: [u8; 32] = kilogram_runtime_ipc::ordered2::id(&network.key)?;
+            endpoints.push(SecretKey::from_bytes(&raw).public());
+            if existing.is_none() {
+                network.save_new(&profile.home)?;
+                profile.pin_network(hash(&model::read(
+                    &profile.home.join("peer-network.sealed"),
+                    16 * 1024,
+                )?))?;
+            }
+        }
+        let mut af = Fixture::open(a, false).await?;
+        let mut bf = Fixture::open(b, false).await?;
+        let result=async {
+            let ar=pair_record(&af.host,&bf.profile,joined,endpoints[1])?;
+            let mut br=pair_record(&bf.host,&af.profile,!joined,endpoints[0])?;
+            br.relationship=ar.relationship.clone();br.home=bf.profile.home.join("contacts").join(&ar.relationship);
+            br.record.invitation=ar.record.invitation.clone();br.record.contexts=ar.record.contexts.clone();br.record.public=Some(bf.profile.ready()?.pair(ar.record.contexts.clone())?);
+            // Both are valid captured post-exchange peers; B is deliberately
+            // left unapproved too, so no remote signatures precede the UI.
+            br.record.peer=Some(identity(&af.profile)?);
+            let bs=account_network::open_pair(&bf.profile.ready()?,&kilogram_first_dialog::account::relationship(&br.record.invitation,&br.record.contexts)?,&br.record.contexts,&ar.sealed_network);
+            // A's seal MUST NOT open for B; construct B's own exact binding.
+            ensure!(bs.is_err(),"Cross-account seal accepted");
+            let as_=account_network::open_pair(&af.profile.ready()?,&ar.relationship,&ar.record.contexts,&ar.sealed_network)?;
+            let state=PeerNetwork{version:2,initiator:!joined,token:as_.token.clone(),relay:as_.relay.clone(),peer:Some(endpoints[0].to_string()),peer_address:None,diagnostic_relay_only:false};
+            br.sealed_network=account_network::seal_pair(&bf.profile.ready()?,&br.relationship,&br.record.contexts,&state)?;
+            let ga=af.host.client.command(json!({"op":"catalogue"})).await?["generation"].as_u64().context("Generation A")?;
+            let gb=bf.host.client.command(json!({"op":"catalogue"})).await?["generation"].as_u64().context("Generation B")?;
+            let ap=display::persist_pair(&af.host,ar.clone(),ga).await?;
+            display::persist_pair(&bf.host,br,gb).await?;
+            if !joined {
+                let mut l=ap.local.lock().map_err(|_|anyhow::anyhow!("Local"))?;
+                let candidate=Artifact{version:1,kind:Kind::Reply,mode:"ordered-dialog-v2".into(),invitation:ar.record.invitation.clone(),contexts:ar.record.contexts.clone(),sender:identity(&bf.profile)?,recipient:Some(artifact::Recipient{account:af.host.doc.public.account_id,device:af.host.doc.public.device_id})};
+                l.request_approval(endpoints[1],&candidate)?;drop(l);
+                display::show_initial(&af.host)?;af.ingress.line("/accept".into())?;let action=take(&af.host)?;let h=af.host.clone();
+                ensure!(tokio::task::spawn_blocking(move||display::approve_action(&h,&action,||bail!("controlled interruption after actual network CAS"))).await?.is_err(),"Gap not reached");
+            }
+            let store=scoped_store(&af.host,&ar.relationship).await?;
+            let pending=tokio::task::spawn_blocking(move||store.load()).await??;
+            ensure!(!pending.approved&&pending.record.peer.is_some()&&pending.record.consent.is_none(),"Not exact unsigned pending subject");
+            proof.push(json!({"gap":if joined{"joined"}else{"inviter"},"A":af.profile.home,"B":bf.profile.home,"A_public":af.profile.ready()?,"B_public":bf.profile.ready()?,"pending":pending,"real_owner_CAS":true,"modelled_IO_interruption":true}));
+            Ok::<_,anyhow::Error>(())
+        }.await;
+        let ac = af.close().await;
+        let bc = bf.close().await;
+        result?;
+        ac?;
+        bc?;
+    }
+    atomic(
+        &out.join("fixtures.json"),
+        &serde_json::to_vec_pretty(&proof)?,
+    )?;
+    println!(
+        "PUBLIC_APPROVAL_GAPS_PREPARED exact_profiles={} actual_CAS=true ordinary_closed=true",
+        out.display()
+    );
+    Ok(())
+}

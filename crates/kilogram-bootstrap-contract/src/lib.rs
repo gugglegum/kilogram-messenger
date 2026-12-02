@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 mod ordered2;
 pub use ordered2::*;
+mod account;
+pub use account::*;
 
 pub const DESKTOP_BOOTSTRAP_VERSION: u8 = 1;
 pub const MAX_DESKTOP_BOOTSTRAP_OUTPUT_BYTES: usize = 64 * 1024;

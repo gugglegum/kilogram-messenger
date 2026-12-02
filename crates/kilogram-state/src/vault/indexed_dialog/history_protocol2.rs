@@ -78,7 +78,7 @@ impl HistoryProtocol2Operation {
                 validate_scope(&init.scope)?;
                 if init.own_role > 1
                     || binding.proof.len() > 16 * 1024
-                    || binding.author_slots.iter().any(|s| *s > 2)
+                    || binding.author_slots.iter().any(|s| *s > 4)
                 {
                     return Err(Error::Bound("protocol2 init"));
                 }
@@ -172,7 +172,7 @@ impl StoredBinding {
         let f = read_fresh_binding2(&self.proof)?;
         if self.version != 2
             || self.role > 1
-            || self.slots.iter().any(|s| *s > 2)
+            || self.slots.iter().any(|s| *s > 4)
             || self.sid.len() != 43
             || !self.sid.is_ascii()
             || (f.c, f.d, f.e) != (self.c, self.d, self.e)
@@ -290,9 +290,7 @@ impl IndexedDialogVault {
         if self.poisoned {
             return Err(Error::ReopenRequired);
         }
-        if c > 1 {
-            return Err(Error::Bound("context"));
-        }
+        self.root.context_id(c)?;
         op.check_bound()?;
         let view = if let HistoryProtocol2Operation::Init { init, .. } = &op {
             Identity {
@@ -316,7 +314,7 @@ impl IndexedDialogVault {
         if raw.len() > MAX_PLAN {
             return Err(Error::Bound("protocol2 input plan"));
         }
-        let digest = self.crypto.hash(0, b"protocol2-history-request/v1", &raw);
+        let digest = self.crypto.hash(0, b"protocol2-history-request/v1", &raw)?;
         let bound = raw.len() * 3 + 16384;
         self.commit_with(
             expected,
@@ -333,9 +331,7 @@ impl IndexedDialogVault {
         if self.poisoned {
             return Err(Error::ReopenRequired);
         }
-        if c > 1 {
-            return Err(Error::Bound("context"));
-        }
+        self.root.context_id(c)?;
         if expected != self.root.generation {
             return Err(Error::StaleGeneration);
         }
@@ -369,9 +365,7 @@ impl IndexedDialogVault {
         if self.poisoned {
             return Err(Error::ReopenRequired);
         }
-        if c > 1 {
-            return Err(Error::Bound("context"));
-        }
+        self.root.context_id(c)?;
         if expected != self.root.generation {
             return Err(Error::StaleGeneration);
         }
@@ -429,10 +423,12 @@ impl<
         }
         let (binding, tail): (StoredBinding, _) =
             postcard::take_from_bytes(&raw).map_err(|_| Error::Integrity("binding codec"))?;
-        if !tail.is_empty() || binding.c != self.root.contexts[usize::from(c)] {
+        if !tail.is_empty() || binding.c != self.root.context_id(c)? {
             return Err(Error::Integrity("binding context/trailing"));
         }
         let fields = binding.fields()?;
+        self.root
+            .check_author_slots(c, binding.role, binding.slots)?;
         Ok(Some((binding, fields)))
     }
     fn proto_required(&mut self, c: u8) -> Result<(StoredBinding, FreshFields)> {
@@ -1143,7 +1139,7 @@ impl<
             let (b, tail): (StoredBinding, _) =
                 postcard::take_from_bytes(value).map_err(|_| Error::Integrity("binding codec"))?;
             b.fields()?;
-            if !tail.is_empty() || b.c != self.root.contexts[usize::from(c)] {
+            if !tail.is_empty() || b.c != self.root.context_id(c)? {
                 return Ok(false);
             }
             let identity = Identity {
@@ -1224,6 +1220,7 @@ impl<
     pub(crate) fn history2_apply(&mut self, c: u8, op: HistoryProtocol2Operation) -> Result<()> {
         if let HistoryProtocol2Operation::Init { init, binding } = op {
             let stored = StoredBinding::new(init, binding);
+            self.root.check_author_slots(c, stored.role, stored.slots)?;
             let raw = stored.encode()?;
             if let Some((old, _)) = self.proto_binding(c)? {
                 if old.encode()? != raw {
@@ -1233,7 +1230,7 @@ impl<
                 return self.history_coherent(c, &i, &h);
             }
             self.history_fresh(c)?;
-            if stored.c != self.root.contexts[usize::from(c)] {
+            if stored.c != self.root.context_id(c)? {
                 return Err(Error::Conflict);
             }
             let identity = Identity {

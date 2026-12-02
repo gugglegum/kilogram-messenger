@@ -1,0 +1,478 @@
+//! Explicit account layout. Legacy anchors and their authenticated addresses are
+//! retained; only this discriminator permits additional context accounting.
+use super::*;
+use contacts::{Directory, Peer, Relationship};
+
+pub(super) const ACCOUNT_OWNER: usize = contacts::MAX_CONTEXTS;
+const HEADER: &[u8; 11] = b"\x08KGOD2AC\0\x00\x01";
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct ContactsRoot {
+    pub directory: Directory,
+    pub legacy_origin: bool,
+    pub extra_ledgers: Vec<credits::Ledger>,
+    pub account_quota: u64,
+    /// Paid once during legacy conversion. Each of the six old Runtime
+    /// metadata leaves may need 512 additional node bytes on its first write.
+    pub upgrade_reserve: [u64; 2],
+    pub context_quotas: [u64; 2],
+}
+impl ContactsRoot {
+    pub fn empty(context_quotas: [u64; 2]) -> Self {
+        Self {
+            directory: Directory::default(),
+            legacy_origin: false,
+            extra_ledgers: vec![credits::Ledger::migration_unfunded(0); 6],
+            account_quota: contacts::CATALOGUE_CAP as u64,
+            upgrade_reserve: [0; 2],
+            context_quotas,
+        }
+    }
+}
+impl Root {
+    pub(super) fn contacts_physical_reserve(&self) -> Result<u64> {
+        if self.contacts.is_none() {
+            return Ok(0);
+        }
+        // Existing HEADROOM protects the original two contexts. Each further
+        // context funds its repair/temporary/control allocation, including one
+        // COW rewrite. Per-context ceilings still confer no physical entitlement.
+        let per_context = (REPAIR_POOL + TEMP_CREDIT + 4 * 1024 * 1024)
+            .checked_mul(2)
+            .ok_or(Error::Bound("contact physical reserve"))?;
+        (self.context_count().saturating_sub(2) as u64)
+            .checked_mul(per_context)
+            .and_then(|n| n.checked_add(contacts::CATALOGUE_CAP as u64))
+            .ok_or(Error::Bound("contact physical reserve"))
+    }
+    pub(super) fn peer_author(&self, c: u8) -> Result<u8> {
+        self.context_id(c)?;
+        Ok(if self.contacts.is_some() {
+            1 + c / 2
+        } else {
+            1
+        })
+    }
+    pub(super) fn check_author_slots(&self, c: u8, role: u8, slots: [u8; 2]) -> Result<()> {
+        self.context_id(c)?;
+        if role > 1 || slots[0] == slots[1] {
+            return Err(Error::Integrity("author role mapping"));
+        }
+        if self.contacts.is_some() {
+            let peer = self.peer_author(c)?;
+            if slots != if role == 0 { [0, peer] } else { [peer, 0] } {
+                return Err(Error::Integrity("contact author mapping"));
+            }
+        } else if slots.iter().any(|s| *s > 2) {
+            return Err(Error::Integrity("legacy author mapping"));
+        }
+        Ok(())
+    }
+    pub(super) fn context_count(&self) -> usize {
+        self.contacts
+            .as_ref()
+            .map_or(2, |c| c.directory.relationships.len() * 2)
+    }
+    pub(super) fn context_id(&self, c: u8) -> Result<Id> {
+        if let Some(contacts) = &self.contacts {
+            return Ok(contacts.directory.context(c)?.reference().context);
+        }
+        self.contexts
+            .get(usize::from(c))
+            .copied()
+            .ok_or(Error::Bound("legacy context"))
+    }
+    pub(super) fn context_base(&self, c: usize) -> Result<usize> {
+        self.context_id(u8::try_from(c).map_err(|_| Error::Bound("context"))?)?;
+        Ok(if c < 2 {
+            c * 24
+        } else {
+            types::LEGACY_ROOTS + (c - 2) * 24
+        })
+    }
+    pub(super) fn ledger(&self, c: u8) -> Result<&credits::Ledger> {
+        self.context_id(c)?;
+        if c < 2 {
+            Ok(&self.ledger[usize::from(c)])
+        } else {
+            self.contacts
+                .as_ref()
+                .and_then(|r| r.extra_ledgers.get(usize::from(c) - 2))
+                .ok_or(Error::Bound("contact ledger"))
+        }
+    }
+    pub(super) fn ledger_mut(&mut self, c: u8) -> Result<&mut credits::Ledger> {
+        self.context_id(c)?;
+        if c < 2 {
+            Ok(&mut self.ledger[usize::from(c)])
+        } else {
+            self.contacts
+                .as_mut()
+                .and_then(|r| r.extra_ledgers.get_mut(usize::from(c) - 2))
+                .ok_or(Error::Bound("contact ledger"))
+        }
+    }
+    pub(super) fn all_totals(&self) -> Result<([u64; types::OWNERS], [u64; types::OWNERS])> {
+        let mut used = [0u64; types::OWNERS];
+        let mut reserved = [0u64; types::OWNERS];
+        for root in self.roots.iter() {
+            for c in 0..types::OWNERS {
+                used[c] = used[c]
+                    .checked_add(root.used[c])
+                    .ok_or(Error::Bound("used total"))?;
+                reserved[c] = reserved[c]
+                    .checked_add(root.reserved[c])
+                    .ok_or(Error::Bound("reserved total"))?;
+            }
+        }
+        Ok((used, reserved))
+    }
+    pub(super) fn crypto(&self, master: &Id) -> Result<Crypto> {
+        let crypto = Crypto::new(master, self.incarnation, self.contexts, self.account);
+        if let Some(contacts) = &self.contacts {
+            crypto.with_contacts(contacts.directory.clone(), contacts.legacy_origin)
+        } else {
+            Ok(crypto)
+        }
+    }
+    pub(super) fn encode_contacts(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(16 * 1024));
+        out.extend(HEADER);
+        for id in [
+            self.incarnation,
+            self.account,
+            self.claim,
+            *self.signing,
+            *self.encryption,
+            self.contexts[0],
+            self.contexts[1],
+        ] {
+            out.extend(id);
+        }
+        out.extend(self.generation.to_be_bytes());
+        out.extend(self.commit_id);
+        out.extend(self.request_digest);
+        // A missing extension is deliberately not a decodable contacts anchor.
+        let Some(contacts) = &self.contacts else {
+            return out;
+        };
+        out.push(u8::from(contacts.legacy_origin));
+        out.extend(contacts.account_quota.to_be_bytes());
+        for n in contacts
+            .upgrade_reserve
+            .into_iter()
+            .chain(contacts.context_quotas)
+        {
+            out.extend(n.to_be_bytes());
+        }
+        out.push(contacts.directory.relationships.len() as u8);
+        for r in &contacts.directory.relationships {
+            for id in [r.id, r.invitation, r.contexts[0], r.contexts[1]] {
+                out.extend(id);
+            }
+            out.push(
+                u8::from(r.active) | (u8::from(r.irreversible) << 1) | (u8::from(r.retired) << 2) | (u8::from(r.renewing)<<3),
+            );
+            out.push(u8::from(r.peer.is_some()));
+            if let Some(p) = &r.peer {
+                for id in [p.account, p.device, p.certificate] {
+                    out.extend(id);
+                }
+            }
+        }
+        let count = self
+            .roots
+            .iter()
+            .filter(|s| **s != Summary::default())
+            .count();
+        out.extend((count as u16).to_be_bytes());
+        for (slot, summary) in self.roots.iter().enumerate() {
+            if *summary != Summary::default() {
+                out.push(slot as u8);
+                summary.encode_contacts(&mut out);
+            }
+        }
+        for ledger in &self.ledger {
+            ledger.encode(&mut out);
+        }
+        for ledger in &contacts.extra_ledgers {
+            ledger.encode(&mut out);
+        }
+        out
+    }
+    pub(super) fn decode_contacts(raw: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(raw);
+        if r.take(HEADER.len())? != HEADER {
+            return Err(Error::Integrity("contacts anchor version"));
+        }
+        let incarnation = r.id()?;
+        let account = r.id()?;
+        let claim = r.id()?;
+        let signing = Zeroizing::new(r.id()?);
+        let encryption = Zeroizing::new(r.id()?);
+        let contexts = [r.id()?, r.id()?];
+        let generation = r.u64()?;
+        let commit_id = r.id()?;
+        let request_digest = r.id()?;
+        let legacy_origin = flag(&mut r)?;
+        let account_quota = r.u64()?;
+        let upgrade_reserve = [r.u64()?, r.u64()?];
+        let context_quotas = [r.u64()?, r.u64()?];
+        let count = usize::from(r.byte()?);
+        if count > contacts::MAX_RELATIONSHIPS {
+            return Err(Error::Integrity("contacts anchor capacity"));
+        }
+        let mut relationships = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = r.id()?;
+            let invitation = r.id()?;
+            let contexts = [r.id()?, r.id()?];
+            let flags = r.byte()?;
+            if flags > 15 {
+                return Err(Error::Integrity("relationship phase flags"));
+            }
+            let active = flags & 1 != 0;
+            let irreversible = flags & 2 != 0;
+            let retired = flags & 4 != 0;
+            let renewing=flags&8!=0;
+            let peer = if flag(&mut r)? {
+                Some(Peer {
+                    account: r.id()?,
+                    device: r.id()?,
+                    certificate: r.id()?,
+                })
+            } else {
+                None
+            };
+            relationships.push(Relationship {
+                id,
+                invitation,
+                contexts,
+                peer,
+                active,
+                irreversible,
+                retired,
+                renewing,
+            });
+        }
+        let count = usize::from(r.u16()?);
+        if count > ROOTS {
+            return Err(Error::Integrity("contacts root count"));
+        }
+        let mut roots = empty_roots()?;
+        let mut last = None;
+        for _ in 0..count {
+            let slot = usize::from(r.byte()?);
+            if slot >= ROOTS || last.is_some_and(|last| slot <= last) {
+                return Err(Error::Integrity("contacts root ordering"));
+            }
+            let summary = Summary::decode_contacts(&mut r)?;
+            if summary.count == 0 {
+                return Err(Error::Integrity("contacts nonempty root"));
+            }
+            roots[slot] = summary;
+            last = Some(slot);
+        }
+        let ledger = [
+            credits::Ledger::decode(&mut r)?,
+            credits::Ledger::decode(&mut r)?,
+        ];
+        let mut extra_ledgers = Vec::with_capacity(6);
+        for _ in 0..6 {
+            extra_ledgers.push(credits::Ledger::decode(&mut r)?);
+        }
+        r.end()?;
+        let result = Self {
+            layout: RootLayout::RuntimeContacts8,
+            incarnation,
+            account,
+            claim,
+            signing,
+            encryption,
+            contexts,
+            generation,
+            commit_id,
+            request_digest,
+            roots,
+            ledger,
+            contacts: Some(Box::new(ContactsRoot {
+                directory: Directory { relationships },
+                legacy_origin,
+                extra_ledgers,
+                account_quota,
+                upgrade_reserve,
+                context_quotas,
+            })),
+        };
+        result.check_contacts()?;
+        Ok(result)
+    }
+    pub(super) fn check_contacts(&self) -> Result<()> {
+        let extension = self
+            .contacts
+            .as_ref()
+            .ok_or(Error::Integrity("contacts extension missing"))?;
+        extension.directory.validate()?;
+        if extension
+            .directory
+            .relationships
+            .iter()
+            .any(|r| r.peer.as_ref().is_some_and(|p| p.account == self.account))
+        {
+            return Err(Error::Integrity("own account cannot be its contact"));
+        }
+        if self.account == [0; 32]
+            || self.claim == [0; 32]
+            || self.incarnation == [0; 32]
+            || self.generation == 0
+            || extension.extra_ledgers.len() != 6
+            || extension.account_quota != contacts::CATALOGUE_CAP as u64
+        {
+            return Err(Error::Integrity("contacts anchor identity/capacity"));
+        }
+        let n = self.context_count();
+        if extension
+            .upgrade_reserve
+            .iter()
+            .any(|r| *r > 6 * 512 || r % 512 != 0)
+            || (!extension.legacy_origin && extension.upgrade_reserve != [0; 2])
+            || extension
+                .context_quotas
+                .iter()
+                .any(|q| *q < REPAIR_POOL + TEMP_CREDIT)
+        {
+            return Err(Error::Integrity("contacts metadata reserve/configuration"));
+        }
+        if self.roots[58].count != 1
+            || self.roots[58].used[ACCOUNT_OWNER]
+                .checked_add(self.roots[58].reserved[ACCOUNT_OWNER])
+                != Some(contacts_runtime::ACCOUNT_BYTES as u64 + 1097)
+        {
+            return Err(Error::Integrity("account catalogue prepaid root"));
+        }
+        if extension.legacy_origin && n < 2
+            || self.contexts
+                != extension
+                    .directory
+                    .relationships
+                    .first()
+                    .map_or([[0; 32]; 2], |r| r.contexts)
+        {
+            return Err(Error::Integrity("contacts legacy origin"));
+        }
+        for (slot, summary) in self.roots.iter().enumerate() {
+            if summary.count == 0 && *summary != Summary::default() {
+                return Err(Error::Integrity("contacts empty root"));
+            }
+            let owner = if slot < 48 {
+                Some(slot / 24)
+            } else if slot >= 64 {
+                Some(2 + (slot - 64) / 24)
+            } else if slot == 58 {
+                Some(ACCOUNT_OWNER)
+            } else {
+                None
+            };
+            if let Some(owner) = owner {
+                if owner != ACCOUNT_OWNER && owner >= n && *summary != Summary::default() {
+                    return Err(Error::Integrity("unregistered contact root"));
+                }
+                if (0..types::OWNERS)
+                    .any(|c| c != owner && (summary.used[c] != 0 || summary.reserved[c] != 0))
+                {
+                    return Err(Error::Integrity("contacts root credit owner"));
+                }
+                let namespace = if slot < 48 {
+                    slot % 24
+                } else if slot >= 64 {
+                    (slot - 64) % 24
+                } else {
+                    27
+                };
+                // Author indices are account-wide; obsolete pair-local author and migration roots are absent.
+                if matches!(namespace, 17..=19 | 23) && *summary != Summary::default() {
+                    return Err(Error::Integrity("contacts reserved local root"));
+                }
+                if namespace == 22
+                    && !(slot == 22 && extension.legacy_origin)
+                    && *summary != Summary::default()
+                {
+                    return Err(Error::Integrity("contacts obsolete profile root"));
+                }
+            } else if !matches!(slot,48..=50 | 56..=57 | 59) && *summary != Summary::default() {
+                return Err(Error::Integrity("contacts reserved account root"));
+            } else if summary.used[ACCOUNT_OWNER] != 0
+                || summary.reserved[ACCOUNT_OWNER] != 0
+                || (n..ACCOUNT_OWNER).any(|c| summary.used[c] != 0 || summary.reserved[c] != 0)
+            {
+                return Err(Error::Integrity("contacts account index owner"));
+            }
+        }
+        let (used, reserved) = self.all_totals()?;
+        for c in 0..n {
+            let upgrade = if c < 2 {
+                extension.upgrade_reserve[c]
+            } else {
+                0
+            };
+            self.ledger(c as u8)?.check(
+                used[c],
+                reserved[c]
+                    .checked_add(upgrade)
+                    .ok_or(Error::Bound("upgrade reserve"))?,
+            )?;
+            let base = self.context_base(c)?;
+            let control = [13, 14, 15, 21, 22].into_iter().try_fold(0u64, |sum, ns| {
+                sum.checked_add(self.roots[base + ns].used[c])
+                    .and_then(|v| v.checked_add(self.roots[base + ns].reserved[c]))
+                    .ok_or(Error::Bound("contacts control budget"))
+            })?;
+            if control
+                .checked_add(upgrade)
+                .is_none_or(|v| v > 4 * 1024 * 1024)
+            {
+                return Err(Error::Quota);
+            }
+        }
+        for c in n..contacts::MAX_CONTEXTS {
+            let ledger = if c < 2 {
+                &self.ledger[c]
+            } else {
+                &extension.extra_ledgers[c - 2]
+            };
+            if *ledger != credits::Ledger::migration_unfunded(0) {
+                return Err(Error::Integrity("unregistered contact credit"));
+            }
+        }
+        if used[ACCOUNT_OWNER]
+            .checked_add(reserved[ACCOUNT_OWNER])
+            .is_none_or(|v| v > extension.account_quota)
+        {
+            return Err(Error::Quota);
+        }
+        // This is a fixed-format upper bound, not an enlarged legacy anchor cap.
+        if self.encode_contacts().len() > 16 * 1024 || self.encode_contacts().len() + 73 > 32 * 1024
+        {
+            return Err(Error::Bound("contacts anchor cap"));
+        }
+        Ok(())
+    }
+}
+impl Crypto {
+    pub(super) fn rebind(&self, root: &Root) -> Result<Self> {
+        let mut next = self.clone();
+        next.contexts = root.contexts;
+        next.contacts = None;
+        if let Some(contacts) = &root.contacts {
+            next = next.with_contacts(contacts.directory.clone(), contacts.legacy_origin)?;
+        }
+        Ok(next)
+    }
+}
+fn flag(r: &mut Reader<'_>) -> Result<bool> {
+    match r.byte()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::Integrity("contacts boolean")),
+    }
+}

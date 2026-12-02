@@ -5,9 +5,13 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 pub(crate) struct RefWindow2 {
-    limits: [usize; 2],
-    current: [AtomicUsize; 2],
-    peak: [AtomicUsize; 2],
+    limits: [usize; MAX_CONTEXTS],
+    current: [AtomicUsize; MAX_CONTEXTS],
+    peak: [AtomicUsize; MAX_CONTEXTS],
+    total: AtomicUsize,
+    turns: AtomicUsize,
+    pair_turns: [AtomicUsize; 4],
+    contacts: bool,
 }
 pub(crate) struct RefPermit2 {
     window: Arc<RefWindow2>,
@@ -16,24 +20,69 @@ pub(crate) struct RefPermit2 {
 }
 impl RefWindow2 {
     pub fn new(enabled: &[u8]) -> Arc<Self> {
-        let mut limits = [0; 2];
+        let mut limits = [0; MAX_CONTEXTS];
         for c in enabled {
             limits[usize::from(*c)] = if enabled.len() == 2 { 64 } else { 128 };
         }
+        Self::with_limits(limits, false)
+    }
+    pub fn new_contacts() -> Arc<Self> {
+        Self::with_limits([64; MAX_CONTEXTS], true)
+    }
+    fn with_limits(limits: [usize; MAX_CONTEXTS], contacts: bool) -> Arc<Self> {
         Arc::new(Self {
             limits,
-            current: [AtomicUsize::new(0), AtomicUsize::new(0)],
-            peak: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            current: std::array::from_fn(|_| AtomicUsize::new(0)),
+            peak: std::array::from_fn(|_| AtomicUsize::new(0)),
+            total: AtomicUsize::new(0),
+            turns: AtomicUsize::new(0),
+            pair_turns: std::array::from_fn(|_| AtomicUsize::new(0)),
+            contacts,
         })
     }
     pub fn reserve(self: &Arc<Self>, c: u8, count: usize) -> Result<RefPermit2> {
-        ensure!(c < 2 && count > 0, "window reservation");
+        ensure!(
+            usize::from(c) < if self.contacts { MAX_CONTEXTS } else { 2 } && count > 0,
+            "window reservation"
+        );
         let c = usize::from(c);
-        let old = self.current[c]
+        // A noisy relationship cannot hold both account turns through its two
+        // contexts. Legacy scheduling retains its original per-context shares.
+        if self.contacts {
+            self.pair_turns[c / 2]
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| anyhow::anyhow!("SchedulingWindowBusy"))?;
+            if self
+                .turns
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n < 2).then_some(n + 1)
+                })
+                .is_err()
+            {
+                self.pair_turns[c / 2].store(0, Ordering::Release);
+                anyhow::bail!("SchedulingWindowBusy");
+            }
+        }
+        if self
+            .total
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(count).filter(|n| *n <= self.limits[c])
+                used.checked_add(count).filter(|n| *n <= 128)
             })
-            .map_err(|_| anyhow::anyhow!("SchedulingWindowBusy"))?;
+            .is_err()
+        {
+            self.release_turn(c);
+            anyhow::bail!("SchedulingWindowBusy");
+        }
+        let old = match self.current[c].fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            used.checked_add(count).filter(|n| *n <= self.limits[c])
+        }) {
+            Ok(old) => old,
+            Err(_) => {
+                self.total.fetch_sub(count, Ordering::AcqRel);
+                self.release_turn(c);
+                anyhow::bail!("SchedulingWindowBusy");
+            }
+        };
         self.peak[c].fetch_max(old + count, Ordering::Relaxed);
         Ok(RefPermit2 {
             window: self.clone(),
@@ -41,16 +90,85 @@ impl RefWindow2 {
             count,
         })
     }
+    fn release_turn(&self, c: usize) {
+        if self.contacts {
+            self.turns.fetch_sub(1, Ordering::AcqRel);
+            self.pair_turns[c / 2].store(0, Ordering::Release);
+        }
+    }
+    /// Existing two-context callers keep their exact local API/serialized view.
     pub fn snapshot(&self) -> ([usize; 2], [usize; 2], [usize; 2]) {
         (
-            self.limits,
+            std::array::from_fn(|c| self.limits[c]),
             std::array::from_fn(|c| self.current[c].load(Ordering::Acquire)),
             std::array::from_fn(|c| self.peak[c].load(Ordering::Acquire)),
+        )
+    }
+    pub fn account_snapshot(&self) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        let n = if self.contacts { MAX_CONTEXTS } else { 2 };
+        (
+            self.limits[..n].to_vec(),
+            (0..n)
+                .map(|c| self.current[c].load(Ordering::Acquire))
+                .collect(),
+            (0..n)
+                .map(|c| self.peak[c].load(Ordering::Acquire))
+                .collect(),
         )
     }
 }
 impl Drop for RefPermit2 {
     fn drop(&mut self) {
         self.window.current[self.c].fetch_sub(self.count, Ordering::AcqRel);
+        self.window.total.fetch_sub(self.count, Ordering::AcqRel);
+        self.window.release_turn(self.c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn multi_contact_window_is_global_and_noisy_pair_leaves_second_turn_available() -> Result<()> {
+        let w = RefWindow2::new_contacts();
+        let c = w.reserve(2, 64)?;
+        assert!(w.reserve(3, 1).is_err());
+        let b = w.reserve(0, 64)?;
+        assert_eq!(w.total.load(Ordering::Acquire), 128);
+        assert!(w.reserve(4, 1).is_err());
+        drop(c);
+        let d = w.reserve(4, 64)?;
+        assert_eq!(w.account_snapshot().1.iter().sum::<usize>(), 128);
+        drop(b);
+        drop(d);
+        assert_eq!(w.total.load(Ordering::Acquire), 0);
+        assert_eq!(w.turns.load(Ordering::Acquire), 0);
+        for context in 0..8 {
+            drop(w.reserve(context, 64)?);
+        }
+        assert!(w.reserve(8, 1).is_err());
+        assert!(w.reserve(0, 65).is_err());
+        assert_eq!(w.total.load(Ordering::Acquire), 0);
+        assert_eq!(w.turns.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+    #[test]
+    fn multi_contact_window_keeps_ordinary_single_and_two_context_limits() -> Result<()> {
+        let one = RefWindow2::new(&[1]);
+        let a = one.reserve(1, 128)?;
+        assert!(one.reserve(0, 1).is_err());
+        assert!(one.reserve(1, 1).is_err());
+        drop(a);
+        assert_eq!(one.snapshot().0, [0, 128]);
+        let two = RefWindow2::new(&[0, 1]);
+        let a = two.reserve(0, 32)?;
+        let b = two.reserve(0, 32)?;
+        let c = two.reserve(1, 64)?;
+        assert_eq!(two.snapshot().1, [64, 64]);
+        drop(a);
+        drop(b);
+        drop(c);
+        assert_eq!(two.snapshot().1, [0, 0]);
+        Ok(())
     }
 }

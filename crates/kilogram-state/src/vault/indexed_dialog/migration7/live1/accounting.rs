@@ -104,7 +104,7 @@ mod tests {
             let old = effective.raw()?;
             w.migration_meta_put(migration_key(profile.mid, 7, b"")?, &old, META_CAP, 0)?;
             w.migration_meta_put(profile_key()?, &profile.raw()?, 16 * 1024, 0)?;
-            let before = snapshot(&w.root.roots)?;
+            let before = snapshot(w.root.roots.as_slice())?;
             effective.revision += 1;
             effective.previous = Some(Effective::hash(&old));
             effective.quotas = [65536; 2];
@@ -117,7 +117,7 @@ mod tests {
                 0,
             )?;
             w.migration_meta_put(profile_key()?, &profile.raw()?, 16 * 1024, 0)?;
-            let after = snapshot(&w.root.roots)?;
+            let after = snapshot(w.root.roots.as_slice())?;
             assert_eq!(before.runtime, after.runtime);
             assert_eq!(
                 before.prepaid_metadata.records,

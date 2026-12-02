@@ -30,7 +30,7 @@ fn slot(c: u8, ns: Namespace) -> Result<usize> {
 impl L1Repository {
     pub fn source_counts(&self, c: u8) -> Result<L1SourceCounts> {
         self.occupied(c)?;
-        read(&self.core.root.roots, c)
+        read(self.core.root.roots.as_slice(), c)
     }
 }
 #[cfg(test)]

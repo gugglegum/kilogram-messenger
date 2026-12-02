@@ -3679,6 +3679,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "getrandom 0.4.3",
+ "kilogram-bootstrap-contract",
  "kilogram-identity",
  "kilogram-protocol",
  "postcard",

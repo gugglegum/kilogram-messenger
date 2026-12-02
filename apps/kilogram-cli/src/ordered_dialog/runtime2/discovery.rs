@@ -414,7 +414,7 @@ impl Owner2 {
         self.withdraw_lan_discovery();
         self.endpoint = Some((instance, addr));
         self.lan_endpoint = Some(endpoint);
-        self.exported = [None, None];
+        self.exported = std::array::from_fn(|_| None);
         let changes = target.each_ref().map(|target| target.subscribe());
         self.discovery = Discovery2::Auto(Auto2 {
             network,
@@ -431,7 +431,7 @@ impl Owner2 {
             self.withdraw_lan_discovery();
             self.endpoint = None;
             self.lan_endpoint = None;
-            self.exported = [None, None];
+            self.exported = std::array::from_fn(|_| None);
         }
     }
 

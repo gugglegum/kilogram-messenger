@@ -1,0 +1,834 @@
+use super::*;
+use kilogram_first_dialog::{
+    account::{Migration, Profile},
+    model::Record,
+};
+use kilogram_state::StateDirectoryLock;
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
+enum Command {
+    Catalogue,
+    NetworkStart,
+    Metadata {
+        relationship: String,
+        offset: usize,
+    },
+    Register {
+        operation: String,
+        expected_generation: u64,
+        pair: PairRecord,
+    },
+    Save {
+        operation: String,
+        expected_hash: String,
+        pair: PairRecord,
+    },
+    Approve {
+        relationship: String,
+        record_hash: String,
+        expected_hash: String,
+    },
+    BeginInstall {
+        relationship: String,
+        record_hash: String,
+    },
+    Install {
+        relationship: String,
+        record_hash: String,
+    },
+    Cancel {
+        relationship: String,
+        expected_hash: String,
+        operation: String,
+    },
+    ContextStatus {
+        target: ContextRef3,
+    },
+    Send {
+        target: ContextRef3,
+        request: String,
+        text: String,
+    },
+    Request {
+        target: ContextRef3,
+        request: String,
+    },
+    History {
+        target: ContextRef3,
+        cursor: Option<String>,
+        limit: usize,
+    },
+    HistoryPosition {
+        target: ContextRef3,
+        completed: Option<String>,
+    },
+    HistoryPoint {
+        target: ContextRef3,
+        event: String,
+    },
+    ExportLocator {
+        target: ContextRef3,
+    },
+    ImportLocator {
+        target: ContextRef3,
+        raw: String,
+    },
+    ImportAuthority {
+        raw: String,
+    },
+    Continuity {
+        relationship: String,
+        record_hash: String,
+        action: String,
+        packet: Option<kilogram_first_dialog::renewal_wire::Packet>,
+        slot: u8,
+        cursor: Option<String>,
+        expected_current: Option<[String; 2]>,
+    },
+}
+fn reference(target: &ContextRef3) -> Result<db::contacts::ContextRef> {
+    target.validate()?;
+    Ok(db::contacts::ContextRef {
+        relationship: parse_id(&target.relationship)?,
+        context: parse_id(&target.context)?,
+    })
+}
+fn resolve(owner: &owner::Owner2, target: &ContextRef3) -> Result<u8> {
+    Ok(owner
+        .repository
+        .resolve_context(reference(target)?)?
+        .ordinal())
+}
+fn metadata_hash(raw: &[u8]) -> String {
+    blake3::hash(raw).to_hex().to_string()
+}
+fn record_hash(record: &Record) -> Result<String> {
+    Ok(metadata_hash(&serde_json::to_vec(record)?))
+}
+fn loaded(owner: &mut owner::Owner2, id: &str, doc: &Profile3Document) -> Result<PairRecord> {
+    let id = parse_id(id)?;
+    let p = owner.repository.account_profile()?;
+    let entry = p
+        .relationships
+        .iter()
+        .find(|r| r.relationship == id)
+        .context("Unknown saved contact")?;
+    let pair: PairRecord = serde_json::from_slice(&entry.metadata)?;
+    pair.validate(&doc.home, &doc.public)?;
+    let r = p
+        .directory
+        .relationships
+        .iter()
+        .find(|r| r.id == id)
+        .context("Directory contact")?;
+    ensure!(
+        parse_id(&pair.record.invitation)? == r.invitation
+            && pair
+                .record
+                .contexts
+                .each_ref()
+                .map(|id| parse_id(id))
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?
+                == r.contexts,
+        "Canonical contact record/directory binding"
+    );
+    ensure!(
+        peer(&pair.record)? == r.peer,
+        "Canonical contact peer binding"
+    );
+    Ok(pair)
+}
+fn peer(record: &Record) -> Result<Option<db::contacts::Peer>> {
+    record
+        .peer
+        .as_ref()
+        .map(|p| {
+            p.validate()?;
+            let verified = wire::ParsedCredentialBundle::parse(
+                &kilogram_first_dialog::artifact::unhex(&p.credential, 16 * 1024)?,
+            )?
+            .verify_root()?;
+            Ok(db::contacts::Peer {
+                account: *p.account.as_bytes(),
+                device: *p.device.as_bytes(),
+                certificate: verified.cert_ref(),
+            })
+        })
+        .transpose()
+}
+fn relation(pair: &PairRecord) -> Result<db::contacts::Relationship> {
+    let contexts = [
+        parse_id(&pair.record.contexts[0])?,
+        parse_id(&pair.record.contexts[1])?,
+    ];
+    let invitation = parse_id(&pair.record.invitation)?;
+    let id = db::contacts::relationship_id(invitation, contexts)?;
+    ensure!(hex(&id) == pair.relationship, "Relationship identifier");
+    Ok(db::contacts::Relationship {
+        id,
+        invitation,
+        contexts,
+        peer: peer(&pair.record)?,
+        active: false,
+        irreversible: false,
+        retired: false,
+        renewing: false,
+    })
+}
+fn commit_pair(
+    owner: &mut owner::Owner2,
+    operation: &str,
+    expected: Option<u64>,
+    op: db::AccountOperation,
+) -> Result<Json> {
+    let generation = expected.unwrap_or_else(|| owner.repository.generation());
+    let result = owner
+        .repository
+        .account_commit(generation, parse_id(operation)?, op, &mut || Ok(()));
+    if owner.repository.requires_reopen() {
+        owner.needs_reopen = true;
+    }
+    result?;
+    owner.enabled = (0..owner.repository.context_ids()?.len() as u8).collect();
+    owner.catalogue_changes.send_replace(());
+    Ok(json!({"generation":owner.repository.generation(),"operation":operation}))
+}
+fn update(
+    owner: &mut owner::Owner2,
+    old: &PairRecord,
+    next: &PairRecord,
+    operation: &str,
+    transition: db::RelationshipTransition,
+) -> Result<Json> {
+    commit_pair(
+        owner,
+        operation,
+        None,
+        db::AccountOperation::SaveRelationship {
+            relationship: parse_id(&old.relationship)?,
+            expected_metadata: *blake3::hash(&serde_json::to_vec(old)?).as_bytes(),
+            metadata: serde_json::to_vec(next)?,
+            transition,
+        },
+    )
+}
+fn selected_record(
+    owner: &mut owner::Owner2,
+    id: &str,
+    hash: &str,
+    doc: &Profile3Document,
+) -> Result<PairRecord> {
+    let pair = loaded(owner, id, doc)?;
+    ensure!(
+        record_hash(&pair.record)? == hash,
+        "Saved displayed contact changed"
+    );
+    Ok(pair)
+}
+fn status(owner: &mut owner::Owner2, c: u8) -> Result<Json> {
+    if !owner.repository.installed(c)? {
+        return Ok(json!({"installed":false,"active":false,"connected":false}));
+    }
+    let s = owner.snapshot(c)?;
+    let counts = owner.repository.counts(c)?;
+    let current = owner.require(c, false);
+    let connected = if let Ok((snapshot, _)) = &current {
+        owner.live_lease(c, snapshot).is_ok()
+    } else {
+        false
+    };
+    let path = owner.leases[usize::from(c)]
+        .as_ref()
+        .filter(|_| connected)
+        .and_then(|lease| {
+            lease
+                .connection
+                .paths()
+                .iter()
+                .find(|p| p.is_selected())
+                .map(|p| match p.remote_addr() {
+                    iroh::TransportAddr::Ip(_) => "direct",
+                    iroh::TransportAddr::Relay(_) => "relay",
+                    _ => "unknown",
+                })
+        });
+    let permission = wire::ParsedConsent2::parse(&s.spec.consent)?;
+    let (not_before, expires) = permission.interval();
+    Ok(
+        json!({"installed":true,"context":hex(&s.head.context),"role":s.head.role,"active":s.head.active,"phase":s.head.phase,
+        "connected":connected,"permission_current":current.is_ok(),"permission_error":current.err().map(|e|format!("{e:#}")),
+        "counts":counts,"selected_route":path,"native_generation":s.head.native_generation,
+        "consent":hex(&permission.reference()),"not_before":not_before,"expires":expires,"generation":s.head.generation}),
+    )
+}
+pub(super) fn frame(
+    owner: &mut owner::Owner2,
+    raw: &[u8],
+    instance: Id,
+    doc: &Profile3Document,
+) -> Result<Vec<u8>> {
+    ensure!(
+        owner.repository.is_contacts(),
+        "Account IPC requires its typed layout"
+    );
+    let value = wire::decode(raw, 32 * 1024)?;
+    let fields = value.list()?;
+    ensure!(
+        fields.len() >= 2 && fields[0].uint()? == 3,
+        "Account IPC version"
+    );
+    let opcode = fields[1].uint()?;
+    let result = match opcode {
+        1 => {
+            let f = value.fields(3)?;
+            b(serde_json::to_vec(&execute(
+                owner,
+                f[2].bytes()?,
+                instance,
+                doc,
+            )?)?)
+        }
+        2 => {
+            let f = value.fields(4)?;
+            b(owner.account_import_begin(usize::try_from(f[2].uint()?)?, f[3].fixed()?)?)
+        }
+        3 => {
+            let f = value.fields(5)?;
+            owner.public_import_part(
+                f[2].fixed()?,
+                usize::try_from(f[3].uint()?)?,
+                f[4].bytes()?,
+            )?;
+            a([])
+        }
+        4 => {
+            let f = value.fields(3)?;
+            let raw = owner.account_import_take(f[2].fixed()?)?;
+            b(serde_json::to_vec(&execute(owner, &raw, instance, doc)?)?)
+        }
+        _ => anyhow::bail!("Unsupported account command frame"),
+    };
+    Ok(wire::encode(&a([u(3), u(opcode), result]), 48 * 1024)?)
+}
+fn execute(
+    owner: &mut owner::Owner2,
+    raw: &[u8],
+    instance: Id,
+    doc: &Profile3Document,
+) -> Result<Json> {
+    ensure!(raw.len() <= 96 * 1024, "Account command cap");
+    let command: Command = serde_json::from_slice(raw)?;
+    match command {
+        Command::NetworkStart => {
+            owner.account_network_requested = true;
+            owner.catalogue_changes.send_replace(());
+            Ok(json!({"network_requested":true}))
+        }
+        Command::Catalogue => {
+            let p = owner.repository.account_profile()?;
+            let mut pairs = Vec::new();
+            for r in &p.directory.relationships {
+                let pair = loaded(owner, &hex(&r.id), doc)?;
+                let bytes = serde_json::to_vec(&pair)?;
+                pairs.push(json!({"relationship":hex(&r.id),"contexts":r.contexts.map(|id|hex(&id)),"peer":r.peer.as_ref().map(|p|json!({"account":hex(&p.account),"device":hex(&p.device),"certificate":hex(&p.certificate)})),"label":pair.label,
+                    "active":r.active,"irreversible":r.irreversible,"retired":r.retired,"approved":pair.approved,
+                    "metadata_hash":metadata_hash(&bytes),"metadata_length":bytes.len()}));
+            }
+            Ok(
+                json!({"version":3,"pid":std::process::id(),"instance":hex(&instance),"account":hex(&p.account),"incarnation":hex(&p.incarnation),
+                "claim":hex(&p.claim),"device":hex(&p.enrollment.device),"certificate":hex(&wire::hash(b"",&p.enrollment.certificate)),
+                "generation":owner.repository.generation(),"pairs":pairs,"network_ready":owner.endpoint.is_some(),"network_requested":owner.account_network_requested,"network_waiting":owner.account_network_waiting,"resources":owner.resources.snapshot(),"window":owner.window.account_snapshot()}),
+            )
+        }
+        Command::Metadata {
+            relationship,
+            offset,
+        } => {
+            let pair = loaded(owner, &relationship, doc)?;
+            let bytes = serde_json::to_vec(&pair)?;
+            ensure!(offset <= bytes.len(), "Metadata offset");
+            let end = (offset + 4096).min(bytes.len());
+            Ok(
+                json!({"hash":metadata_hash(&bytes),"length":bytes.len(),"bytes":hex(&bytes[offset..end])}),
+            )
+        }
+        Command::Register {
+            operation,
+            expected_generation,
+            pair,
+        } => {
+            pair.validate(&doc.home, &doc.public)?;
+            for entry in owner.repository.account_profile()?.relationships {
+                let old: PairRecord = serde_json::from_slice(&entry.metadata)?;
+                ensure!(old.label != pair.label, "Contact label already exists");
+            }
+            ensure!(
+                !pair.approved && pair.home == doc.home.join("contacts").join(&pair.relationship),
+                "New contact phase/location"
+            );
+            ensure!(
+                pair.record.consent.is_none()
+                    && pair.record.renewal.is_none()
+                    && pair.record.connection.is_none(),
+                "New contact has prior protocol state"
+            );
+            let relationship = relation(&pair)?;
+            commit_pair(
+                owner,
+                &operation,
+                Some(expected_generation),
+                db::AccountOperation::Register {
+                    relationship,
+                    metadata: serde_json::to_vec(&pair)?,
+                },
+            )
+        }
+        Command::Save {
+            operation,
+            expected_hash,
+            pair,
+        } => {
+            pair.validate(&doc.home, &doc.public)?;
+            let old = loaded(owner, &pair.relationship, doc)?;
+            ensure!(
+                metadata_hash(&serde_json::to_vec(&old)?) == expected_hash,
+                "Contact CAS conflict"
+            );
+            ensure!(
+                pair.home == old.home
+                    && pair.label == old.label
+                    && pair.record.local_id == old.record.local_id
+                    && pair.record.invitation == old.record.invitation
+                    && pair.record.contexts == old.record.contexts
+                    && pair.record.public == old.record.public
+                    && pair.record.joined == old.record.joined
+                    && pair.approved == old.approved
+                    && old
+                        .record
+                        .peer
+                        .as_ref()
+                        .is_none_or(|p| pair.record.peer.as_ref() == Some(p)),
+                "Immutable contact/approval binding"
+            );
+            let transition = if old.record.peer.is_none() && pair.record.peer.is_some() {
+                db::RelationshipTransition::BindPeer(peer(&pair.record)?.context("New peer")?)
+            } else {
+                db::RelationshipTransition::Keep
+            };
+            update(owner, &old, &pair, &operation, transition)
+        }
+        Command::Approve {
+            relationship,
+            record_hash,
+            expected_hash,
+        } => {
+            let old = selected_record(owner, &relationship, &record_hash, doc)?;
+            ensure!(old.record.peer.is_some(), "No peer identity to approve");
+            // Replay after a lost reply is limited to the exact complete
+            // unapproved predecessor, including the sealed endpoint binding.
+            let mut predecessor = old.clone();
+            predecessor.approved = false;
+            ensure!(
+                metadata_hash(&serde_json::to_vec(&predecessor)?) == expected_hash,
+                "Approval contact/network changed"
+            );
+            if old.approved {
+                return Ok(json!({"already_approved":true}));
+            }
+            let mut next = old.clone();
+            next.approved = true;
+            update(
+                owner,
+                &old,
+                &next,
+                &hex(&shared_admin::random::<32>()?),
+                db::RelationshipTransition::Keep,
+            )
+        }
+        Command::BeginInstall {
+            relationship,
+            record_hash,
+        } => {
+            let pair = selected_record(owner, &relationship, &record_hash, doc)?;
+            ensure!(
+                pair.approved,
+                "Explicit peer approval required before Root ceremony"
+            );
+            if owner
+                .repository
+                .account_profile()?
+                .directory
+                .relationships
+                .iter()
+                .any(|r| hex(&r.id) == relationship && r.active)
+            {
+                return Ok(json!({"already_active":true}));
+            }
+            update(
+                owner,
+                &pair,
+                &pair,
+                &hex(&shared_admin::random::<32>()?),
+                db::RelationshipTransition::StartInstall,
+            )
+        }
+        Command::Install {
+            relationship,
+            record_hash,
+        } => {
+            let pair = selected_record(owner, &relationship, &record_hash, doc)?;
+            ensure!(pair.approved, "Peer approval required");
+            let saved = pair
+                .record
+                .consent
+                .as_ref()
+                .and_then(|s| s.final_artifact.as_ref())
+                .context("Canonical final consent reference")?;
+            let path = pair.home.join("consent").join(&saved.name);
+            kilogram_first_dialog::account::public_path(&doc.home, &doc.public, &path)?;
+            // Reference names are validated by Record; paths cannot select keys/DB.
+            let bytes = kilogram_first_dialog::model::read(
+                &path,
+                kilogram_first_dialog::artifact::FILE_CAP,
+            )?;
+            ensure!(
+                metadata_hash(&bytes) == saved.digest,
+                "Final consent changed"
+            );
+            let envelope = kilogram_first_dialog::consent_artifact::Envelope::decode(&bytes)?;
+            ensure!(
+                envelope.kind == kilogram_first_dialog::consent_artifact::Kind::Final
+                    && envelope.contexts == pair.record.contexts
+                    && envelope.invitation == pair.record.invitation,
+                "Final contact binding"
+            );
+            let raws = envelope.payloads()?;
+            let mut peers = None;
+            for (i, raw) in raws.iter().enumerate() {
+                let v = wire::decode(raw, 96 * 1024)?;
+                let f = v.fields(6)?;
+                ensure!(
+                    f[0].uint()? == 2 && f[1].fixed::<32>()? == parse_id(&pair.record.contexts[i])?,
+                    "Final context binding"
+                );
+                let p = [
+                    wire::ParsedCredentialBundle::parse(f[2].bytes()?)?.verify_root()?,
+                    wire::ParsedCredentialBundle::parse(f[3].bytes()?)?.verify_root()?,
+                ];
+                wire::verify_membership(f[1].fixed()?, &p, f[4].bytes()?)?;
+                let consent = wire::ParsedConsent2::parse(f[5].bytes()?)?;
+                consent.verify(&p)?;
+                let (nb, end) = consent.interval();
+                ensure!(
+                    consent.origin() == &wire::Origin::Fresh && nb <= now()? && now()? < end,
+                    "Final consent not current"
+                );
+                let refs = p.each_ref().map(|p| p.cert_ref());
+                ensure!(
+                    peers.as_ref().is_none_or(|old| old == &refs),
+                    "Finals peer pair mismatch"
+                );
+                peers = Some(refs);
+            }
+            // Both complete signed finals checked BEFORE either closed install.
+            for raw in &raws {
+                admin::install(&mut owner.repository, raw)?;
+            }
+            let first = owner
+                .repository
+                .resolve_context(db::contacts::ContextRef {
+                    relationship: parse_id(&relationship)?,
+                    context: parse_id(&pair.record.contexts[0])?,
+                })?
+                .ordinal();
+            owner.invalidate_context(first);
+            owner.invalidate_context(first + 1);
+            owner.catalogue_changes.send_replace(());
+            Ok(json!({"installed":[true,true]}))
+        }
+        Command::Cancel {
+            relationship,
+            expected_hash,
+            operation,
+        } => {
+            let pair = loaded(owner, &relationship, doc)?;
+            ensure!(
+                metadata_hash(&serde_json::to_vec(&pair)?) == expected_hash,
+                "Cancel changed contact"
+            );
+            update(
+                owner,
+                &pair,
+                &pair,
+                &operation,
+                db::RelationshipTransition::CancelPending,
+            )
+        }
+        Command::ContextStatus { target } => {
+            let c = resolve(owner, &target)?;
+            status(owner, c)
+        }
+        Command::Send {
+            target,
+            request,
+            text,
+        } => {
+            let c = resolve(owner, &target)?;
+            let bytes = kilogram_first_dialog::artifact::unhex(&request, 16)?;
+            let id = bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("Request ID"))?;
+            let receipt = owner.queue(c, id, text)?;
+            Ok(
+                json!({"queue_sequence":receipt.queue_sequence,"event_id":receipt.event.map(|id|hex(&id)),"accepted":true,"target":target}),
+            )
+        }
+        Command::Request { target, request } => {
+            let c = resolve(owner, &target)?;
+            let id = kilogram_first_dialog::artifact::unhex(&request, 16)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("Request ID"))?;
+            let status = owner.repository.request(c, id)?;
+            let delivery = owner.repository.request_delivery(c, id)?;
+            Ok(match status {
+                Some((s, _)) => {
+                    json!({"accepted":true,"queue_sequence":s.queue_sequence,"event_id":s.event.map(|id|hex(&id)),"delivery":delivery})
+                }
+                None => json!({"accepted":false}),
+            })
+        }
+        Command::History {
+            target,
+            cursor,
+            limit,
+        } => {
+            ensure!((1..=8).contains(&limit), "History page cap");
+            let c = resolve(owner, &target)?;
+            let cursor = cursor
+                .map(|s| db::HistoryCursor::from_base64(&s))
+                .transpose()?;
+            let page = owner.repository.history(c, cursor.as_ref(), limit)?;
+            let rows:Vec<_>=page.items.into_iter().map(|r|json!({"event_id":hex(&r.id),"role":r.role,"ordinal":r.ordinal,"sequence":r.sequence,"request_id":hex(&r.request),"text":r.text})).collect();
+            Ok(
+                json!({"items":rows,"cursor":page.cursor.to_base64(),"finished":page.finished,"has_more":!page.finished,"authenticated_local_history":true,"target":target}),
+            )
+        }
+        Command::HistoryPoint { target, event } => {
+            let c = resolve(owner, &target)?;
+            let row = owner.repository.history_point(c, parse_id(&event)?)?;
+            Ok(row.map(|r|json!({"event_id":hex(&r.id),"role":r.role,"ordinal":r.ordinal,"text":r.text})).unwrap_or(Json::Null))
+        }
+        Command::HistoryPosition { target, completed } => {
+            let c = resolve(owner, &target)?;
+            let completed = completed
+                .map(|s| db::HistoryCursor::from_base64(&s))
+                .transpose()?;
+            let position = owner.repository.history_position(c, completed.as_ref())?;
+            Ok(
+                json!({"context":hex(&position.context),"view":hex(&position.view),"frontiers":position.frontiers,"next":position.next,"cursor":position.cursor.to_base64()}),
+            )
+        }
+        Command::ExportLocator { target } => {
+            let c = resolve(owner, &target)?;
+            let (endpoint, address) = owner.endpoint.clone().context("LocatorUnavailable")?;
+            ensure!(endpoint == instance, "Runtime locator instance");
+            Ok(json!({"raw":hex(&owner.export_locator(c,instance,&address)?)}))
+        }
+        Command::ImportLocator { target, raw } => {
+            let c = resolve(owner, &target)?;
+            owner.import_locator(c, kilogram_first_dialog::artifact::unhex(&raw, 8192)?)?;
+            Ok(json!({"imported":true}))
+        }
+        Command::ImportAuthority { raw } => {
+            owner.import_authority(kilogram_first_dialog::artifact::unhex(&raw, 16 * 1024)?)?;
+            Ok(json!({"imported":true}))
+        }
+        Command::Continuity {
+            relationship,
+            record_hash,
+            action,
+            packet,
+            slot,
+            cursor,
+            expected_current,
+        } => {
+            let pair = selected_record(owner, &relationship, &record_hash, doc)?;
+            if matches!(action.as_str(), "sign" | "decline") {
+                let pending = pair
+                    .record
+                    .renewal
+                    .as_ref()
+                    .and_then(|r| r.pending.as_ref())
+                    .context("Canonical renewal decision")?;
+                ensure!(
+                    packet.as_ref().is_some_and(|p| p == &pending.packet)
+                        && expected_current.as_ref() == Some(&pending.baseline)
+                        && pending.approved == (action == "sign"),
+                    "Canonical exact renewal approval/decline"
+                );
+            }
+            let base = owner
+                .repository
+                .resolve_context(db::contacts::ContextRef {
+                    relationship: parse_id(&relationship)?,
+                    context: parse_id(&pair.record.contexts[0])?,
+                })?
+                .ordinal();
+            if action == "install" {
+                let approved = pair
+                    .record
+                    .renewal
+                    .as_ref()
+                    .and_then(|r| r.pending.as_ref());
+                let active = pair.record.renewal.as_ref().and_then(|r| r.active.as_ref());
+                ensure!(
+                    packet.as_ref().is_some_and(|p| {
+                        approved.is_some_and(|t| t.approved && t.packet == *p)
+                            || active.is_some_and(|a| a == p)
+                    }),
+                    "Canonical complete renewal install"
+                );
+                let checked = super::super::continuity::execute_pair(
+                    &mut owner.repository,
+                    &owner.device,
+                    [base, base + 1],
+                    "validate-install",
+                    packet.clone(),
+                    slot,
+                    cursor.as_deref(),
+                    8,
+                    expected_current.clone(),
+                )?;
+                let p = owner.repository.account_profile()?;
+                let entry = p
+                    .directory
+                    .relationships
+                    .iter()
+                    .find(|r| hex(&r.id) == relationship)
+                    .context("Renewal directory")?;
+                if checked["references"] != checked["target"] || entry.renewing {
+                    update(
+                        owner,
+                        &pair,
+                        &pair,
+                        &kilogram_first_dialog::artifact::id()?,
+                        db::RelationshipTransition::BeginRenewal,
+                    )?;
+                    owner.invalidate_context(base);
+                    owner.invalidate_context(base + 1);
+                }
+            }
+            let result = super::super::continuity::execute_pair(
+                &mut owner.repository,
+                &owner.device,
+                [base, base + 1],
+                &action,
+                packet,
+                slot,
+                cursor.as_deref(),
+                8,
+                expected_current,
+            );
+            if action == "install" {
+                owner.invalidate_context(base);
+                owner.invalidate_context(base + 1);
+                if result.is_ok() {
+                    let p = owner.repository.account_profile()?;
+                    if p.directory
+                        .relationships
+                        .iter()
+                        .any(|r| hex(&r.id) == relationship && r.renewing)
+                    {
+                        let consents = [
+                            *blake3::hash(&owner.repository.snapshot(base)?.spec.consent)
+                                .as_bytes(),
+                            *blake3::hash(&owner.repository.snapshot(base + 1)?.spec.consent)
+                                .as_bytes(),
+                        ];
+                        update(
+                            owner,
+                            &pair,
+                            &pair,
+                            &kilogram_first_dialog::artifact::id()?,
+                            db::RelationshipTransition::FinishRenewal { consents },
+                        )?;
+                    }
+                }
+                if owner.repository.requires_reopen() {
+                    owner.needs_reopen = true;
+                }
+                owner.catalogue_changes.send_replace(());
+            }
+            result
+        }
+    }
+}
+
+/// Same lock/master/incarnation, one closed conversion. The caller has already
+/// written the public v2 downgrade fence while holding the original Setup lock.
+pub fn migrate(profile: &mut Profile) -> Result<()> {
+    let migration: Migration = profile
+        .header
+        .migration
+        .clone()
+        .context("No migration operation")?;
+    let info = profile.header.public.as_ref().context("Migration public")?;
+    ensure!(
+        metadata_hash(&kilogram_first_dialog::model::read(
+            &profile.home.join("peer-network.sealed"),
+            16 * 1024
+        )?) == migration.network_hash,
+        "Original network record changed"
+    );
+    let mut repo = db::RuntimeRepository::open(
+        StateDirectoryLock::acquire(&info.state_dir)?,
+        db::ExpectedOwner {
+            account: *info.account_id.as_bytes(),
+            claim: parse_id(&info.claim)?,
+        },
+        db::Config::default(),
+    )?;
+    let bytes = serde_json::to_vec(&migration.pair)?;
+    let mut relationship = relation(&migration.pair)?;
+    relationship.active = migration.old.consent.as_ref().is_some_and(|s| {
+        s.slots
+            .iter()
+            .all(|s| s.importing == kilogram_first_dialog::consent::Outcome::Accepted)
+    });
+    relationship.irreversible = migration.old.consent.is_some();
+    if !repo.is_contacts() {
+        ensure!(
+            repo.generation() == migration.generation,
+            "Migration old DB changed"
+        );
+        let p = repo.profile()?;
+        ensure!(
+            p.enrollment.device == *info.device_id.as_bytes()
+                && p.contexts == relationship.contexts,
+            "Migration source owner"
+        );
+        repo.account_commit(
+            migration.generation,
+            parse_id(&migration.operation)?,
+            db::AccountOperation::ConvertRuntime6 {
+                relationship: relationship.clone(),
+                metadata: bytes.clone(),
+            },
+            &mut || Ok(()),
+        )?;
+    }
+    let actual = repo.account_profile()?;
+    ensure!(
+        actual.directory.relationships == vec![relationship]
+            && actual.relationships.len() == 1
+            && actual.relationships[0].metadata == bytes
+            && actual.account == *info.account_id.as_bytes()
+            && actual.claim == parse_id(&info.claim)?
+            && actual.enrollment.device == *info.device_id.as_bytes(),
+        "Conversion actual readback conflict"
+    );
+    drop(repo);
+    profile.finish_migration()
+}

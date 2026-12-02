@@ -239,6 +239,18 @@ impl Discovery {
             wake: Some(wake),
             ..Shared::new(expected)
         });
+        Self::start_shared(endpoint, shared, ui, io)
+    }
+    pub(in crate::peer_chat) fn start_many(
+        endpoint: Endpoint,
+        saved: Vec<(EndpointId, Option<Arc<tokio::sync::Notify>>)>,
+        ui: Ui,
+    ) -> Result<Self> {
+        let shared = Arc::new(Shared::new(None));
+        shared.expect_many(saved)?;
+        Self::start_shared(endpoint, shared, ui, SocketIo::default())
+    }
+    fn start_shared(endpoint: Endpoint, shared: Arc<Shared>, ui: Ui, io: SocketIo) -> Result<Self> {
         endpoint
             .address_lookup()
             .context("Iroh address lookup services unavailable")?
@@ -275,11 +287,7 @@ impl Discovery {
     }
 }
 fn invalidate(shared: &Shared) {
-    if shared.current.send_replace(None).is_some()
-        && let Some(wake) = &shared.wake
-    {
-        wake.notify_one();
-    }
+    shared.invalidate();
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -374,7 +382,7 @@ async fn run_socket(
     let mut last_reply = Instant::now()
         .checked_sub(Duration::from_secs(2))
         .context("Local clock")?;
-    let mut shown = None;
+    let mut shown = Vec::new();
     loop {
         if *stop.borrow() {
             return Ok(());
@@ -402,8 +410,8 @@ async fn run_socket(
                 used+=1;
                 let(n,source)=match received {Ok(v)=>v,Err(e) if e.raw_os_error()==Some(10040)=>continue,Err(e)=>return at(Boundary::Receive,Err(e))};
                 if n>PACKET {continue}let SocketAddr::V4(source)=source else{continue};let now=Instant::now();
-                let prior=shared.current.borrow().as_ref().map(|c|c.addresses.clone());let query=shared.receive(&raw[..n],*source.ip(),now)==Some(true);
-                let current=shared.current.borrow().as_ref().map(|c|c.addresses.clone());
+                let prior=shared.observed_addresses();let query=shared.receive(&raw[..n],*source.ip(),now)==Some(true);
+                let current=shared.observed_addresses();
                 if prior!=current && current!=shown{if std::env::var_os("KILOGRAM_TEST_PEER_NO_EXTERNAL_LOOKUP").is_some(){ui.emit("local_discovery_candidate","Получен недоверенный локальный адрес прежнего endpoint.",json!({"source":SOURCE,"addresses":current}));}shown=current;}
                 query && now.saturating_duration_since(last_reply)>=Duration::from_secs(1)
             }

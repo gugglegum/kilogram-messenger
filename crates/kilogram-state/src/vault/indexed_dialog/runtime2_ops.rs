@@ -25,6 +25,9 @@ pub struct RuntimeFence {
     pub native_hash: Option<Id>,
     pub own_sequence: u64,
     pub wall: u64,
+    /// Omitted for legacy serialization; mandatory for contacts snapshots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_policy_generation: Option<u64>,
 }
 impl RuntimeSnapshot {
     pub fn fence(&self, wall: u64) -> RuntimeFence {
@@ -34,6 +37,7 @@ impl RuntimeSnapshot {
             native_hash: self.head.native_hash,
             own_sequence: self.profile.next_author_sequence,
             wall,
+            account_policy_generation: self.account_policy_generation,
         }
     }
 }
@@ -159,7 +163,7 @@ impl RuntimeOperation {
         }
         Ok(())
     }
-    fn context_fence(&self) -> Option<(u8, &RuntimeFence)> {
+    pub(in crate::vault::indexed_dialog) fn context_fence(&self) -> Option<(u8, &RuntimeFence)> {
         match self {
             Self::InstallContext { .. } | Self::PinAuthority { .. } => None,
             Self::RenewConsent { context, fence, .. }
@@ -197,7 +201,7 @@ impl<
     fn rt_head(&mut self, c: u8) -> Result<RuntimeHead> {
         let h: RuntimeHead = self.rt_read(c, b"head", HEAD_BYTES)?;
         h.check()?;
-        if c > 1 || h.context != self.root.contexts[usize::from(c)] || h.role > 1 {
+        if h.context != self.root.context_id(c)? || h.role > 1 {
             return Err(Error::Integrity("runtime Head scope"));
         }
         Ok(h)
@@ -230,7 +234,7 @@ impl<
         spec: &RuntimeContextSpec,
     ) -> Result<crate::vault::indexed_dialog::history::protocol2::source::FreshFields> {
         let fields = read_fresh_binding2(&selection.proof)?;
-        if fields.c != self.root.contexts[usize::from(c)]
+        if fields.c != self.root.context_id(c)?
             || fields.certs != spec.certs
             || fields.offer
                 != history_types::hash_parts(b"kg:od2:control-id\0", &[&selection.offer])
@@ -280,8 +284,14 @@ impl<
         let p = self.runtime_profile()?;
         if let Some((c, f)) = op.context_fence() {
             let h = self.rt_head(c)?;
+            let account_policy = if self.root.layout == RootLayout::RuntimeContacts8 {
+                Some(self.account_profile()?.policy_generation)
+            } else {
+                None
+            };
             if !retry
                 && (h.generation != f.context_generation
+                    || f.account_policy_generation != account_policy
                     || p.policy_generation != f.policy_generation
                     || h.native_hash != f.native_hash
                     || p.next_author_sequence != f.own_sequence)
@@ -481,7 +491,7 @@ impl<
                 let saved: Option<(Vec<u8>, Vec<u8>)> =
                     self.rt_read(*context, b"repair-evidence", 4096)?;
                 let mut ledger = Vec::new();
-                self.root.ledger[usize::from(*context)].encode(&mut ledger);
+                self.root.ledger(*context)?.encode(&mut ledger);
                 let request =
                     postcard::to_allocvec(repair).map_err(|_| Error::Bound("repair evidence"))?;
                 if saved != Some((request, ledger)) {
@@ -577,7 +587,13 @@ impl<
                 .policy_generation
                 .checked_add(1)
                 .ok_or(Error::Bound("policy generation"))?;
-            for c in 0..2 {
+            let affected = if account == p.account {
+                0..self.root.context_count() as u8
+            } else {
+                let base = self.runtime_scope.map_or(0, |c| c / 2 * 2);
+                base..base + 2
+            };
+            for c in affected {
                 if self.get(key(c, b"spec")?)?.is_some() {
                     let mut h = self.rt_head(c)?;
                     h.generation = h
@@ -761,7 +777,11 @@ impl<
                             },
                             binding: HistoryProtocol2Binding {
                                 proof: selection.proof.clone(),
-                                author_slots: if h.role == 0 { [0, 1] } else { [1, 0] },
+                                author_slots: if h.role == 0 {
+                                    [0, self.root.peer_author(c)?]
+                                } else {
+                                    [self.root.peer_author(c)?, 0]
+                                },
                             },
                         },
                     )?;
@@ -839,12 +859,52 @@ impl<
                 if h.phase != 3 || h.blocked.is_some() {
                     return Err(Error::PolicyRejected("NeedHandshake/Blocked"));
                 }
+                let mut global = None;
+                if self.root.layout == RootLayout::RuntimeContacts8 {
+                    let mut key = Key::request(c, request)?;
+                    key.namespace = Namespace::GlobalRequest;
+                    if let Some(raw) = self.get(key)? {
+                        if raw.len() != 64
+                            || raw[..32] != self.root.context_id(c)?
+                            || raw[32..]
+                                != history_types::hash_parts(
+                                    b"kg:history2:request-body\0",
+                                    &[text.as_bytes()],
+                                )
+                        {
+                            return Err(Error::Conflict);
+                        }
+                        global = Some(key);
+                    }
+                    // A fixed maximum of eight authenticated point lookups also
+                    // covers legacy request records without rewriting history.
+                    for other in 0..self.root.context_count() as u8 {
+                        if other != c && self.get(Key::request(other, request)?)?.is_some() {
+                            return Err(Error::Conflict);
+                        }
+                    }
+                }
                 if let Some((_, old)) = self.runtime_request(c, request)? {
                     return if old == text {
                         Ok(())
                     } else {
                         Err(Error::Conflict)
                     };
+                }
+                if global.is_some() {
+                    return Err(Error::Integrity("global request without context record"));
+                }
+                if self.root.layout == RootLayout::RuntimeContacts8 {
+                    let mut key = Key::request(c, request)?;
+                    key.namespace = Namespace::GlobalRequest;
+                    let mut value = self.root.context_id(c)?.to_vec();
+                    value.extend(history_types::hash_parts(
+                        b"kg:history2:request-body\0",
+                        &[text.as_bytes()],
+                    ));
+                    // This immutable account index is paid by the originating
+                    // context at queue admission, outside the bounded catalogue.
+                    self.put(key, &value, 0, false)?;
                 }
                 self.history_apply(c, HistoryOperation::QueueAccept { request, text })?;
             }
@@ -892,7 +952,7 @@ impl<
                 ..
             } => {
                 Self::rt_active(&h)?;
-                let before = self.root.roots;
+                let before = self.root.roots.clone();
                 self.history2_apply(
                     c,
                     HistoryProtocol2Operation::AcceptPending {
@@ -909,7 +969,7 @@ impl<
             }
             RuntimeOperation::Acknowledge { raw, auth, .. } => {
                 Self::rt_active(&h)?;
-                let before = self.root.roots;
+                let before = self.root.roots.clone();
                 self.history2_apply(
                     c,
                     HistoryProtocol2Operation::Acknowledge {
@@ -932,7 +992,7 @@ impl<
                     return Ok(());
                 }
                 let mut ledger = Vec::new();
-                self.root.ledger[usize::from(c)].encode(&mut ledger);
+                self.root.ledger(c)?.encode(&mut ledger);
                 self.runtime_put(c, b"repair-evidence", &Some((request, ledger)), 4096)?;
             }
             RuntimeOperation::AckProgress { first, ids, .. } => {

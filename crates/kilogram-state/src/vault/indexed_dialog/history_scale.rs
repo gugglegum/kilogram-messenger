@@ -119,7 +119,7 @@ impl IndexedDialogVault {
         if raw.len() > MAX_PLAN {
             return Err(Error::Bound("fixture input bytes"));
         }
-        let digest = self.crypto.hash(0, b"history-synthetic-fixture/v1", &raw);
+        let digest = self.crypto.hash(0, b"history-synthetic-fixture/v1", &raw)?;
         self.commit_with(
             self.generation(),
             f::id(self.generation()),

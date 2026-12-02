@@ -190,24 +190,32 @@ pub(super) struct Counters {
     counts: Vec<AtomicU64>,
     os_errors: Vec<AtomicI32>,
     rejections: Vec<AtomicU64>,
-    slots: [Slot; 2],
+    slots: Vec<Slot>,
 }
 fn increment(value: &AtomicU64) {
     let _ = value.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_add(1)));
 }
 impl Counters {
     pub fn new(enabled: bool) -> Self {
+        Self::with_contexts(enabled, 2)
+    }
+    pub fn contacts(enabled: bool) -> Self {
+        Self::with_contexts(enabled, super::MAX_CONTEXTS)
+    }
+    fn with_contexts(enabled: bool, n: usize) -> Self {
         Self {
             enabled,
             started: Instant::now(),
             counts: EVENTS.iter().map(|_| AtomicU64::new(0)).collect(),
             os_errors: EVENTS.iter().map(|_| AtomicI32::new(0)).collect(),
             rejections: REJECTIONS.iter().map(|_| AtomicU64::new(0)).collect(),
-            slots: std::array::from_fn(|_| {
-                let slot = Slot::default();
-                slot.stage.store(DialStage::Idle as u64, Relaxed);
-                slot
-            }),
+            slots: (0..n)
+                .map(|_| {
+                    let slot = Slot::default();
+                    slot.stage.store(DialStage::Idle as u64, Relaxed);
+                    slot
+                })
+                .collect(),
         }
     }
     pub fn enabled(&self) -> bool {

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use kilogram_protocol::ordered_dialog_v2 as wire;
 use serde::{Deserialize, Serialize};
 
-pub(super) const CAP: usize = 48 * 1024;
+pub const CAP: usize = 48 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pins {
@@ -13,7 +13,7 @@ struct Pins {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Envelope {
+pub struct Envelope {
     version: u8,
     kind: String,
     profile_mode: String,

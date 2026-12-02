@@ -14,6 +14,26 @@ impl Current2 {
         Ok(())
     }
 }
+fn directory_binding(
+    s: &db::RuntimeSnapshot,
+    peers: &[wire::RootVerifiedCredential; 2],
+) -> Result<()> {
+    if let Some(reference) = s.context_ref {
+        ensure!(reference.context == s.head.context, "directory context pin");
+        let pin = s
+            .directory_peer
+            .as_ref()
+            .context("directory peer missing")?;
+        let peer = &peers[usize::from(1 - s.head.role)];
+        ensure!(
+            pin.account == *peer.certificate().account_id().as_bytes()
+                && pin.device == *peer.certificate().device_id().as_bytes()
+                && pin.certificate == peer.cert_ref(),
+            "directory peer/certificate pin"
+        );
+    }
+    Ok(())
+}
 pub(super) fn current(s: &db::RuntimeSnapshot, wall: u64) -> Result<Current2> {
     ensure!(wall >= s.profile.wall_high_water, "ClockBlocked");
     let own = usize::from(s.head.role);
@@ -44,6 +64,7 @@ pub(super) fn current(s: &db::RuntimeSnapshot, wall: u64) -> Result<Current2> {
     let peers: [wire::RootVerifiedCredential; 2] = peers
         .try_into()
         .map_err(|_| anyhow::anyhow!("peer count"))?;
+    directory_binding(s, &peers)?;
     for (i, peer) in peers.iter().enumerate() {
         ensure!(
             peer.certificate().account_id().as_bytes() == &s.spec.accounts[i],
@@ -63,6 +84,7 @@ pub(super) fn current(s: &db::RuntimeSnapshot, wall: u64) -> Result<Current2> {
 }
 pub(super) fn selected(s: &db::RuntimeSnapshot) -> Result<wire::StaticSelection2> {
     let peers = handshake::pair_credentials(&s.selection)?;
+    directory_binding(s, &peers)?;
     ensure!(
         peers.iter().map(|p| p.cert_ref()).collect::<Vec<_>>() == s.spec.certs,
         "selected certificate pins"

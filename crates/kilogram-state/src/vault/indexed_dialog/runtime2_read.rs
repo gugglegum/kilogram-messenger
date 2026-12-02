@@ -59,6 +59,7 @@ impl RuntimeRepository {
         if self.store.poisoned {
             return Err(Error::ReopenRequired);
         }
+        self.store.root.context_id(c)?;
         let count = |ns| -> Result<u64> {
             let k = Key::ordinal(c, ns, 0)?;
             Ok(self.store.root.roots[k.slot()?].count)
@@ -75,13 +76,7 @@ impl RuntimeRepository {
         if self.store.poisoned {
             return Err(Error::ReopenRequired);
         }
-        Ok(self
-            .store
-            .root
-            .ledger
-            .get(usize::from(c))
-            .ok_or(Error::Bound("context"))?
-            .runtime_state())
+        Ok(self.store.root.ledger(c)?.runtime_state())
     }
     pub fn installed(&mut self, c: u8) -> Result<bool> {
         Ok(self.store.get(key(c, b"spec")?)?.is_some())

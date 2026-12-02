@@ -225,12 +225,12 @@ pub fn install(repository: &mut db::RuntimeRepository, raw: &[u8]) -> Result<()>
     let f = v.fields(6)?;
     ensure!(f[0].uint()? == 2, "context artifact version");
     let c = f[1].fixed::<32>()?;
-    let profile = repository.profile()?;
-    let slot = profile
-        .contexts
+    let contexts = repository.context_ids()?;
+    let slot = contexts
         .iter()
         .position(|id| *id == c)
         .context("context outside immutable slots")? as u8;
+    let profile = repository.profile_for_context(slot)?;
     let peers = [
         wire::ParsedCredentialBundle::parse(f[2].bytes()?)?.verify_root()?,
         wire::ParsedCredentialBundle::parse(f[3].bytes()?)?.verify_root()?,
@@ -246,6 +246,27 @@ pub fn install(repository: &mut db::RuntimeRepository, raw: &[u8]) -> Result<()>
         .iter()
         .position(|peer| peer.certificate().device_id().as_bytes() == &profile.enrollment.device)
         .context("Device outside context")? as u8;
+    if repository.is_contacts() {
+        let account = repository.account_profile()?;
+        let pair = account
+            .directory
+            .relationships
+            .get(usize::from(slot) / 2)
+            .context("relationship directory")?;
+        let pin = pair
+            .peer
+            .as_ref()
+            .context("relationship peer not approved")?;
+        let peer = &peers[usize::from(1 - role)];
+        ensure!(
+            pair.irreversible
+                && !pair.retired
+                && pin.account == *peer.certificate().account_id().as_bytes()
+                && pin.device == *peer.certificate().device_id().as_bytes()
+                && pin.certificate == peer.cert_ref(),
+            "approved relationship peer binding"
+        );
+    }
     ensure!(
         peers[usize::from(role)]
             .certificate()

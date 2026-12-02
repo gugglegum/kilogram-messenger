@@ -142,7 +142,7 @@ impl IndexedDialogVault {
         if raw.len() > MAX_PLAN {
             return Err(Error::Bound("history input plan"));
         }
-        let digest = self.crypto.hash(0, b"history-commit-request/v1", &raw);
+        let digest = self.crypto.hash(0, b"history-commit-request/v1", &raw)?;
         let input_buffer_bound = raw.len() * 3 + 16384;
         self.commit_with(
             expected,
@@ -175,9 +175,7 @@ impl IndexedDialogVault {
         if self.poisoned {
             return Err(Error::ReopenRequired);
         }
-        if context > 1 {
-            return Err(Error::Bound("history context"));
-        }
+        self.root.context_id(context)?;
         let tx = self.vault.database.begin_read().map_err(db)?;
         let nodes = tx.open_table(NODES).map_err(db)?;
         let values = tx.open_table(VALUES).map_err(db)?;
@@ -423,7 +421,7 @@ impl<
         let identity = Identity::decode(&a)?;
         let heads = Heads::decode(&b)?;
         if identity.incarnation != self.root.incarnation
-            || identity.init.scope.context != self.root.contexts[usize::from(c)]
+            || identity.init.scope.context != self.root.context_id(c)?
             || identity.view_id()? != heads.view
             || self.root.roots[identity_key(c)?.slot()?].count
                 != self.history2_control_count(c, &identity.init)?
@@ -570,17 +568,34 @@ impl<
         request: [u8; 16],
     ) -> Result<Option<(HistoryRequestOutcome, String)>> {
         let (_, heads) = self.history_view(c)?;
-        self.history_request_record(c, request, &heads.view)
-            .map(|value| {
-                value.map(|(record, text)| {
-                    (
-                        HistoryRequestOutcome {
-                            queue_sequence: record.queue,
-                            event: record.event,
-                        },
-                        text,
-                    )
-                })
+        let value = self.history_request_record(c, request, &heads.view)?;
+        if self.root.layout == RootLayout::RuntimeContacts8 {
+            let mut key = Key::request(c, request)?;
+            key.namespace = Namespace::GlobalRequest;
+            if let Some(global) = self.hget(key)? {
+                if global.len() == 64 && global[..32] != self.root.context_id(c)? {
+                    return Err(Error::Conflict);
+                }
+                if global.len() != 64
+                    || global[..32] != self.root.context_id(c)?
+                    || value
+                        .as_ref()
+                        .is_none_or(|(record, _)| global[32..] != record.body_hash)
+                {
+                    return Err(Error::Integrity("global/context request correspondence"));
+                }
+            }
+        }
+        Ok(value).map(|value| {
+            value.map(|(record, text)| {
+                (
+                    HistoryRequestOutcome {
+                        queue_sequence: record.queue,
+                        event: record.event,
+                    },
+                    text,
+                )
             })
+        })
     }
 }

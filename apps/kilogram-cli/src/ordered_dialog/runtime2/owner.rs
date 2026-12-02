@@ -114,7 +114,7 @@ impl Lease2 {
             .close(0u32.into(), b"policy/locator changed");
     }
 }
-#[derive(Default, Serialize)]
+#[derive(Serialize)]
 pub struct Stats2 {
     pub packet_attempts: u64,
     pub committed_encrypt: u64,
@@ -126,14 +126,43 @@ pub struct Stats2 {
     pub readable: u64,
     pub max_native_bytes: usize,
     pub max_commit_app_bytes: u64,
-    pub max_ram_refs: [usize; 2],
-    pub ram_refs: [usize; 2],
+    pub max_ram_refs: Vec<usize>,
+    pub ram_refs: Vec<usize>,
     pub admissions: u64,
     pub reopens: u64,
-    pub prefix_pages: [u64; 2],
-    pub prefix_head_pages: [u64; 2],
-    pub max_pending: [u64; 2],
-    pub head_repairs: [u64; 2],
+    pub prefix_pages: Vec<u64>,
+    pub prefix_head_pages: Vec<u64>,
+    pub max_pending: Vec<u64>,
+    pub head_repairs: Vec<u64>,
+}
+impl Default for Stats2 {
+    fn default() -> Self {
+        Self::with_contexts(2)
+    }
+}
+impl Stats2 {
+    fn with_contexts(n: usize) -> Self {
+        Self {
+            packet_attempts: 0,
+            committed_encrypt: 0,
+            committed_decrypt: 0,
+            aborted_packet_calls: 0,
+            ambiguous_packet_calls: 0,
+            recovered_commits: 0,
+            materialized: 0,
+            readable: 0,
+            max_native_bytes: 0,
+            max_commit_app_bytes: 0,
+            max_ram_refs: vec![0; n],
+            ram_refs: vec![0; n],
+            admissions: 0,
+            reopens: 0,
+            prefix_pages: vec![0; n],
+            prefix_head_pages: vec![0; n],
+            max_pending: vec![0; n],
+            head_repairs: vec![0; n],
+        }
+    }
 }
 pub(super) struct RepositorySlot {
     inner: Option<db::RuntimeRepository>,
@@ -192,7 +221,7 @@ pub struct Owner2 {
     pub(super) repository: RepositorySlot,
     pub(super) device: DeviceIdentity,
     pub(super) encryption: DeviceEncryptionIdentity,
-    pub(super) leases: [Option<Lease2>; 2],
+    pub(super) leases: [Option<Lease2>; MAX_CONTEXTS],
     pub(super) route: FreshRoute2,
     pub(super) lan_endpoint: Option<Endpoint>,
     #[cfg(test)]
@@ -206,17 +235,20 @@ pub struct Owner2 {
     pub(super) endpoint: Option<(Id, EndpointAddr)>,
     pub(super) stats: Stats2,
     pub(super) next_connection: u64,
-    pub(super) admissions: [Option<admission::Admission2>; 2],
+    pub(super) admissions: [Option<admission::Admission2>; MAX_CONTEXTS],
     pub(super) window: Arc<window::RefWindow2>,
     pub(super) resources: Arc<resources::Resources2>,
-    pub(super) transport_changes: [tokio::sync::watch::Sender<()>; 2],
-    current_cache: [Option<(Id, policy::Current2)>; 2],
-    selection_cache: [Option<(Id, wire::StaticSelection2)>; 2],
-    native_cache: [Option<(Id, Native2)>; 2],
+    pub(super) transport_changes: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
+    pub(super) catalogue_changes:tokio::sync::watch::Sender<()>,
+    pub(super) account_network_requested:bool,
+    pub(super) account_network_waiting:bool,
+    current_cache: [Option<(Id, policy::Current2)>; MAX_CONTEXTS],
+    selection_cache: [Option<(Id, wire::StaticSelection2)>; MAX_CONTEXTS],
+    native_cache: [Option<(Id, Native2)>; MAX_CONTEXTS],
     pub(super) credential_cache: std::collections::VecDeque<(Id, wire::RootVerifiedCredential)>,
     pub(super) needs_reopen: bool,
     pending_commit: Option<(Id, (u64, u64))>,
-    pub(super) exported: [Option<Id>; 2],
+    pub(super) exported: [Option<Id>; MAX_CONTEXTS],
     used_faults: std::collections::BTreeSet<String>,
     pub(super) public_import: Option<public_import::PublicImport2>,
     pub(super) trial_view: Option<data::TrialView2>,
@@ -229,26 +261,48 @@ impl Owner2 {
         enabled: Vec<u8>,
     ) -> Result<Self> {
         route.effective()?;
-        let material = repository.owner_material()?;
+        let material = repository.device_material()?;
         let device = DeviceIdentity::from_secret_bytes(*material.signing);
         let encryption = DeviceEncryptionIdentity::from_secret_bytes(*material.encryption);
         ensure!(
-            device.device_id().as_bytes() == &material.profile.enrollment.device,
+            device.device_id().as_bytes() == &material.enrollment.device,
             "saved Device binding"
         );
         let cert = kilogram_identity::DeviceCertificate::decode_and_verify(
-            &material.profile.enrollment.certificate,
+            &material.enrollment.certificate,
         )?;
         ensure!(
             cert.device_id() == device.device_id()
-                && cert.encryption_public_key() == encryption.public_key(),
+                && cert.encryption_public_key() == encryption.public_key()
+                && cert.account_id().as_bytes() == &material.account,
             "saved certificate keys"
         );
+        let authority = kilogram_identity::AccountAuthoritySnapshot::decode_and_verify(
+            &material.enrollment.authority,
+        )?;
         ensure!(
-            !enabled.is_empty()
-                && enabled.len() <= 2
-                && enabled.iter().all(|c| *c < 2)
-                && (enabled.len() == 1 || enabled[0] != enabled[1]),
+            authority.account_id() == cert.account_id()
+                && authority.revision() == material.enrollment.authority_revision,
+            "saved authority binding"
+        );
+        if material.contacts {
+            ensure!(
+                enabled == (0..material.contexts.len() as u8).collect::<Vec<_>>(),
+                "account owner must retain all registered contexts"
+            );
+        }
+        ensure!(
+            (material.contacts || !enabled.is_empty())
+                && enabled.len() <= if material.contacts { MAX_CONTEXTS } else { 2 }
+                && enabled
+                    .iter()
+                    .all(|c| usize::from(*c) < material.contexts.len())
+                && enabled
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == enabled.len(),
             "enabled set"
         );
         for c in &enabled {
@@ -265,8 +319,12 @@ impl Owner2 {
                 repository.frontiers(*c)?;
             }
         }
-        let window = window::RefWindow2::new(&enabled);
-        let clock_high_water = Arc::new(AtomicU64::new(material.profile.wall_high_water));
+        let window = if material.contacts {
+            window::RefWindow2::new_contacts()
+        } else {
+            window::RefWindow2::new(&enabled)
+        };
+        let clock_high_water = Arc::new(AtomicU64::new(material.wall_high_water));
         let mut owner = Self {
             repository: RepositorySlot {
                 inner: Some(repository),
@@ -274,15 +332,19 @@ impl Owner2 {
             },
             device,
             encryption,
-            leases: [None, None],
+            leases: std::array::from_fn(|_| None),
             route,
             lan_endpoint: None,
             enabled,
             endpoint: None,
-            stats: Stats2::default(),
+            stats: Stats2::with_contexts(if material.contacts { MAX_CONTEXTS } else { 2 }),
             next_connection: 1,
-            admissions: [None, None],
-            diagnostics: Arc::new(super::diagnostics::Counters::new(false)),
+            admissions: std::array::from_fn(|_| None),
+            diagnostics: Arc::new(if material.contacts {
+                super::diagnostics::Counters::contacts(false)
+            } else {
+                super::diagnostics::Counters::new(false)
+            }),
             discovery: Discovery2::default(),
             discovery_quota: DiscoveryQuota2::default(),
             publication_valid: Arc::new(AtomicBool::new(true)),
@@ -291,15 +353,22 @@ impl Owner2 {
             #[cfg(test)]
             test_revoke_lan_at_commit: false,
             window,
-            resources: Arc::new(resources::Resources2::default()),
+            resources: Arc::new(if material.contacts {
+                resources::Resources2::contacts()
+            } else {
+                resources::Resources2::default()
+            }),
             transport_changes: std::array::from_fn(|_| tokio::sync::watch::channel(()).0),
-            current_cache: [None, None],
-            selection_cache: [None, None],
-            native_cache: [None, None],
+            catalogue_changes:tokio::sync::watch::channel(()).0,
+            account_network_requested:false,
+            account_network_waiting:false,
+            current_cache: std::array::from_fn(|_| None),
+            selection_cache: std::array::from_fn(|_| None),
+            native_cache: std::array::from_fn(|_| None),
             credential_cache: std::collections::VecDeque::new(),
             needs_reopen: false,
             pending_commit: None,
-            exported: [None, None],
+            exported: std::array::from_fn(|_| None),
             used_faults: std::collections::BTreeSet::new(),
             public_import: None,
             trial_view: None,
@@ -319,7 +388,7 @@ impl Owner2 {
         Ok(owner)
     }
     pub fn account(&mut self) -> Result<AccountId> {
-        Ok(AccountId::from_bytes(self.repository.profile()?.account))
+        Ok(AccountId::from_bytes(self.repository.account_id()?))
     }
     pub fn device(&self) -> &DeviceIdentity {
         &self.device
@@ -330,14 +399,18 @@ impl Owner2 {
         Ok(self.repository.snapshot(c)?)
     }
     pub(super) fn invalidate(&mut self) {
-        let mask = self.leases.iter().enumerate()
-            .filter(|(_, lease)| lease.is_some()).fold(0, |mask, (c, _)| mask | (1 << c));
+        let mask = self
+            .leases
+            .iter()
+            .enumerate()
+            .filter(|(_, lease)| lease.is_some())
+            .fold(0, |mask, (c, _)| mask | (1 << c));
         timing::event(timing::Event::InvalidateAll, 255, mask);
-        for c in 0..2 {
+        for c in 0..MAX_CONTEXTS as u8 {
             self.invalidate_context(c);
         }
     }
-    fn invalidate_context(&mut self, c: u8) {
+    pub(super) fn invalidate_context(&mut self, c: u8) {
         // A superseded Hello must release its socket/slot immediately. Its
         // transcript is already invalid; retaining it blocks a fresh attempt
         // until the obsolete admission's original network deadline.
@@ -363,18 +436,14 @@ impl Owner2 {
             !hooks::load()?.authority_read_failure,
             "AuthorityReadFailure: verification provider unavailable"
         );
-        let c = s
-            .profile
-            .contexts
-            .iter()
-            .position(|c| *c == s.head.context)
-            .context("context slot")?;
+        let c = usize::from(s.context_ordinal);
         let raw = postcard::to_allocvec(&(
             s.head.context,
             s.head.role,
             s.profile.policy_generation,
             &s.profile.enrollment,
             &s.profile.peer,
+            &s.directory_peer,
             &s.spec,
         ))?;
         let key = wire::hash(b"kg:od2:current-crypto-cache\0", &raw);
@@ -394,12 +463,7 @@ impl Owner2 {
     }
     pub(super) fn selected(&mut self, s: &db::RuntimeSnapshot) -> Result<wire::StaticSelection2> {
         let _timing = timing::span(timing::Metric::Selected);
-        let c = s
-            .profile
-            .contexts
-            .iter()
-            .position(|c| *c == s.head.context)
-            .context("context slot")?;
+        let c = usize::from(s.context_ordinal);
         let raw = postcard::to_allocvec(&(
             &s.selection,
             &s.spec.credentials,
@@ -443,12 +507,7 @@ impl Owner2 {
             );
         }
         // Leases are indexed by immutable context slots, never by elected role.
-        let c = s
-            .profile
-            .contexts
-            .iter()
-            .position(|id| *id == s.head.context)
-            .context("context slot")?;
+        let c = usize::from(s.context_ordinal);
         let discovery_pair = if matches!(purpose, Purpose2::Peer) && self.auto_discovery() {
             self.pair_for(s, now()?)?.cloned()
         } else {
@@ -682,13 +741,17 @@ impl Owner2 {
                 p.connection.close(0u32.into(), b"repository recovery");
             }
         }
-        self.native_cache = [None, None];
-        self.current_cache = [None, None];
-        self.selection_cache = [None, None];
+        self.native_cache = std::array::from_fn(|_| None);
+        self.current_cache = std::array::from_fn(|_| None);
+        self.selection_cache = std::array::from_fn(|_| None);
         self.credential_cache.clear();
         self.repository.reopen()?;
+        if self.repository.is_contacts(){
+            self.enabled=(0..self.repository.context_ids()?.len() as u8).collect();
+            self.catalogue_changes.send_replace(());
+        }
         self.clock_high_water
-            .fetch_max(self.repository.profile()?.wall_high_water, Ordering::AcqRel);
+            .fetch_max(self.repository.clock_high_water()?, Ordering::AcqRel);
         for c in self.enabled.clone() {
             if !self.repository.installed(c)? {
                 continue;
@@ -876,6 +939,10 @@ impl Owner2 {
     ) -> Result<(db::RuntimeSnapshot, policy::Current2)> {
         let _timing = timing::span(timing::Metric::Require);
         let result = (|| {
+            ensure!(
+                self.repository.relationship_ready(c)?,
+                "RelationshipNotActive"
+            );
             let s = self.snapshot(c)?;
             let current = self.current(&s, now()?)?;
             if peer {
@@ -884,7 +951,7 @@ impl Owner2 {
             Ok((s, current))
         })();
         if result.is_err()
-            && c < 2
+            && usize::from(c) < MAX_CONTEXTS
             && let Some(lease) = self.leases[usize::from(c)].take()
         {
             lease.invalidate();
@@ -1031,9 +1098,10 @@ impl Owner2 {
         // Shared endpoint incarnation and Auto-LAN pair changes remain global.
         timing::event(timing::Event::OwnLocator, c, locator.fields().revision);
         if self.auto_discovery()
-            || self.endpoint.as_ref().is_none_or(|(old, endpoint)| {
-                *old != instance || endpoint.id != addr.id
-            })
+            || self
+                .endpoint
+                .as_ref()
+                .is_none_or(|(old, endpoint)| *old != instance || endpoint.id != addr.id)
         {
             self.invalidate();
         } else {
@@ -1201,6 +1269,9 @@ impl Owner2 {
         raw: Vec<u8>,
         origin: Option<(u8, AdmissionPermit2)>,
     ) -> Result<()> {
+        if self.repository.is_contacts() {
+            return self.import_contacts_authority(raw, origin);
+        }
         ensure!(raw.len() <= 16 * 1024, "authority cap");
         let snapshot = kilogram_identity::AccountAuthoritySnapshot::decode_and_verify(&raw)?;
         ensure!(snapshot.encode()? == raw, "exact authority bytes");
@@ -1277,6 +1348,119 @@ impl Owner2 {
         self.close_discovery_pair();
         Ok(())
     }
+    fn import_contacts_authority(
+        &mut self,
+        raw: Vec<u8>,
+        origin: Option<(u8, AdmissionPermit2)>,
+    ) -> Result<()> {
+        ensure!(raw.len() <= 16 * 1024, "authority cap");
+        let next = kilogram_identity::AccountAuthoritySnapshot::decode_and_verify(&raw)?;
+        ensure!(next.encode()? == raw, "exact authority bytes");
+        let account = *next.account_id().as_bytes();
+        let profile = self.repository.account_profile()?;
+        let own = account == profile.account;
+        let pair = if own {
+            None
+        } else {
+            Some(
+                profile
+                    .directory
+                    .relationships
+                    .iter()
+                    .position(|r| r.peer.as_ref().is_some_and(|p| p.account == account))
+                    .context("authority account pin")?,
+            )
+        };
+        if let Some((c, permit)) = &origin {
+            permit.check_context(*c)?;
+            if let Some(pair) = pair {
+                ensure!(usize::from(*c) / 2 == pair, "authority relationship scope");
+            }
+        }
+        let (revision, old) = if own {
+            (
+                profile.enrollment.authority_revision,
+                profile.enrollment.authority.clone(),
+            )
+        } else {
+            let pair = pair.context("authority relationship")?;
+            let pin = profile.relationships[pair]
+                .peer
+                .as_ref()
+                .context("peer authority not installed")?;
+            (pin.revision, pin.authority.clone())
+        };
+        ensure!(
+            next.revision() >= revision && (next.revision() != revision || old == raw),
+            "authority rollback/conflict"
+        );
+        let previous = kilogram_identity::AccountAuthoritySnapshot::decode_and_verify(&old)?;
+        ensure!(
+            previous.account_id() == next.account_id() && previous.revision() == revision,
+            "authority floor binding"
+        );
+        for revoked in previous.revocations() {
+            ensure!(
+                next.revocations()
+                    .iter()
+                    .any(|r| r.device_id() == revoked.device_id()
+                        && r.authority_sequence() >= revoked.authority_sequence()),
+                "known revocation cannot be removed"
+            );
+        }
+        if old == raw {
+            return Ok(());
+        }
+        if own {
+            let stopped = self.clock_high_water.clone();
+            let mut gate = || {
+                if let Some((_, permit)) = &origin {
+                    permit.check().map_err(|_| {
+                        db::Error::PolicyRejected("remote authority permit expired")
+                    })?;
+                }
+                let wall = now().map_err(|_| db::Error::PolicyRejected("ClockBlocked"))?;
+                if wall < stopped.load(Ordering::Acquire) {
+                    return Err(db::Error::PolicyRejected("ClockBlocked"));
+                }
+                Ok(())
+            };
+            let generation = self.repository.generation();
+            self.repository.account_commit(
+                generation,
+                shared_admin::random()?,
+                db::AccountOperation::PinOwnAuthority {
+                    revision: next.revision(),
+                    raw,
+                    expected_policy: profile.policy_generation,
+                },
+                &mut gate,
+            )?;
+            self.invalidate();
+        } else {
+            let pair = pair.context("authority relationship")?;
+            let c = origin.as_ref().map_or((pair * 2) as u8, |(c, _)| *c);
+            let snapshot = self.snapshot(c)?;
+            let purpose = origin.map_or(Purpose2::Import, |(_, permit)| {
+                Purpose2::RemoteAuthority(Box::new(permit))
+            });
+            self.commit(
+                &snapshot,
+                db::RuntimeOperation::PinAuthority {
+                    account,
+                    revision: next.revision(),
+                    raw,
+                    expected_policy: snapshot.profile.policy_generation,
+                },
+                purpose,
+                (0, 0),
+            )?;
+            self.invalidate_context((pair * 2) as u8);
+            self.invalidate_context((pair * 2 + 1) as u8);
+        }
+        self.close_discovery_pair();
+        Ok(())
+    }
     pub fn import_consent(
         &mut self,
         c: u8,
@@ -1315,7 +1499,12 @@ impl Owner2 {
         };
         self.commit(&s, op, Purpose2::Import, (0, 0))?;
         if !historical {
-            self.invalidate();
+            if self.repository.is_contacts() {
+                self.invalidate_context(c / 2 * 2);
+                self.invalidate_context(c / 2 * 2 + 1);
+            } else {
+                self.invalidate();
+            }
             self.close_discovery_pair();
         }
         Ok(())

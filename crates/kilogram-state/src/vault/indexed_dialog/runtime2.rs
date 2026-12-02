@@ -10,14 +10,14 @@ mod read;
 pub use read::*;
 
 const PROFILE_BYTES: usize = 64 * 1024;
-const SPEC_BYTES: usize = 128 * 1024;
+pub(super) const SPEC_BYTES: usize = 128 * 1024;
 const HEAD_BYTES: usize = 8 * 1024;
 const SELECTION_BYTES: usize = 256 * 1024;
 const PRE_NATIVE_BYTES: usize = 256 * 1024;
 
 /// The complete metadata capacity is prepaid through authenticated leaf reservations.
 /// Encrypt only real bytes; unused capacity is funding, never unauthenticated padding.
-fn packed<T: Serialize>(value: &T, size: usize) -> Result<Vec<u8>> {
+pub(super) fn packed<T: Serialize>(value: &T, size: usize) -> Result<Vec<u8>> {
     let raw = postcard::to_allocvec(value).map_err(|_| Error::Bound("runtime metadata codec"))?;
     if raw.len() > size.saturating_sub(8) || size > MAX_VALUE {
         return Err(Error::Bound("runtime metadata"));
@@ -28,7 +28,7 @@ fn packed<T: Serialize>(value: &T, size: usize) -> Result<Vec<u8>> {
     out[8..8 + raw.len()].copy_from_slice(&raw);
     Ok(out)
 }
-fn unpack<T: DeserializeOwned>(raw: &[u8], size: usize) -> Result<T> {
+pub(super) fn unpack<T: DeserializeOwned>(raw: &[u8], size: usize) -> Result<T> {
     if raw.len() < 8 || raw.len() > size || raw.get(..4) != Some(b"RTM2") {
         return Err(Error::Integrity("runtime metadata envelope"));
     }
@@ -57,7 +57,7 @@ fn profile_key() -> Result<Key> {
         *blake3::hash(b"kg:runtime2:profile/v1\0").as_bytes(),
     )
 }
-fn key(c: u8, name: &[u8]) -> Result<Key> {
+pub(super) fn key(c: u8, name: &[u8]) -> Result<Key> {
     let mut h = blake3::Hasher::new();
     h.update(b"kg:runtime2:record/v1\0");
     h.update(name);
@@ -72,7 +72,7 @@ pub struct RuntimeEnrollment {
     pub authority_revision: u64,
 }
 impl RuntimeEnrollment {
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         if self.device == [0; 32]
             || self.certificate.is_empty()
             || self.certificate.len() > 16 * 1024
@@ -86,7 +86,7 @@ impl RuntimeEnrollment {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RuntimeProfile {
-    version: u8,
+    pub(super) version: u8,
     pub incarnation: Id,
     pub account: Id,
     pub claim: Id,
@@ -246,6 +246,12 @@ pub struct RuntimeOwnerMaterial {
     pub encryption: Zeroizing<Id>,
 }
 pub struct RuntimeSnapshot {
+    /// Resolved from the authenticated account directory, never inferred from
+    /// the pair-local two-party role/context arrays.
+    pub context_ordinal: u8,
+    pub context_ref: Option<contacts::ContextRef>,
+    pub account_policy_generation: Option<u64>,
+    pub directory_peer: Option<contacts::Peer>,
     pub root_generation: u64,
     pub profile: RuntimeProfile,
     pub spec: RuntimeContextSpec,
@@ -377,7 +383,7 @@ pub enum RuntimeOperation {
 /// Owns the exclusive profile lock; never exposes a writable component vault.
 pub struct RuntimeRepository {
     pub(super) store: IndexedDialogVault,
-    config: Config,
+    pub(super) config: Config,
 }
 #[derive(Clone, Copy)]
 pub enum RuntimeBootstrapPoint {
@@ -396,9 +402,10 @@ impl RuntimeRepository {
         config: Config,
     ) -> Result<Self> {
         enrollment.check()?;
-        let store = IndexedDialogVault::create_inner(lock, claim, config, Some(enrollment), None)?;
+        let store =
+            IndexedDialogVault::create_inner(lock, claim, config, Some(enrollment), None, false)?;
         let mut this = Self { store, config };
-        this.profile()?;
+        this.validate_profile()?;
         Ok(this)
     }
     pub fn create_with_hook(
@@ -409,16 +416,22 @@ impl RuntimeRepository {
         hook: &mut dyn FnMut(RuntimeBootstrapPoint) -> Result<()>,
     ) -> Result<Self> {
         enrollment.check()?;
-        let store =
-            IndexedDialogVault::create_inner(lock, claim, config, Some(enrollment), Some(hook))?;
+        let store = IndexedDialogVault::create_inner(
+            lock,
+            claim,
+            config,
+            Some(enrollment),
+            Some(hook),
+            false,
+        )?;
         let mut this = Self { store, config };
-        this.profile()?;
+        this.validate_profile()?;
         Ok(this)
     }
     pub fn open(lock: StateDirectoryLock, owner: ExpectedOwner, config: Config) -> Result<Self> {
         let store = IndexedDialogVault::open_inner(lock, owner, config, RootLayout::Runtime6)?;
         let mut this = Self { store, config };
-        this.profile()?;
+        this.validate_profile()?;
         Ok(this)
     }
     /// Drop the poisoned backend and recover redb while retaining the same lifetime directory lock.
@@ -434,7 +447,7 @@ impl RuntimeRepository {
             store: IndexedDialogVault::from_loaded(lease, loaded),
             config,
         };
-        if let Err(error) = this.profile() {
+        if let Err(error) = this.validate_profile() {
             let (lease, _) = this.store.into_owner_lease();
             return Err(RuntimeReopenFailure { error, lease });
         }
@@ -473,6 +486,9 @@ impl RuntimeRepository {
         self.store.backend_stats()
     }
     pub fn profile(&mut self) -> Result<RuntimeProfile> {
+        if self.is_contacts() {
+            return self.account_profile()?.projection(0);
+        }
         let raw = self
             .store
             .get(profile_key()?)?
@@ -499,9 +515,7 @@ impl RuntimeRepository {
         })
     }
     pub fn snapshot(&mut self, c: u8) -> Result<RuntimeSnapshot> {
-        if c > 1 {
-            return Err(Error::Bound("runtime context"));
-        }
+        self.store.root.context_id(c)?;
         if self.store.poisoned {
             return Err(Error::ReopenRequired);
         }
@@ -511,6 +525,7 @@ impl RuntimeRepository {
         let nodes = tx.open_table(NODES).map_err(db)?;
         let values = tx.open_table(VALUES).map_err(db)?;
         let mut w = Work::new(&nodes, &values, &self.store.crypto, self.store.root.clone());
+        w.runtime_scope = Some(c);
         w.tree.enable_read_reuse();
         let profile = w.runtime_profile()?;
         profile.enrollment.check()?;
@@ -525,12 +540,32 @@ impl RuntimeRepository {
         spec.check(&profile)?;
         let head: RuntimeHead = unpack(&read(b"head")?, HEAD_BYTES)?;
         head.check()?;
-        if c > 1 || head.context != profile.contexts[usize::from(c)] || head.role != spec.role {
+        if head.context != self.store.root.context_id(c)? || head.role != spec.role {
             return Err(Error::Integrity("runtime head binding"));
         }
         let selection = unpack(&read(b"selection")?, SELECTION_BYTES)?;
         let pre_native = unpack(&read(b"pre-native")?, PRE_NATIVE_BYTES)?;
         Ok(RuntimeSnapshot {
+            directory_peer: self
+                .store
+                .root
+                .contacts
+                .as_ref()
+                .and_then(|r| r.directory.relationships.get(usize::from(c) / 2))
+                .and_then(|r| r.peer.clone()),
+            account_policy_generation: if self.is_contacts() {
+                Some(w.account_profile()?.policy_generation)
+            } else {
+                None
+            },
+            context_ordinal: c,
+            context_ref: self
+                .store
+                .root
+                .contacts
+                .as_ref()
+                .map(|r| r.directory.context(c).map(|r| r.reference()))
+                .transpose()?,
             root_generation: self.generation(),
             profile,
             spec,
@@ -554,7 +589,11 @@ impl RuntimeRepository {
         if raw.len() > MAX_PLAN {
             return Err(Error::Bound("runtime input"));
         }
-        let digest = self.store.crypto.hash(0, b"runtime2-operation/v1", &raw);
+        let digest = self.store.crypto.hash(
+            if self.is_contacts() { 63 } else { 0 },
+            b"runtime2-operation/v1",
+            &raw,
+        )?;
         self.store.commit_with_gate(
             expected,
             commit_id,
@@ -635,17 +674,27 @@ impl<
         value: &T,
         capacity: usize,
     ) -> Result<()> {
+        if key.namespace == Namespace::RuntimeProfile
+            && self.root.layout == RootLayout::RuntimeContacts8
+        {
+            let raw = packed(value, capacity)?;
+            let profile: RuntimeProfile = unpack(&raw, capacity)?;
+            return self.save_projection(&profile);
+        }
         if !matches!(
             key.namespace,
             Namespace::Runtime | Namespace::RuntimeProfile
-        ) || self.root.layout != RootLayout::Runtime6
-        {
+        ) || !matches!(
+            self.root.layout,
+            RootLayout::Runtime6 | RootLayout::RuntimeContacts8
+        ) {
             return Err(Error::Bound("runtime metadata purpose"));
         }
         let slot = key.slot()?;
         let old = self
             .tree
             .find(slot as u8, self.root.roots[slot], key.bytes)?;
+        let mut prepaid = None;
         if let Some(old) = &old {
             let tree::Body::Leaf {
                 charge,
@@ -656,17 +705,52 @@ impl<
             else {
                 return Err(Error::Integrity("runtime metadata leaf"));
             };
-            if charge.checked_add(reserved) != Some(capacity as u64 + 41 + 32 + 2 * NODE_CAP as u64)
+            let overhead = charge
+                .checked_sub(length)
+                .ok_or(Error::Integrity("metadata charge"))?;
+            let total = charge
+                .checked_add(reserved)
+                .ok_or(Error::Bound("metadata funding"))?;
+            let upgrade = overhead == 585
+                && self.root.contacts.as_ref().is_some_and(|r| r.legacy_origin)
+                && key.context < 2
+                && key.namespace == Namespace::Runtime
+                && total == capacity as u64 + 585;
+            if (overhead != self.value_charge(0) && !upgrade)
+                || total != capacity as u64 + overhead
                 || length > capacity as u64
             {
                 return Err(Error::Integrity("runtime metadata prepaid capacity"));
             }
+            let extra = if upgrade {
+                let extension = self
+                    .root
+                    .contacts
+                    .as_mut()
+                    .ok_or(Error::UnsupportedRuntimeProfile)?;
+                let reserve = &mut extension.upgrade_reserve[usize::from(key.context)];
+                *reserve = reserve
+                    .checked_sub(512)
+                    .ok_or(Error::Integrity("metadata upgrade already spent"))?;
+                512
+            } else {
+                0
+            };
+            prepaid = total.checked_add(extra);
         }
         let raw = packed(value, capacity)?;
-        self.put(key, &raw, (capacity - raw.len()) as u64, false)?;
+        let reserved = if let Some(prepaid) = prepaid {
+            prepaid
+                .checked_sub(self.value_charge(raw.len()))
+                .ok_or(Error::Quota)?
+        } else {
+            (capacity - raw.len()) as u64
+        };
+        self.put(key, &raw, reserved, false)?;
         if old.is_some() {
-            // Growth is covered by this exact leaf's old reserved bytes. The
-            // immutable total charge+reservation was checked above and remains fixed.
+            // Growth is covered by this leaf's exact prepaid capacity. A first
+            // format8 write additionally consumed its conversion-funded reserve;
+            // neither old payload capacity nor repair/debt funding was taken.
             self.new_charge.insert(key, 0);
         }
         Ok(())
@@ -680,7 +764,13 @@ impl<
     ) -> Result<()> {
         self.runtime_put_key(key(c, name)?, value, capacity)
     }
-    fn runtime_profile(&mut self) -> Result<RuntimeProfile> {
+    pub(super) fn runtime_profile(&mut self) -> Result<RuntimeProfile> {
+        if self.root.layout == RootLayout::RuntimeContacts8 {
+            return self.runtime_projection(
+                self.runtime_scope
+                    .ok_or(Error::Bound("runtime projection scope"))?,
+            );
+        }
         if self.root.layout != RootLayout::Runtime6 {
             return Err(Error::UnsupportedRuntimeProfile);
         }
@@ -703,11 +793,20 @@ impl<
         operation: &RuntimeOperation,
         retry: bool,
     ) -> Result<()> {
+        self.set_runtime_scope(operation)?;
         let profile = self.runtime_profile()?;
         match operation {
             RuntimeOperation::InstallContext { context, spec, .. } => {
-                if *context > 1 {
-                    return Err(Error::Bound("runtime context"));
+                self.root.context_id(*context)?;
+                if let Some(contacts) = &self.root.contacts {
+                    let r = contacts
+                        .directory
+                        .relationships
+                        .get(usize::from(*context) / 2)
+                        .ok_or(Error::OwnerMismatch)?;
+                    if !r.irreversible || r.retired {
+                        return Err(Error::PolicyRejected("relationship install phase"));
+                    }
                 }
                 spec.check(&profile)?;
                 if retry {
@@ -721,10 +820,7 @@ impl<
                         (
                             b"head".as_slice(),
                             packed(
-                                &RuntimeHead::new(
-                                    profile.contexts[usize::from(*context)],
-                                    spec.role,
-                                ),
+                                &RuntimeHead::new(self.root.context_id(*context)?, spec.role),
                                 HEAD_BYTES,
                             )?,
                         ),
@@ -754,6 +850,7 @@ impl<
         Ok(())
     }
     pub(super) fn runtime_apply(&mut self, operation: RuntimeOperation) -> Result<()> {
+        self.set_runtime_scope(&operation)?;
         let mut profile = self.runtime_profile()?;
         match operation {
             RuntimeOperation::InstallContext {
@@ -768,7 +865,7 @@ impl<
                 self.runtime_put(
                     c,
                     b"head",
-                    &RuntimeHead::new(self.root.contexts[usize::from(c)], spec.role),
+                    &RuntimeHead::new(self.root.context_id(c)?, spec.role),
                     HEAD_BYTES,
                 )?;
                 self.runtime_put(

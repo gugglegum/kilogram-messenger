@@ -405,6 +405,20 @@ impl Ui {
         if !matches!(line, "/status" | "/help") {
             return false;
         }
+        if let Some(value)=self.account_status.lock().ok().and_then(|s|s.clone()) {
+            if line=="/help" {self.emit("help","/add [имя] [приглашение] — добавить; /cancel-add имя — отменить неподписанное приглашение; /chats — список; /chat имя — выбрать; /chat имя/2 — вторая переписка; /history [more] — история; /pending — сохранённая отправка; /renew — условия продления; /status — состояние; /quit — выход.",Value::Null);}
+            else {
+                let details=value["pairs"].as_array().into_iter().flatten().map(|p|{
+                    let statuses=p["status"].as_array();
+                    let state=if statuses.is_some_and(|s|s.iter().all(|s|s["connected"]==true)){"защищённая связь"}
+                        else if statuses.is_some_and(|s|s.iter().any(|s|s["installed"]==true&&s["permission_current"]==false)){"отправка недоступна, /renew"}
+                        else if p["active"]==true{"ожидаю связь"}else{"ожидаю завершение обмена"};
+                    format!("{}: {state}",p["label"].as_str().unwrap_or("Контакт"))
+                }).collect::<Vec<_>>().join("; ");
+                self.emit("status",&format!("Аккаунт открыт локально. Последнее наблюдение: {}. /chats — выбрать; /history — читать.",if details.is_empty(){"контактов пока нет"}else{&details}),value);
+            }
+            return true;
+        }
         let response = self.progress.lock().ok().map(|p| {
             if line == "/help" {
                 ("help", p.help(), Value::Null)

@@ -101,7 +101,7 @@ fn g3_fixed_records_and_real_work_encoding_charge_both_slots() -> Result<()> {
         (16384, 16384, true),
     ] {
         for c in 0..2 {
-            let before = accounting::snapshot(&w.root.roots)?;
+            let before = accounting::snapshot(w.root.roots.as_slice())?;
             let prior = read(c, |key| w.get(key))?;
             let rows = [
                 (
@@ -124,7 +124,7 @@ fn g3_fixed_records_and_real_work_encoding_charge_both_slots() -> Result<()> {
             for (name, raw, cap) in rows {
                 w.put(key(c, name)?, &raw, (cap - raw.len()) as u64, true)?;
             }
-            let after = accounting::snapshot(&w.root.roots)?;
+            let after = accounting::snapshot(w.root.roots.as_slice())?;
             let current = read(c, |key| w.get(key))?;
             let lengths = |r: &L1FixedRecords7| -> Result<u64> {
                 [&r.own_locator, &r.peer_locator, &r.existing, &r.metadata]

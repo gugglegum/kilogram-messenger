@@ -61,7 +61,13 @@ impl Node {
                 reserved,
                 owner,
             } => {
-                out.push(0);
+                out.push(
+                    if owner < 2 && charge == length + 41 + 32 + 2 * NODE_CAP as u64 {
+                        0
+                    } else {
+                        2
+                    },
+                );
                 out.extend(hash);
                 out.extend(length.to_be_bytes());
                 out.extend(charge.to_be_bytes());
@@ -69,9 +75,15 @@ impl Node {
                 out.push(owner);
             }
             Body::Branch { left, right } => {
-                out.push(1);
-                left.encode(&mut out);
-                right.encode(&mut out);
+                if left.extended() || right.extended() {
+                    out.push(3);
+                    left.encode_contacts(&mut out);
+                    right.encode_contacts(&mut out);
+                } else {
+                    out.push(1);
+                    left.encode(&mut out);
+                    right.encode(&mut out);
+                }
             }
         }
         out
@@ -83,16 +95,22 @@ impl Node {
         if bits > 256 || prefix(p, bits) != p {
             return Err(Error::Integrity("node prefix"));
         }
-        let body = match r.byte()? {
-            0 if bits == 256 => {
+        let kind = r.byte()?;
+        let body = match kind {
+            0 | 2 if bits == 256 => {
                 let hash = r.id()?;
                 let length = r.u64()?;
                 let charge = r.u64()?;
                 let reserved = r.u64()?;
                 let owner = r.byte()?;
-                if owner > 1
+                let cap = if kind == 0 {
+                    NODE_CAP
+                } else {
+                    super::types::CONTACT_NODE_CAP
+                };
+                if usize::from(owner) >= if kind == 0 { 2 } else { super::types::OWNERS }
                     || length > super::MAX_VALUE as u64
-                    || charge != length + 41 + 32 + 2 * NODE_CAP as u64
+                    || charge != length + 41 + 32 + 2 * cap as u64
                 {
                     return Err(Error::Integrity("leaf bounds"));
                 }
@@ -104,11 +122,22 @@ impl Node {
                     owner,
                 }
             }
-            1 if bits < 256 => {
-                let left = Summary::decode(&mut r)?;
-                let right = Summary::decode(&mut r)?;
+            1 | 3 if bits < 256 => {
+                let left = if kind == 1 {
+                    Summary::decode(&mut r)?
+                } else {
+                    Summary::decode_contacts(&mut r)?
+                };
+                let right = if kind == 1 {
+                    Summary::decode(&mut r)?
+                } else {
+                    Summary::decode_contacts(&mut r)?
+                };
                 if left.count == 0 || right.count == 0 {
                     return Err(Error::Integrity("empty branch"));
+                }
+                if kind == 3 && !left.extended() && !right.extended() {
+                    return Err(Error::Integrity("noncanonical contact branch"));
                 }
                 Body::Branch { left, right }
             }
@@ -123,7 +152,7 @@ impl Node {
     }
     fn summary(&self, crypto: &Crypto, scope: u8) -> Result<Summary> {
         let mut s = Summary {
-            digest: crypto.hash(scope, b"node", &self.encode()),
+            digest: crypto.hash(scope, b"node", &self.encode())?,
             ..Summary::default()
         };
         match self.body {
@@ -142,7 +171,7 @@ impl Node {
                     .count
                     .checked_add(right.count)
                     .ok_or(Error::Bound("node count"))?;
-                for c in 0..2 {
+                for c in 0..super::types::OWNERS {
                     s.used[c] = left.used[c]
                         .checked_add(right.used[c])
                         .ok_or(Error::Bound("used"))?;
@@ -159,7 +188,7 @@ impl Node {
 /// A bounded operation overlay, never a cache of the whole persistent tree.
 pub(super) struct Tree<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> {
     pub table: &'a T,
-    pub crypto: &'a Crypto,
+    pub crypto: Crypto,
     pub changed: BTreeMap<Id, Option<Vec<u8>>>,
     // Verified nodes only, scoped to this operation/read transaction. No history cache.
     decoded: BTreeMap<Id, (Node, Summary)>,
@@ -219,10 +248,10 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
                     .sum::<usize>();
         decoded + changed + self.reuse_bound_bytes() + (self.pending_scopes.len() + 11) * 3 * 192
     }
-    pub fn new(table: &'a T, crypto: &'a Crypto) -> Self {
+    pub fn new(table: &'a T, crypto: &Crypto) -> Self {
         Self {
             table,
-            crypto,
+            crypto: crypto.clone(),
             changed: BTreeMap::new(),
             decoded: BTreeMap::new(),
             read_reuse: false,
@@ -236,24 +265,31 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
     /// Isolated scratch overlay for Root7's digest excluding its own checkpoints.
     /// Normal append/range/allocator paths do not use or mutate this fork.
     pub fn fork_for_digest(&self) -> Self {
-        let mut result = Self::new(self.table, self.crypto);
+        let mut result = Self::new(self.table, &self.crypto);
         result.changed = self.changed.clone();
         result.decoded = self.decoded.clone();
         result.pending_scopes = self.pending_scopes.clone();
         result.plan_bytes = self.plan_bytes;
         result
     }
-    fn address(&self, scope: u8, p: Id, bits: u16) -> Id {
+    fn address(&self, scope: u8, p: Id, bits: u16) -> Result<Id> {
         let mut bytes = Vec::with_capacity(34);
         bytes.extend(bits.to_be_bytes());
         bytes.extend(p);
         self.crypto.address(scope, b"node", &bytes)
     }
+    pub(super) fn node_cap(&self) -> usize {
+        if self.crypto.contacts.is_some() {
+            super::types::CONTACT_NODE_CAP
+        } else {
+            NODE_CAP
+        }
+    }
     pub fn load(&mut self, scope: u8, entrance: (Id, u16), expected: Summary) -> Result<Node> {
         if expected.count == 0 {
             return Err(Error::Integrity("empty expected node"));
         }
-        let address = self.address(scope, entrance.0, entrance.1);
+        let address = self.address(scope, entrance.0, entrance.1)?;
         if let Some((node, summary)) = self.decoded.get(&address) {
             if *summary != expected {
                 return Err(Error::Integrity("cached node proof"));
@@ -276,7 +312,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
                 .get(address.as_slice())
                 .map_err(super::db)?
                 .ok_or(Error::Integrity("missing expected node"))?;
-            if guard.value().len() > NODE_CAP {
+            if guard.value().len() > self.node_cap() {
                 return Err(Error::Integrity("node envelope cap"));
             }
             guard.value().to_vec()
@@ -286,9 +322,12 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             NodeProof,
             (|| {
                 let n = Node::decode(&plain)?;
+                if plain.get(34).is_some_and(|kind| *kind >= 2) && self.crypto.contacts.is_none() {
+                    return Err(Error::Integrity("contact node in legacy scope"));
+                }
                 if n.bits < entrance.1
                     || prefix(n.prefix, entrance.1) != entrance.0
-                    || n.summary(self.crypto, scope)? != expected
+                    || n.summary(&self.crypto, scope)? != expected
                 {
                     return Err(Error::Integrity("node proof"));
                 }
@@ -340,10 +379,10 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         Ok(())
     }
     fn store(&mut self, scope: u8, entrance: (Id, u16), node: Node) -> Result<Summary> {
-        let summary = node.summary(self.crypto, scope)?;
-        let address = self.address(scope, entrance.0, entrance.1);
+        let summary = node.summary(&self.crypto, scope)?;
+        let address = self.address(scope, entrance.0, entrance.1)?;
         let envelope_len = node.encode().len() + 41;
-        if envelope_len > NODE_CAP {
+        if envelope_len > self.node_cap() {
             return Err(Error::Bound("node envelope"));
         }
         self.change(address, Some(vec![0; envelope_len]))?;
@@ -354,6 +393,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
     /// No placeholder can reach a database/plan: the common engine calls this
     /// before reading changed node bytes. Persisted/old nodes always use AEAD open.
     pub fn seal_changes(&mut self) -> Result<()> {
+        let cap = self.node_cap();
         for (address, scope) in &self.pending_scopes {
             let (node, _) = self
                 .decoded
@@ -364,7 +404,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
                 .changed
                 .get_mut(address)
                 .ok_or(Error::Integrity("pending node change missing"))?;
-            if slot.as_ref().is_none_or(|old| old.len() != raw.len()) || raw.len() > NODE_CAP {
+            if slot.as_ref().is_none_or(|old| old.len() != raw.len()) || raw.len() > cap {
                 return Err(Error::Integrity("pending node envelope bound"));
             }
             *slot = Some(raw);
@@ -482,7 +522,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             return Err(Error::Integrity("retire missing leaf"));
         }
         if n.bits == 256 {
-            self.change(self.address(scope, ent.0, ent.1), None)?;
+            self.change(self.address(scope, ent.0, ent.1)?, None)?;
             return Ok(Summary::default());
         }
         let Body::Branch {
@@ -504,7 +544,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             let survivor_ent = child(&n, !b);
             let survivor = if b { left } else { right };
             let promoted = self.load(scope, survivor_ent, survivor)?;
-            self.change(self.address(scope, survivor_ent.0, survivor_ent.1), None)?;
+            self.change(self.address(scope, survivor_ent.0, survivor_ent.1)?, None)?;
             return self.store(scope, ent, promoted);
         }
         if b {
@@ -565,5 +605,100 @@ pub(super) fn leaf(key: Id, hash: Id, length: u64, owner: u8, reserved: u64) -> 
             reserved,
             owner,
         },
+    }
+}
+
+#[cfg(test)]
+mod contacts_codec_tests {
+    use super::*;
+    #[test]
+    fn contacts_codec_keeps_legacy_node_bytes_and_hash_inputs() -> super::super::Result<()> {
+        let original = leaf([1; 32], [2; 32], 7, 1, 9);
+        let mut golden = Vec::new();
+        golden.extend(256u16.to_be_bytes());
+        golden.extend([1; 32]);
+        golden.push(0);
+        golden.extend([2; 32]);
+        for value in [7u64, 7 + 41 + 32 + 2 * 256, 9] {
+            golden.extend(value.to_be_bytes());
+        }
+        golden.push(1);
+        assert_eq!(original.encode(), golden);
+        assert_eq!(Node::decode(&golden)?.encode(), golden);
+        let mut summary = Summary {
+            digest: [3; 32],
+            count: 1,
+            ..Summary::default()
+        };
+        summary.used[1] = 585;
+        summary.reserved[1] = 17;
+        let original = Node {
+            prefix: [0; 32],
+            bits: 0,
+            body: Body::Branch {
+                left: summary,
+                right: summary,
+            },
+        };
+        let mut golden = vec![0, 0];
+        golden.extend([0; 32]);
+        golden.push(1);
+        for _ in 0..2 {
+            golden.extend([3; 32]);
+            for value in [1u64, 0, 585, 0, 17] {
+                golden.extend(value.to_be_bytes());
+            }
+        }
+        assert_eq!(original.encode(), golden);
+        assert_eq!(Node::decode(&golden)?.encode(), golden);
+        Ok(())
+    }
+    #[test]
+    fn contacts_codec_bounds_all_owner_shares_and_rejects_noncanonical_masks()
+    -> super::super::Result<()> {
+        let mut summary = Summary {
+            digest: [3; 32],
+            count: 1,
+            ..Summary::default()
+        };
+        for c in 0..super::super::types::OWNERS {
+            summary.used[c] = 1097;
+            summary.reserved[c] = 1;
+        }
+        let mut raw = Vec::new();
+        summary.encode_contacts(&mut raw);
+        assert_eq!(Summary::decode_contacts(&mut Reader::new(&raw))?, summary);
+        let node = Node {
+            prefix: [0; 32],
+            bits: 0,
+            body: Body::Branch {
+                left: summary,
+                right: summary,
+            },
+        };
+        let bytes = node.encode();
+        assert_eq!(bytes[34], 3);
+        assert!(bytes.len() + 41 <= super::super::types::CONTACT_NODE_CAP);
+        assert_eq!(Node::decode(&bytes)?.encode(), bytes);
+        let mut unknown = raw.clone();
+        unknown[40..42].copy_from_slice(&0x8000u16.to_be_bytes());
+        assert!(Summary::decode_contacts(&mut Reader::new(&unknown)).is_err());
+        let mut zero = Vec::new();
+        zero.extend([3; 32]);
+        zero.extend(1u64.to_be_bytes());
+        zero.extend(1u16.to_be_bytes());
+        zero.extend([0; 16]);
+        assert!(Summary::decode_contacts(&mut Reader::new(&zero)).is_err());
+        let mut leaf = leaf([1; 32], [2; 32], 7, 7, 9);
+        if let Body::Leaf { ref mut charge, .. } = leaf.body {
+            *charge = 7 + 41 + 32 + 2 * super::super::types::CONTACT_NODE_CAP as u64;
+        }
+        assert_eq!(leaf.encode()[34], 2);
+        assert_eq!(Node::decode(&leaf.encode())?.encode(), leaf.encode());
+        let mut wrong = leaf.encode();
+        let last = wrong.len() - 1;
+        wrong[last] = 255;
+        assert!(Node::decode(&wrong).is_err());
+        Ok(())
     }
 }

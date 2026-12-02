@@ -381,22 +381,33 @@ impl Ledger {
 }
 #[derive(Serialize)]
 pub struct CreditReport {
-    pub used: [u64; 2],
-    pub reserved: [u64; 2],
-    pub repair_free: [u64; 2],
-    pub grant_unissued: [u64; 2],
-    pub pending: [u64; 2],
-    pub head_in_use: [bool; 2],
+    pub used: Vec<u64>,
+    pub reserved: Vec<u64>,
+    pub repair_free: Vec<u64>,
+    pub grant_unissued: Vec<u64>,
+    pub pending: Vec<u64>,
+    pub head_in_use: Vec<bool>,
 }
 pub(super) fn report(root: &Root) -> Result<CreditReport> {
-    let (used, reserved) = root.totals()?;
+    let (used, mut reserved) = root.all_totals()?;
+    if let Some(contacts) = &root.contacts {
+        for (c, upgrade) in contacts.upgrade_reserve.iter().enumerate() {
+            reserved[c] = reserved[c]
+                .checked_add(*upgrade)
+                .ok_or(Error::Bound("upgrade reserve"))?;
+        }
+    }
+    let n = root.context_count();
+    let ledgers = (0..n)
+        .map(|c| root.ledger(c as u8))
+        .collect::<Result<Vec<_>>>()?;
     Ok(CreditReport {
-        used,
-        reserved,
-        repair_free: [root.ledger[0].repair_free, root.ledger[1].repair_free],
-        grant_unissued: [root.ledger[0].grant_bytes(), root.ledger[1].grant_bytes()],
-        pending: [root.ledger[0].pending, root.ledger[1].pending],
-        head_in_use: [root.ledger[0].head.is_some(), root.ledger[1].head.is_some()],
+        used: used[..n].to_vec(),
+        reserved: reserved[..n].to_vec(),
+        repair_free: ledgers.iter().map(|l| l.repair_free).collect(),
+        grant_unissued: ledgers.iter().map(|l| l.grant_bytes()).collect(),
+        pending: ledgers.iter().map(|l| l.pending).collect(),
+        head_in_use: ledgers.iter().map(|l| l.head.is_some()).collect(),
     })
 }
 struct Ticket {
@@ -616,11 +627,10 @@ pub(super) fn apply<
             start,
             end,
         } => {
-            if c > 1 || end.checked_sub(start).is_none_or(|v| v == 0 || v > 256) {
+            if end.checked_sub(start).is_none_or(|v| v == 0 || v > 256) {
                 return Err(Error::Bound("grant window"));
             }
-            let index = usize::from(c);
-            if let Some(old) = &w.root.ledger[index].grant {
+            if let Some(old) = &w.root.ledger_mut(c)?.grant {
                 if old.id == id && old.start == start && old.end == end {
                     return Ok(());
                 }
@@ -639,18 +649,16 @@ pub(super) fn apply<
                 }
             }
             let need = g.count() * FRAME_CREDIT;
-            w.root.ledger[index].repair_free = w.root.ledger[index]
+            w.root.ledger_mut(c)?.repair_free = w
+                .root
+                .ledger_mut(c)?
                 .repair_free
                 .checked_sub(need)
                 .ok_or(Error::Quota)?;
-            w.root.ledger[index].grant = Some(g);
+            w.root.ledger_mut(c)?.grant = Some(g);
         }
         CreditAction::CancelGrant { context: c, id } => {
-            let l = w
-                .root
-                .ledger
-                .get_mut(usize::from(c))
-                .ok_or(Error::Bound("context"))?;
+            let l = w.root.ledger_mut(c)?;
             let g = l.grant.as_ref().ok_or(Error::Conflict)?;
             if g.id != id {
                 return Err(Error::Conflict);
@@ -662,11 +670,7 @@ pub(super) fn apply<
             l.grant = None;
         }
         CreditAction::Refill { context: c, bytes } => {
-            let l = w
-                .root
-                .ledger
-                .get_mut(usize::from(c))
-                .ok_or(Error::Bound("context"))?;
+            let l = w.root.ledger_mut(c)?;
             l.repair_free = l
                 .repair_free
                 .checked_add(bytes)
@@ -680,7 +684,7 @@ pub(super) fn apply<
             head,
             grant,
         } => {
-            if c > 1 || body.len() > 16 * 1024 || head && grant.is_none() {
+            if body.len() > 16 * 1024 || head && grant.is_none() {
                 return Err(Error::Bound("pending"));
             }
             let k = key(c, Namespace::Pending, ordinal)?;
@@ -701,7 +705,7 @@ pub(super) fn apply<
                 }
                 return Err(Error::Conflict);
             }
-            let l = &mut w.root.ledger[usize::from(c)];
+            let l = w.root.ledger_mut(c)?;
             if head {
                 if l.head.is_some() {
                     return Err(Error::Quota);
@@ -732,7 +736,7 @@ pub(super) fn apply<
                     .ok_or(Error::Bound("repair outstanding"))?;
             }
             let reserved = (FRAME_CREDIT + TEMP_CREDIT)
-                .checked_sub(charge(&raw))
+                .checked_sub(w.value_charge(raw.len()))
                 .ok_or(Error::Bound("temporary charge"))?;
             w.put(k, &raw, reserved, true)?;
         }
@@ -766,7 +770,7 @@ pub(super) fn apply<
             .encode();
             let reserved = FRAME_CREDIT
                 .checked_sub(cost)
-                .and_then(|v| v.checked_sub(charge(&raw)))
+                .and_then(|v| v.checked_sub(w.value_charge(raw.len())))
                 .ok_or(Error::Quota)?;
             if reserved < MIN_DEBT {
                 return Err(Error::Quota);
@@ -813,7 +817,7 @@ pub(super) fn apply<
             if spent > FRAME_CREDIT {
                 return Err(Error::Quota);
             }
-            let l = &mut w.root.ledger[usize::from(c)];
+            let l = w.root.ledger_mut(c)?;
             if t.head {
                 if l.head != Some(ordinal) {
                     return Err(Error::Integrity("head ownership"));
@@ -881,7 +885,6 @@ pub(super) fn apply<
                 }
                 return Err(Error::Conflict);
             }
-            let old_raw = pending.encode();
             let mut paid = 0u64;
             for id in captures {
                 let auth = Key::hash(c, Namespace::Auth, id)?;
@@ -897,7 +900,7 @@ pub(super) fn apply<
             pending.captures = Some(captures);
             pending.admission_paid = paid;
             let raw = pending.encode();
-            if charge(&raw)
+            if w.value_charge(raw.len())
                 .checked_add(paid)
                 .is_none_or(|v| v > TEMP_CREDIT)
             {
@@ -908,11 +911,20 @@ pub(super) fn apply<
                 .tree
                 .find(s as u8, w.root.roots[s], k.bytes)?
                 .ok_or(Error::Integrity("pending slot"))?;
-            let tree::Body::Leaf { reserved, .. } = leaf.body else {
+            let tree::Body::Leaf {
+                reserved,
+                charge: old_charge,
+                ..
+            } = leaf.body
+            else {
                 return Err(Error::Integrity("pending leaf"));
             };
             let consumed = paid
-                .checked_add(charge(&raw) - charge(&old_raw))
+                .checked_add(
+                    w.value_charge(raw.len())
+                        .checked_sub(old_charge)
+                        .ok_or(Error::Integrity("capture charge"))?,
+                )
                 .ok_or(Error::Bound("pending capture cost"))?;
             let reserved = reserved.checked_sub(consumed).ok_or(Error::Quota)?;
             w.settled[usize::from(c)] = true;

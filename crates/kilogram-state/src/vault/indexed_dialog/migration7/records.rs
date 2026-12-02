@@ -472,7 +472,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
 {
     pub(super) fn migration_output_digest(&mut self, mid: Id) -> Result<Id> {
         let mut tree = self.tree.fork_for_digest();
-        let mut roots = self.root.roots;
+        let mut roots = self.root.roots.clone();
         for kind in [2, 3] {
             let key = migration_key(mid, kind, b"")?;
             if tree.find(51, roots[51], key.bytes)?.is_some() {
@@ -485,7 +485,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 .ok_or(Error::Bound("digest scratch buffers"))?,
         );
         let mut encoded = Vec::with_capacity(16 * 1024);
-        for root in roots {
+        for root in roots.iter() {
             root.encode(&mut encoded);
         }
         let mut hash = blake3::Hasher::new();

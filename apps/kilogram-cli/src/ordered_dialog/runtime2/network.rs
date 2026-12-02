@@ -190,8 +190,8 @@ impl Owner2 {
         Ok((out, records))
     }
     pub(super) fn slot(&mut self, id: Id) -> Result<u8> {
-        let p = self.repository.profile()?;
-        Ok(p.contexts
+        let contexts = self.repository.context_ids()?;
+        Ok(contexts
             .iter()
             .position(|c| *c == id)
             .context("unknown context")? as u8)

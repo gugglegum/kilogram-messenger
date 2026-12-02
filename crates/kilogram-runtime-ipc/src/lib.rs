@@ -24,6 +24,7 @@ use tokio::{
 
 pub mod lab_diagnostics;
 pub mod ordered2;
+pub mod account3;
 mod peer_reenrollment_contract;
 mod recipient_import_consumption_contract;
 mod recipient_import_execution_contract;

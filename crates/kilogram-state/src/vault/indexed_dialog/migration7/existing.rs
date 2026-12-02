@@ -372,7 +372,7 @@ impl L1Repository {
         let raw = Zeroizing::new(
             postcard::to_allocvec(&operation).map_err(|_| Error::Bound("existing codec"))?,
         );
-        let digest = self.core.crypto.hash(0, b"existing-commit/v7", &raw);
+        let digest = self.core.crypto.hash(0, b"existing-commit/v7", &raw)?;
         let mut id = digest;
         id[0] |= 1;
         self.core.commit_with_gate(

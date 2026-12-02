@@ -1,0 +1,541 @@
+//! One retained account owner. A Pair contains public/DPAPI-bound projections,
+//! never another repository, child, profile lease or private identity.
+use super::*;
+use kilogram_first_dialog::account::{AccountMessenger, PairRecord, Profile, RuntimePairStore};
+use kilogram_first_dialog::connection::account::AccountSession;
+use kilogram_runtime_ipc::account3::{Client3, ContextRef3, Profile3Document};
+use kilogram_runtime_ipc::ordered2::{ProfileRoute2, ProfileRoutePolicy2};
+use std::collections::BTreeMap;
+
+#[path = "account/control.rs"]
+mod control;
+#[path = "account/control_budget.rs"]
+mod control_budget;
+#[cfg(test)]
+#[path = "account/correction_tests.rs"]
+mod correction_tests;
+#[path = "account/display.rs"]
+mod display;
+#[path = "account/following.rs"]
+mod following;
+fn trace(stage: &str) {
+    if cfg!(debug_assertions)
+        && std::env::var("KILOGRAM_TEST_ACCOUNT_STAGES").is_ok_and(|v| v == "1")
+    {
+        eprintln!("account_stage {stage}");
+    }
+}
+
+struct Pair {
+    label: String,
+    invitation_digest: String,
+    contexts: [String; 2],
+    home: PathBuf,
+    local: Arc<Mutex<Local>>,
+    messenger: Mutex<Option<AccountMessenger>>,
+}
+impl Pair {
+    fn with_messenger<T>(
+        &self,
+        host: &Host,
+        id: &str,
+        apply: impl FnOnce(&mut AccountMessenger) -> Result<T>,
+    ) -> Result<T> {
+        let mut slot = self
+            .messenger
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Send state unavailable"))?;
+        if slot.is_none() {
+            let l = self
+                .local
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Contact unavailable"))?;
+            let setup = l.setup.as_ref().context("Scoped Setup")?;
+            ensure!(
+                setup.record.peer.is_some(),
+                "Peer identity is not yet selected"
+            );
+            *slot = Some(AccountMessenger::new(
+                setup,
+                id,
+                &host.doc,
+                host.client.clone(),
+            )?);
+        }
+        apply(slot.as_mut().context("Scoped messenger")?)
+    }
+}
+struct Host {
+    doc: Profile3Document,
+    client: Client3,
+    ownership: model::SetupOwnership,
+    pairs: Mutex<BTreeMap<String, Arc<Pair>>>,
+    /// Serializes Root-only helpers, not ordinary data/history or UI selection.
+    signer: Mutex<()>,
+    changes: Arc<tokio::sync::Notify>,
+    endpoint: Mutex<Option<Endpoint>>,
+    permits: control_budget::ControlBudget,
+    policy: RoutePolicy,
+    ui: Ui,
+    helper_failed: AtomicBool,
+}
+impl Host {
+    fn snapshot(&self) -> Result<Vec<(String, Arc<Pair>)>> {
+        Ok(self
+            .pairs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Account catalogue unavailable"))?
+            .iter()
+            .map(|(id, p)| (id.clone(), p.clone()))
+            .collect())
+    }
+    fn helper_outcome(&self, l: &Local) -> Result<()> {
+        if l.setup.as_ref().is_some_and(|s| {
+            s.pre_spawn_cleanup_unconfirmed()
+                || s.record.consent.as_ref().is_some_and(|s| s.cleanup_blocked)
+                || s.record.renewal.as_ref().is_some_and(|s| s.cleanup_blocked)
+        }) {
+            self.helper_failed.store(true, Ordering::Release);
+            self.ui.stop.store(true, Ordering::Release);
+            bail!("Account helper cleanup unconfirmed; preserve the account")
+        }
+        Ok(())
+    }
+    fn load_pair(&self, id: &str) -> Result<Arc<Pair>> {
+        self.ui.check_open()?;
+        let store = RuntimePairStore::new(self.client.clone(), self.doc.clone(), id.into())?;
+        let pair = store.load()?;
+        let state = account_network::open_pair(
+            &self.doc.public,
+            id,
+            &pair.record.contexts,
+            &pair.sealed_network,
+        )?;
+        ensure!(
+            state.relay == self.doc.route.relay.as_deref().context("Account relay")?
+                && state.diagnostic_relay_only == (self.policy == RoutePolicy::RelayOnly),
+            "Contact route differs from account"
+        );
+        let mut setup = Setup::scoped(
+            pair.home.clone(),
+            pair.record,
+            &self.ownership,
+            store.clone(),
+        )?;
+        // The account-global unknown helper gate cannot be bypassed by selecting
+        // another pair or reopening the same catalogue.
+        ensure!(
+            !setup.pre_spawn_cleanup_unconfirmed()
+                && !setup
+                    .record
+                    .consent
+                    .as_ref()
+                    .is_some_and(|s| s.cleanup_blocked)
+                && !setup
+                    .record
+                    .renewal
+                    .as_ref()
+                    .is_some_and(|s| s.cleanup_blocked),
+            "Contact helper cleanup unconfirmed"
+        );
+        if state.diagnostic_relay_only {
+            connection::select_internet_relay_only_for_diagnostics(&mut setup, &state.relay)?;
+        } else {
+            connection::select_internet(&mut setup, &state.relay)?;
+        }
+        let ready = setup.record.consent.as_ref().is_some_and(|s| {
+            s.final_artifact.is_some()
+                && s.slots
+                    .iter()
+                    .all(|s| s.importing == consent::Outcome::Accepted)
+        });
+        let envelope = setup
+            .record
+            .consent
+            .as_ref()
+            .and_then(|s| s.final_artifact.as_ref())
+            .map(|r| {
+                Envelope::decode(&model::read(
+                    &pair.home.join("consent").join(&r.name),
+                    artifact::FILE_CAP,
+                )?)
+            })
+            .transpose()?;
+        let (_, public) = setup.export_terminal().map_err(anyhow::Error::from)?;
+        let invitation_digest = hash(&public.encode()?);
+        let messenger = if setup.record.peer.is_some() {
+            Some(AccountMessenger::new(
+                &setup,
+                id,
+                &self.doc,
+                self.client.clone(),
+            )?)
+        } else {
+            None
+        };
+        let peer_identity = setup.record.peer.clone();
+        let renewal = kilogram_first_dialog::renewal::outgoing(&setup);
+        ensure!(
+            pair.approved || !ready,
+            "Installed contact without durable approval"
+        );
+        let mut local = Local {
+            _ownership: self.ownership.clone(),
+            home: pair.home.clone(),
+            setup: Some(setup),
+            state,
+            legacy_key: None,
+            account_store: Some(store),
+            account_approved: Some(pair.approved),
+            public: Public {
+                artifact: public,
+                consent: envelope,
+                locators: None,
+                address: None,
+                renewal,
+            },
+            changes: self.changes.clone(),
+            ui: self.ui.clone(),
+            ready,
+            chat_started: false,
+            incoming: None,
+            peer_identity,
+            approval: None,
+            incoming_renewal: None,
+            renew_requested: false,
+        };
+        local.restore_account_approval()?;
+        Ok(Arc::new(Pair {
+            label: pair.label,
+            invitation_digest,
+            contexts: local
+                .setup
+                .as_ref()
+                .context("Scoped Setup")?
+                .record
+                .contexts
+                .clone(),
+            home: pair.home.clone(),
+            messenger: Mutex::new(messenger),
+            local: Arc::new(Mutex::new(local)),
+        }))
+    }
+    fn catalogue(&self) -> Result<Value> {
+        self.client.blocking(json!({"op":"catalogue"}))
+    }
+    fn target(&self, id: &str, slot: usize, pair: &Pair) -> Result<ContextRef3> {
+        let context = pair
+            .contexts
+            .get(slot)
+            .context("Conversation slot")?
+            .clone();
+        Ok(ContextRef3 {
+            relationship: id.into(),
+            context,
+        })
+    }
+    fn update(&self, pair: &Pair, peer: EndpointId, public: Public) -> Result<Public> {
+        {
+            let mut l = pair
+                .local
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Contact unavailable"))?;
+            if l.ready || l.chat_started {
+                // Refresh/renewal ingress has no Root signing. Established B
+                // cannot wait behind C's separate, explicit Root ceremony.
+                l.update(peer, public)?;
+                self.helper_outcome(&l)?;
+                return Ok(l.public.clone());
+            }
+        }
+        let _signer = self
+            .signer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Account signer unavailable"))?;
+        let mut l = pair
+            .local
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Contact unavailable"))?;
+        let result = l.update(peer, public);
+        self.helper_outcome(&l)?;
+        result?;
+        Ok(l.public.clone())
+    }
+}
+
+// The same Setup lock survives graceful old runtime closure, the public fence,
+// the sole conversion commit and startup of the new account owner.
+pub(super) async fn convert(setup: Setup, state: PeerNetwork) -> Result<Profile> {
+    tokio::task::spawn_blocking(move || {
+        let generation = kilogram_cli::ordered_dialog::runtime2::account::legacy_preflight(&setup)?;
+        let info = kilogram_bootstrap_contract::AccountBootstrapPublic::from_pair(&setup.ready()?)?;
+        let relationship = kilogram_first_dialog::account::relationship(
+            &setup.record.invitation,
+            &setup.record.contexts,
+        )?;
+        let pair = PairRecord {
+            version: 1,
+            relationship: relationship.clone(),
+            label: "Прежний собеседник".into(),
+            home: setup.home.clone(),
+            record: setup.record.clone(),
+            approved: true,
+            sealed_network: account_network::seal_pair(
+                &info,
+                &relationship,
+                &setup.record.contexts,
+                &state,
+            )?,
+        };
+        let digest = hash(&model::read(
+            &setup.home.join("peer-network.sealed"),
+            16 * 1024,
+        )?);
+        let mut profile = Profile::from_legacy(setup, digest, pair, generation)?;
+        kilogram_cli::ordered_dialog::runtime2::account::migrate(&mut profile)?;
+        Ok(profile)
+    })
+    .await?
+}
+
+fn route(
+    home: &Path,
+    info: kilogram_bootstrap_contract::AccountBootstrapPublic,
+    relay: &str,
+    diagnostic: bool,
+) -> Profile3Document {
+    Profile3Document {
+        version: 3,
+        profile_mode: kilogram_bootstrap_contract::ACCOUNT_BOOTSTRAP_MODE.into(),
+        home: home.into(),
+        public: info,
+        ipc_file: home.join("account-connection/ipc.json"),
+        locator_directory: home.join("account-connection/locators"),
+        route: ProfileRoute2 {
+            policy: if diagnostic {
+                ProfileRoutePolicy2::RelayOnly
+            } else {
+                ProfileRoutePolicy2::Auto
+            },
+            bind: if diagnostic {
+                None
+            } else {
+                Some(std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
+            },
+            relay: Some(relay.into()),
+            lan_peer_ipv4: None,
+        },
+    }
+}
+
+pub(super) async fn run(
+    home: PathBuf,
+    join: Option<String>,
+    relay: Option<String>,
+    diagnostic: bool,
+    ui: Ui,
+    upgraded: Option<(Profile, String)>,
+) -> Result<()> {
+    let (mut profile, first_command) = if let Some((profile, command)) = upgraded {
+        (profile, Some(command))
+    } else {
+        (Profile::acquire(&home)?, None)
+    };
+    if profile.header.migration.is_some() {
+        profile = tokio::task::spawn_blocking(move || -> Result<Profile> {
+            kilogram_cli::ordered_dialog::runtime2::account::migrate(&mut profile)?;
+            Ok(profile)
+        })
+        .await??;
+    }
+    if profile.header.public.is_none() {
+        let path = profile.header.workspace.clone();
+        let claim = profile.header.local_id.clone();
+        let cancel = ui.stop.clone();
+        if path.try_exists()? {
+            profile.reconcile_created()?;
+        } else {
+            ui.emit("notice", "Создаётся ваш защищённый аккаунт…", Value::Null);
+            let output = tokio::task::spawn_blocking(move || {
+                helper::run_account(
+                    &std::env::current_exe()?.with_file_name("kilogram-bootstrap.exe"),
+                    &path,
+                    &claim,
+                    cancel,
+                )
+            })
+            .await??;
+            profile.accept(output)?;
+        }
+    }
+    if !profile.header.acknowledged {
+        if let Some(words) = &profile.phrase {
+            ui.emit("recovery", words.as_str(), Value::Null);
+        } else {
+            ui.emit("notice","Аккаунт уже создан. Слова не показываются повторно; продолжите только если сохранили их при создании.",Value::Null);
+        }
+        let prompt = ui.clone();
+        tokio::task::spawn_blocking(move || {
+            prompt.confirm(
+                "Сохраните recovery words. Это один аккаунт для всех собеседников.",
+                "/saved",
+            )
+        })
+        .await??;
+        profile.acknowledge()?;
+    }
+    let info = profile.ready()?;
+    let requested = relay
+        .as_deref()
+        .map(str::to_owned)
+        .or_else(|| {
+            join.as_deref()
+                .and_then(|s| Invitation::decode(s).ok())
+                .map(|i| i.relay)
+        })
+        .unwrap_or_else(|| format!("https://{}/", iroh::defaults::prod::EU_RELAY_HOSTNAME));
+    let host_network = if let Some(digest) = &profile.header.network_digest {
+        let host = account_network::HostNetwork::load(&profile.home, &info, digest)?;
+        ensure!(
+            host.diagnostic_relay_only == diagnostic,
+            "Saved diagnostic route differs"
+        );
+        if let Some(relay) = &relay {
+            ensure!(
+                relay.parse::<iroh::RelayUrl>()?.as_str() == host.relay,
+                "Saved relay differs"
+            );
+        }
+        host
+    } else {
+        let host = account_network::HostNetwork::fresh(
+            &info,
+            requested.parse::<iroh::RelayUrl>()?.to_string(),
+            diagnostic,
+        )?;
+        if profile.home.join("peer-network.sealed").try_exists()? {
+            let digest = hash(&model::read(
+                &profile.home.join("peer-network.sealed"),
+                16 * 1024,
+            )?);
+            account_network::HostNetwork::load(&profile.home, &info, &digest)?
+        } else {
+            host
+        }
+    };
+    let mut doc = route(&profile.home, info, &host_network.relay, diagnostic);
+    // Same application-local exclusive-socket fixture as control bind. This
+    // affects only this disposable JSONL invocation; no route is persisted and
+    // neither ordinary Auto nor strict RelayOnly can silently enter it.
+    if let Some(raw) = std::env::var_os("KILOGRAM_TEST_PEER_DATA_BIND_ADDRESS") {
+        ensure!(
+            ui.jsonl && !diagnostic,
+            "Data bind fixture requires JSONL/Auto"
+        );
+        let address: std::net::SocketAddr =
+            raw.to_str().context("Test data bind encoding")?.parse()?;
+        ensure!(
+            address.ip().is_loopback() && address.port() != 0,
+            "Test data bind must be loopback/nonzero"
+        );
+        doc.route.bind = Some(address);
+    }
+    doc.validate()?;
+    let start_doc = doc.clone();
+    let cancel = ui.stop.clone();
+    let mut session =
+        tokio::task::spawn_blocking(move || AccountSession::start(start_doc, &cli_exe()?, cancel))
+            .await??;
+    let host = Arc::new(Host {
+        doc,
+        client: session.client.clone().context("Account IPC readiness")?,
+        ownership: profile.ownership.clone(),
+        pairs: Mutex::new(BTreeMap::new()),
+        signer: Mutex::new(()),
+        changes: Arc::new(tokio::sync::Notify::new()),
+        endpoint: Mutex::new(None),
+        permits: control_budget::ControlBudget::new(),
+        policy: if diagnostic {
+            RoutePolicy::RelayOnly
+        } else {
+            RoutePolicy::Auto
+        },
+        ui: ui.clone(),
+        helper_failed: AtomicBool::new(false),
+    });
+    let initialized = (|| -> Result<Value> {
+        ui.check_open()?;
+        let catalogue = host.catalogue()?;
+        if profile.header.network_digest.is_none() {
+            ensure!(
+                catalogue["pairs"].as_array().is_some_and(|p| p.is_empty()),
+                "Existing contacts without a pinned account endpoint; preserve the profile"
+            );
+            if !profile.home.join("peer-network.sealed").try_exists()? {
+                host_network.save_new(&profile.home)?;
+            }
+            let digest = hash(&model::read(
+                &profile.home.join("peer-network.sealed"),
+                16 * 1024,
+            )?);
+            profile.pin_network(digest)?;
+        }
+        Ok(catalogue)
+    })();
+    let result = async {
+        let catalogue = initialized?;
+        let loading = host.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            for item in catalogue["pairs"].as_array().context("Account catalogue")? {
+                loading.ui.check_open()?;
+                let id = item["relationship"]
+                    .as_str()
+                    .context("Contact identifier")?;
+                let pair = loading.load_pair(id)?;
+                loading
+                    .pairs
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Catalogue"))?
+                    .insert(id.into(), pair);
+            }
+            Ok(())
+        })
+        .await??;
+        host.client.command(json!({"op":"network-start"})).await?;
+        let network = tokio::spawn(control::run(host.clone(), host_network));
+        let follower = tokio::task::spawn_blocking({
+            let host = host.clone();
+            move || following::run(host)
+        });
+        let foreground = display::run(host.clone(), join, first_command).await;
+        ui.stop.store(true, Ordering::Release);
+        let network = network.await.context("Account control task")?;
+        let follower = follower.await.context("Account history reader")?;
+        foreground.and(network).and(follower)
+    }
+    .await;
+    ui.stop.store(true, Ordering::Release);
+    ui.prompts.selection.close();
+    ui.prompts.clear();
+    let stop = tokio::task::spawn_blocking(move || {
+        let stop = session.finish();
+        drop(session);
+        stop
+    })
+    .await?;
+    ui.emit("account_closed","Аккаунт закрыт.",json!({"graceful":stop.graceful,"forced":stop.forced,"reaped":stop.reaped,"exit":stop.exit,"eof":stop.eof,"helper_cleanup_confirmed":!host.helper_failed.load(Ordering::Acquire)}));
+    let cleanup = if !stop.graceful {
+        Err(anyhow::anyhow!("Account shutdown unconfirmed: {stop:?}"))
+    } else if host.helper_failed.load(Ordering::Acquire) {
+        Err(anyhow::anyhow!("Account helper cleanup unconfirmed"))
+    } else {
+        Ok(())
+    };
+    match (result, cleanup) {
+        (Err(primary), Err(cleanup)) => {
+            Err(primary.context(format!("Separate cleanup failure: {cleanup:#}")))
+        }
+        (Err(primary), Ok(())) => Err(primary),
+        (Ok(()), cleanup) => cleanup,
+    }
+}

@@ -6,10 +6,13 @@ fn builder(
     policy: RoutePolicy,
     jsonl: bool,
 ) -> Result<iroh::endpoint::Builder> {
+    builder_for(&state.key,&state.relay,policy,jsonl)
+}
+pub(super) fn builder_for(key: &str, relay: &str, policy: RoutePolicy, jsonl: bool) -> Result<iroh::endpoint::Builder> {
     let mut builder =
-        kilogram_transport_iroh::endpoint_builder_with_relay(policy, Some(state.relay.parse()?))
+        kilogram_transport_iroh::endpoint_builder_with_relay(policy, Some(relay.parse()?))
             .secret_key(SecretKey::from_bytes(&kilogram_runtime_ipc::ordered2::id(
-                &state.key,
+                key,
             )?))
             .alpns(vec![ALPN.to_vec()]);
     if let Some(raw) = std::env::var_os("KILOGRAM_TEST_PEER_NO_EXTERNAL_LOOKUP") {
@@ -34,7 +37,7 @@ fn builder(
     Ok(builder)
 }
 
-fn retryable(error: &anyhow::Error) -> bool {
+pub(super) fn retryable(error: &anyhow::Error) -> bool {
     matches!(error.downcast_ref::<iroh::endpoint::BindError>(),
         Some(iroh::endpoint::BindError::Sockets { source, .. }) if matches!(source.kind(),
             io::ErrorKind::AddrInUse | io::ErrorKind::AddrNotAvailable |

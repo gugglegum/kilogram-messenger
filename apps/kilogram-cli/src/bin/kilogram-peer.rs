@@ -69,12 +69,12 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some(Internal::RuntimeFromProfile { profile_file }) => {
-            return kilogram_cli::ordered_dialog::runtime2::runtime::run(
+            return Box::pin(kilogram_cli::ordered_dialog::runtime2::runtime::run(
                 kilogram_cli::ordered_dialog::runtime2::config::Profile2::load(&profile_file)?,
-            )
+            ))
             .await;
         }
         None => {}
     }
-    peer_chat::run(options.profile, options.join, options.relay, options.jsonl).await
+    Box::pin(peer_chat::run(options.profile, options.join, options.relay, options.jsonl)).await
 }

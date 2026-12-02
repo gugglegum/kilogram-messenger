@@ -333,7 +333,7 @@ impl Owner2 {
     }
     pub(super) fn materialize(&mut self, c: u8) -> Result<bool> {
         let _timing = timing::span(timing::Metric::MaterializeTurn);
-        ensure!(c < 2, "context slot");
+        ensure!(usize::from(c) < MAX_CONTEXTS, "context slot");
         // Root counters are authenticated, generation-coherent and checked for
         // poison. An empty turn has no trial/dispatch needing policy authority.
         if self.repository.counts(c)?.queued == 0 {
@@ -518,7 +518,7 @@ impl Owner2 {
     }
     pub(super) fn drain(&mut self, c: u8) -> Result<bool> {
         let _timing = timing::span(timing::Metric::DrainTurn);
-        ensure!(c < 2, "context slot");
+        ensure!(usize::from(c) < MAX_CONTEXTS, "context slot");
         let credits = self.repository.credits()?;
         if credits.pending[usize::from(c)] == 0 && !credits.head_in_use[usize::from(c)] {
             return Ok(false);

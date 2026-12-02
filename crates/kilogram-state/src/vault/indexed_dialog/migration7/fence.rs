@@ -154,11 +154,12 @@ pub(super) fn fence(
             .ok_or(Error::Bound("fence generation"))?,
         commit_id: codec::digest(b"kg:od2:migration-fence\0", &a([b(mid), b(initial)]))?,
         request_digest: initial,
-        roots: [Summary::default(); ROOTS],
+        roots: empty_roots()?,
         ledger: [
             credits::Ledger::migration_unfunded(config.logical_quota[0]),
             credits::Ledger::migration_unfunded(config.logical_quota[1]),
         ],
+        contacts: None,
     };
     let crypto = Crypto::new(
         &source.vault.master_key.0,

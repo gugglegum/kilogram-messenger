@@ -23,6 +23,13 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Create one recoverable account/device with an empty contact catalogue.
+    CreatePeerAccount {
+        #[arg(long)]
+        workspace_dir: PathBuf,
+        #[arg(long)]
+        claim:String,
+    },
     /// Create a new recoverable account and its first enrolled device.
     Create {
         #[arg(long)]
@@ -292,6 +299,8 @@ impl From<RoutePolicyArg> for RoutePolicy {
 #[tokio::main]
 async fn main() -> Result<()> {
     let output = Zeroizing::new(match Arguments::parse().command {
+        Command::CreatePeerAccount { workspace_dir,claim } =>
+            kilogram_bootstrap::peer_account::create_bound(&workspace_dir,kilogram_bootstrap_contract::parse_ordered2_id(&claim)?)?.encode()?.to_vec(),
         Command::CreateOrdered2 {
             workspace_dir,
             contexts,

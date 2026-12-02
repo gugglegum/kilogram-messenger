@@ -3,15 +3,15 @@ use super::*;
 use kilogram_first_dialog::renewal;
 
 #[derive(Clone)]
-struct Report {
-    current: bool,
-    interval: (u64, u64),
-    prompt: Option<Prompt>,
-    error: Option<String>,
-    replaced: bool,
+pub(super) struct Report {
+    pub current: bool,
+    pub interval: (u64, u64),
+    pub prompt: Option<Prompt>,
+    pub error: Option<String>,
+    pub replaced: bool,
 }
 #[derive(Clone)]
-struct Prompt {
+pub(super) struct Prompt {
     id: String,
     peer: String,
     nb: u64,
@@ -61,7 +61,7 @@ async fn step(
     .await?
 }
 // The same lock covers receive, decision validation and any persistence/signing.
-fn step_locked(
+pub(super) fn step_locked(
     l: &mut Local,
     ui: &Ui,
     action: Option<&decision::Input>,
@@ -177,7 +177,7 @@ fn step_locked(
     })
 }
 
-fn show_prompt(
+pub(super) fn show_prompt(
     local: &Arc<Mutex<Local>>,
     ui: &Ui,
     prompt: &Prompt,
@@ -324,6 +324,7 @@ pub(super) async fn wait_current(local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
         if let Some(line) = line {
             match line.as_str(){
                 "/quit"=>return Ok(false),
+                command if command=="/add"||command.starts_with("/add ")=>{*ui.upgrade.lock().map_err(|_|anyhow::anyhow!("Account handoff"))?=Some(command.into());return Ok(false)},
                 "/renew"|"/renew-accept"|"/renew-decline"=>action=Some(line),
                 "/use 1"=>slot=0,"/use 2"=>slot=1,
                 "/history"|"/history more"=>{

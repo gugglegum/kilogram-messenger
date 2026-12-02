@@ -127,6 +127,7 @@ pub struct Setup {
     pub consent_confirmed: bool,
     pub(super) pre_spawn_cleanup_unconfirmed: bool,
     _lock: Arc<File>,
+    scoped: Option<Arc<dyn super::account::PairStore>>,
 }
 /// Retains the SAME exclusively locked file object across an in-process owner
 /// transfer/failure. This grants no open/reopen or lock-bypass capability.
@@ -136,10 +137,14 @@ pub struct SetupOwnership {
 }
 impl Setup {
     pub fn retain_ownership(&self) -> SetupOwnership {
-        SetupOwnership {_file:self._lock.clone()}
+        SetupOwnership {
+            _file: self._lock.clone(),
+        }
     }
     /// Proof of the same retained file object, never an unlock/reopen bypass.
-    pub fn retains_ownership(&self,held:&SetupOwnership)->bool{Arc::ptr_eq(&self._lock,&held._file)}
+    pub fn retains_ownership(&self, held: &SetupOwnership) -> bool {
+        Arc::ptr_eq(&self._lock, &held._file)
+    }
     pub fn pre_spawn_cleanup_unconfirmed(&self) -> bool {
         self.pre_spawn_cleanup_unconfirmed
     }
@@ -158,6 +163,14 @@ impl Setup {
         Ok((home, lock))
     }
     fn validate(record: &Record, home: &Path) -> Result<()> {
+        Self::validate_record(record)?;
+        ensure!(
+            record.workspace == home.join(format!("account-{}", record.local_id)),
+            "Setup workspace binding"
+        );
+        Ok(())
+    }
+    pub(crate) fn validate_record(record: &Record) -> Result<()> {
         ensure!(record.version == 1, "Unsupported setup record");
         for s in [
             &record.local_id,
@@ -168,8 +181,7 @@ impl Setup {
             artifact::canonical_id(s)?;
         }
         ensure!(
-            record.contexts[0] != record.contexts[1]
-                && record.workspace == home.join(format!("account-{}", record.local_id)),
+            record.contexts[0] != record.contexts[1],
             "Setup workspace/context binding mismatch"
         );
         if let Some(peer) = &record.peer {
@@ -193,7 +205,9 @@ impl Setup {
         if let Some(state) = &record.consent {
             state.validate()?;
         }
-        if let Some(state)=&record.renewal {state.validate()?;}
+        if let Some(state) = &record.renewal {
+            state.validate()?;
+        }
         Ok(())
     }
     pub fn begin(home: &Path, invite: Option<Artifact>) -> Result<Self> {
@@ -268,6 +282,7 @@ impl Setup {
             consent_confirmed: false,
             pre_spawn_cleanup_unconfirmed: false,
             _lock: Arc::new(lock),
+            scoped: None,
         })
     }
     pub fn open(home: &Path) -> Result<Self> {
@@ -285,6 +300,7 @@ impl Setup {
             consent_confirmed: false,
             pre_spawn_cleanup_unconfirmed: false,
             _lock: Arc::new(lock),
+            scoped: None,
         };
         setup.inspect_ready(terminal)?;
         Ok(setup)
@@ -331,6 +347,9 @@ impl Setup {
         Ok(record)
     }
     fn check_current(&self) -> Result<()> {
+        if let Some(store) = &self.scoped {
+            return store.check(&self.record);
+        }
         let current: Record =
             serde_json::from_slice(&read(&self.home.join("setup.json"), RECORD_CAP)?)?;
         ensure!(
@@ -344,17 +363,28 @@ impl Setup {
         self.check_current()?;
         let mut next = self.record.clone();
         f(&mut next);
-        Self::validate(&next, &self.home)?;
+        if let Some(store) = &self.scoped {
+            store.validate(&next)?;
+        } else {
+            Self::validate(&next, &self.home)?;
+        }
         if let Some(state) = &next.connection {
             state.validate()?;
         }
         let raw = serde_json::to_vec_pretty(&next)?;
         ensure!(raw.len() <= RECORD_CAP, "Setup record cap");
-        write(&self.home.join("setup.json"), &raw, true)?;
+        if let Some(store) = &self.scoped {
+            store.compare_exchange(&self.record, &next)?;
+        } else {
+            write(&self.home.join("setup.json"), &raw, true)?;
+        }
         self.record = next;
         Ok(())
     }
     pub fn ready(&self) -> Result<Ordered2BootstrapPublic> {
+        if let Some(store) = &self.scoped {
+            return store.ready(&self.record);
+        }
         let parse = |name: &str, status: &str| -> Result<Ordered2BootstrapPublic> {
             let receipt: Receipt =
                 serde_json::from_slice(&read(&self.record.workspace.join(name), 64 * 1024)?)?;
@@ -417,6 +447,37 @@ impl Setup {
             );
         }
         Ok(info)
+    }
+    pub fn account_ownership(home: &Path) -> Result<(PathBuf, SetupOwnership)> {
+        let (home, file) = terminal::account_lock(home)?;
+        Ok((
+            home,
+            SetupOwnership {
+                _file: Arc::new(file),
+            },
+        ))
+    }
+    pub fn scoped(
+        home: PathBuf,
+        record: Record,
+        ownership: &SetupOwnership,
+        store: Arc<dyn super::account::PairStore>,
+    ) -> Result<Self> {
+        store.validate(&record)?;
+        store.check(&record)?;
+        Ok(Self {
+            home,
+            record,
+            phrase: None,
+            incomplete: false,
+            consent_confirmed: false,
+            pre_spawn_cleanup_unconfirmed: false,
+            _lock: ownership._file.clone(),
+            scoped: Some(store),
+        })
+    }
+    pub fn account_store(&self) -> Option<&Arc<dyn super::account::PairStore>> {
+        self.scoped.as_ref()
     }
     pub fn accept(&mut self, mut output: Ordered2BootstrapOutput, generation: &str) -> Result<()> {
         ensure!(

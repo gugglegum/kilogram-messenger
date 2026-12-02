@@ -95,7 +95,72 @@ fn checked(
     wall: u64,
     after: &mut impl FnMut(u8) -> Result<()>,
 ) -> Result<Json> {
-    let profile = repo.profile()?;
+    checked_slots(
+        repo,
+        expected_device,
+        action,
+        packet,
+        slot,
+        cursor,
+        limit,
+        expected_current,
+        wall,
+        after,
+        [0, 1],
+        None,
+    )
+}
+pub(super) fn execute_pair(
+    repo: &mut db::RuntimeRepository,
+    device: &DeviceIdentity,
+    slots: [u8; 2],
+    action: &str,
+    packet: Option<Packet>,
+    slot: u8,
+    cursor: Option<&str>,
+    limit: usize,
+    expected_current: Option<[String; 2]>,
+) -> Result<Json> {
+    ensure!(
+        slots[0] % 2 == 0 && slots[1] == slots[0] + 1,
+        "Continuity pair scope"
+    );
+    checked_slots(
+        repo,
+        *device.device_id().as_bytes(),
+        action,
+        packet,
+        slot,
+        cursor,
+        limit,
+        expected_current,
+        if matches!(action, "history" | "status") {
+            0
+        } else {
+            now()?
+        },
+        &mut |_| Ok(()),
+        slots,
+        Some(device),
+    )
+}
+fn checked_slots(
+    repo: &mut db::RuntimeRepository,
+    expected_device: [u8; 32],
+    action: &str,
+    packet: Option<Packet>,
+    slot: u8,
+    cursor: Option<&str>,
+    limit: usize,
+    expected_current: Option<[String; 2]>,
+    wall: u64,
+    after: &mut impl FnMut(u8) -> Result<()>,
+    slots: [u8; 2],
+    device: Option<&DeviceIdentity>,
+) -> Result<Json> {
+    let preview=action=="validate-install";
+    let action=if preview{"install"}else{action};
+    let profile = repo.profile_for_context(slots[0])?;
     ensure!(
         profile.enrollment.device == expected_device,
         "Local history/renewal device mismatch"
@@ -106,7 +171,7 @@ fn checked(
         // a current network permission, clock fiction or a messaging worker.
         ensure!((1..=8).contains(&limit), "History page bound");
         let cursor = cursor.map(db::HistoryCursor::from_base64).transpose()?;
-        let page = repo.history(slot, cursor.as_ref(), limit)?;
+        let page = repo.history(slots[usize::from(slot)], cursor.as_ref(), limit)?;
         let rows: Vec<_> = page
             .items
             .into_iter()
@@ -116,7 +181,7 @@ fn checked(
             json!({"items":rows,"cursor":if page.finished{None}else{Some(page.cursor.to_base64())},"authenticated_local_history":true}),
         );
     }
-    let snaps = [repo.snapshot(0)?, repo.snapshot(1)?];
+    let snaps = [repo.snapshot(slots[0])?, repo.snapshot(slots[1])?];
     let references = [
         hex(&wire::ParsedConsent2::parse(&snaps[0].spec.consent)?.reference()),
         hex(&wire::ParsedConsent2::parse(&snaps[1].spec.consent)?.reference()),
@@ -188,17 +253,27 @@ fn checked(
             );
         }
     }
+    if preview {
+        ensure!(packet.complete(), "Both explicit approvals and Root finals required");
+        return Ok(json!({"validated":true,"references":references,"target":target}));
+    }
     if matches!(action, "sign" | "decline") {
-        let material = repo.owner_material()?;
-        let signing = DeviceIdentity::from_secret_bytes(*material.signing);
+        let retained;
+        let signing = if let Some(device) = device {
+            device
+        } else {
+            let material = repo.owner_material()?;
+            retained = DeviceIdentity::from_secret_bytes(*material.signing);
+            &retained
+        };
         ensure!(
             signing.device_id().as_bytes() == &expected_device,
             "Renewal retained signing identity"
         );
         if action == "decline" {
-            packet.reject(&signing, previous)?;
+            packet.reject(signing, previous)?;
         } else {
-            packet.approve(&signing, previous)?;
+            packet.approve(signing, previous)?;
         }
         return Ok(json!({"packet":packet}));
     }
@@ -213,7 +288,7 @@ fn checked(
         if references[i] == target[i] {
             continue;
         }
-        let s = repo.snapshot(i as u8)?;
+        let s = repo.snapshot(slots[i])?;
         let raw = kilogram_first_dialog::renewal_wire::public_payload(
             &packet.finals.as_ref().context("Finals")?[i],
         )?;
@@ -222,7 +297,7 @@ fn checked(
             repo.generation(),
             shared_admin::random()?,
             db::RuntimeOperation::RenewConsent {
-                context: i as u8,
+                context: slots[i],
                 fence: s.fence(wall),
                 expected_ref: parse_id(&previous[i])?,
                 raw: v.fields(6)?[5].bytes()?.to_vec(),
@@ -232,8 +307,8 @@ fn checked(
         after(i as u8)?;
     }
     let actual = [
-        hex(&wire::ParsedConsent2::parse(&repo.snapshot(0)?.spec.consent)?.reference()),
-        hex(&wire::ParsedConsent2::parse(&repo.snapshot(1)?.spec.consent)?.reference()),
+        hex(&wire::ParsedConsent2::parse(&repo.snapshot(slots[0])?.spec.consent)?.reference()),
+        hex(&wire::ParsedConsent2::parse(&repo.snapshot(slots[1])?.spec.consent)?.reference()),
     ];
     ensure!(actual == target, "Both actual renewal installs required");
     Ok(json!({"references":actual,"installed":[true,true]}))

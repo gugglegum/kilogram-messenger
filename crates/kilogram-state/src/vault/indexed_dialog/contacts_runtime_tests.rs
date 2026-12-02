@@ -1,0 +1,747 @@
+//! Actual encrypted DB/layout tests; opaque credentials test storage purposes,
+//! not signature verification (which remains at the owner boundary).
+use super::*;
+
+#[test]
+fn runtime_contacts_shared_physical_budget_prepays_additional_protected_contexts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config {
+        physical_quota: HEADROOM + 160 * 1024 * 1024,
+        ..Config::default()
+    };
+    let mut repo = RuntimeRepository::create_account(
+        StateDirectoryLock::acquire(dir.path())?,
+        AccountCreationClaim {
+            account: [1; 32],
+            claim: [2; 32],
+            signing_secret: Zeroizing::new([3; 32]),
+            encryption_secret: Zeroizing::new([4; 32]),
+        },
+        enrollment(),
+        config,
+    )?;
+    let first = relation(10)?;
+    repo.account_commit(
+        repo.generation(),
+        [61; 32],
+        AccountOperation::Register {
+            relationship: first.clone(),
+            metadata: vec![10],
+        },
+        &mut || Ok(()),
+    )?;
+    install(&mut repo, 0, &first, 10)?;
+    let before = repo.generation();
+    let old = repo.account_profile()?;
+    let next = relation(40)?;
+    let refusal = repo.account_commit(
+        before,
+        [62; 32],
+        AccountOperation::Register {
+            relationship: next,
+            metadata: vec![40],
+        },
+        &mut || Ok(()),
+    );
+    assert!(
+        matches!(refusal, Err(Error::ConfiguredCapacity { .. })),
+        "new protected physical budget was not refused: {}",
+        refusal.is_ok()
+    );
+    assert_eq!(repo.generation(), before);
+    assert_eq!(repo.account_profile()?.directory, old.directory);
+    drop(repo);
+    let mut reopened = RuntimeRepository::open(
+        StateDirectoryLock::acquire(dir.path())?,
+        ExpectedOwner {
+            account: [1; 32],
+            claim: [2; 32],
+        },
+        config,
+    )?;
+    assert_eq!(reopened.account_profile()?.directory, old.directory);
+    println!(
+        "CONTACT_PHYSICAL_RESERVE refused_before_commit=true previous_relationship_preserved=true"
+    );
+    Ok(())
+}
+
+fn enrollment() -> RuntimeEnrollment {
+    RuntimeEnrollment {
+        device: [7; 32],
+        certificate: vec![8; 32],
+        authority: vec![9; 32],
+        authority_revision: 1,
+    }
+}
+fn relation(n: u8) -> Result<contacts::Relationship> {
+    let contexts = [[n; 32], [n + 1; 32]];
+    let invitation = [n + 2; 32];
+    Ok(contacts::Relationship {
+        id: contacts::relationship_id(invitation, contexts)?,
+        invitation,
+        contexts,
+        peer: Some(contacts::Peer {
+            account: [n + 3; 32],
+            device: [n + 4; 32],
+            certificate: *blake3::hash(&[n + 5; 32]).as_bytes(),
+        }),
+        active: false,
+        irreversible: false,
+        retired: false,
+        renewing:false,
+    })
+}
+fn credential(cert: &[u8], authority: &[u8]) -> Vec<u8> {
+    let mut raw = vec![0x83, 1, 0x58, cert.len() as u8];
+    raw.extend(cert);
+    raw.extend([0x58, authority.len() as u8]);
+    raw.extend(authority);
+    raw
+}
+fn install(
+    repo: &mut RuntimeRepository,
+    pair: usize,
+    r: &contacts::Relationship,
+    n: u8,
+) -> Result<()> {
+    if repo.is_contacts() {
+        let p = repo.account_profile()?;
+        let metadata = p.relationships[pair].metadata.clone();
+        repo.account_commit(
+            repo.generation(),
+            [n + 12; 32],
+            AccountOperation::SaveRelationship {
+                relationship: r.id,
+                expected_metadata: *blake3::hash(&metadata).as_bytes(),
+                metadata,
+                transition: RelationshipTransition::StartInstall,
+            },
+            &mut || Ok(()),
+        )?;
+    }
+    for local in 0..2 {
+        let enrollment = enrollment();
+        let spec = RuntimeContextSpec {
+            role: 0,
+            accounts: [[1; 32], [n + 3; 32]],
+            certs: [
+                *blake3::hash(&enrollment.certificate).as_bytes(),
+                *blake3::hash(&[n + 5; 32]).as_bytes(),
+            ],
+            credentials: [
+                credential(&enrollment.certificate, &enrollment.authority),
+                credential(&[n + 5; 32], &[n + 6; 32]),
+            ],
+            membership: vec![14],
+            consent: vec![15],
+            own_locator: None,
+            peer_locator: None,
+            own_locator_revision: 0,
+            peer_locator_revision: 0,
+        };
+        repo.commit(
+            repo.generation(),
+            [(n + local) as u8; 32],
+            RuntimeOperation::InstallContext {
+                context: (pair * 2 + local as usize) as u8,
+                spec,
+                peer_revision: 1,
+            },
+            &mut || Ok(()),
+        )?;
+        let reference = contacts::ContextRef {
+            relationship: r.id,
+            context: r.contexts[local as usize],
+        };
+        let snapshot = if repo.is_contacts() {
+            repo.contact_snapshot(reference)?
+        } else {
+            repo.snapshot((pair * 2 + local as usize) as u8)?
+        };
+        assert_eq!(snapshot.head.context, reference.context);
+    }
+    Ok(())
+}
+#[test]
+fn contacts_empty_account_is_durable_without_fake_context_or_second_writer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config::default();
+    let owner = ExpectedOwner {
+        account: [1; 32],
+        claim: [2; 32],
+    };
+    let mut repo = RuntimeRepository::create_account(
+        StateDirectoryLock::acquire(dir.path())?,
+        AccountCreationClaim {
+            account: owner.account,
+            claim: owner.claim,
+            signing_secret: Zeroizing::new([3; 32]),
+            encryption_secret: Zeroizing::new([4; 32]),
+        },
+        enrollment(),
+        config,
+    )?;
+    let p = repo.account_profile()?;
+    assert!(p.directory.relationships.is_empty());
+    assert_eq!(repo.store.root.contexts, [[0; 32]; 2]);
+    assert!(repo.credits()?.used.is_empty());
+    assert!(repo.profile().is_err());
+    assert!(repo.snapshot(0).is_err());
+    assert!(
+        repo.store
+            .get(Key::hash(0, Namespace::Event, [0; 32])?)
+            .is_err()
+    );
+    assert!(StateDirectoryLock::acquire(dir.path()).is_err());
+    assert_eq!(&repo.store.root.encode()[..11], b"\x08KGOD2AC\0\x00\x01");
+    assert!(Root::decode(&repo.store.root.encode()).is_ok());
+    let incarnation = p.incarnation;
+    drop(repo);
+    assert!(
+        IndexedDialogVault::open(StateDirectoryLock::acquire(dir.path())?, owner, config).is_err()
+    );
+    let mut repo =
+        RuntimeRepository::open(StateDirectoryLock::acquire(dir.path())?, owner, config)?;
+    assert_eq!(repo.account_profile()?.incarnation, incarnation);
+    assert_eq!(*repo.account_material()?.signing, [3; 32]);
+    assert!(repo.account_profile()?.directory.relationships.is_empty());
+    Ok(())
+}
+#[test]
+fn contacts_four_pair_install_reopen_preserves_separate_authenticated_scopes_and_bounds()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config::default();
+    let owner = ExpectedOwner {
+        account: [1; 32],
+        claim: [2; 32],
+    };
+    let mut repo = RuntimeRepository::create_account(
+        StateDirectoryLock::acquire(dir.path())?,
+        AccountCreationClaim {
+            account: owner.account,
+            claim: owner.claim,
+            signing_secret: Zeroizing::new([3; 32]),
+            encryption_secret: Zeroizing::new([4; 32]),
+        },
+        enrollment(),
+        config,
+    )?;
+    let mut pairs = Vec::new();
+    for (i, n) in [20, 40, 60, 80].into_iter().enumerate() {
+        let r = relation(n)?;
+        let before = repo.store.root.encode();
+        let operation = AccountOperation::Register {
+            relationship: r.clone(),
+            metadata: vec![n],
+        };
+        let mut calls = 0;
+        assert!(matches!(
+            repo.account_commit(
+                repo.generation(),
+                [n + 10; 32],
+                operation.clone(),
+                &mut || {
+                    calls += 1;
+                    Err(Error::PolicyRejected("cancelled"))
+                }
+            ),
+            Err(Error::PolicyRejected(_))
+        ));
+        assert_eq!(calls, 1);
+        assert_eq!(repo.store.root.encode(), before);
+        repo.account_commit(repo.generation(), [n + 10; 32], operation, &mut || Ok(()))?;
+        let wrong = AccountOperation::Register {
+            relationship: relation(n + 10)?,
+            metadata: vec![],
+        };
+        assert!(
+            repo.account_commit(repo.generation(), [n + 11; 32], wrong, &mut || Ok(()))
+                .is_err()
+        );
+        install(&mut repo, i, &r, n)?;
+        assert!(repo.account_profile()?.directory.relationships[i].active);
+        pairs.push(r);
+    }
+    let before = repo.store.root.encode();
+    assert!(
+        repo.account_commit(
+            repo.generation(),
+            [119; 32],
+            AccountOperation::Register {
+                relationship: relation(100)?,
+                metadata: vec![]
+            },
+            &mut || Ok(())
+        )
+        .is_err()
+    );
+    assert_eq!(repo.store.root.encode(), before);
+    let original = repo.account_profile()?;
+    assert_eq!(repo.credits()?.used.len(), 8);
+    assert!(repo.store.root.encode().len() + 73 < 32 * 1024);
+    let oldkeys = repo.store.crypto.keys.clone();
+    let mut forged = repo.store.root.clone();
+    forged.roots[64 + 21].used[0] = 1;
+    assert!(forged.check().is_err());
+    let mut bad_scope = pairs[0].clone();
+    bad_scope.contexts[0] = pairs[1].contexts[0];
+    assert!(
+        repo.resolve_context(contacts::ContextRef {
+            relationship: bad_scope.id,
+            context: bad_scope.contexts[0]
+        })
+        .is_err()
+    );
+    drop(repo);
+    drop(oldkeys);
+    let mut repo =
+        RuntimeRepository::open(StateDirectoryLock::acquire(dir.path())?, owner, config)?;
+    assert_eq!(repo.account_profile()?.directory, original.directory);
+    for (pair, r) in pairs.iter().enumerate() {
+        for (local, context) in r.contexts.iter().enumerate() {
+            let s = repo.contact_snapshot(contacts::ContextRef {
+                relationship: r.id,
+                context: *context,
+            })?;
+            assert_eq!(s.head.context, *context);
+            assert_eq!(s.profile.contexts, r.contexts);
+            assert_eq!(
+                s.profile.peer.as_ref().map(|p| p.account),
+                r.peer.as_ref().map(|p| p.account)
+            );
+            assert_eq!(
+                repo.resolve_context(contacts::ContextRef {
+                    relationship: r.id,
+                    context: *context
+                })?
+                .ordinal(),
+                (pair * 2 + local) as u8
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn contacts_runtime6_conversion_is_one_atomic_transaction_preserves_old_rows_and_replay()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config::default();
+    let owner = ExpectedOwner {
+        account: [1; 32],
+        claim: [2; 32],
+    };
+    let mut relation = relation(20)?;
+    let mut repo = RuntimeRepository::create(
+        StateDirectoryLock::acquire(dir.path())?,
+        CreationClaim {
+            account: owner.account,
+            claim: owner.claim,
+            signing_secret: Zeroizing::new([3; 32]),
+            encryption_secret: Zeroizing::new([4; 32]),
+            contexts: relation.contexts,
+        },
+        enrollment(),
+        config,
+    )?;
+    install(&mut repo, 0, &relation, 20)?;
+    relation.active = true;
+    relation.irreversible = true;
+    let before = repo.store.root.encode();
+    let old_roots = repo.store.root.roots.clone();
+    let before_credits = repo.credits()?;
+    let oldkeys = repo.store.crypto.keys.clone();
+    let original_master = fs::read(dir.path().join(STATE_VAULT_KEY_FILE))?;
+    let original_rows = {
+        let tx = repo.store.vault.database.begin_read().map_err(db)?;
+        let mut rows = Vec::new();
+        for (kind, name) in [(0, NODES), (1, VALUES)] {
+            let table = tx.open_table(name).map_err(db)?;
+            for row in table.iter().map_err(db)? {
+                let (key, value) = row.map_err(db)?;
+                rows.push((kind, key.value().to_vec(), value.value().to_vec()));
+            }
+        }
+        rows
+    };
+    let operation = AccountOperation::ConvertRuntime6 {
+        relationship: relation.clone(),
+        metadata: b"original-pair".to_vec(),
+    };
+    let expected = repo.generation();
+    assert!(matches!(
+        repo.account_commit(expected, [99; 32], operation.clone(), &mut || Err(
+            Error::PolicyRejected("cancel conversion after staging")
+        )),
+        Err(Error::PolicyRejected(_))
+    ));
+    assert_eq!(repo.store.root.encode(), before);
+    assert!(!repo.is_contacts());
+    repo.account_commit(expected, [99; 32], operation.clone(), &mut || Ok(()))?;
+    assert!(repo.is_contacts());
+    assert!(std::sync::Arc::ptr_eq(&oldkeys, &repo.store.crypto.keys));
+    for (slot, old) in old_roots[..types::LEGACY_ROOTS].iter().enumerate() {
+        if slot == 58 {
+            assert_eq!(*old, Summary::default());
+            assert_eq!(repo.store.root.roots[slot].count, 1);
+        } else {
+            assert_eq!(repo.store.root.roots[slot], *old, "old root {slot}");
+        }
+    }
+    assert_eq!(repo.credits()?.used, before_credits.used);
+    for (c, before) in before_credits.reserved.iter().enumerate() {
+        assert_eq!(repo.credits()?.reserved[c], before + 6 * 512);
+    }
+    assert_eq!(repo.profile()?.contexts, relation.contexts);
+    let replay = repo.account_commit(expected, [99; 32], operation, &mut || {
+        Err(Error::PolicyRejected("duplicate must not stage"))
+    })?;
+    assert!(replay.duplicate);
+    let tx = repo.store.vault.database.begin_read().map_err(db)?;
+    for (kind, key, raw) in original_rows {
+        let table = tx
+            .open_table(if kind == 0 { NODES } else { VALUES })
+            .map_err(db)?;
+        assert_eq!(
+            table
+                .get(key.as_slice())
+                .map_err(db)?
+                .ok_or(Error::Integrity("lost old row"))?
+                .value(),
+            raw
+        );
+    }
+    drop(tx);
+    assert_eq!(
+        fs::read(dir.path().join(STATE_VAULT_KEY_FILE))?,
+        original_master
+    );
+    let profile = repo.account_profile()?;
+    drop(repo);
+    let mut repo =
+        RuntimeRepository::open(StateDirectoryLock::acquire(dir.path())?, owner, config)?;
+    assert_eq!(repo.account_profile()?.incarnation, profile.incarnation);
+    assert_eq!(
+        repo.account_profile()?.relationships[0].metadata,
+        b"original-pair"
+    );
+    for c in 0..2 {
+        assert_eq!(
+            repo.snapshot(c)?.head.context,
+            relation.contexts[c as usize]
+        );
+    }
+    let before = repo.credits()?;
+    for (revision, id) in [(2, 101), (3, 102)] {
+        let p = repo.profile()?;
+        repo.commit(
+            repo.generation(),
+            [id; 32],
+            RuntimeOperation::PinAuthority {
+                account: owner.account,
+                revision,
+                raw: vec![revision as u8; 32],
+                expected_policy: p.policy_generation,
+            },
+            &mut || Ok(()),
+        )?;
+    }
+    let extension = repo
+        .store
+        .root
+        .contacts
+        .as_ref()
+        .ok_or(Error::Integrity("extension"))?;
+    assert_eq!(extension.upgrade_reserve, [5 * 512; 2]);
+    let after = repo.credits()?;
+    for c in 0..2 {
+        assert_eq!(
+            before.used[c] + before.reserved[c],
+            after.used[c] + after.reserved[c]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn contacts_legacy_fence_bytes_are_unchanged_and_account_policy_is_explicit() -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct LegacyFence {
+        context_generation: u64,
+        policy_generation: u64,
+        native_hash: Option<Id>,
+        own_sequence: u64,
+        wall: u64,
+    }
+    let old = LegacyFence {
+        context_generation: 1,
+        policy_generation: 2,
+        native_hash: Some([3; 32]),
+        own_sequence: 4,
+        wall: 5,
+    };
+    let mut new = RuntimeFence {
+        context_generation: 1,
+        policy_generation: 2,
+        native_hash: Some([3; 32]),
+        own_sequence: 4,
+        wall: 5,
+        account_policy_generation: None,
+    };
+    assert_eq!(
+        postcard::to_allocvec(&old).map_err(|_| Error::Bound("fixture"))?,
+        postcard::to_allocvec(&new).map_err(|_| Error::Bound("fixture"))?
+    );
+    new.account_policy_generation = Some(1);
+    assert_ne!(
+        postcard::to_allocvec(&old).map_err(|_| Error::Bound("fixture"))?,
+        postcard::to_allocvec(&new).map_err(|_| Error::Bound("fixture"))?
+    );
+    Ok(())
+}
+
+fn account_fixture() -> Result<(tempfile::TempDir, RuntimeRepository)> {
+    let dir = tempfile::tempdir()?;
+    let repo = RuntimeRepository::create_account(
+        StateDirectoryLock::acquire(dir.path())?,
+        AccountCreationClaim {
+            account: [1; 32],
+            claim: [2; 32],
+            signing_secret: Zeroizing::new([3; 32]),
+            encryption_secret: Zeroizing::new([4; 32]),
+        },
+        enrollment(),
+        Config::default(),
+    )?;
+    Ok((dir, repo))
+}
+#[test]
+fn contacts_partial_renewal_stays_inactive_across_reopen_without_resetting_other_pair()->Result<()> {
+    let (dir,mut repo)=account_fixture()?;
+    let mut selected=None;
+    for (i,n) in [20,40].into_iter().enumerate(){
+        let r=relation(n)?;
+        repo.account_commit(repo.generation(),[n+10;32],AccountOperation::Register{relationship:r.clone(),metadata:vec![n]},&mut ||Ok(()))?;
+        install(&mut repo,i,&r,n)?;if i==1{selected=Some(r);}
+    }
+    let c=selected.ok_or(Error::Integrity("fixture relationship"))?;
+    let change=|transition|AccountOperation::SaveRelationship{relationship:c.id,expected_metadata:*blake3::hash(&[40]).as_bytes(),metadata:vec![40],transition};
+    let b=repo.snapshot(0)?;
+    repo.account_commit(repo.generation(),[110;32],change(RelationshipTransition::BeginRenewal),&mut ||Ok(()))?;
+    assert!(!repo.relationship_ready(2)?);assert!(repo.relationship_ready(0)?);
+    let policy=repo.snapshot(2)?.profile.policy_generation;
+    repo.account_commit(repo.generation(),[111;32],change(RelationshipTransition::BeginRenewal),&mut ||Ok(()))?;
+    assert_eq!(repo.snapshot(2)?.profile.policy_generation,policy);
+    let s=repo.snapshot(2)?;
+    repo.commit(repo.generation(),[112;32],RuntimeOperation::RenewConsent{context:2,fence:s.fence(5),
+        expected_ref:history_types::hash_parts(b"kg:od2:consent\0",&[&s.spec.consent]),raw:vec![18]},&mut ||Ok(()))?;
+    assert!(!repo.relationship_ready(2)?);assert!(repo.relationship_ready(0)?);
+    drop(repo);
+    let mut repo=RuntimeRepository::open(StateDirectoryLock::acquire(dir.path())?,ExpectedOwner{account:[1;32],claim:[2;32]},Config::default())?;
+    assert!(!repo.relationship_ready(2)?);assert!(repo.relationship_ready(0)?);
+    let before=repo.generation();
+    assert!(repo.account_commit(before,[113;32],change(RelationshipTransition::FinishRenewal{consents:[[9;32];2]}),&mut ||Ok(())).is_err());
+    assert_eq!(repo.generation(),before);assert!(!repo.relationship_ready(2)?);
+    let s=repo.snapshot(3)?;
+    repo.commit(repo.generation(),[114;32],RuntimeOperation::RenewConsent{context:3,fence:s.fence(5),
+        expected_ref:history_types::hash_parts(b"kg:od2:consent\0",&[&s.spec.consent]),raw:vec![19]},&mut ||Ok(()))?;
+    let consents=[*blake3::hash(&repo.snapshot(2)?.spec.consent).as_bytes(),*blake3::hash(&repo.snapshot(3)?.spec.consent).as_bytes()];
+    repo.account_commit(repo.generation(),[115;32],change(RelationshipTransition::FinishRenewal{consents}),&mut ||Ok(()))?;
+    assert!(repo.relationship_ready(2)?);assert!(repo.relationship_ready(0)?);
+    assert_eq!(repo.snapshot(0)?.head.generation,b.head.generation);
+    assert_eq!(repo.snapshot(0)?.profile.policy_generation,b.profile.policy_generation);
+    println!("PARTIAL_RENEWAL pair_paused_across_reopen=true other_pair_unchanged=true wrong_finish_refused=true exact_finish=true");
+    Ok(())
+}
+#[test]
+fn contacts_pair_policy_isolation_and_shared_authority_fence_are_distinct() -> Result<()> {
+    let (_dir, mut repo) = account_fixture()?;
+    for (i, n) in [20, 40].into_iter().enumerate() {
+        let r = relation(n)?;
+        repo.account_commit(
+            repo.generation(),
+            [n + 10; 32],
+            AccountOperation::Register {
+                relationship: r.clone(),
+                metadata: vec![n],
+            },
+            &mut || Ok(()),
+        )?;
+        install(&mut repo, i, &r, n)?;
+    }
+    let b = repo.snapshot(0)?;
+    let c = repo.snapshot(2)?;
+    let old_account = c.account_policy_generation;
+    repo.commit(
+        repo.generation(),
+        [110; 32],
+        RuntimeOperation::RenewConsent {
+            context: 2,
+            fence: c.fence(5),
+            expected_ref: history_types::hash_parts(b"kg:od2:consent\0", &[&c.spec.consent]),
+            raw: vec![18],
+        },
+        &mut || Ok(()),
+    )?;
+    let b_after = repo.snapshot(0)?;
+    let c_after = repo.snapshot(2)?;
+    assert_eq!(
+        b_after.profile.policy_generation,
+        b.profile.policy_generation
+    );
+    assert_eq!(b_after.head.generation, b.head.generation);
+    assert_eq!(
+        c_after.profile.policy_generation,
+        c.profile.policy_generation + 1
+    );
+    assert_eq!(c_after.account_policy_generation, old_account);
+    let c_pin = c_after
+        .profile
+        .peer
+        .as_ref()
+        .ok_or(Error::Integrity("fixture peer"))?;
+    repo.commit(
+        repo.generation(),
+        [111; 32],
+        RuntimeOperation::PinAuthority {
+            account: c_pin.account,
+            revision: c_pin.revision + 1,
+            raw: vec![19; 32],
+            expected_policy: c_after.profile.policy_generation,
+        },
+        &mut || Ok(()),
+    )?;
+    assert_eq!(repo.snapshot(0)?.head.generation, b.head.generation);
+    assert_eq!(
+        repo.snapshot(0)?.profile.policy_generation,
+        b.profile.policy_generation
+    );
+    let own = repo.profile()?;
+    repo.commit(
+        repo.generation(),
+        [112; 32],
+        RuntimeOperation::PinAuthority {
+            account: own.account,
+            revision: own.enrollment.authority_revision + 1,
+            raw: vec![20; 32],
+            expected_policy: own.policy_generation,
+        },
+        &mut || Ok(()),
+    )?;
+    let own_after = repo.account_profile()?;
+    assert_eq!(
+        Some(own_after.policy_generation),
+        old_account.map(|g| g + 1)
+    );
+    assert!(repo.snapshot(0)?.profile.policy_generation > b.profile.policy_generation);
+    assert!(repo.snapshot(2)?.profile.policy_generation > c_after.profile.policy_generation);
+    let before = repo.store.root.encode();
+    let mut staged = false;
+    assert!(matches!(
+        repo.commit(
+            repo.generation(),
+            [113; 32],
+            RuntimeOperation::RenewConsent {
+                context: 0,
+                fence: b.fence(5),
+                expected_ref: history_types::hash_parts(b"kg:od2:consent\0", &[&b.spec.consent]),
+                raw: vec![21]
+            },
+            &mut || {
+                staged = true;
+                Ok(())
+            }
+        ),
+        Err(Error::StaleGeneration)
+    ));
+    assert!(!staged);
+    assert_eq!(repo.store.root.encode(), before);
+    Ok(())
+}
+#[test]
+fn contacts_pending_cancel_and_irreversible_retirement_preserve_capacity_provenance() -> Result<()>
+{
+    let (_dir, mut repo) = account_fixture()?;
+    let mut r = relation(20)?;
+    r.peer = None;
+    repo.account_commit(
+        repo.generation(),
+        [90; 32],
+        AccountOperation::Register {
+            relationship: r.clone(),
+            metadata: vec![1],
+        },
+        &mut || Ok(()),
+    )?;
+    let cancel = AccountOperation::SaveRelationship {
+        relationship: r.id,
+        expected_metadata: *blake3::hash(&[1]).as_bytes(),
+        metadata: vec![],
+        transition: RelationshipTransition::CancelPending,
+    };
+    let expected = repo.generation();
+    repo.account_commit(expected, [91; 32], cancel.clone(), &mut || Ok(()))?;
+    assert!(repo.account_profile()?.directory.relationships.is_empty());
+    assert!(repo.context_ids()?.is_empty());
+    assert!(
+        repo.account_commit(expected, [91; 32], cancel, &mut || Err(
+            Error::PolicyRejected("replay")
+        ))?
+        .duplicate
+    );
+    let r = relation(40)?;
+    repo.account_commit(
+        repo.generation(),
+        [92; 32],
+        AccountOperation::Register {
+            relationship: r.clone(),
+            metadata: vec![2],
+        },
+        &mut || Ok(()),
+    )?;
+    let change = |transition| AccountOperation::SaveRelationship {
+        relationship: r.id,
+        expected_metadata: *blake3::hash(&[2]).as_bytes(),
+        metadata: vec![2],
+        transition,
+    };
+    repo.account_commit(
+        repo.generation(),
+        [93; 32],
+        change(RelationshipTransition::StartInstall),
+        &mut || Ok(()),
+    )?;
+    assert!(
+        repo.account_commit(
+            repo.generation(),
+            [94; 32],
+            change(RelationshipTransition::CancelPending),
+            &mut || Ok(())
+        )
+        .is_err()
+    );
+    repo.account_commit(
+        repo.generation(),
+        [95; 32],
+        change(RelationshipTransition::RetireFailed),
+        &mut || Ok(()),
+    )?;
+    let retained = repo.account_profile()?;
+    assert!(retained.directory.relationships[0].retired);
+    assert!(retained.directory.relationships[0].irreversible);
+    assert_eq!(retained.directory.relationships[0].contexts, r.contexts);
+    let next = relation(60)?;
+    repo.account_commit(
+        repo.generation(),
+        [96; 32],
+        AccountOperation::Register {
+            relationship: next,
+            metadata: vec![3],
+        },
+        &mut || Ok(()),
+    )?;
+    assert_eq!(repo.account_profile()?.directory.relationships.len(), 2);
+    Ok(())
+}

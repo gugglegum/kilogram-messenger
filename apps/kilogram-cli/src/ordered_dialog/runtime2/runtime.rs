@@ -31,9 +31,10 @@ pub(super) type Job2 = Box<dyn FnOnce(&mut Owner2) + Send>;
 #[derive(Clone)]
 pub(super) struct Handle2 {
     sender: mpsc::Sender<Job2>,
-    stop: Arc<AtomicBool>,
-    resources: Arc<resources::Resources2>,
-    transport_changes: [tokio::sync::watch::Sender<()>; 2],
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) resources: Arc<resources::Resources2>,
+    pub(super) catalogue_changes: tokio::sync::watch::Sender<()>,
+    transport_changes: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
     pub(super) diagnostics: Arc<Counters>,
 }
 impl Handle2 {
@@ -56,7 +57,7 @@ impl Handle2 {
         rx.await.context("owner response cancelled")?
     }
 }
-fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::JoinHandle<()>)> {
+pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::JoinHandle<()>)> {
     let (sender, mut receiver) = mpsc::channel::<Job2>(16);
     let stop = Arc::new(AtomicBool::new(false));
     owner.resources.bind_mailbox(&sender);
@@ -65,15 +66,16 @@ fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::JoinHandle<(
         stop: stop.clone(),
         resources: owner.resources.clone(),
         transport_changes: owner.transport_changes.clone(),
+        catalogue_changes: owner.catalogue_changes.clone(),
         diagnostics: owner.diagnostics.clone(),
     };
     let join = std::thread::Builder::new()
         .name("kilogram-od2-owner".into())
         .spawn(move || {
             let mut next = 0;
-            let mut receive_turn = [false; 2];
-            let mut retry_at = [Instant::now(); 2];
-            let mut last_error: [Option<String>; 2] = [None, None];
+            let mut receive_turn = [false; MAX_CONTEXTS];
+            let mut retry_at = [Instant::now(); MAX_CONTEXTS];
+            let mut last_error: [Option<String>; MAX_CONTEXTS] = std::array::from_fn(|_| None);
             while !stop.load(Ordering::Acquire) {
                 owner.expire_public_import();
                 owner.expire_lan_candidates(Instant::now());
@@ -97,6 +99,12 @@ fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::JoinHandle<(
                     break;
                 }
                 // Each data turn has at most four native packets. All C share this round-robin.
+                if owner.enabled.is_empty() {
+                    if !worked {
+                        timing::idle_sleep(Duration::from_millis(10));
+                    }
+                    continue;
+                }
                 let c = owner.enabled[next % owner.enabled.len()];
                 next = (next + 1) % owner.enabled.len();
                 if Instant::now() < retry_at[usize::from(c)] {
@@ -1069,6 +1077,11 @@ fn unpublish_previous_instance(owner: &mut Owner2, directory: &Path) -> Result<(
     }
     Ok(())
 }
+#[derive(Clone)]
+pub(super) struct DialBudget {
+    permits: Arc<Semaphore>,
+    handshakes: Arc<Semaphore>,
+}
 pub(super) fn start_transport(
     tasks: &mut tokio::task::JoinSet<()>,
     handle: &Handle2,
@@ -1077,12 +1090,14 @@ pub(super) fn start_transport(
     enabled: &[u8],
     target: Option<discovery::ContextTargets2>,
     stop: tokio::sync::watch::Receiver<bool>,
-) {
+) -> DialBudget {
     let resources = handle.resources.clone();
-    let permits = Arc::new(Semaphore::new(2));
+    let permits = Arc::new(Semaphore::new(resources.connection_limit()));
+    let handshakes = Arc::new(Semaphore::new(2));
     let listener_endpoint = endpoint.clone();
     let listener_handle = handle.clone();
     let listener_permits = permits.clone();
+    let listener_handshakes = handshakes.clone();
     let listener_resources = resources.clone();
     let mut listener_stop = stop.clone();
     tasks.spawn(async move{
@@ -1104,6 +1119,8 @@ pub(super) fn start_transport(
                     continue;
                 };
                 let Ok(permit)=listener_permits.clone().try_acquire_owned()else{listener_resources.refused();incoming.refuse();continue};
+                let Ok(handshake)=listener_handshakes.clone().try_acquire_owned()else{listener_resources.refused();incoming.refuse();continue};
+                let handshake_count=listener_resources.handshake_started();
                 let accounting=listener_resources.acquired();
                 let endpoint=listener_endpoint.clone();let handle=listener_handle.clone();let deadline=Instant::now()+Duration::from_secs(30);
                 connections.spawn(async move{let _permit=permit;let _accounting=accounting;
@@ -1130,11 +1147,18 @@ pub(super) fn start_transport(
                         if connected.is_err() { handle.diagnostics.event(Event::ListenerDeadline); }
                         if !matches!(&connected,Ok(Ok(_))) { handle.diagnostics.event(Event::ListenerTlsError); }
                         let (connection, pair, source_deadline) = connected??;
+                        let _close=CloseOnFailure(connection.clone(),true);
                         timing::event(timing::Event::InboundStage,255,2);
                         let deadline = source_deadline.map_or(deadline, |end| deadline.min(end));
                         let admitted=tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),admit_b(&handle,&endpoint,&connection,deadline,pair)).await;
                         if !matches!(&admitted,Ok(Ok(_))) { handle.diagnostics.event(Event::InboundAdmissionError); }
-                        let result=match admitted{Ok(Ok(link))=>serve_b(&handle,&connection,&link).await,Ok(Err(e))=>Err(e),Err(e)=>Err(e.into())};
+                        let result=match admitted{Ok(Ok(link))=>{
+                            let c=link.c;
+                            let peer=handle.call(move|owner|{let s=owner.snapshot(c)?;Ok(s.spec.accounts[usize::from(1-s.head.role)])}).await?;
+                            let _peer=handle.resources.peer(peer)?;
+                            drop(handshake);drop(handshake_count);
+                            serve_b(&handle,&connection,&link).await
+                        },Ok(Err(e))=>Err(e),Err(e)=>Err(e.into())};
                         connection.close(0u32.into(),b"bounded connection ended");result}.await;
                     timing::event(timing::Event::InboundStage,255,if result.is_ok(){6}else{7});
                     if let Err(e)=result{eprintln!("od2_inbound_end {e:#}");}
@@ -1152,6 +1176,7 @@ pub(super) fn start_transport(
                 endpoint.clone(),
                 handle.clone(),
                 permits.clone(),
+                handshakes.clone(),
                 target[usize::from(c)].clone(),
             );
             tasks.spawn(async move {
@@ -1162,54 +1187,72 @@ pub(super) fn start_transport(
             });
             continue;
         }
-        let endpoint = endpoint.clone();
-        let handle = handle.clone();
-        let permits = permits.clone();
-        let mut changed = handle.transport_changes[usize::from(c)].subscribe();
-        tasks.spawn(async move {
-            'manual: loop {
-                if handle.stop.load(Ordering::Acquire) {
-                    break;
-                }
-                drop(changed.borrow_and_update());
-                let role = handle
-                    .call(move |owner| {
-                        if !owner.repository.installed(c)? {
-                            return Ok(None);
-                        }
-                        Ok(Some(owner.snapshot(c)?.head.role))
-                    })
-                    .await;
-                if !matches!(role, Ok(Some(0))) {
-                    tokio::select! {
-                        change = changed.changed() => { if change.is_err() { break 'manual; } }
-                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                    }
-                    continue;
-                }
-                if let Ok(permit) = permits.clone().try_acquire_owned() {
-                    let _permit = permit;
-                    tokio::select! {
-                        biased;
-                        change = changed.changed() => {
-                            if change.is_err() { break 'manual; }
-                            continue 'manual;
-                        }
-                        _ = outbound(c, &handle, &endpoint) => {}
-                    }
-                }
-                tokio::select! {
-                    change = changed.changed() => { if change.is_err() { break 'manual; } }
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                }
-            }
-        });
+        spawn_manual(
+            tasks,
+            handle,
+            endpoint,
+            c,
+            &DialBudget {
+                permits: permits.clone(),
+                handshakes: handshakes.clone(),
+            },
+            stop.clone(),
+        );
+    }
+    DialBudget {
+        permits,
+        handshakes,
     }
 }
 
-async fn outbound(c: u8, handle: &Handle2, endpoint: &Endpoint) {
+pub(super) fn spawn_manual(
+    tasks: &mut tokio::task::JoinSet<()>,
+    handle: &Handle2,
+    endpoint: &Endpoint,
+    c: u8,
+    budget: &DialBudget,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let endpoint = endpoint.clone();
+    let handle = handle.clone();
+    let budget = budget.clone();
+    let mut changed = handle.transport_changes[usize::from(c)].subscribe();
+    tasks.spawn(async move{tokio::select!{
+        _=stop.wait_for(|stop|*stop)=>{},
+        _=async{
+            'manual:loop{
+                if handle.stop.load(Ordering::Acquire){break;}
+                drop(changed.borrow_and_update());
+                let role=handle.call(move|owner|{
+                    if !owner.repository.installed(c)? || !owner.repository.relationship_ready(c)?{return Ok(None);}
+                    Ok(Some(owner.snapshot(c)?.head.role))
+                }).await;
+                if matches!(role,Ok(Some(0))) && let Ok(permit)=budget.permits.clone().try_acquire_owned(){
+                    let _permit=permit;
+                    if let Ok(handshake)=budget.handshakes.clone().try_acquire_owned(){
+                        tokio::select!{biased;
+                            change=changed.changed()=>{if change.is_err(){break 'manual;}continue 'manual;},
+                            _=outbound_with_handshake(c,&handle,&endpoint,Some(handshake))=>{}
+                        }
+                    }
+                }
+                tokio::select!{change=changed.changed()=>{if change.is_err(){break 'manual;}},_=tokio::time::sleep(Duration::from_millis(500))=>{}}
+            }
+        }=>{}
+    }});
+}
+
+async fn outbound_with_handshake(
+    c: u8,
+    handle: &Handle2,
+    endpoint: &Endpoint,
+    handshake: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
     handle.diagnostics.attempt(c);
     let _accounting = handle.resources.acquired();
+    let handshake_count = handshake
+        .as_ref()
+        .map(|_| handle.resources.handshake_started());
     let deadline = Instant::now() + Duration::from_secs(30);
     let outcome = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
@@ -1219,6 +1262,15 @@ async fn outbound(c: u8, handle: &Handle2, endpoint: &Endpoint) {
     if let Ok(Ok((connection, link))) = outcome {
         let _close = CloseOnFailure(connection.clone(), true);
         let outcome: Result<()> = async {
+            let peer = handle
+                .call(move |owner| {
+                    let s = owner.snapshot(c)?;
+                    Ok(s.spec.accounts[usize::from(1 - s.head.role)])
+                })
+                .await?;
+            let _peer = handle.resources.peer(peer)?;
+            drop(handshake);
+            drop(handshake_count);
             handle.diagnostics.stage(c, DialStage::FreshProtocol);
             let fresh = fresh_a(handle, &connection, &link).await;
             handle.diagnostics.fresh(c, fresh.is_ok());
@@ -1237,7 +1289,11 @@ async fn outbound(c: u8, handle: &Handle2, endpoint: &Endpoint) {
         }
         handle.diagnostics.stage(c, DialStage::Ended);
     } else {
-        timing::event(timing::Event::AdmissionFailed, c, u64::from(outcome.is_err()));
+        timing::event(
+            timing::Event::AdmissionFailed,
+            c,
+            u64::from(outcome.is_err()),
+        );
         handle.diagnostics.admission_error(c, outcome.is_err());
         match outcome {
             Ok(Err(error)) => handle
@@ -1263,6 +1319,7 @@ async fn auto_dial(
     endpoint: Endpoint,
     handle: Handle2,
     permits: Arc<Semaphore>,
+    handshakes: Arc<Semaphore>,
     mut target: discovery::TargetChanges2,
 ) {
     handle.diagnostics.stage(slot, DialStage::RoleCheck);
@@ -1289,13 +1346,18 @@ async fn auto_dial(
                 }
                 permit = permits.clone().acquire_owned() => {
                     let Ok(_permit) = permit else { return };
+                    let handshake=tokio::select! {
+                        biased;
+                        next=target.changed()=>{if next.is_err(){return;}continue 'target;}
+                        permit=handshakes.clone().acquire_owned()=>{let Ok(permit)=permit else{return};permit}
+                    };
                     tokio::select! {
                         biased;
                         next = target.changed() => {
                             if next.is_err() { return; }
                             continue 'target;
                         }
-                        _ = outbound(slot, &handle, &endpoint) => {}
+                    _ = outbound_with_handshake(slot, &handle, &endpoint,Some(handshake)) => {}
                     }
                 }
             }
@@ -1329,6 +1391,10 @@ pub async fn run(profile: config::Profile2) -> Result<()> {
         profile.owner()?,
         profile.db_config(),
     )?;
+    ensure!(
+        !repository.is_contacts(),
+        "Account layout requires its account runtime configuration; legacy profile preserved"
+    );
     let saved = repository.profile()?;
     ensure!(
         saved.enrollment.device == parse_id(&profile.device)?
@@ -1618,15 +1684,19 @@ fn ipc2(
                 }
                 // is_internet denotes Auto, not the existing strict RelayOnly mode.
                 // Report the actual selected path for both, under the same lease gates.
-                if live_admitted && s.head.active && s.head.phase==3
-                    && (owner.route.is_internet() || owner.route.base().policy==kilogram_transport_iroh::RoutePolicy::RelayOnly)
-                    && let Some(lease)=owner.leases[usize::from(c)].as_ref()
-                    && let Some(path)=lease.connection.paths().iter().find(|p|p.is_selected())
+                if live_admitted
+                    && s.head.active
+                    && s.head.phase == 3
+                    && (owner.route.is_internet()
+                        || owner.route.base().policy
+                            == kilogram_transport_iroh::RoutePolicy::RelayOnly)
+                    && let Some(lease) = owner.leases[usize::from(c)].as_ref()
+                    && let Some(path) = lease.connection.paths().iter().find(|p| p.is_selected())
                 {
                     match path.remote_addr() {
-                        iroh::TransportAddr::Ip(_)=>row["selected_route"]="direct".into(),
-                        iroh::TransportAddr::Relay(_)=>row["selected_route"]="relay".into(),
-                        _=>{},
+                        iroh::TransportAddr::Ip(_) => row["selected_route"] = "direct".into(),
+                        iroh::TransportAddr::Relay(_) => row["selected_route"] = "relay".into(),
+                        _ => {}
                     }
                 }
                 contexts.push(row);

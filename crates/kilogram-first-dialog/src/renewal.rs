@@ -185,6 +185,7 @@ fn query(
             && !cancel.load(Ordering::Acquire),
         "Local maintenance unavailable/closing"
     );
+    if let Some(store)=setup.account_store(){return store.continuity(&setup.record,action,packet,&extra);}
     let info = setup.record.public.as_ref().context("Saved account")?;
     let mut args: Vec<OsString> = vec![
         "ordered".into(),

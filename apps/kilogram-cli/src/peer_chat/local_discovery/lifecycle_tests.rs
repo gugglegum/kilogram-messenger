@@ -165,7 +165,10 @@ async fn local_discovery_lifecycle_initial_bind_recovers_same_provider() -> Resu
     let endpoint_id = endpoint.id();
     probe.wait(|s| s.sends > 0).await?;
     ensure!(Arc::ptr_eq(&shared, &discovery.shared) && endpoint.id() == endpoint_id);
-    ensure!(*shared.expected.lock().unwrap() == Some(SecretKey::from_bytes(&[43; 32]).public()));
+    ensure!(
+        *shared.expected.lock().unwrap()
+            == std::collections::BTreeSet::from([SecretKey::from_bytes(&[43; 32]).public()])
+    );
     discovery.close().await?;
     endpoint.close().await;
     probe.closure("initial-bind-recovery")

@@ -298,6 +298,7 @@ async fn run_once(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
                 _=>{tokio::select!{_=tokio::time::sleep(Duration::from_millis(10))=>continue,_=&mut ctrl_c=>break}},
             };
             if line=="/quit"{break}
+            if line=="/add"||line.starts_with("/add ") { *root_ui.upgrade.lock().map_err(|_|anyhow::anyhow!("Account handoff"))?=Some(line);break; }
             if line=="/renew"{local.lock().map_err(|_|anyhow::anyhow!("Account unavailable"))?.renew_requested=true;repeat=true;break}
             if line=="/resync"{replay.store(true,Ordering::Release);ui.emit("notice","Повторно читаю сохранённую историю; уже показанные сообщения могут повториться.",Value::Null);continue}
             if line=="/use 1"||line=="/use 2" {slot=usize::from(line.ends_with('2'));ui.emit("notice",&format!("Выбран чат {}.",slot+1),Value::Null);continue}
@@ -397,7 +398,7 @@ async fn run_once(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
         root_ui.emit("connection_paused",&format!("Подключение не завершено: {error}. Срок разрешения истёк; прежняя история доступна. /renew — восстановить разрешение."),json!({"primary_error":error,"permission_expired":true}));
         return Ok(true);
     }
-    if !repeat {
+    if !repeat && root_ui.upgrade.lock().map_err(|_|anyhow::anyhow!("Account handoff"))?.is_none() {
         root_ui.stop.store(true, Ordering::Release);
     }
     user_result(result)
@@ -406,7 +407,7 @@ async fn run_once(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
         .map(|()| repeat)
 }
 
-fn send_notice(value: &Value) -> &'static str {
+pub(super) fn send_notice(value: &Value) -> &'static str {
     match value["state"].as_str() {
         Some("delivered") => "Доставлено на устройство собеседника.",
         Some("queued" | "materialized") => {

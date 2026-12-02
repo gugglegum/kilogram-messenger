@@ -34,6 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
+pub mod account;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -260,10 +261,18 @@ fn check_artifact_path(setup: &Setup, path: &Path) -> Result<()> {
     validate_artifact_path(&setup.home, &setup.record, path)
 }
 pub(super) fn validate_artifact_path(home: &Path, record: &Record, path: &Path) -> Result<()> {
-    ensure!(path.starts_with(home), "Artifact outside Setup");
     let info = record.public.as_ref().context("Account")?;
-    let state = fs::canonicalize(&info.state_dir)?;
-    let root = fs::canonicalize(&info.account_root_dir)?;
+    validate_public_path(home, &info.state_dir, &info.account_root_dir, path)
+}
+pub(crate) fn validate_public_path(
+    home: &Path,
+    state: &Path,
+    root: &Path,
+    path: &Path,
+) -> Result<()> {
+    ensure!(path.starts_with(home), "Artifact outside Setup");
+    let state = fs::canonicalize(state)?;
+    let root = fs::canonicalize(root)?;
     let mut at = path;
     loop {
         match fs::symlink_metadata(at) {
@@ -376,6 +385,12 @@ pub fn profile_state(setup: &Setup) -> ProfileState {
         Ok(None) => ProfileState::NotPrepared,
         Err(_) => ProfileState::Conflict,
     }
+}
+/// A supported, hash-bound legacy public projection. This does not open or
+/// adopt a runtime and is used only while retaining the original Setup lock.
+pub fn legacy_profile(setup: &Setup) -> Result<Profile2Document> {
+    prepared_profile(&setup.home, &setup.record)?
+        .context("Supported prepared legacy profile required")
 }
 pub(super) fn expected_profile(record: &Record, base: &Path) -> Result<Profile2Document> {
     let info = record.public.as_ref().context("Account")?;
@@ -507,8 +522,10 @@ fn prepare_observed(
         d.record(DiagnosticKind::StartupImportBegin, None, &cancel);
     }
     let imported = if crate::renewal::active(setup)?.is_some() {
-        crate::renewal::ensure_active(setup,exe,cancel.clone())
-    }else{(helpers.import)(setup, exe, consent::Action::Import, cancel.clone())};
+        crate::renewal::ensure_active(setup, exe, cancel.clone())
+    } else {
+        (helpers.import)(setup, exe, consent::Action::Import, cancel.clone())
+    };
     if let Some(d) = diagnostics {
         d.record(
             DiagnosticKind::StartupImportEnd,
@@ -779,7 +796,7 @@ pub struct View {
     pub consent_expires: u64,
     pub running: bool,
     pub discovery: Option<DiscoveryStatus2>,
-    pub selected_routes: [Option<kilogram_runtime_ipc::ordered2::SelectedRoute2>;2],
+    pub selected_routes: [Option<kilogram_runtime_ipc::ordered2::SelectedRoute2>; 2],
     pub messages: Messages,
 }
 impl View {
@@ -800,7 +817,7 @@ impl View {
             consent_expires: 0,
             running: false,
             discovery: None,
-            selected_routes: [None;2],
+            selected_routes: [None; 2],
             messages: Messages::default(),
         }
     }
@@ -1610,7 +1627,11 @@ fn run_connected(
                     if matches!(&job.operation, RequestOperation::Send(_))
                         && job.control.as_ref().is_none_or(|op| !op.stopped())
                     {
-                        recovery.refresh(&mut SessionSend {session,cancel:signal,control:None});
+                        recovery.refresh(&mut SessionSend {
+                            session,
+                            cancel: signal,
+                            control: None,
+                        });
                     }
                     recovery.request(
                         &mut SessionSend {
@@ -1895,8 +1916,12 @@ impl Work {
         self.completion.is_some()
     }
     pub(super) fn owned_scope(&self) -> Option<DialogScope> {
-        self.owned_scope.filter(|_| !self.cancel.load(Ordering::Acquire)
-            && !self.cleanup.stopping() && !self.cleanup.blocked() && !self.finished())
+        self.owned_scope.filter(|_| {
+            !self.cancel.load(Ordering::Acquire)
+                && !self.cleanup.stopping()
+                && !self.cleanup.blocked()
+                && !self.finished()
+        })
     }
     pub(super) fn pre_spawn_cleanup_unconfirmed(&self) -> bool {
         self.completion

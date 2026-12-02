@@ -49,8 +49,12 @@ pub const FRAME_CREDIT: u64 = 128 * 1024;
 pub const TEMP_CREDIT: u64 = 64 * 1024;
 pub const REPAIR_POOL: u64 = 64 * 1024 * 1024;
 pub const HEADROOM: u64 = 256 * 1024 * 1024;
-pub(crate) const ROOTS: usize = 64;
+pub(crate) const LEGACY_ROOTS: usize = 64;
+pub(crate) const ROOTS: usize = LEGACY_ROOTS + 6 * 24;
 pub(crate) const NODE_CAP: usize = 256;
+/// Contacts use explicitly tagged nodes; format5 nodes retain their old codec/cost.
+pub(crate) const CONTACT_NODE_CAP: usize = 512;
+pub(crate) const OWNERS: usize = super::contacts::MAX_CONTEXTS + 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -127,6 +131,10 @@ pub enum Namespace {
     RuntimeProfile = 22,
     Migration = 23,
     LegacyBudget = 24,
+    Author3 = 25,
+    Author4 = 26,
+    Account = 27,
+    GlobalRequest = 28,
 }
 impl Namespace {
     pub(crate) fn mutable(self) -> bool {
@@ -139,6 +147,7 @@ impl Namespace {
                 | Self::RuntimeProfile
                 | Self::Migration
                 | Self::LegacyBudget
+                | Self::Account
         )
     }
     pub(crate) fn numeric(self) -> bool {
@@ -154,13 +163,18 @@ impl Namespace {
                 | Self::Author0
                 | Self::Author1
                 | Self::Author2
+                | Self::Author3
+                | Self::Author4
         )
     }
     pub(crate) fn global(self) -> bool {
-        self.author() || self == Self::Migration
+        self.author() || matches!(self, Self::Migration | Self::Account | Self::GlobalRequest)
     }
     pub(crate) fn author(self) -> bool {
-        matches!(self, Self::Author0 | Self::Author1 | Self::Author2)
+        matches!(
+            self,
+            Self::Author0 | Self::Author1 | Self::Author2 | Self::Author3 | Self::Author4
+        )
     }
 }
 
@@ -177,7 +191,7 @@ impl Key {
         Self::hash(context, Namespace::Request, bytes)
     }
     pub fn hash(context: u8, namespace: Namespace, bytes: Id) -> Result<Self> {
-        if context > 1 || namespace.numeric() {
+        if usize::from(context) > super::contacts::MAX_CONTEXTS || namespace.numeric() {
             return Err(Error::Bound("hash key"));
         }
         Ok(Self {
@@ -187,7 +201,7 @@ impl Key {
         })
     }
     pub fn ordinal(context: u8, namespace: Namespace, ordinal: u64) -> Result<Self> {
-        if context > 1 || !namespace.numeric() {
+        if usize::from(context) >= super::contacts::MAX_CONTEXTS || !namespace.numeric() {
             return Err(Error::Bound("ordinal key"));
         }
         let mut bytes = [0; 32];
@@ -209,8 +223,27 @@ impl Key {
         ))
     }
     pub(crate) fn slot(self) -> Result<usize> {
-        if self.context > 1 {
+        if usize::from(self.context) > super::contacts::MAX_CONTEXTS {
             return Err(Error::Bound("context"));
+        }
+        if self.namespace == Namespace::Account {
+            if usize::from(self.context) != super::contacts::MAX_CONTEXTS {
+                return Err(Error::Bound("account metadata owner"));
+            }
+            return Ok(58);
+        }
+        if usize::from(self.context) == super::contacts::MAX_CONTEXTS {
+            return Err(Error::Bound("account owner used as context"));
+        }
+        if self.namespace == Namespace::GlobalRequest {
+            if self.bytes[16..] != [0; 16] {
+                return Err(Error::Bound("global request128"));
+            }
+            return Ok(59);
+        }
+        if matches!(self.namespace, Namespace::Author3 | Namespace::Author4) {
+            self.ordinal_value()?;
+            return Ok(56 + self.namespace as usize - Namespace::Author3 as usize);
         }
         if self.namespace == Namespace::Migration {
             if self.context != 0 {
@@ -239,7 +272,11 @@ impl Key {
         Ok(if self.namespace.global() {
             48 + self.namespace as usize - 17
         } else {
-            usize::from(self.context) * 24 + self.namespace as usize
+            (if self.context < 2 {
+                usize::from(self.context) * 24
+            } else {
+                LEGACY_ROOTS + (usize::from(self.context) - 2) * 24
+            }) + self.namespace as usize
         })
     }
 }
@@ -279,24 +316,71 @@ impl Default for Config {
 pub(crate) struct Summary {
     pub digest: Id,
     pub count: u64,
-    pub used: [u64; 2],
-    pub reserved: [u64; 2],
+    pub used: [u64; OWNERS],
+    pub reserved: [u64; OWNERS],
 }
 impl Summary {
     pub fn encode(self, out: &mut Vec<u8>) {
         out.extend(self.digest);
         out.extend(self.count.to_be_bytes());
-        for v in self.used.into_iter().chain(self.reserved) {
+        for v in self.used[..2].iter().chain(&self.reserved[..2]) {
             out.extend(v.to_be_bytes());
         }
     }
     pub fn decode(r: &mut Reader<'_>) -> Result<Self> {
-        Ok(Self {
+        let mut summary = Self {
             digest: r.id()?,
             count: r.u64()?,
-            used: [r.u64()?, r.u64()?],
-            reserved: [r.u64()?, r.u64()?],
-        })
+            ..Self::default()
+        };
+        summary.used[..2].copy_from_slice(&[r.u64()?, r.u64()?]);
+        summary.reserved[..2].copy_from_slice(&[r.u64()?, r.u64()?]);
+        Ok(summary)
+    }
+    pub fn extended(&self) -> bool {
+        self.used[2..]
+            .iter()
+            .chain(&self.reserved[2..])
+            .any(|n| *n != 0)
+    }
+    pub fn encode_contacts(self, out: &mut Vec<u8>) {
+        out.extend(self.digest);
+        out.extend(self.count.to_be_bytes());
+        let mask = (0..OWNERS).fold(0u16, |mask, c| {
+            mask | if self.used[c] != 0 || self.reserved[c] != 0 {
+                1 << c
+            } else {
+                0
+            }
+        });
+        out.extend(mask.to_be_bytes());
+        for c in 0..OWNERS {
+            if mask & (1 << c) != 0 {
+                out.extend(self.used[c].to_be_bytes());
+                out.extend(self.reserved[c].to_be_bytes());
+            }
+        }
+    }
+    pub fn decode_contacts(r: &mut Reader<'_>) -> Result<Self> {
+        let mut summary = Self {
+            digest: r.id()?,
+            count: r.u64()?,
+            ..Self::default()
+        };
+        let mask = r.u16()?;
+        if mask >> OWNERS != 0 {
+            return Err(Error::Integrity("contact summary owner mask"));
+        }
+        for c in 0..OWNERS {
+            if mask & (1 << c) != 0 {
+                summary.used[c] = r.u64()?;
+                summary.reserved[c] = r.u64()?;
+                if summary.used[c] == 0 && summary.reserved[c] == 0 {
+                    return Err(Error::Integrity("noncanonical contact summary"));
+                }
+            }
+        }
+        Ok(summary)
     }
 }
 

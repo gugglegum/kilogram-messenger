@@ -158,14 +158,14 @@ fn decode(raw: &[u8], source: Ipv4Addr, expected: Option<EndpointId>) -> Option<
 }
 #[derive(Clone, Debug)]
 struct Candidate {
-    id: EndpointId,
     addresses: Vec<SocketAddr>,
     seen: Instant,
 }
 pub(super) struct Shared {
-    expected: Mutex<Option<EndpointId>>,
-    current: watch::Sender<Option<Candidate>>,
+    expected: Mutex<std::collections::BTreeSet<EndpointId>>,
+    current: watch::Sender<std::collections::BTreeMap<EndpointId, Candidate>>,
     wake: Option<Arc<tokio::sync::Notify>>,
+    wakes: Mutex<std::collections::BTreeMap<EndpointId, Arc<tokio::sync::Notify>>>,
 }
 impl std::fmt::Debug for Shared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -175,72 +175,127 @@ impl std::fmt::Debug for Shared {
 impl Shared {
     fn new(expected: Option<EndpointId>) -> Self {
         Self {
-            expected: Mutex::new(expected),
-            current: watch::channel(None).0,
+            expected: Mutex::new(expected.into_iter().collect()),
+            current: watch::channel(std::collections::BTreeMap::new()).0,
             wake: None,
+            wakes: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
     pub(super) fn expect(&self, expected: Option<EndpointId>) {
-        if let Ok(mut old) = self.expected.lock()
-            && *old != expected
-        {
-            *old = expected;
-            self.current.send_replace(None);
+        let _ = self.expect_many(expected.into_iter().map(|id| (id, None)).collect());
+    }
+    pub(super) fn expect_many(
+        &self,
+        saved: Vec<(EndpointId, Option<Arc<tokio::sync::Notify>>)>,
+    ) -> Result<()> {
+        ensure!(saved.len() <= 4, "Saved local endpoint capacity");
+        let ids: std::collections::BTreeSet<_> = saved.iter().map(|(id, _)| *id).collect();
+        ensure!(ids.len() == saved.len(), "Duplicate saved endpoint");
+        let mut old = self
+            .expected
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Local lookup unavailable"))?;
+        let mut wakes = self
+            .wakes
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Local lookup wake unavailable"))?;
+        *wakes = saved
+            .into_iter()
+            .filter_map(|(id, wake)| wake.map(|w| (id, w)))
+            .collect();
+        if *old != ids {
+            *old = ids;
+            self.current.send_if_modified(|cache| {
+                let before = cache.len();
+                cache.retain(|id, _| old.contains(id));
+                cache.len() != before
+            });
         }
+        Ok(())
+    }
+    fn notify(&self, id: EndpointId) {
+        if let Ok(wakes) = self.wakes.lock()
+            && let Some(wake) = wakes.get(&id)
+        {
+            wake.notify_one();
+        }
+        if let Some(wake) = &self.wake {
+            wake.notify_one();
+        }
+    }
+    fn invalidate(&self) {
+        let old = self.current.send_replace(std::collections::BTreeMap::new());
+        for id in old.keys() {
+            self.notify(*id);
+        }
+    }
+    fn observed_addresses(&self) -> Vec<SocketAddr> {
+        let mut out: Vec<_> = self
+            .current
+            .borrow()
+            .values()
+            .flat_map(|c| c.addresses.iter().copied())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
     pub(super) fn address(&self, id: EndpointId) -> Option<EndpointAddr> {
-        if *self.expected.lock().ok()? != Some(id) {
+        if !self.expected.lock().ok()?.contains(&id) {
             return None;
         }
-        let candidate = self.current.borrow().clone()?;
-        if candidate.id != id || candidate.seen.elapsed() >= LIFETIME {
+        let c = self.current.borrow().get(&id)?.clone();
+        if c.seen.elapsed() >= LIFETIME {
             return None;
         }
-        Some(
-            EndpointAddr::new(id)
-                .with_addrs(candidate.addresses.into_iter().map(iroh::TransportAddr::Ip)),
-        )
+        Some(EndpointAddr::new(id).with_addrs(c.addresses.into_iter().map(iroh::TransportAddr::Ip)))
     }
     fn receive(&self, raw: &[u8], source: Ipv4Addr, now: Instant) -> Option<bool> {
+        if matches!(decode(raw, source, None), Some(Received::Query)) {
+            return Some(true);
+        }
         let expected = self.expected.lock().ok()?;
-        match decode(raw, source, *expected)? {
-            Received::Query => Some(true),
-            Received::Candidate(addresses) => {
-                let id = (*expected)?;
-                let changed = self.current.send_if_modified(|old| {
-                    if let Some(old) = old
-                        && old.id == id
+        for id in expected.iter().copied() {
+            if let Some(Received::Candidate(addresses)) = decode(raw, source, Some(id)) {
+                let changed = self.current.send_if_modified(|cache| {
+                    if let Some(old) = cache.get_mut(&id)
                         && old.addresses == addresses
                     {
                         old.seen = now;
                         return false;
                     }
-                    *old = Some(Candidate {
+                    cache.insert(
                         id,
-                        addresses,
-                        seen: now,
-                    });
+                        Candidate {
+                            addresses,
+                            seen: now,
+                        },
+                    );
                     true
                 });
-                if changed && let Some(wake) = &self.wake {
-                    wake.notify_one();
+                if changed {
+                    self.notify(id);
                 }
-                Some(false)
+                return Some(false);
             }
         }
+        None
     }
     fn expire(&self, now: Instant) {
-        self.current.send_if_modified(|old| {
-            if old
-                .as_ref()
-                .is_some_and(|c| now.saturating_duration_since(c.seen) >= LIFETIME)
-            {
-                *old = None;
-                true
-            } else {
-                false
-            }
+        let mut removed = Vec::new();
+        self.current.send_if_modified(|cache| {
+            cache.retain(|id, c| {
+                let keep = now.saturating_duration_since(c.seen) < LIFETIME;
+                if !keep {
+                    removed.push(*id);
+                }
+                keep
+            });
+            !removed.is_empty()
         });
+        for id in removed {
+            self.notify(id);
+        }
     }
 }
 impl AddressLookup for Shared {
@@ -248,7 +303,7 @@ impl AddressLookup for Shared {
         &self,
         id: EndpointId,
     ) -> Option<Pin<Box<dyn Stream<Item = std::result::Result<Item, LookupError>> + Send>>> {
-        if *self.expected.lock().ok()? != Some(id) {
+        if !self.expected.lock().ok()?.contains(&id) {
             return None;
         }
         let rx = self.current.subscribe();
@@ -261,9 +316,8 @@ impl AddressLookup for Shared {
                         return None;
                     }
                     first = false;
-                    let value = rx.borrow_and_update().clone();
-                    if let Some(c) = value
-                        && c.id == id
+                    let c = rx.borrow_and_update().get(&id).cloned();
+                    if let Some(c) = c
                         && c.seen.elapsed() < LIFETIME
                     {
                         let data = iroh::endpoint_info::EndpointData::from(
@@ -290,6 +344,62 @@ pub(super) use socket::Discovery;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_contact_local_lookup_keeps_four_saved_candidates_private_and_scoped() -> Result<()> {
+        let ids: Vec<_> = (1..=5)
+            .map(|n| SecretKey::from_bytes(&[n; 32]).public())
+            .collect();
+        let wakes: Vec<_> = (0..4)
+            .map(|_| Arc::new(tokio::sync::Notify::new()))
+            .collect();
+        let shared = Shared::new(None);
+        shared.expect_many((0..4).map(|i| (ids[i], Some(wakes[i].clone()))).collect())?;
+        let ip = Ipv4Addr::LOCALHOST;
+        let now = Instant::now();
+        for i in 0..4 {
+            ensure!(shared.receive(&sdk_wire(ids[i], 4242 + i as u16, ip), ip, now) == Some(false));
+        }
+        ensure!(shared.current.borrow().len() == 4 && shared.address(ids[4]).is_none());
+        for _ in 0..100 {
+            ensure!(
+                shared
+                    .receive(&sdk_wire(ids[4], 9999, ip), ip, now)
+                    .is_none()
+            );
+        }
+        ensure!(
+            shared
+                .expect_many(ids.iter().map(|id| (*id, None)).collect())
+                .is_err()
+                && shared.current.borrow().len() == 4,
+            "Fifth endpoint changed prior candidates"
+        );
+        for i in 0..4 {
+            ensure!(
+                shared
+                    .address(ids[i])
+                    .context("Saved endpoint")?
+                    .ip_addrs()
+                    .eq(std::iter::once(&SocketAddr::V4(SocketAddrV4::new(
+                        ip,
+                        4242 + i as u16
+                    ))))
+            );
+        }
+        shared.expect_many(vec![(ids[1], Some(wakes[1].clone()))])?;
+        ensure!(
+            shared.current.borrow().len() == 1
+                && shared.address(ids[1]).is_some()
+                && shared.address(ids[0]).is_none()
+        );
+        shared.expire(now + LIFETIME);
+        ensure!(shared.current.borrow().is_empty());
+        println!(
+            "CONTACT_LOOKUP saved_cap=4 foreign_not_retained=true no_directory_broadcast=true exact_endpoint_routing=true"
+        );
+        Ok(())
+    }
 
     // Independent wire fixture: SDK swarm-discovery0.6 emits one SRV answer
     // and A additional with TTL0, not TXT/account/capability data. Construct
@@ -344,7 +454,7 @@ mod tests {
                 && shared
                     .current
                     .borrow()
-                    .as_ref()
+                    .get(&id)
                     .context("Candidate")?
                     .addresses
                     .len()
@@ -371,10 +481,10 @@ mod tests {
                 .is_none()
         );
         shared.expire(now + LIFETIME);
-        ensure!(shared.current.borrow().is_none());
+        ensure!(shared.current.borrow().is_empty());
         shared.receive(&raw, ip, now);
         shared.expect(Some(other));
-        ensure!(shared.current.borrow().is_none());
+        ensure!(shared.current.borrow().is_empty());
         ensure!(shared.resolve(id).is_none());
         let emitted = announcement(id, &[SocketAddr::V4(SocketAddrV4::new(ip, 4242))])?;
         let parsed = Message::from_vec(&emitted)?;

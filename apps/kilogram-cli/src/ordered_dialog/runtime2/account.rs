@@ -1,0 +1,380 @@
+//! One account owner and authenticated local catalogue, ready before networking.
+use super::runtime::{Handle2, owner_thread, spawn_manual, start_transport};
+use super::*;
+use kilogram_first_dialog::account::PairRecord;
+use kilogram_runtime_ipc::account3::{ContextRef3, Profile3Document};
+use kilogram_runtime_ipc::{RuntimeIpcCommand, RuntimeIpcResponse, RuntimeIpcServer};
+use serde::Deserialize;
+use serde_json::{Value as Json, json};
+use std::{path::Path, sync::atomic::Ordering, time::Duration};
+use tokio::sync::watch;
+
+mod commands;
+pub use commands::migrate;
+
+/// No file/header mutation. Acquire and release the actual old writer lease
+/// before its public downgrade fence can be created by the retained Setup.
+pub fn legacy_preflight(setup: &kilogram_first_dialog::model::Setup) -> Result<u64> {
+    ensure!(
+        !setup.pre_spawn_cleanup_unconfirmed(),
+        "Legacy helper cleanup not confirmed"
+    );
+    let info = setup.ready()?;
+    let profile = kilogram_first_dialog::connection::legacy_profile(setup)?;
+    let defaults = db::Config::default();
+    ensure!(
+        profile.logical_quota == Some(defaults.logical_quota)
+            && profile.physical_quota == Some(defaults.physical_quota),
+        "Unsupported legacy capacity projection; preserve it"
+    );
+    ensure!(
+        setup
+            .record
+            .connection
+            .as_ref()
+            .and_then(|s| s.last_outcome.as_deref())
+            == Some("graceful-stop"),
+        "Conclusive legacy runtime closure required"
+    );
+    let mut repo = db::RuntimeRepository::open(
+        kilogram_state::StateDirectoryLock::acquire(&info.state_dir)?,
+        db::ExpectedOwner {
+            account: *info.account_id.as_bytes(),
+            claim: parse_id(&info.claim)?,
+        },
+        defaults,
+    )?;
+    ensure!(
+        !repo.is_contacts(),
+        "Legacy preflight cannot adopt a converted layout"
+    );
+    let p = repo.profile()?;
+    ensure!(
+        p.account == *info.account_id.as_bytes()
+            && p.enrollment.device == *info.device_id.as_bytes()
+            && p.contexts
+                == [
+                    parse_id(&setup.record.contexts[0])?,
+                    parse_id(&setup.record.contexts[1])?
+                ],
+        "Legacy account/context source binding"
+    );
+    let saved = setup
+        .record
+        .peer
+        .as_ref()
+        .context("Resolve the original legacy contact before adding another")?;
+    let pin = p
+        .peer
+        .as_ref()
+        .context("Uninstalled legacy contact cannot be converted as active")?;
+    let credential = wire::ParsedCredentialBundle::parse(&kilogram_first_dialog::artifact::unhex(
+        &saved.credential,
+        16 * 1024,
+    )?)?
+    .verify_root()?;
+    ensure!(
+        pin.account == *saved.account.as_bytes() && pin.certificate == credential.cert_ref(),
+        "Legacy peer source binding"
+    );
+    for c in 0..2 {
+        let s = repo.snapshot(c)?;
+        ensure!(
+            wire::ParsedConsent2::parse(&s.spec.consent)?.origin() == &wire::Origin::Fresh,
+            "Unsupported legacy context origin"
+        );
+        repo.frontiers(c)?;
+    }
+    let generation = repo.generation();
+    // Runs the REAL native/key/scope restoration checks without any endpoint.
+    let owner = owner::Owner2::new(
+        repo,
+        route(&Profile3Document {
+            version: 3,
+            profile_mode: kilogram_bootstrap_contract::ACCOUNT_BOOTSTRAP_MODE.into(),
+            home: setup.home.clone(),
+            public: kilogram_bootstrap_contract::AccountBootstrapPublic::from_pair(&info)?,
+            ipc_file: setup.home.join("account-connection/ipc.json"),
+            locator_directory: setup.home.join("account-connection/locators"),
+            route: profile.route,
+        })?,
+        vec![0, 1],
+    )?;
+    drop(owner);
+    Ok(generation)
+}
+
+struct OwnerLifetime {
+    handle: Handle2,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl OwnerLifetime {
+    fn finish(&mut self) -> Result<()> {
+        self.handle.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("account owner join failed"))?;
+        }
+        Ok(())
+    }
+}
+impl Drop for OwnerLifetime {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+struct NetworkLifetime(tokio::task::AbortHandle);
+impl Drop for NetworkLifetime {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(super) fn route(
+    doc: &Profile3Document,
+) -> Result<kilogram_transport_iroh::ordered2::FreshRoute2> {
+    use kilogram_runtime_ipc::ordered2::ProfileRoutePolicy2 as P;
+    use kilogram_transport_iroh::{
+        RoutePolicy,
+        ordered2::{FreshRoute2, RouteConfig2},
+    };
+    FreshRoute2::new(
+        RouteConfig2 {
+            policy: match doc.route.policy {
+                P::Auto => RoutePolicy::Auto,
+                P::DirectOnly => RoutePolicy::DirectOnly,
+                P::RelayOnly => RoutePolicy::RelayOnly,
+            },
+            bind: doc.route.bind,
+            relay: doc.route.relay.clone(),
+        },
+        None,
+    )
+}
+pub async fn run_file(path: &Path) -> Result<()> {
+    let doc: Profile3Document =
+        serde_json::from_slice(&shared_admin::read_public(path, 32 * 1024)?)?;
+    run(doc).await
+}
+pub async fn run(doc: Profile3Document) -> Result<()> {
+    doc.validate()?;
+    kilogram_first_dialog::account::verify_receipt(&doc.public)?;
+    let route = route(&doc)?;
+    route.effective()?;
+    let root = std::fs::canonicalize(&doc.public.state_dir)?;
+    hooks::validate(&root)?;
+    ensure!(
+        std::fs::canonicalize(&doc.home)? == doc.home,
+        "account home binding"
+    );
+    for path in [&doc.ipc_file, &doc.locator_directory] {
+        ensure!(
+            path.starts_with(&doc.home)
+                && !path.starts_with(&root)
+                && !path.starts_with(&doc.public.account_root_dir),
+            "account IPC outside keys/state"
+        );
+    }
+    let mut repo = db::RuntimeRepository::open(
+        kilogram_state::StateDirectoryLock::acquire(&doc.public.state_dir)?,
+        db::ExpectedOwner {
+            account: *doc.public.account_id.as_bytes(),
+            claim: parse_id(&doc.public.claim)?,
+        },
+        db::Config::default(),
+    )?;
+    ensure!(
+        repo.is_contacts(),
+        "Account runtime refuses legacy/unknown layout"
+    );
+    let material = repo.device_material()?;
+    ensure!(
+        material.enrollment.device == *doc.public.device_id.as_bytes(),
+        "account Device pin"
+    );
+    let enabled = (0..material.contexts.len() as u8).collect();
+    let owner = owner::Owner2::new(repo, route, enabled)?;
+    let account = doc.public.account_id;
+    // Neither control nor data bind is a prerequisite for local authenticated IPC.
+    let instance = shared_admin::random()?;
+    let (ipc, mut work) =
+        RuntimeIpcServer::start_ordered2(doc.ipc_file.clone(), account, owner.device()).await?;
+    let (handle, thread) = owner_thread(owner)?;
+    let mut lifetime = OwnerLifetime {
+        handle: handle.clone(),
+        thread: Some(thread),
+    };
+    let (stop, stopping) = watch::channel(false);
+    let network_handle = handle.clone();
+    let network_doc = doc.clone();
+    let mut network =
+        tokio::spawn(async move { network(network_doc, network_handle, instance, stopping).await });
+    let _network_lifetime = NetworkLifetime(network.abort_handle());
+    eprintln!(
+        "account_local_ready pid={} instance={}",
+        std::process::id(),
+        hex(&instance)
+    );
+    let mut network_done = None;
+    let mut primary = None;
+    loop {
+        tokio::select! {
+            outcome=&mut network,if network_done.is_none()=>{
+                network_done=Some(outcome);
+                // A fatal transport/config/query failure is not an offline label.
+                primary=Some(anyhow::anyhow!("account network task ended unexpectedly"));break;
+            }
+            request=work.recv()=>{
+                let Some(work)=request else{break;};let (command,response)=work.into_parts();
+                let shutdown=matches!(command,RuntimeIpcCommand::Shutdown);
+                let result=match command{
+                    RuntimeIpcCommand::Shutdown=>RuntimeIpcResponse::ShutdownAccepted,
+                    RuntimeIpcCommand::OrderedDialog{request}=>{
+                        let context=doc.clone();
+                        match handle.call(move|owner|commands::frame(owner,&request,instance,&context)).await{
+                            Ok(response)=>RuntimeIpcResponse::OrderedDialog{response},
+                            Err(error)=>RuntimeIpcResponse::Error{message:format!("{error:#}")}
+                        }
+                    }
+                    _=>RuntimeIpcResponse::Error{message:"Account IPC requires an explicit scoped command".into()}
+                };
+                let _=response.send(result);if shutdown{break;}
+            }
+            _=tokio::time::sleep(Duration::from_millis(100))=>{
+                if handle.stop.load(Ordering::Acquire){primary=Some(anyhow::anyhow!("account owner stopped unexpectedly"));break;}
+            }
+        }
+    }
+    stop.send_replace(true);
+    let network_result = match network_done {
+        Some(done) => done,
+        None => network.await,
+    }
+    .context("account network join")
+    .and_then(|v| v);
+    let owner_result = lifetime.finish();
+    let ipc_result = ipc.shutdown().await;
+    let resources = handle.resources.snapshot();
+    eprintln!(
+        "account_final network_ok={} owner_ok={} ipc_ok={} resources={}",
+        network_result.is_ok(),
+        owner_result.is_ok(),
+        ipc_result.is_ok(),
+        resources
+    );
+    if let Some(error) = primary {
+        return Err(error.context(format!(
+            "cleanup network={network_result:?} owner={owner_result:?} ipc={ipc_result:?}"
+        )));
+    }
+    network_result?;
+    owner_result?;
+    ipc_result?;
+    ensure!(
+        resources["connections"] == 0
+            && resources["handshakes"] == 0
+            && resources["peer_connections"] == 0
+            && resources["mailbox"] == 0,
+        "Account resources did not drain: {resources}"
+    );
+    Ok(())
+}
+fn retryable(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<iroh::endpoint::BindError>(),Some(iroh::endpoint::BindError::Sockets{source,..})
+        if matches!(source.kind(),std::io::ErrorKind::AddrInUse|std::io::ErrorKind::AddrNotAvailable|std::io::ErrorKind::NetworkUnreachable|std::io::ErrorKind::NotConnected))
+}
+async fn network(
+    doc: Profile3Document,
+    handle: Handle2,
+    instance: Id,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let route = route(&doc)?;
+    let mut changed = handle.catalogue_changes.subscribe();
+    // The local catalogue is already owned/authenticated. The frontend first
+    // verifies its retained account network object and metadata, then enables
+    // this ONE prevalidated endpoint, without a second writer or new config.
+    loop {
+        if handle
+            .call(|owner| Ok(owner.account_network_requested))
+            .await?
+        {
+            break;
+        }
+        tokio::select! {biased;_=stop.wait_for(|v|*v)=>return Ok(()),_=changed.changed()=>{}}
+    }
+    let mut last = None;
+    let endpoint = loop {
+        let bound = tokio::select! {biased;_=stop.wait_for(|v|*v)=>return Ok(()),bound=kilogram_transport_iroh::ordered2::bind_fresh(&route)=>bound};
+        match bound {
+            Ok(endpoint) => break endpoint,
+            Err(error) if retryable(&error) => {
+                handle
+                    .call(|owner| {
+                        owner.account_network_waiting = true;
+                        Ok(())
+                    })
+                    .await?;
+                let message = format!("{error:#}");
+                if last.as_ref() != Some(&message) {
+                    eprintln!("account_data_wait {message}");
+                    last = Some(message);
+                }
+                tokio::select! {_=stop.wait_for(|v|*v)=>return Ok(()),_=tokio::time::sleep(Duration::from_secs(1))=>{}}
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    let budget = start_transport(
+        &mut tasks,
+        &handle,
+        &endpoint,
+        None,
+        &[],
+        None,
+        stop.clone(),
+    );
+    let mut started = [false; MAX_CONTEXTS];
+    let result=async{
+        let initial_address=endpoint.addr();
+        handle.call(move|owner|{owner.endpoint=Some((instance,initial_address));owner.account_network_waiting=false;Ok(())}).await?;
+        loop{
+            drop(changed.borrow_and_update());
+            let address=endpoint.addr();
+            let active=handle.call(move|owner|{
+                let mut active=Vec::new();
+                for c in owner.enabled.clone(){
+                    if !owner.repository.installed(c)?||!owner.repository.relationship_ready(c)?{continue;}
+                    active.push(c);
+                    // A blocked/expired pair does not suppress another pair's publication.
+                    if owner.require(c,false).is_ok()&&owner.locator_needs_rotation(c,instance,&address)?{
+                        owner.rotate_locator(c,instance,&address)?;
+                    }
+                }
+                Ok(active)
+            }).await?;
+            for c in active{if !started[usize::from(c)]{spawn_manual(&mut tasks,&handle,&endpoint,c,&budget,stop.clone());started[usize::from(c)]=true;}}
+            tokio::select!{biased;
+                _=stop.wait_for(|v|*v)=>break,
+                next=tasks.join_next(),if !tasks.is_empty()=>{if let Some(result)=next{result?;anyhow::bail!("account transport worker ended unexpectedly");}},
+                change=changed.changed()=>{change.context("account context watch closed")?;},
+                _=tokio::time::sleep(Duration::from_secs(2))=>{}
+            }
+        }Ok::<_,anyhow::Error>(())
+    }.await;
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    endpoint.close().await;
+    let reset = handle
+        .call(|owner| {
+            owner.invalidate();
+            owner.endpoint = None;
+            Ok(())
+        })
+        .await;
+    result?;
+    reset?;
+    Ok(())
+}

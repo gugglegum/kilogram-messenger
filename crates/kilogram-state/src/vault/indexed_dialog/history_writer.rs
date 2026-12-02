@@ -176,9 +176,7 @@ impl<
         }
         for action in actions {
             let c = credit_context(action);
-            if c > 1 {
-                return Err(Error::Bound("credit context"));
-            }
+            self.root.context_id(c)?;
             touched.insert(c);
             keys.extend(refs(action));
             if let CreditAction::CapturePending {
@@ -288,6 +286,34 @@ impl<
         Ok(())
     }
     fn history_fresh(&self, c: u8) -> Result<()> {
+        self.root.context_id(c)?;
+        if self.root.layout == RootLayout::RuntimeContacts8 {
+            let owner = usize::from(c);
+            let base = self.root.context_base(owner)?;
+            let (used, reserved) = self.root.all_totals()?;
+            let metadata = [base + 21, base + 22].into_iter().try_fold(
+                (0u64, 0u64),
+                |(used, reserved), slot| {
+                    Ok::<_, Error>((
+                        used.checked_add(self.root.roots[slot].used[owner])
+                            .ok_or(Error::Bound("metadata used"))?,
+                        reserved
+                            .checked_add(self.root.roots[slot].reserved[owner])
+                            .ok_or(Error::Bound("metadata reserve"))?,
+                    ))
+                },
+            )?;
+            if self.root.roots[base..base + 21]
+                .iter()
+                .any(|s| *s != Summary::default())
+                || !self.root.ledger(c)?.is_pristine()
+                || used[owner] != metadata.0
+                || reserved[owner] != metadata.1
+            {
+                return Err(Error::ExistingStateRequiresMigration);
+            }
+            return Ok(());
+        }
         let c = usize::from(c);
         let (used, reserved) = self.root.totals()?;
         // Runtime bootstrap precedes SID/history selection. Only its typed,
@@ -328,7 +354,7 @@ impl<
     pub(crate) fn history_apply(&mut self, c: u8, operation: HistoryOperation) -> Result<()> {
         self.history2_guard_old(c, &operation)?;
         if let HistoryOperation::Init(init) = operation {
-            if init.scope.context != self.root.contexts[usize::from(c)] {
+            if init.scope.context != self.root.context_id(c)? {
                 return Err(Error::Conflict);
             }
             let identity = Identity {
@@ -703,6 +729,8 @@ impl<
                     0 => Namespace::Author0,
                     1 => Namespace::Author1,
                     2 => Namespace::Author2,
+                    3 if self.root.layout == RootLayout::RuntimeContacts8 => Namespace::Author3,
+                    4 if self.root.layout == RootLayout::RuntimeContacts8 => Namespace::Author4,
                     _ => return Err(Error::Bound("history Author slot")),
                 };
                 let key = Key::ordinal(c, ns, binding.sequence)?;
@@ -792,7 +820,7 @@ impl<
             }
             let slot = key.slot()?;
             if key.namespace.global() {
-                if value.len() != 64 || value[..32] != self.root.contexts[usize::from(c)] {
+                if value.len() != 64 || value[..32] != self.root.context_id(c)? {
                     return Err(Error::Conflict);
                 }
                 if let Some(leaf) = self
@@ -838,6 +866,8 @@ impl<
                     | Namespace::Author0
                     | Namespace::Author1
                     | Namespace::Author2
+                    | Namespace::Author3
+                    | Namespace::Author4
                     | Namespace::Request
                     | Namespace::ReceiptA
                     | Namespace::ReceiptB => p.rows.iter().any(|r| r.refs.contains(key)),

@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// One account writer with local IPC readiness before transport.
+    AccountRun{#[arg(long)] profile_file:PathBuf},
     /// Closed offline local history and explicit peer-renewal operations.
     PeerContinuity {
         #[arg(long)] state_dir: PathBuf,
@@ -570,6 +572,10 @@ fn json(value: &Value) -> serde_json::Value {
 pub async fn run(command: Command, lease: Option<StateDirectoryLock>) -> Result<()> {
     use kilogram_cli::ordered_dialog::storage_migration as migration;
     let command = match command {
+        Command::AccountRun{profile_file}=>{
+            ensure!(lease.is_none(),"Account runtime acquires its sole state lease");
+            return Box::pin(runtime2::account::run_file(&profile_file)).await;
+        }
         Command::Context2Propose {
             fresh,
             not_before,
@@ -1125,7 +1131,8 @@ pub async fn run(command: Command, lease: Option<StateDirectoryLock>) -> Result<
         Command::Sync2 { ipc_file, slot } => {
             call(&ipc_file, a([u(2), u(7), u(u64::from(slot))])).await?
         }
-        Command::Runtime3(_)
+        Command::AccountRun{..}
+        | Command::Runtime3(_)
         | Command::Context2Propose { .. }
         | Command::Context2Cosign { .. }
         | Command::Consent1RenewPropose { .. }

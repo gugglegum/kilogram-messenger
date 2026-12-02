@@ -170,6 +170,18 @@ pub fn run_checked(
     Ok(output)
 }
 
+/// Same bounded native collector, but no contexts or second device enrollment.
+pub fn run_account(exe:&Path,workspace:&Path,claim:&str,cancel:Arc<AtomicBool>)->Result<kilogram_bootstrap_contract::AccountBootstrapOutput>{
+    let mut command=Command::new(exe);
+    command.arg("create-peer-account").arg("--workspace-dir").arg(workspace).arg("--claim").arg(claim);
+    let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let bytes=runtime.block_on(collect(command,cancel.clone(),DEADLINE))?;
+    let output=kilogram_bootstrap_contract::AccountBootstrapOutput::decode(&bytes)?;
+    if output.public().workspace_dir!=workspace||output.public().claim!=claim{return Err(HelperError::Failed("Account helper binding").into());}
+    if cancel.load(Ordering::Acquire){return Err(HelperError::Cancelled.into());}
+    Ok(output)
+}
+
 /// Same bounded, sanitized collector for locally constructed public CS1 argv.
 pub(super) fn public_command(
     exe: &Path,

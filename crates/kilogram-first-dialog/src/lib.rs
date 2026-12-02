@@ -2,12 +2,13 @@
 #![forbid(unsafe_code)]
 
 pub mod artifact;
+pub mod account;
 pub mod chat;
 pub mod connection;
 pub mod consent;
 pub mod consent_artifact;
 pub mod helper;
-mod locator_artifact;
+pub mod locator_artifact;
 pub mod model;
 pub mod operation;
 pub mod renewal;

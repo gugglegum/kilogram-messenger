@@ -26,20 +26,25 @@ use std::{
 };
 use tokio::time::timeout;
 use zeroize::Zeroizing;
+#[path = "peer_chat/account.rs"]
+mod account;
+#[path = "peer_chat/account_network.rs"]
+mod account_network;
+#[path = "peer_chat/availability.rs"]
+mod availability;
 #[path = "peer_chat/continuity.rs"]
 mod continuity;
 #[path = "peer_chat/decision.rs"]
 mod decision;
-#[path = "peer_chat/presentation.rs"]
-mod presentation;
-#[path = "peer_chat/availability.rs"]
-mod availability;
 #[path = "peer_chat/local_discovery.rs"]
 mod local_discovery;
+#[path = "peer_chat/presentation.rs"]
+mod presentation;
 #[path = "peer_chat/reader.rs"]
 mod reader;
 #[path = "peer_chat/terminal.rs"]
 mod terminal;
+use account_network::PeerNetwork;
 const ALPN: &[u8] = b"kilogram/peer-setup/1";
 const CAP: usize = 1024 * 1024;
 fn cli_exe() -> Result<PathBuf> {
@@ -61,6 +66,8 @@ struct Ui {
     shutdown: Arc<AtomicBool>,
     prompts: Arc<decision::Prompts>,
     progress: Arc<Mutex<presentation::Progress>>,
+    upgrade: Arc<Mutex<Option<String>>>,
+    account_status: Arc<Mutex<Option<Value>>>,
 }
 #[derive(Debug)]
 struct UserClosed;
@@ -88,34 +95,19 @@ impl Ui {
         std::thread::spawn(move || {
             let stdin = io::stdin();
             let mut input = stdin.lock();
-            loop {
-                let mut line = String::new();
-                match input.by_ref().take(32 * 1024 + 1).read_line(&mut line) {
-                    Ok(0) | Err(_) => {
-                        ingress.close();
-                        break;
-                    }
-                    Ok(_) if line.len() > 32 * 1024 => {
-                        ingress.close();
-                        break;
-                    }
-                    Ok(_) => {
-                        let quit = line.trim_end_matches(['\r', '\n']) == "/quit";
-                        if ingress
-                            .line(line.trim_end_matches(['\r', '\n']).to_owned())
-                            .is_err()
-                            || quit
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
+            ingress.read_lines(&mut input);
         });
         ui
     }
     fn emit(&self, kind: &str, text: &str, value: Value) {
+        self.report_rejected();
         self.emitted(kind, text, value);
+    }
+    fn report_rejected(&self) {
+        let count = self.prompts.take_rejected();
+        if count != 0 {
+            self.emitted("operation_error","Ввод не принят: очередь занята. Текст не отправлен и не сохранён; повторите после отображения нужной переписки.",json!({"code":"input_queue_full","accepted":false,"queue_admission":false,"count":count}));
+        }
     }
     fn emitted(&self, kind: &str, text: &str, value: Value) -> bool {
         let stdout = io::stdout();
@@ -123,7 +115,11 @@ impl Ui {
         let result = if self.jsonl {
             writeln!(out, "{}", json!({"type":kind,"text":text,"value":value}))
         } else {
-            writeln!(out, "{}", terminal_text(presentation::normal_notice(kind,text,&value)))
+            writeln!(
+                out,
+                "{}",
+                terminal_text(presentation::normal_notice(kind, text, &value))
+            )
         };
         let written = result.and_then(|()| out.flush()).is_ok();
         if !written {
@@ -137,18 +133,23 @@ impl Ui {
             .lock()
             .map_err(|_| anyhow::anyhow!("Input unavailable"))?;
         self.check_open()?;
+        let _scope = decision::Scope::new(self.prompts.clone());
         let _waiting = self.human_wait(command)?;
-        self.emit(
-            "confirm",
-            &format!("{text} Введите {command} для подтверждения или /quit."),
-            json!({"command":command}),
-        );
+        let subject = hash(&serde_json::to_vec(&(command, text))?);
+        self.prompts.publish_confirmation(command, &subject, || {
+            self.emitted(
+                "confirm",
+                &format!("{text} Введите {command} для подтверждения или /quit."),
+                json!({"command":command}),
+            )
+        })?;
         loop {
             self.check_open()?;
             match input.recv_timeout(Duration::from_millis(100)) {
                 Ok(line) if line.as_str() == command => {
                     self.check_open()?;
-                    return Ok(());
+                    if self.prompts.apply_confirmation(&line,command,&subject,&self.stop,||Ok(())).is_ok(){return Ok(());}
+                    self.emit("notice",&format!("Предыдущее подтверждение устарело или введено до показа запроса. Для текущего решения введите {command}; /quit — выход."),Value::Null);
                 }
                 Ok(line) if line.as_str() == "/quit" => {
                     self.stop.store(true, Ordering::Release);
@@ -164,6 +165,7 @@ impl Ui {
         }
     }
     fn check_open(&self) -> Result<()> {
+        self.report_rejected();
         if self.stop.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
             bail!(UserClosed)
         }
@@ -180,6 +182,27 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multi_contact_frontend_future_boundaries_fit_the_ordinary_windows_stack() {
+        let (ui, _) = Ui::channel(true);
+        let inner = run_inner(PathBuf::from("unused"), None, None, true);
+        let account = account::run(PathBuf::from("unused"), None, None, false, ui, None);
+        let sizes = [
+            (
+                "entry",
+                std::mem::size_of_val(&run(PathBuf::from("unused"), None, None, true)),
+            ),
+            ("inner", std::mem::size_of_val(&inner)),
+            ("account", std::mem::size_of_val(&account)),
+        ];
+        println!("ACCOUNT_FUTURE_SIZES {sizes:?}");
+        for (name, size) in sizes {
+            assert!(
+                size < 64 * 1024,
+                "{name} inline future consumes {size} bytes"
+            );
+        }
+    }
     #[test]
     fn usable_peer_relay_diagnostic_is_explicit_and_backward_compatible() -> Result<()> {
         ensure!(!diagnostic_mode(None, true)? && !diagnostic_mode(None, false)?);
@@ -475,7 +498,12 @@ struct Local {
     _ownership: model::SetupOwnership,
     home: PathBuf,
     setup: Option<Setup>,
-    state: NetworkState,
+    state: PeerNetwork,
+    legacy_key: Option<Zeroizing<String>>,
+    account_store: Option<Arc<kilogram_first_dialog::account::RuntimePairStore>>,
+    /// None is the unchanged legacy path; account consent is never inferred
+    /// from a known TLS endpoint, joined flag or an uncommitted UI ticket.
+    account_approved: Option<bool>,
     public: Public,
     changes: Arc<tokio::sync::Notify>,
     ui: Ui,
@@ -542,6 +570,55 @@ fn create_account(
     Ok(setup)
 }
 impl Local {
+    fn restore_account_approval(&mut self) -> Result<()> {
+        if self.account_approved != Some(false) {
+            return Ok(());
+        }
+        let setup = self.setup.as_ref().context("Scoped Setup")?;
+        let (Some(peer), Some(sender)) = (&self.state.peer, &setup.record.peer) else {
+            return Ok(());
+        };
+        let own = setup.record.public.as_ref().context("Own identity")?;
+        let candidate = Artifact {
+            version: 1,
+            mode: "ordered-dialog-v2".into(),
+            kind: if setup.record.joined {
+                Kind::Invite
+            } else {
+                Kind::Reply
+            },
+            invitation: setup.record.invitation.clone(),
+            contexts: setup.record.contexts.clone(),
+            sender: sender.clone(),
+            recipient: (!setup.record.joined).then_some(artifact::Recipient {
+                account: own.account_id,
+                device: own.device_id,
+            }),
+        };
+        candidate.validate()?;
+        let endpoint = peer.parse()?;
+        self.request_approval(endpoint, &candidate)
+    }
+    fn save_network(&self) -> Result<()> {
+        if let Some(store) = &self.account_store {
+            let setup = self.setup.as_ref().context("Scoped account Setup")?;
+            store.save_network(
+                &setup.record,
+                account_network::seal_pair(
+                    &store.profile.public,
+                    &store.relationship,
+                    &setup.record.contexts,
+                    &self.state,
+                )?,
+            )
+        } else {
+            account_network::save_legacy(
+                &self.home,
+                self.legacy_key.as_ref().context("Legacy endpoint key")?,
+                &self.state,
+            )
+        }
+    }
     fn request_approval(&mut self, peer: EndpointId, artifact: &Artifact) -> Result<()> {
         if let Some((selected, candidate)) = &self.approval {
             ensure!(
@@ -554,6 +631,14 @@ impl Local {
         Ok(())
     }
     fn approve(&mut self, peer: EndpointId, candidate: &Artifact) -> Result<()> {
+        self.approve_after_save(peer, candidate, || Ok(()))
+    }
+    fn approve_after_save(
+        &mut self,
+        peer: EndpointId,
+        candidate: &Artifact,
+        after_save: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         ensure!(!self.ui.stop.load(Ordering::Acquire), "Closing");
         ensure!(
             self.approval
@@ -568,7 +653,18 @@ impl Local {
             }
         }
         self.state.peer = Some(peer.to_string());
-        self.state.save(&self.home)?;
+        self.save_network()?;
+        after_save()?;
+        if let Some(store) = &self.account_store {
+            store.approve(
+                &self
+                    .setup
+                    .as_ref()
+                    .context("Scoped Setup unavailable")?
+                    .record,
+            )?;
+            self.account_approved = Some(true);
+        }
         self.approval = None;
         Ok(())
     }
@@ -588,6 +684,23 @@ impl Local {
             );
             check_address(address, &self.state.relay)?;
         }
+        if self.account_approved == Some(false) {
+            let setup = self.setup.as_ref().context("Scoped Setup")?;
+            public.artifact.validate()?;
+            if setup.record.joined {
+                ensure!(
+                    public.artifact.kind == Kind::Invite
+                        && public.artifact.invitation == setup.record.invitation
+                        && public.artifact.contexts == setup.record.contexts
+                        && Some(&public.artifact.sender) == setup.record.peer.as_ref(),
+                    "Unapproved invitation changed"
+                );
+            } else {
+                setup.check_reply(&public.artifact)?;
+            }
+            self.request_approval(peer, &public.artifact)?;
+            return Ok(());
+        }
         if self.chat_started || self.ready {
             ensure!(
                 self.public.artifact.invitation == public.artifact.invitation
@@ -601,7 +714,7 @@ impl Local {
             }
             if public.address.is_some() && self.state.peer_address != public.address {
                 self.state.peer_address = public.address.clone();
-                self.state.save(&self.home)?;
+                self.save_network()?;
             }
             if let Some(packet) = public.renewal {
                 let mut peers = [
@@ -620,7 +733,7 @@ impl Local {
             self.incoming = public.locators;
             return Ok(());
         }
-        let setup = self.setup.as_mut().context("Account setup unavailable")?;
+        let setup = self.setup.as_ref().context("Account setup unavailable")?;
         public.artifact.validate()?;
         if !setup.record.joined {
             setup.check_reply(&public.artifact)?;
@@ -638,17 +751,19 @@ impl Local {
         }
         if self.state.peer.is_none() {
             self.state.peer = Some(peer.to_string());
-            self.state.save(&self.home)?;
+            self.save_network()?;
         }
         self.peer_identity = setup.record.peer.clone();
         if public.address.is_some() && self.state.peer_address != public.address {
             self.state.peer_address = public.address.clone();
-            self.state.save(&self.home)?;
+            self.save_network()?;
         }
         if let Some(envelope) = public.consent {
+            let setup = self.setup.as_mut().context("Account setup unavailable")?;
             consent::preview(setup, &envelope)?;
             consent::select(setup, &envelope)?;
         }
+        let setup = self.setup.as_mut().context("Account setup unavailable")?;
         if consent::role(setup)? == 0
             && setup
                 .record
@@ -885,10 +1000,19 @@ pub async fn run(
     relay: Option<String>,
     jsonl: bool,
 ) -> Result<()> {
-    let result=run_scoped(home,join,relay,jsonl).await;
-    if jsonl {result}else{result.map_err(presentation::human_failure)}
+    let result = run_scoped(home, join, relay, jsonl).await;
+    if jsonl {
+        result
+    } else {
+        result.map_err(presentation::human_failure)
+    }
 }
-async fn run_scoped(home:PathBuf,join:Option<String>,relay:Option<String>,jsonl:bool)->Result<()> {
+async fn run_scoped(
+    home: PathBuf,
+    join: Option<String>,
+    relay: Option<String>,
+    jsonl: bool,
+) -> Result<()> {
     #[cfg(windows)]
     let job = {
         let mut info = win32job::ExtendedLimitInfo::new();
@@ -897,7 +1021,7 @@ async fn run_scoped(home:PathBuf,join:Option<String>,relay:Option<String>,jsonl:
         job.assign_current_process()?;
         job
     };
-    let result = run_inner(home, join, relay, jsonl).await;
+    let result = Box::pin(run_inner(home, join, relay, jsonl)).await;
     #[cfg(windows)]
     {
         let until = std::time::Instant::now() + Duration::from_secs(2);
@@ -911,8 +1035,15 @@ async fn run_scoped(home:PathBuf,join:Option<String>,relay:Option<String>,jsonl:
                 break;
             }
             if std::time::Instant::now() >= until {
-                if jsonl {eprintln!("peer_cleanup_unconfirmed owned_descendants={children:?}; own Job closes with process");}
-                else {eprintln!("Завершение дочерних процессов не подтверждено. Дождитесь закрытия окна; не удаляйте профиль.");}
+                if jsonl {
+                    eprintln!(
+                        "peer_cleanup_unconfirmed owned_descendants={children:?}; own Job closes with process"
+                    );
+                } else {
+                    eprintln!(
+                        "Завершение дочерних процессов не подтверждено. Дождитесь закрытия окна; не удаляйте профиль."
+                    );
+                }
                 bail!("Owned peer descendants remain; normal cleanup was not confirmed");
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -947,12 +1078,23 @@ async fn run_inner(
         std::env::current_dir()?.join(home)
     };
     let existing = home.join("setup.json").exists();
+    if !existing
+        || serde_json::from_slice::<Value>(&model::read(&home.join("setup.json"), 256 * 1024)?)?["version"]
+            == 2
+    {
+        return Box::pin(account::run(home, join, relay, diagnostic, ui, None)).await;
+    }
     let mut selected = if existing {
         // Refuse locked/reparse/conflicting personal profiles before opening a
         // technical endpoint or reading its separate protected network state.
         let selected = Setup::open_terminal(&home).map_err(|e| {
-            let fact=if matches!(e,model::SetupAccessError::Locked){presentation::PublicError::Locked}else{presentation::PublicError::Opening};
-            anyhow::anyhow!("Close the existing account window first; profile preserved: {e:?}").context(fact)
+            let fact = if matches!(e, model::SetupAccessError::Locked) {
+                presentation::PublicError::Locked
+            } else {
+                presentation::PublicError::Opening
+            };
+            anyhow::anyhow!("Close the existing account window first; profile preserved: {e:?}")
+                .context(fact)
         })?;
         Some(selected)
     } else {
@@ -992,7 +1134,11 @@ async fn run_inner(
     } else {
         join
     };
-    let invitation = join.as_deref().map(Invitation::decode).transpose().context(presentation::PublicError::Invitation)?;
+    let invitation = join
+        .as_deref()
+        .map(Invitation::decode)
+        .transpose()
+        .context(presentation::PublicError::Invitation)?;
     let mut state = if saved_network {
         NetworkState::load(&home)?
     } else {
@@ -1048,7 +1194,13 @@ async fn run_inner(
     );
     ui.check_open()?;
     ui.arm_progress();
-    ui.phase(if invitation.is_some(){presentation::Phase::CheckingInvitation}else if existing{presentation::Phase::Opening}else{presentation::Phase::PreparingLink});
+    ui.phase(if invitation.is_some() {
+        presentation::Phase::CheckingInvitation
+    } else if existing {
+        presentation::Phase::Opening
+    } else {
+        presentation::Phase::PreparingLink
+    });
     let policy = if diagnostic {
         RoutePolicy::RelayOnly
     } else {
@@ -1086,7 +1238,8 @@ async fn run_inner(
                 policy,
                 &ui,
             ))
-            .await.context(presentation::PublicError::InvitationExchange)?;
+            .await
+            .context(presentation::PublicError::InvitationExchange)?;
         ensure!(
             hash(&public.artifact.encode()?) == invite.digest,
             "Invitation fingerprint mismatch"
@@ -1147,11 +1300,16 @@ async fn run_inner(
     let peer_identity = setup.record.peer.clone();
     let changes = Arc::new(tokio::sync::Notify::new());
     let renewal = kilogram_first_dialog::renewal::outgoing(&setup);
+    let local_key = Zeroizing::new(std::mem::take(&mut state.key));
+    let peer_network = PeerNetwork::from_legacy(&state);
     let local = Arc::new(Mutex::new(Local {
         _ownership: ownership.context("Profile ownership unavailable")?,
         home: home.clone(),
         setup: Some(setup),
-        state,
+        state: peer_network,
+        legacy_key: Some(local_key),
+        account_store: None,
+        account_approved: None,
         public: Public {
             artifact,
             consent: final_envelope,
@@ -1169,14 +1327,35 @@ async fn run_inner(
         incoming_renewal: None,
         renew_requested: false,
     }));
-    let discovery = if policy==RoutePolicy::Auto {
-        let expected=local.lock().map_err(|_|anyhow::anyhow!("State"))?.state.peer.as_ref().map(|p|p.parse()).transpose()?;
-        match local_discovery::Discovery::start(endpoint.clone(),expected,ui.clone(),changes.clone()) {
-            Ok(service)=>Some(service),
-            Err(error)=>{ui.emit("local_discovery_status","Локальный поиск не запущен. Продолжаю обычные попытки связи.",json!({"socket_ready":false,"primary_error":format!("{error:#}")}));None}
+    let discovery = if policy == RoutePolicy::Auto {
+        let expected = local
+            .lock()
+            .map_err(|_| anyhow::anyhow!("State"))?
+            .state
+            .peer
+            .as_ref()
+            .map(|p| p.parse())
+            .transpose()?;
+        match local_discovery::Discovery::start(
+            endpoint.clone(),
+            expected,
+            ui.clone(),
+            changes.clone(),
+        ) {
+            Ok(service) => Some(service),
+            Err(error) => {
+                ui.emit(
+                    "local_discovery_status",
+                    "Локальный поиск не запущен. Продолжаю обычные попытки связи.",
+                    json!({"socket_ready":false,"primary_error":format!("{error:#}")}),
+                );
+                None
+            }
         }
-    }else{None};
-    let discovery_shared=discovery.as_ref().map(|d|d.shared.clone());
+    } else {
+        None
+    };
+    let discovery_shared = discovery.as_ref().map(|d| d.shared.clone());
     let server = tokio::spawn(serve(endpoint.clone(), local.clone(), ui.clone(), policy));
     if local
         .lock()
@@ -1220,7 +1399,9 @@ async fn run_inner(
             let mut publication_pending = false;
             while !ui.stop.load(Ordering::Acquire) {
                 let outgoing = local.try_lock().ok().and_then(|mut l| {
-                    if let Some(discovery)=&discovery_shared {discovery.expect(l.state.peer.as_ref().and_then(|p|p.parse().ok()));}
+                    if let Some(discovery) = &discovery_shared {
+                        discovery.expect(l.state.peer.as_ref().and_then(|p| p.parse().ok()));
+                    }
                     if !l.state.initiator && !publication_pending {
                         return None;
                     }
@@ -1238,8 +1419,12 @@ async fn run_inner(
                 if let Some((peer, token, public, saved_address, relay)) = outgoing {
                     let result = async {
                         let id: EndpointId = peer.parse()?;
-                        let address = discovery_shared.as_ref().and_then(|d|d.address(id)).or(saved_address)
-                            .unwrap_or(EndpointAddr::new(id)).with_relay_url(relay.parse()?);
+                        let address = discovery_shared
+                            .as_ref()
+                            .and_then(|d| d.address(id))
+                            .or(saved_address)
+                            .unwrap_or(EndpointAddr::new(id))
+                            .with_relay_url(relay.parse()?);
                         let public =
                             exchange(&endpoint, address, token, Some(public), policy, &ui).await?;
                         tokio::task::spawn_blocking({
@@ -1269,12 +1454,52 @@ async fn run_inner(
             }
         }
     });
-    let result = terminal::run(home, &local, &ui).await;
+    let result = terminal::run(home.clone(), &local, &ui).await;
+    let upgrade = ui
+        .upgrade
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Account handoff"))?
+        .take();
     ui.stop.store(true, Ordering::Release);
-    let discovery_closed=if let Some(discovery)=discovery {discovery.close().await}else{Ok(())};
-    if let Err(error)=&discovery_closed {ui.emit("diagnostic",&format!("Local discovery shutdown unconfirmed: {error:#}"),Value::Null);}
+    let discovery_closed = if let Some(discovery) = discovery {
+        discovery.close().await
+    } else {
+        Ok(())
+    };
+    if let Err(error) = &discovery_closed {
+        ui.emit(
+            "diagnostic",
+            &format!("Local discovery shutdown unconfirmed: {error:#}"),
+            Value::Null,
+        );
+    }
     endpoint.close().await;
     client.abort();
     server.abort();
-    user_result(result).and(discovery_closed)
+    let _ = client.await;
+    let _ = server.await;
+    drop(endpoint);
+    user_result(result).and(discovery_closed)?;
+    if let Some(command) = upgrade {
+        let mut l = local
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Account handoff"))?;
+        let setup = l.setup.take().context("Clean legacy Setup handoff")?;
+        let state = l.state.clone();
+        l.legacy_key = None;
+        drop(l);
+        let profile = account::convert(setup, state).await?;
+        drop(local);
+        ui.stop.store(false, Ordering::Release);
+        Box::pin(account::run(
+            home,
+            None,
+            None,
+            diagnostic,
+            ui,
+            Some((profile, command)),
+        ))
+        .await?;
+    }
+    Ok(())
 }

@@ -179,7 +179,7 @@ impl L1Repository {
     }
     /// Bounded numeric facts from the authenticated root; no value reads or writes.
     pub fn accounting(&self) -> Result<L1Accounting> {
-        accounting::snapshot(&self.core.root.roots)
+        accounting::snapshot(self.core.root.roots.as_slice())
     }
     pub fn reopen(self) -> std::result::Result<Self, L1ReopenFailure> {
         let device = self.profile.device;
@@ -406,7 +406,7 @@ impl L1Repository {
         if raw.len() > 1024 * 1024 {
             return Err(Error::Bound("L1 operation bytes"));
         }
-        let digest = self.core.crypto.hash(0, b"L1-commit/v7", &raw);
+        let digest = self.core.crypto.hash(0, b"L1-commit/v7", &raw)?;
         let mut id = digest;
         id[0] |= 1;
         let bound = raw.len() * 3 + 16384;

@@ -108,16 +108,18 @@ fn local(setup: Setup, ui: &Ui) -> Result<Arc<Mutex<Local>>> {
         _ownership: setup.retain_ownership(),
         home: setup.home.clone(),
         setup: Some(setup),
-        state: NetworkState {
+        state: PeerNetwork {
             version: 2,
             initiator: false,
-            key: "12".repeat(32),
             token: "34".repeat(32),
             relay: "https://relay.example/".into(),
             peer: None,
             peer_address: None,
             diagnostic_relay_only: false,
         },
+        legacy_key:Some(Zeroizing::new("12".repeat(32))),
+        account_store:None,
+        account_approved:None,
         public: Public {
             artifact: public,
             consent: None,

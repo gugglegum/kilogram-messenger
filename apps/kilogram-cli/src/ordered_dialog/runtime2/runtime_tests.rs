@@ -9,6 +9,8 @@ mod discovery_rejection_tests;
 mod discovery_tests;
 #[path = "locator_stability_tests.rs"]
 mod locator_stability_tests;
+#[path = "multi_contact_runtime_tests.rs"]
+mod multi_contact_runtime_tests;
 #[allow(dead_code)]
 mod support {
     include!(concat!(
@@ -23,6 +25,60 @@ struct Actors2 {
     connections: Vec<Connection>,
     artifacts: [support::Actors; 2],
     _path: std::path::PathBuf,
+}
+#[tokio::test]
+async fn multi_contact_empty_owner_serves_local_jobs_without_context_or_transport() -> Result<()> {
+    let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/usable-peer-chat/native-accounts");
+    std::fs::create_dir_all(&parent)?;
+    let dir = tempfile::Builder::new()
+        .prefix("empty-")
+        .tempdir_in(parent)?;
+    let actor = support::Actors::new([41; 32]).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let credential = &actor.credentials[0];
+    let repository = db::RuntimeRepository::create_account(
+        kilogram_state::StateDirectoryLock::acquire(dir.path())?,
+        db::AccountCreationClaim {
+            account: *credential.certificate().account_id().as_bytes(),
+            claim: [45; 32],
+            signing_secret: Zeroizing::new(actor.devices[0].secret_bytes()),
+            encryption_secret: Zeroizing::new([31; 32]),
+        },
+        db::RuntimeEnrollment {
+            device: *credential.certificate().device_id().as_bytes(),
+            certificate: credential.certificate().encode()?,
+            authority: credential.authority().encode()?,
+            authority_revision: credential.authority().revision(),
+        },
+        db::Config::default(),
+    )?;
+    let route = kilogram_transport_iroh::ordered2::RouteConfig2 {
+        policy: kilogram_transport_iroh::RoutePolicy::DirectOnly,
+        bind: Some("127.0.0.1:0".parse()?),
+        relay: None,
+    };
+    let mut owner = Owner2::new(repository, route.into(), vec![])?;
+    ensure!(owner.account()? == credential.certificate().account_id());
+    ensure!(owner.enabled.is_empty());
+    ensure!(kilogram_state::StateDirectoryLock::acquire(dir.path()).is_err());
+    let (handle, thread) = owner_thread(owner)?;
+    let ready = handle
+        .call(|owner| {
+            Ok((
+                owner.account()?,
+                owner.repository.context_ids()?,
+                owner.repository.account_profile()?.relationships.len(),
+            ))
+        })
+        .await;
+    handle.stop.store(true, Ordering::Release);
+    thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("empty owner panicked"))?;
+    let (account, contexts, pairs) = ready?;
+    ensure!(account == credential.certificate().account_id() && contexts.is_empty() && pairs == 0);
+    drop(kilogram_state::StateDirectoryLock::acquire(dir.path())?);
+    Ok(())
 }
 impl Drop for Actors2 {
     fn drop(&mut self) {

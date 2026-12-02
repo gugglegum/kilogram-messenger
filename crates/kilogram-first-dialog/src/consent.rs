@@ -130,6 +130,8 @@ pub struct State {
     pub proposal: Option<Reference>,
     pub final_artifact: Option<Reference>,
     pub slots: [Slot; 2],
+    #[serde(default,skip_serializing_if="std::ops::Not::not")]
+    pub cleanup_blocked: bool,
 }
 impl State {
     pub fn validate(&self) -> Result<()> {
@@ -349,6 +351,7 @@ fn freeze(setup: &mut Setup, nb: u64, ttl: u64) -> Result<Inputs> {
             proposal: None,
             final_artifact: None,
             slots: Default::default(),
+            cleanup_blocked:false,
         })
     })?;
     Ok(inputs)
@@ -646,6 +649,7 @@ pub fn select(setup: &mut Setup, e: &Envelope) -> Result<()> {
 }
 /// Check references and crypto on reopen, but do not claim repository installation.
 pub fn review(setup: &Setup, time: bool) -> Result<()> {
+    ensure!(!setup.record.consent.as_ref().is_some_and(|s|s.cleanup_blocked),"Consent helper cleanup unconfirmed");
     if setup.record.consent.is_none() {
         return Ok(());
     }
@@ -825,7 +829,12 @@ pub fn execute(
     action: Action,
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
-    execute_with(setup, exe, action, cancel, |_| Ok(()))
+    let result=execute_with(setup, exe, action, cancel, |_| Ok(()));
+    if result.as_ref().err().is_some_and(|e|e.downcast_ref::<helper::HelperError>()==Some(&helper::HelperError::CleanupUnconfirmed)) {
+        setup.pre_spawn_cleanup_unconfirmed=true;
+        change(setup,|s|s.cleanup_blocked=true)?;
+    }
+    result
 }
 fn execute_with(
     setup: &mut Setup,
@@ -847,6 +856,7 @@ fn execute_with(
     }
     let inputs = get_inputs(setup, true)?;
     review(setup, true)?;
+    if let Some(store)=setup.account_store(){store.begin_install(&setup.record)?;}
     if matches!(action, Action::Import) {
         let state = setup.record.consent.as_ref().context("Consent")?;
         let e = Envelope::decode(
@@ -884,7 +894,7 @@ fn execute_with(
                 path.into_os_string(),
             ];
             failed_helper(
-                helper::public_command(exe, &args, cancel.clone()),
+                if let Some(store)=setup.account_store(){store.install(&setup.record,raw)}else{helper::public_command(exe,&args,cancel.clone())},
                 || change(setup, |s| s.slots[slot].importing = Outcome::Failed),
                 "Local import not confirmed. Stop the messaging runtime if it holds this account; retry the same finals. Existing files were preserved.",
             )?;

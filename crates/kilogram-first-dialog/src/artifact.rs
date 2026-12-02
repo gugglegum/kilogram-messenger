@@ -6,7 +6,7 @@ use kilogram_protocol::ordered_dialog_v2 as wire;
 use serde::{Deserialize, Serialize};
 
 pub const FILE_CAP: usize = 512 * 1024;
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 pub fn id() -> Result<String> {
@@ -23,7 +23,7 @@ pub(super) fn canonical_id(s: &str) -> Result<()> {
     );
     Ok(())
 }
-pub(super) fn unhex(s: &str, cap: usize) -> Result<Vec<u8>> {
+pub fn unhex(s: &str, cap: usize) -> Result<Vec<u8>> {
     ensure!(
         s.len() <= 2 * cap && s.len().is_multiple_of(2) && s.is_ascii(),
         "Public artifact byte cap"
