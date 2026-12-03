@@ -11,6 +11,7 @@ use thiserror::Error;
 
 mod key_provider;
 mod key_recovery;
+pub mod local_save;
 mod vault;
 #[cfg(all(windows, feature = "verification-state-lock-adoption"))]
 pub mod verification_lock;
