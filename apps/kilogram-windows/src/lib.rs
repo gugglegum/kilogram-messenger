@@ -15,6 +15,7 @@ use eframe::egui;
 use kilogram_bootstrap_contract::{DesktopBootstrapOutput, MAX_DESKTOP_BOOTSTRAP_OUTPUT_BYTES};
 mod fresh_onboarding;
 mod account_desktop;
+mod fonts;
 use kilogram_identity::{AccountDeviceListSnapshot, AccountId, AccountRecoveryPhrase, DeviceId};
 use kilogram_runtime_ipc::{
     MAX_RUNTIME_IPC_CONVERSATION_PAGE_SIZE, MAX_RUNTIME_IPC_PEER_CAPABILITY_PAGE_SIZE,
@@ -108,6 +109,7 @@ pub fn run() -> eframe::Result {
         "Kilogram",
         native_options,
         Box::new(move |creation_context| {
+            fonts::install(&creation_context.egui_ctx);
             if let Some(account_options)=account_options{Ok(Box::new(account_desktop::AccountDesktopApp::new(creation_context,account_options,app_outcome)))}
             else if let Some(options)=options{Ok(Box::new(KilogramApp::new(creation_context,options)))}
             else{Err("Missing desktop mode".into())}

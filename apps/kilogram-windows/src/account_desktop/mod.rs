@@ -20,6 +20,8 @@ use draft::Draft;
 mod tests;
 #[cfg(test)]
 mod contact_status_tests;
+#[cfg(test)]
+mod unicode_tests;
 macro_rules! qualify_widget {
     ($app:expr,$tag:expr,$response:expr) => {
         #[cfg(debug_assertions)]

@@ -1,0 +1,37 @@
+{
+  "v": 1,
+  "cjk_tag": "Sans2.004",
+  "cjk_commit": "523d033d6cb47f4a80c58a35753646f5c3608a78",
+  "emoji_distributor_commit": "8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5",
+  "fonts": [
+    {
+      "file": "NotoSansCJKsc-Regular.otf",
+      "family": "Noto Sans CJK SC",
+      "version": "Version 2.004;hotconv 1.0.118;makeotfexe 2.5.65603",
+      "copyright": "© 2014-2021 Adobe (http://www.adobe.com/).",
+      "postscript_name": "NotoSansCJKsc-Regular",
+      "source_url": "https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf",
+      "sha256": "2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b",
+      "bytes": 16437364,
+      "license": "OFL-1.1",
+      "modified_or_subset_by_Kilogram": false
+    },
+    {
+      "file": "NotoEmoji.ttf",
+      "family": "Noto Emoji",
+      "version": "Version 3.002",
+      "copyright": "Copyright 2013 Google LLC",
+      "postscript_name": "NotoEmoji-Regular",
+      "source_url": "https://raw.githubusercontent.com/google/fonts/8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5/ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf",
+      "sha256": "de6c18832938afc99caf132b39d6a30a19bac7f2e812e28db2535b4608d27551",
+      "bytes": 1982596,
+      "license": "OFL-1.1",
+      "modified_or_subset_by_Kilogram": false
+    }
+  ],
+  "loading": "Embedded unchanged bytes; egui fallback; no runtime network/system-font/file lookup",
+  "license_files": {
+    "OFL-CJK.txt": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2",
+    "OFL-Emoji.txt": "500bb1ccf43df7bbb522112f9133a52b16e1c35e809632f5d8609b179152de5b"
+  }
+}
