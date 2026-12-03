@@ -6,6 +6,7 @@ fn author_value(n: u64) -> Vec<u8> {
 #[test]
 fn indexed_component_projection_codec_and_caps() -> TestResult {
     let value = ProjectionValue {
+        attachment: None,
         text: "x".repeat(4096),
         binding: vec![5; 2304],
     }
@@ -20,6 +21,7 @@ fn indexed_component_projection_codec_and_caps() -> TestResult {
     assert!(ProjectionValue::decode(&invalid).is_err());
     assert!(
         ProjectionValue {
+            attachment: None,
             text: "x".repeat(4097),
             binding: vec![]
         }

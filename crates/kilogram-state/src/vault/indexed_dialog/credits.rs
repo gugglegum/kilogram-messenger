@@ -59,6 +59,12 @@ pub enum CreditAction {
         original_auth: Id,
         admission_auth: Id,
     },
+    QueueFile {
+        context: u8,
+        sequence: u64,
+        id: Id,
+        body: HistoryAttachment,
+    },
 }
 impl CreditAction {
     pub(super) fn input_bound(&self) -> Result<usize> {
@@ -68,6 +74,12 @@ impl CreditAction {
                     return Err(Error::Bound("queue input"));
                 }
                 body.len()
+            }
+            Self::QueueFile { body, .. } => {
+                if body.as_bytes().len() > 4096 {
+                    return Err(Error::Bound("file queue input"));
+                }
+                body.as_bytes().len()
             }
             Self::Pending { body, .. } => {
                 if body.len() > 16 * 1024 {
@@ -585,6 +597,37 @@ fn cost<
     w.settled[usize::from(c)] = true;
     Ok(total)
 }
+fn write_queue_ticket<
+    N: ReadableTable<&'static [u8], &'static [u8]>,
+    V: ReadableTable<&'static [u8], &'static [u8]>,
+>(
+    w: &mut Work<'_, N, V>,
+    c: u8,
+    sequence: u64,
+    id: Id,
+    body: Vec<u8>,
+) -> Result<()> {
+    let key = key(c, Namespace::Queue, sequence)?;
+    let ticket = Ticket {
+        stage: 1,
+        admission_paid: 0,
+        captures: None,
+        id,
+        repair: false,
+        head: false,
+        body,
+    };
+    let raw = ticket.encode();
+    if let Some(old) = w.get(key)? {
+        return if old == raw {
+            Ok(())
+        } else {
+            Err(Error::Conflict)
+        };
+    }
+    w.put(key, &raw, FRAME_CREDIT, true)
+}
+
 pub(super) fn apply<
     N: ReadableTable<&'static [u8], &'static [u8]>,
     V: ReadableTable<&'static [u8], &'static [u8]>,
@@ -602,24 +645,19 @@ pub(super) fn apply<
             if body.len() > 4096 || std::str::from_utf8(&body).is_err() {
                 return Err(Error::Bound("queue body"));
             }
-            let k = key(c, Namespace::Queue, sequence)?;
-            let t = Ticket {
-                stage: 1,
-                admission_paid: 0,
-                captures: None,
-                id,
-                repair: false,
-                head: false,
-                body,
-            };
-            let raw = t.encode();
-            if let Some(old) = w.get(k)? {
-                if old == raw {
-                    return Ok(());
-                }
-                return Err(Error::Conflict);
+            write_queue_ticket(w, c, sequence, id, body)?;
+        }
+        CreditAction::QueueFile {
+            context: c,
+            sequence,
+            id,
+            body,
+        } => {
+            if w.root.layout != RootLayout::RuntimeAttachments9 {
+                return Err(Error::UnsupportedRuntimeProfile);
             }
-            w.put(k, &raw, FRAME_CREDIT, true)?;
+            body.event(w.root.context_id(c)?)?;
+            write_queue_ticket(w, c, sequence, id, body.as_bytes().to_vec())?;
         }
         CreditAction::Grant {
             context: c,
@@ -753,7 +791,7 @@ pub(super) fn apply<
             let bytes = w
                 .get(Key::hash(c, Namespace::Projection, event)?)?
                 .ok_or(Error::Integrity("materialized projection missing"))?;
-            if ProjectionValue::decode(&bytes)?.text.as_bytes() != queued.body {
+            if ProjectionValue::decode(&bytes)?.body_bytes() != queued.body {
                 return Err(Error::Conflict);
             }
             let cost = cost(w, c, event, &records, false)?;

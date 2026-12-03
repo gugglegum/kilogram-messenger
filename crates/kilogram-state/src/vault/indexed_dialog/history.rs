@@ -367,7 +367,7 @@ impl IndexedDialogVault {
         if candidate.row.id != event {
             return Err(Error::Integrity("history point Lane mismatch"));
         }
-        Ok((binding.kind == 3).then_some(candidate.row))
+        Ok(kilogram_protocol::ordered_dialog_v2::is_user_event(binding.kind).then_some(candidate.row))
     }
     pub fn history_request(
         &mut self,
@@ -450,20 +450,38 @@ impl<
         c: u8,
         id: Id,
         view: &Id,
-    ) -> Result<Option<(Binding, String)>> {
+    ) -> Result<Option<(Binding, HistoryBody)>> {
         let Some(raw) = self.hget(Key::hash(c, Namespace::Projection, id)?)? else {
             return Ok(None);
         };
         let projection = ProjectionValue::decode(&raw)?;
         let binding = Binding::decode(&projection.binding)?;
-        if binding.view != *view || (binding.kind != 3 && !projection.text.is_empty()) {
+        if binding.view != *view || !kilogram_protocol::ordered_dialog_v2::is_user_event(binding.kind) && !projection.text.is_empty()
+            || (binding.kind == 4) != projection.attachment.is_some()
+            || (binding.kind == 4 && self.root.layout != RootLayout::RuntimeAttachments9)
+        {
             return Err(Error::Integrity("history projection view/kind"));
         }
         if self.history2_bound_view(c)? {
             let source = self.hrequired(Key::hash(c, Namespace::Event, id)?)?;
             self.history2_source_check(c, id, &binding, &source)?;
         }
-        Ok(Some((binding, projection.text)))
+        let body = match projection.attachment {
+            Some(attachment) => HistoryBody::File(attachment),
+            None => HistoryBody::Text(projection.text),
+        };
+        Ok(Some((binding, body)))
+    }
+
+    pub(super) fn history_file(&mut self, c: u8, id: Id) -> Result<Option<HistoryAttachment>> {
+        let (_, heads) = self.history_view(c)?;
+        let Some((binding, HistoryBody::File(file))) = self.history_projection(c, id, &heads.view)? else {
+            return Ok(None);
+        };
+        if self.history_candidate(c, binding.role, binding.ordinal, &heads.view, heads.frontiers)?.row.id != id {
+            return Err(Error::Integrity("file history Lane correspondence"));
+        }
+        Ok(Some(file))
     }
     fn history_candidate(
         &mut self,
@@ -479,7 +497,7 @@ impl<
             return Err(Error::Integrity("history candidate frontier"));
         }
         let id = id_value(&self.hrequired(lane(c, role, n)?)?)?;
-        let (binding, text) = self
+        let (binding, body) = self
             .history_projection(c, id, view)?
             .ok_or(Error::Integrity("history projection missing"))?;
         if binding.role != role || binding.ordinal != n {
@@ -499,7 +517,7 @@ impl<
             let (parent, _) = self
                 .history_projection(c, p.event, view)?
                 .ok_or(Error::Integrity("history parent missing"))?;
-            if parent.kind != 3
+            if !kilogram_protocol::ordered_dialog_v2::is_user_event(parent.kind)
                 || parent.role != p.role
                 || parent.ordinal != p.ordinal
                 || id_value(&self.hrequired(lane(c, p.role, p.ordinal)?)?)? != p.event
@@ -507,6 +525,18 @@ impl<
                 return Err(Error::Integrity("history parent mapping"));
             }
         }
+        let (text, attachment) = match body {
+            HistoryBody::Text(text) => (text, None),
+            HistoryBody::File(file) => {
+                let event = file.event(self.root.context_id(c)?)?;
+                let descriptor = event.descriptor;
+                (String::new(), Some(HistoryAttachmentView {
+                    attachment: descriptor.attachment_id,
+                    name: descriptor.metadata.name().to_owned(),
+                    size: descriptor.metadata.size(),
+                }))
+            }
+        };
         let row = HistoryRow {
             id,
             role,
@@ -514,6 +544,7 @@ impl<
             sequence: binding.sequence,
             request: binding.request,
             text,
+            attachment,
         };
         Ok(Candidate { row, binding })
     }
@@ -522,7 +553,7 @@ impl<
         c: u8,
         request: [u8; 16],
         view: &Id,
-    ) -> Result<Option<(RequestRecord, String)>> {
+    ) -> Result<Option<(RequestRecord, HistoryBody)>> {
         let Some(raw) = self.hget(Key::request(c, request)?)? else {
             return Ok(None);
         };
@@ -530,12 +561,12 @@ impl<
         if record.request != request {
             return Err(Error::Integrity("history request key"));
         }
-        let text = if let Some(event) = record.event {
-            let (binding, text) = self
+        let body = if let Some(event) = record.event {
+            let (binding, body) = self
                 .history_projection(c, event, view)?
                 .ok_or(Error::Integrity("history request Event"))?;
             let identity = Identity::decode(&self.hrequired(identity_key(c)?)?)?;
-            if binding.kind != 3
+            if binding.kind != record.kind
                 || binding.request != request
                 || binding.role != identity.init.own_role
                 || id_value(&self.hrequired(lane(c, binding.role, binding.ordinal)?)?)? != event
@@ -546,7 +577,7 @@ impl<
                 event,
                 &self.hrequired(Key::hash(c, Namespace::Event, event)?)?,
             )?;
-            text
+            body
         } else {
             let raw = self.hrequired(Key::ordinal(c, Namespace::Queue, record.queue)?)?;
             let (id, body) = credits::history_ticket(&raw, 1)?;
@@ -555,47 +586,67 @@ impl<
             if id != handle {
                 return Err(Error::Integrity("history Queue request"));
             }
-            String::from_utf8(body).map_err(|_| Error::Integrity("history Queue text"))?
+            if record.kind == 4 && self.root.layout == RootLayout::RuntimeAttachments9 {
+                HistoryBody::File(HistoryAttachment::from_bytes(body)?)
+            } else if record.kind == 3 {
+                HistoryBody::Text(String::from_utf8(body).map_err(|_| Error::Integrity("history Queue text"))?)
+            } else {
+                return Err(Error::Integrity("history Queue kind"));
+            }
         };
-        if hash_parts(b"kg:history2:request-body\0", &[text.as_bytes()]) != record.body_hash {
+        if body.kind() != record.kind || body.digest(self.root.context_id(c)?)? != record.body_hash {
             return Err(Error::Integrity("history request body"));
         }
-        Ok(Some((record, text)))
+        Ok(Some((record, body)))
     }
     pub(in crate::vault::indexed_dialog) fn runtime_request(
         &mut self,
         c: u8,
         request: [u8; 16],
-    ) -> Result<Option<(HistoryRequestOutcome, String)>> {
+    ) -> Result<Option<(HistoryRequestOutcome, HistoryBody)>> {
         let (_, heads) = self.history_view(c)?;
         let value = self.history_request_record(c, request, &heads.view)?;
-        if self.root.layout == RootLayout::RuntimeContacts8 {
+        if self.root.layout.is_contacts() {
             let mut key = Key::request(c, request)?;
             key.namespace = Namespace::GlobalRequest;
             if let Some(global) = self.hget(key)? {
-                if global.len() == 64 && global[..32] != self.root.context_id(c)? {
+                let (context, kind, digest) = decode_global_request(&global)?;
+                if context != self.root.context_id(c)? {
                     return Err(Error::Conflict);
                 }
-                if global.len() != 64
-                    || global[..32] != self.root.context_id(c)?
-                    || value
-                        .as_ref()
-                        .is_none_or(|(record, _)| global[32..] != record.body_hash)
+                if value.as_ref().is_none_or(|(record, _)| kind != record.kind || digest != record.body_hash)
                 {
                     return Err(Error::Integrity("global/context request correspondence"));
                 }
             }
         }
         Ok(value).map(|value| {
-            value.map(|(record, text)| {
+            value.map(|(record, body)| {
                 (
                     HistoryRequestOutcome {
                         queue_sequence: record.queue,
                         event: record.event,
                     },
-                    text,
+                    body,
                 )
             })
         })
     }
+}
+
+pub(super) fn decode_global_request(raw: &[u8]) -> Result<(Id, u8, Id)> {
+    let mut reader = Reader::new(raw);
+    let kind = if raw.len() == 64 {
+        3
+    } else if reader.byte()? == 1 {
+        let kind = reader.byte()?;
+        if kind == kilogram_protocol::attachments_v1::FILE_KIND { kind }
+        else { return Err(Error::Integrity("global request kind")); }
+    } else {
+        return Err(Error::Integrity("global request version"));
+    };
+    let context = reader.id()?;
+    let digest = reader.id()?;
+    reader.end()?;
+    Ok((context, kind, digest))
 }

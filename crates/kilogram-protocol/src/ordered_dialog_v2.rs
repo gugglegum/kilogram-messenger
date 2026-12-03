@@ -5,6 +5,9 @@ pub use crate::ordered_dialog_v1::{
 use kilogram_identity::{DeviceId, DeviceIdentity};
 pub use kilogram_ratchet::ordered_v2::{ClosedTail, Expected};
 use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::attachments_v1::{self, FILE_KIND, FileEvent1};
 
 mod authority;
 mod existing;
@@ -93,6 +96,8 @@ pub enum Error {
     Profile(#[from] crate::ordered_dialog_v1::Error),
     #[error(transparent)]
     Identity(#[from] kilogram_identity::IdentityError),
+    #[error(transparent)]
+    Attachment(#[from] attachments_v1::Error),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 fn require(ok: bool, reason: &'static str) -> Result<()> {
@@ -127,6 +132,10 @@ pub fn parse_expected(value: &Value) -> Result<Expected> {
         }),
     })
 }
+pub fn is_user_event(kind: u8) -> bool {
+    matches!(kind, 3 | FILE_KIND)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Core2 {
     pub c: Id,
@@ -167,7 +176,9 @@ impl Core2 {
     pub fn parse(value: &Value) -> Result<Self> {
         let f = value.fields(15)?;
         require(
-            f[0].uint()? == 2 && f[5].uint()? <= 1 && (1..=3).contains(&f[9].uint()?),
+            f[0].uint()? == 2
+                && f[5].uint()? <= 1
+                && (1..=u64::from(FILE_KIND)).contains(&f[9].uint()?),
             "Core version/role/kind",
         )?;
         let sid = f[4].bytes()?;
@@ -201,7 +212,7 @@ impl Core2 {
             if core.n == 0 {
                 core.kind == core.role + 1 && core.previous.is_none() && core.parents.is_empty()
             } else {
-                core.kind == 3 && core.previous.is_some()
+                is_user_event(core.kind) && core.previous.is_some()
             },
             "genesis/predecessor",
         )?;
@@ -395,29 +406,30 @@ impl VerifiedEvent2 {
     }
     /// Call only with the successful native trial plaintext. It does not itself perform a MAC.
     pub fn verify_inner(&self, raw: &[u8]) -> Result<VerifiedPayload2> {
-        let v = decode2(raw, WireLimit2::Inner)?;
+        let v = Zeroizing::new(decode2(raw, WireLimit2::Inner)?);
         let f = v.fields(3)?;
         require(
             f[0].uint()? == 2 && f[1] == self.0.core.value(),
             "inner Core/version",
         )?;
-        validate_payload(self.0.core.kind, &f[2])?;
-        Ok(VerifiedPayload2(f[2].clone()))
+        validate_payload(&self.0.core, &f[2])?;
+        Ok(VerifiedPayload2(Zeroizing::new(f[2].clone())))
     }
 }
-pub struct VerifiedPayload2(Value);
+pub struct VerifiedPayload2(Zeroizing<Value>);
 impl VerifiedPayload2 {
     pub fn value(&self) -> &Value {
         &self.0
     }
 }
 pub fn inner2(core: &Core2, payload: Value) -> Result<Vec<u8>> {
+    let value = Zeroizing::new(a([u(2), core.value(), payload]));
     Core2::parse(&core.value())?;
-    validate_payload(core.kind, &payload)?;
-    Ok(encode(&a([u(2), core.value(), payload]), MAX_INNER)?)
+    validate_payload(core, &value.fields(3)?[2])?;
+    Ok(encode(&value, MAX_INNER)?)
 }
-fn validate_payload(kind: u8, payload: &Value) -> Result<()> {
-    match kind {
+fn validate_payload(core: &Core2, payload: &Value) -> Result<()> {
+    match core.kind {
         1 => {
             let f = payload.fields(4)?;
             for x in &f[..3] {
@@ -441,6 +453,9 @@ fn validate_payload(kind: u8, payload: &Value) -> Result<()> {
             let f = payload.fields(1)?;
             WireLimit2::Text.check_len(f[0].bytes()?.len())?;
             f[0].text()?;
+        }
+        FILE_KIND => {
+            FileEvent1::parse_payload(payload, core.c)?;
         }
         _ => return Err(Error::Invalid("payload kind")),
     }

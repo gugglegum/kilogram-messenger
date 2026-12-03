@@ -338,7 +338,11 @@ impl Guard2 {
             || event.previous != lane.last
             || lane.sequence.is_some_and(|s| event.sequence <= s)
             || event.index != event.expected.index
-            || event.kind != if event.n == 0 { role + 1 } else { 3 }
+            || if event.n == 0 {
+                event.kind != role + 1
+            } else {
+                !matches!(event.kind, 3 | 4)
+            }
             || (event.kind == 1) != (event.native_kind == 0)
             || event.native_kind > 1
         {

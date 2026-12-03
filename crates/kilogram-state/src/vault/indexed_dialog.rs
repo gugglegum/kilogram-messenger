@@ -16,6 +16,11 @@ macro_rules! profiled {
 }
 #[path = "indexed_dialog/backend.rs"]
 mod backend;
+#[path = "indexed_dialog/attachment_store.rs"]
+pub mod attachment_store;
+#[path = "indexed_dialog/attachments.rs"]
+mod attachments;
+pub use attachments::{AttachmentChange, AttachmentCopy, AttachmentState, DownloadProblem, ExportIssue, ExportResult, ExportReview};
 #[path = "indexed_dialog/contacts.rs"]
 pub mod contacts;
 #[path = "indexed_dialog/contacts_root.rs"]
@@ -67,7 +72,7 @@ pub use history::protocol2::{
 pub use history::{HistoryPage, HistoryPosition};
 pub use history_cursor::HistoryCursor;
 pub use history_types::{
-    HistoryAuth, HistoryCapture, HistoryExtras, HistoryInit, HistoryNativeTransition,
+    HistoryAttachment, HistoryAttachmentView, HistoryAuth, HistoryBody, HistoryCapture, HistoryExtras, HistoryInit, HistoryNativeTransition,
     HistoryOperation, HistoryParent, HistoryPending, HistoryReadStats, HistoryRepair,
     HistoryRequestOutcome, HistoryRow, HistoryScope, HistorySeen, PreparedReadable,
 };
@@ -290,6 +295,12 @@ enum RootLayout {
     Runtime6,
     Migrated7,
     RuntimeContacts8,
+    RuntimeAttachments9,
+}
+impl RootLayout {
+    fn is_contacts(self) -> bool {
+        matches!(self, Self::RuntimeContacts8 | Self::RuntimeAttachments9)
+    }
 }
 
 #[derive(Clone)]
@@ -310,7 +321,7 @@ struct Root {
 }
 impl Root {
     fn encode(&self) -> Zeroizing<Vec<u8>> {
-        if self.layout == RootLayout::RuntimeContacts8 {
+        if self.layout.is_contacts() {
             return self.encode_contacts();
         }
         let mut out = Zeroizing::new(Vec::with_capacity(8192));
@@ -318,7 +329,7 @@ impl Root {
             RootLayout::Component5 => out.push(5),
             RootLayout::Runtime6 => out.extend_from_slice(b"\x06KGOD2RT\0\x00\x01"),
             RootLayout::Migrated7 => out.extend_from_slice(b"\x07KGOD2MG\0\x00\x01"),
-            RootLayout::RuntimeContacts8 => return self.encode_contacts(),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 => return self.encode_contacts(),
         }
         for id in [
             self.incarnation,
@@ -346,7 +357,7 @@ impl Root {
         if raw.len() > 32 * 1024 {
             return Err(Error::Integrity("anchor cap"));
         }
-        if raw.first() == Some(&8) {
+        if matches!(raw.first(), Some(8 | 9)) {
             return Self::decode_contacts(raw);
         }
         let mut r = Reader::new(raw);
@@ -411,7 +422,7 @@ impl Root {
         Ok((used, reserved))
     }
     fn check(&self) -> Result<()> {
-        if self.layout == RootLayout::RuntimeContacts8 {
+        if self.layout.is_contacts() {
             return self.check_contacts();
         }
         // Legacy codecs/owners must never silently discard extended accounting.
@@ -467,7 +478,7 @@ impl Root {
                     return Err(Error::Integrity("migrated root layout"));
                 }
             }
-            RootLayout::RuntimeContacts8 => return Err(Error::UnsupportedRuntimeProfile),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 => return Err(Error::UnsupportedRuntimeProfile),
         }
         let (used, reserved) = self.totals()?;
         for c in 0..2 {
@@ -771,7 +782,7 @@ impl IndexedDialogVault {
         }
         if root.layout != expected_layout
             && !(expected_layout == RootLayout::Runtime6
-                && root.layout == RootLayout::RuntimeContacts8)
+                && root.layout.is_contacts())
         {
             return Err(Error::UnsupportedRuntimeProfile);
         }
@@ -1015,7 +1026,7 @@ impl IndexedDialogVault {
             RootLayout::Runtime6 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
-            RootLayout::RuntimeContacts8 => {
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
             RootLayout::Migrated7 => {
@@ -1163,7 +1174,7 @@ impl IndexedDialogVault {
         // retain a separate 32 MiB arena while this single writer is in flight.
         let runtime_buffers = if matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8
+            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9
         ) {
             32 * 1024 * 1024
         } else {
@@ -1487,14 +1498,14 @@ impl<
     }
     fn check_key(&self, key: Key) -> Result<()> {
         if key.namespace == Namespace::Account {
-            if self.root.layout != RootLayout::RuntimeContacts8
+            if !self.root.layout.is_contacts()
                 || usize::from(key.context) != contacts::MAX_CONTEXTS
             {
                 return Err(Error::Bound("account metadata layout"));
             }
         } else {
             self.root.context_id(key.context)?;
-            if self.root.layout != RootLayout::RuntimeContacts8
+            if !self.root.layout.is_contacts()
                 && (key.slot()? >= types::LEGACY_ROOTS
                     || matches!(
                         key.namespace,
@@ -1584,7 +1595,7 @@ impl<
             return Err(Error::Integrity("value digest/length"));
         }
         if (key.namespace.author() || key.namespace == Namespace::GlobalRequest)
-            && (plain.len() != 64 || plain[..32] != self.root.context_id(owner)?)
+            && !self.valid_global_scope(key.namespace, owner, &plain)?
         {
             return Err(Error::Integrity("author scope"));
         }
@@ -1593,6 +1604,14 @@ impl<
             .insert(scope, key.bytes, root, version, Some(plain));
         Ok(Some(result))
     }
+    fn valid_global_scope(&self, namespace: Namespace, owner: u8, value: &[u8]) -> Result<bool> {
+        let context = self.root.context_id(owner)?;
+        if namespace == Namespace::GlobalRequest && self.root.layout == RootLayout::RuntimeAttachments9 {
+            return Ok(history::decode_global_request(value)?.0 == context);
+        }
+        Ok(value.len() == 64 && value[..32] == context)
+    }
+
     fn copy_verified_value(
         &mut self,
         key: Key,
@@ -1604,7 +1623,7 @@ impl<
             .copy(key.slot()? as u8, key.bytes, root)?;
         if let (Some(version), Some(value)) = (version, value.as_ref())
             && (key.namespace.author() || key.namespace == Namespace::GlobalRequest)
-            && (value.len() != 64 || value[..32] != self.root.context_id(version.owner)?)
+            && !self.valid_global_scope(key.namespace, version.owner, value)?
         {
             return Err(Error::Integrity("cached Author scope"));
         }
@@ -1675,9 +1694,6 @@ impl<
         if key.namespace == Namespace::Admission && (value.len() != 65 || value[0] != 5) {
             return Err(Error::Bound("admission value"));
         }
-        if key.namespace == Namespace::GlobalRequest && value.len() != 64 {
-            return Err(Error::Bound("global request value"));
-        }
         if key.namespace == Namespace::Projection {
             ProjectionValue::decode(value)?;
         }
@@ -1711,7 +1727,7 @@ impl<
             }
         }
         if (key.namespace.author() || key.namespace == Namespace::GlobalRequest)
-            && (value.len() != 64 || value[..32] != self.root.context_id(key.context)?)
+            && !self.valid_global_scope(key.namespace, key.context, value)?
         {
             return Err(Error::Bound("author context/EventId value"));
         }

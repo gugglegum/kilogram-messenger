@@ -2,7 +2,7 @@
 pub use crate::peer_chat::desktop::{
     AccountView, ActionReceipt, AppHandle, CancelOffer, ChoiceRef, CloseReport, ContactRef,
     ContactSetup, ContactView, ConversationView, Decision, DecisionKind, DecisionOffer, DecisionView, DraftRef,
-    DraftWrite, HistoryBatch, HistoryRow, Lifecycle, OpenOptions, OwnerView, PageRef, PendingSend,
+    DraftWrite, FileCard, FileStatus, HistoryAttachment, HistoryBatch, HistoryRow, Lifecycle, OpenOptions, OwnerView, PageRef, PendingSend,
     PresentedCancel, PresentedDecision, PresentedTarget, RecoveryWords, SendPresentation, SendRef,
     SendState, SendUpdate, TargetOffer,
 };

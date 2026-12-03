@@ -433,6 +433,14 @@ pub struct HistoryRow {
     pub ordinal: u64,
     pub text: Zeroizing<String>,
     pub incoming: bool,
+    pub attachment: Option<HistoryAttachment>,
+}
+
+#[derive(Clone)]
+pub struct HistoryAttachment {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
 }
 #[derive(Clone)]
 pub struct PageRef {

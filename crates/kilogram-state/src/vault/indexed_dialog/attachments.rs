@@ -1,0 +1,795 @@
+//! Account-owned catalogue and exact IO transitions. Ciphertext only enters the
+//! readable store after the joined worker and repository agree on the lease.
+
+use super::*;
+use kilogram_protocol::attachments_v1::{CHUNK_SIZE, MAX_CHUNKS, MAX_SIZE, SEALED_OVERHEAD};
+use serde::{Deserialize, Serialize};
+
+pub(super) const CAPACITY: usize = 256 * 1024;
+const QUOTA: u64 = 1024 * 1024 * 1024;
+const UNIT: u64 = 64 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub enum AttachmentState {
+    Importing,
+    Ready(HistoryAttachment),
+    Outgoing {
+        request: [u8; 16],
+    },
+    Downloading {
+        event: Id,
+        manifest: bool,
+        chunks: [u64; 8],
+        paused: bool,
+    },
+    Verified {
+        event: Id,
+    },
+    Retiring,
+    DownloadBlocked {
+        event: Id,
+        manifest: bool,
+        chunks: [u64; 8],
+        reason: DownloadProblem,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DownloadProblem {
+    Unavailable,
+    Storage,
+    Cleanup,
+    Integrity,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AttachmentCopy {
+    pub object: Id,
+    pub context: u8,
+    pub attachment: Id,
+    pub size: u64,
+    pub revision: u64,
+    pub state: AttachmentState,
+    pub verified_peer: Option<Vec<u8>>,
+    pub verification_reported: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ExportResult {
+    Pending,
+    Saved,
+    Refused,
+    Unknown,
+    Conflict,
+    Cancelled,
+    WithCleanup {
+        primary: ExportIssue,
+        temporary_name: Option<String>,
+        os_error: Option<i32>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ExportIssue {
+    Unknown,
+    Refused,
+    Conflict,
+    Cancelled,
+}
+
+impl ExportResult {
+    pub fn requires_review(&self) -> bool {
+        matches!(self, Self::Unknown | Self::WithCleanup { .. })
+    }
+
+    fn settled(&self) -> bool {
+        !matches!(self, Self::Pending) && !self.requires_review()
+    }
+}
+
+pub struct ExportReview {
+    pub id: Id,
+    pub destination: String,
+    pub result: ExportResult,
+    pub orphaned: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Export {
+    id: Id,
+    object: Id,
+    destination: String,
+    replace: bool,
+    result: ExportResult,
+}
+
+#[derive(Clone, Serialize)]
+pub enum AttachmentChange {
+    SaveFeature {
+        context: u8,
+        id: Id,
+        proof: Vec<u8>,
+    },
+    ReserveImport {
+        context: u8,
+        object: Id,
+        attachment: Id,
+        size: u64,
+    },
+    FinishImport {
+        object: Id,
+        revision: u64,
+        file: HistoryAttachment,
+    },
+    BeginDownload {
+        context: u8,
+        object: Id,
+        event: Id,
+    },
+    DownloadPause {
+        object: Id,
+        revision: u64,
+        paused: bool,
+    },
+    ManifestStored {
+        object: Id,
+        revision: u64,
+    },
+    ChunkStored {
+        object: Id,
+        revision: u64,
+        index: usize,
+    },
+    Verified {
+        object: Id,
+        revision: u64,
+    },
+    PeerVerified {
+        object: Id,
+        revision: u64,
+        proof: Vec<u8>,
+    },
+    VerificationReported {
+        object: Id,
+        revision: u64,
+    },
+    BeginExport {
+        object: Id,
+        revision: u64,
+        id: Id,
+        destination: String,
+        replace: bool,
+    },
+    FinishExport {
+        id: Id,
+        result: ExportResult,
+    },
+    Retire {
+        object: Id,
+        revision: u64,
+    },
+    Removed {
+        object: Id,
+        revision: u64,
+    },
+    AcknowledgeExport {
+        context: u8,
+        id: Id,
+        manual: bool,
+    },
+    RecoverExports,
+    BlockDownload {
+        object: Id,
+        revision: u64,
+        reason: DownloadProblem,
+    },
+    #[cfg(test)]
+    SeedVerifiedCopy {
+        context: u8,
+        object: Id,
+    },
+    #[cfg(test)]
+    DetachLegacyCopy {
+        object: Id,
+    },
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Catalogue {
+    copies: Vec<AttachmentCopy>,
+    exports: Vec<Export>,
+}
+
+fn catalogue_key() -> Result<Key> {
+    Key::hash(
+        contacts::MAX_CONTEXTS as u8,
+        Namespace::Account,
+        *blake3::hash(b"kg:attachment-catalogue/v1\0").as_bytes(),
+    )
+}
+
+fn proof_key(c: u8, proof: Id) -> Result<Key> {
+    key(c, &[b"attachment-proof/v1/", proof.as_slice()].concat())
+}
+
+fn count(size: u64) -> usize {
+    size.div_ceil(CHUNK_SIZE as u64) as usize
+}
+
+fn charge(size: u64) -> u64 {
+    let tail = size % CHUNK_SIZE as u64;
+    let full = size / CHUNK_SIZE as u64;
+    full * (CHUNK_SIZE as u64 + SEALED_OVERHEAD as u64).next_multiple_of(UNIT)
+        + if tail == 0 {
+            0
+        } else {
+            (tail + SEALED_OVERHEAD as u64).next_multiple_of(UNIT)
+        }
+        + 2 * UNIT
+}
+
+impl Catalogue {
+    fn check(&self, root: &Root) -> Result<()> {
+        if self.copies.len() > 64 || self.exports.len() > 64 {
+            return Err(Error::Quota);
+        }
+        let mut objects = BTreeSet::new();
+        let mut attachments = BTreeSet::new();
+        let mut charged = 0;
+        for copy in &self.copies {
+            root.context_id(copy.context)?;
+            if copy.size > MAX_SIZE
+                || copy.revision == 0
+                || !objects.insert(copy.object)
+                || !attachments.insert(copy.attachment)
+            {
+                return Err(Error::Conflict);
+            }
+            charged += charge(copy.size);
+        }
+        if charged > QUOTA {
+            return Err(Error::Quota);
+        }
+        for importing in [true, false] {
+            let mut active = [0; contacts::MAX_RELATIONSHIPS];
+            for copy in &self.copies {
+                let tracked = if importing {
+                    matches!(
+                        copy.state,
+                        AttachmentState::Importing | AttachmentState::Ready(_)
+                    )
+                } else {
+                    matches!(
+                        copy.state,
+                        AttachmentState::Downloading { .. }
+                            | AttachmentState::DownloadBlocked { .. }
+                    )
+                };
+                if tracked {
+                    active[usize::from(copy.context) / 2] += 1;
+                }
+            }
+            if active.iter().any(|total| *total > 2) {
+                return Err(Error::Quota);
+            }
+        }
+        Ok(())
+    }
+
+    fn exact(&mut self, object: Id, revision: u64) -> Result<&mut AttachmentCopy> {
+        let copy = self
+            .copies
+            .iter_mut()
+            .find(|copy| copy.object == object)
+            .ok_or(Error::Conflict)?;
+        if copy.revision != revision {
+            return Err(Error::StaleGeneration);
+        }
+        copy.revision = revision
+            .checked_add(1)
+            .ok_or(Error::Bound("attachment revision"))?;
+        Ok(copy)
+    }
+}
+
+impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [u8], &'static [u8]>>
+    Work<'_, N, V>
+{
+    pub(super) fn attachment_catalogue(&mut self) -> Result<Catalogue> {
+        if self.root.layout != RootLayout::RuntimeAttachments9 {
+            return Err(Error::UnsupportedRuntimeProfile);
+        }
+        let value = self
+            .get(catalogue_key()?)?
+            .ok_or(Error::Integrity("attachment catalogue missing"))?;
+        let catalogue: Catalogue = runtime2::unpack(&value, CAPACITY)?;
+        catalogue.check(&self.root)?;
+        Ok(catalogue)
+    }
+
+    fn save_attachment_catalogue(&mut self, catalogue: &Catalogue) -> Result<()> {
+        catalogue.check(&self.root)?;
+        let raw = runtime2::packed(catalogue, CAPACITY)?;
+        self.put(catalogue_key()?, &raw, (CAPACITY - raw.len()) as u64, false)
+    }
+
+    pub(super) fn initialize_attachment_catalogue(&mut self) -> Result<()> {
+        if self.get(catalogue_key()?)?.is_some() {
+            return Err(Error::Integrity("existing attachment catalogue"));
+        }
+        self.save_attachment_catalogue(&Catalogue::default())
+    }
+
+    pub(super) fn apply_attachment_change(&mut self, change: AttachmentChange) -> Result<()> {
+        let mut catalogue = self.attachment_catalogue()?;
+        match change {
+            AttachmentChange::SaveFeature { context, id, proof } => {
+                if proof.len() > 1024 || id == [0; 32] {
+                    return Err(Error::Bound("attachment feature proof"));
+                }
+                let record = proof_key(context, id)?;
+                if let Some(old) = self.get(record)? {
+                    if old != proof {
+                        return Err(Error::Conflict);
+                    }
+                } else {
+                    self.put(record, &proof, 0, false)?;
+                }
+                return self.put(key(context, b"attachment-current-proof/v1")?, &id, 0, false);
+            }
+            AttachmentChange::ReserveImport {
+                context,
+                object,
+                attachment,
+                size,
+            } => {
+                if self
+                    .get(key(context, b"attachment-current-proof/v1")?)?
+                    .is_none()
+                {
+                    return Err(Error::PolicyRejected("file support not enabled"));
+                }
+                catalogue.copies.push(AttachmentCopy {
+                    object,
+                    context,
+                    attachment,
+                    size,
+                    revision: 1,
+                    state: AttachmentState::Importing,
+                    verified_peer: None,
+                    verification_reported: false,
+                });
+            }
+            AttachmentChange::FinishImport {
+                object,
+                revision,
+                file,
+            } => {
+                let copy = catalogue.exact(object, revision)?;
+                let descriptor = file.event(self.root.context_id(copy.context)?)?.descriptor;
+                if !matches!(copy.state, AttachmentState::Importing)
+                    || descriptor.attachment_id != copy.attachment
+                    || descriptor.metadata.size() != copy.size
+                {
+                    return Err(Error::Conflict);
+                }
+                copy.state = AttachmentState::Ready(file);
+            }
+            AttachmentChange::BeginDownload {
+                context,
+                object,
+                event,
+            } => {
+                let context_id = self.root.context_id(context)?;
+                let file = self
+                    .history_file(context, event)?
+                    .ok_or(Error::Conflict)?
+                    .event(context_id)?;
+                catalogue.copies.push(AttachmentCopy {
+                    object,
+                    context,
+                    attachment: file.descriptor.attachment_id,
+                    size: file.descriptor.metadata.size(),
+                    revision: 1,
+                    state: AttachmentState::Downloading {
+                        event,
+                        manifest: false,
+                        chunks: [0; 8],
+                        paused: false,
+                    },
+                    verified_peer: None,
+                    verification_reported: false,
+                });
+            }
+            AttachmentChange::DownloadPause {
+                object,
+                revision,
+                paused,
+            } => {
+                let copy = catalogue.exact(object, revision)?;
+                match &mut copy.state {
+                    AttachmentState::Downloading { paused: state, .. } => *state = paused,
+                    AttachmentState::DownloadBlocked {
+                        event,
+                        manifest,
+                        chunks,
+                        ..
+                    } if !paused => {
+                        copy.state = AttachmentState::Downloading {
+                            event: *event,
+                            manifest: *manifest,
+                            chunks: *chunks,
+                            paused,
+                        };
+                    }
+                    _ => return Err(Error::Conflict),
+                }
+            }
+            AttachmentChange::BlockDownload {
+                object,
+                revision,
+                reason,
+            } => {
+                let copy = catalogue.exact(object, revision)?;
+                let AttachmentState::Downloading {
+                    event,
+                    manifest,
+                    chunks,
+                    paused: false,
+                } = copy.state
+                else {
+                    return Err(Error::Conflict);
+                };
+                copy.state = AttachmentState::DownloadBlocked {
+                    event,
+                    manifest,
+                    chunks,
+                    reason,
+                };
+            }
+            AttachmentChange::ManifestStored { object, revision } => {
+                let copy = catalogue.exact(object, revision)?;
+                let AttachmentState::Downloading {
+                    manifest,
+                    paused: false,
+                    ..
+                } = &mut copy.state
+                else {
+                    return Err(Error::Conflict);
+                };
+                *manifest = true;
+            }
+            AttachmentChange::ChunkStored {
+                object,
+                revision,
+                index,
+            } => {
+                let copy = catalogue.exact(object, revision)?;
+                let AttachmentState::Downloading {
+                    manifest: true,
+                    chunks,
+                    paused: false,
+                    ..
+                } = &mut copy.state
+                else {
+                    return Err(Error::Conflict);
+                };
+                if index >= count(copy.size) {
+                    return Err(Error::Bound("attachment chunk index"));
+                }
+                chunks[index / 64] |= 1 << (index % 64);
+            }
+            AttachmentChange::Verified { object, revision } => {
+                let copy = catalogue.exact(object, revision)?;
+                let AttachmentState::Downloading {
+                    event,
+                    manifest: true,
+                    chunks,
+                    paused: false,
+                } = &copy.state
+                else {
+                    return Err(Error::Conflict);
+                };
+                if (0..count(copy.size).min(MAX_CHUNKS))
+                    .any(|index| chunks[index / 64] & (1 << (index % 64)) == 0)
+                {
+                    return Err(Error::Conflict);
+                }
+                copy.state = AttachmentState::Verified { event: *event };
+            }
+            AttachmentChange::PeerVerified {
+                object,
+                revision,
+                proof,
+            } => {
+                let copy = catalogue.exact(object, revision)?;
+                if !matches!(copy.state, AttachmentState::Outgoing { .. }) || proof.len() > 1024 {
+                    return Err(Error::Conflict);
+                }
+                if copy.verified_peer.is_none() {
+                    copy.verified_peer = Some(proof);
+                }
+            }
+            AttachmentChange::VerificationReported { object, revision } => {
+                let copy = catalogue.exact(object, revision)?;
+                if !matches!(copy.state, AttachmentState::Verified { .. }) {
+                    return Err(Error::Conflict);
+                }
+                copy.verification_reported = true;
+            }
+            AttachmentChange::BeginExport {
+                object,
+                revision,
+                id,
+                destination,
+                replace,
+            } => {
+                if destination.is_empty()
+                    || destination.len() > 4096
+                    || catalogue.exports.iter().any(|record| record.id == id)
+                {
+                    return Err(Error::Conflict);
+                }
+                if catalogue.exports.iter().any(|export| {
+                    !export.result.settled()
+                        && (export.object == object || export.destination == destination)
+                }) {
+                    return Err(Error::PolicyRejected("Resolve the previous export first"));
+                }
+                let copy = catalogue.exact(object, revision)?;
+                if !matches!(
+                    copy.state,
+                    AttachmentState::Verified { .. } | AttachmentState::Outgoing { .. }
+                ) {
+                    return Err(Error::Conflict);
+                }
+                catalogue.exports.push(Export {
+                    id,
+                    object,
+                    destination,
+                    replace,
+                    result: ExportResult::Pending,
+                });
+            }
+            AttachmentChange::FinishExport { id, result } => {
+                let export = catalogue
+                    .exports
+                    .iter_mut()
+                    .find(|record| record.id == id)
+                    .ok_or(Error::Conflict)?;
+                if export.result != ExportResult::Pending || result == ExportResult::Pending {
+                    return Err(Error::Conflict);
+                }
+                if let ExportResult::WithCleanup {
+                    temporary_name: Some(name),
+                    ..
+                } = &result
+                    && (name.is_empty()
+                        || name.len() > 255
+                        || name.contains(['/', '\\', ':', '\0'])
+                        || matches!(name.as_str(), "." | ".."))
+                {
+                    return Err(Error::Bound("export temporary name"));
+                }
+                export.result = result;
+            }
+            AttachmentChange::AcknowledgeExport {
+                context,
+                id,
+                manual,
+            } => {
+                let Some(index) = catalogue.exports.iter().position(|export| export.id == id)
+                else {
+                    return Ok(());
+                };
+                let export = &catalogue.exports[index];
+                let owner = catalogue
+                    .copies
+                    .iter()
+                    .find(|copy| copy.object == export.object);
+                self.root.context_id(context)?;
+                if !owner.map_or(manual, |copy| copy.context == context)
+                    || !(if manual {
+                        export.result.requires_review()
+                    } else {
+                        export.result.settled()
+                    })
+                {
+                    return Err(Error::Conflict);
+                }
+                catalogue.exports.remove(index);
+            }
+            AttachmentChange::RecoverExports => {
+                catalogue.exports.retain(|export| !export.result.settled());
+                for export in &mut catalogue.exports {
+                    if export.result == ExportResult::Pending {
+                        export.result = ExportResult::Unknown;
+                    }
+                }
+            }
+            #[cfg(test)]
+            AttachmentChange::SeedVerifiedCopy { context, object } => {
+                catalogue.copies.push(AttachmentCopy {
+                    object,
+                    context,
+                    attachment: object,
+                    size: 0,
+                    revision: 1,
+                    state: AttachmentState::Verified { event: object },
+                    verified_peer: None,
+                    verification_reported: false,
+                });
+            }
+            #[cfg(test)]
+            AttachmentChange::DetachLegacyCopy { object } => {
+                catalogue.copies.retain(|copy| copy.object != object);
+            }
+            AttachmentChange::Retire { object, revision } => {
+                if catalogue
+                    .exports
+                    .iter()
+                    .any(|export| export.object == object)
+                {
+                    return Err(Error::Conflict);
+                }
+                let copy = catalogue.exact(object, revision)?;
+                copy.state = AttachmentState::Retiring;
+            }
+            AttachmentChange::Removed { object, revision } => {
+                let copy = catalogue.exact(object, revision)?;
+                if !matches!(copy.state, AttachmentState::Retiring) {
+                    return Err(Error::Conflict);
+                }
+                catalogue.copies.retain(|copy| copy.object != object);
+            }
+        }
+        self.save_attachment_catalogue(&catalogue)
+    }
+
+    pub(super) fn consume_file_draft(
+        &mut self,
+        c: u8,
+        request: [u8; 16],
+        file: &HistoryAttachment,
+    ) -> Result<()> {
+        let event = file.event(self.root.context_id(c)?)?;
+        let mut catalogue = self.attachment_catalogue()?;
+        let copy = catalogue
+            .copies
+            .iter_mut()
+            .find(|copy| copy.context == c && copy.attachment == event.descriptor.attachment_id)
+            .ok_or(Error::Conflict)?;
+        match &copy.state {
+            AttachmentState::Outgoing { request: old } if *old == request => return Ok(()),
+            AttachmentState::Ready(ready) => {
+                let original = ready.event(self.root.context_id(c)?)?;
+                if original.descriptor.digest().map_err(|_| Error::Conflict)?
+                    != event.descriptor.digest().map_err(|_| Error::Conflict)?
+                {
+                    return Err(Error::Conflict);
+                }
+            }
+            _ => return Err(Error::Conflict),
+        }
+        copy.revision = copy
+            .revision
+            .checked_add(1)
+            .ok_or(Error::Bound("attachment revision"))?;
+        copy.state = AttachmentState::Outgoing { request };
+        self.save_attachment_catalogue(&catalogue)
+    }
+}
+
+impl RuntimeRepository {
+    fn read_attachment<T>(
+        &self,
+        read: impl FnOnce(
+            &mut Work<
+                '_,
+                redb::ReadOnlyTable<&'static [u8], &'static [u8]>,
+                redb::ReadOnlyTable<&'static [u8], &'static [u8]>,
+            >,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        if self.store.poisoned {
+            return Err(Error::ReopenRequired);
+        }
+        let tx = self.store.vault.database.begin_read().map_err(db)?;
+        let nodes = tx.open_table(NODES).map_err(db)?;
+        let values = tx.open_table(VALUES).map_err(db)?;
+        read(&mut Work::new(
+            &nodes,
+            &values,
+            &self.store.crypto,
+            self.store.root.clone(),
+        ))
+    }
+
+    pub fn attachment_copies(&self) -> Result<Vec<AttachmentCopy>> {
+        self.read_attachment(|work| Ok(work.attachment_catalogue()?.copies))
+    }
+
+    pub fn export_result(&self, id: Id) -> Result<Option<ExportResult>> {
+        self.read_attachment(|work| {
+            Ok(work
+                .attachment_catalogue()?
+                .exports
+                .into_iter()
+                .find(|export| export.id == id)
+                .map(|export| export.result))
+        })
+    }
+
+    pub fn attachment_export_context(&self, id: Id) -> Result<Option<u8>> {
+        self.read_attachment(|work| {
+            let catalogue = work.attachment_catalogue()?;
+            let Some(export) = catalogue.exports.iter().find(|export| export.id == id) else {
+                return Ok(None);
+            };
+            Ok(catalogue
+                .copies
+                .iter()
+                .find(|copy| copy.object == export.object)
+                .map(|copy| copy.context))
+        })
+    }
+
+    pub fn export_recovery_needed(&self) -> Result<bool> {
+        self.read_attachment(|work| {
+            Ok(work
+                .attachment_catalogue()?
+                .exports
+                .iter()
+                .any(|export| !export.result.requires_review()))
+        })
+    }
+
+    pub fn unresolved_exports(&self, context: u8) -> Result<Vec<ExportReview>> {
+        self.read_attachment(|work| {
+            let catalogue = work.attachment_catalogue()?;
+            Ok(catalogue
+                .exports
+                .into_iter()
+                .filter(|export| export.result.requires_review())
+                .filter_map(|export| {
+                    // Early profiles allowed deleting a copy with an Unknown export.
+                    // Its notice is local to this account and still needs manual review.
+                    let owner = catalogue
+                        .copies
+                        .iter()
+                        .find(|copy| copy.object == export.object);
+                    owner
+                        .is_none_or(|copy| copy.context == context)
+                        .then(|| ExportReview {
+                            id: export.id,
+                            destination: export.destination,
+                            result: export.result,
+                            orphaned: owner.is_none(),
+                        })
+                })
+                .collect())
+        })
+    }
+
+    pub fn file_feature_id(&self, context: u8) -> Result<Option<Id>> {
+        if self.store.root.layout != RootLayout::RuntimeAttachments9 {
+            return Ok(None);
+        }
+        self.read_attachment(|work| {
+            work.get(key(context, b"attachment-current-proof/v1")?)?
+                .map(|raw| {
+                    raw.as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Integrity("file proof reference"))
+                })
+                .transpose()
+        })
+    }
+
+    pub fn file_feature(&self, context: u8, id: Id) -> Result<Option<Vec<u8>>> {
+        if self.store.root.layout != RootLayout::RuntimeAttachments9 {
+            return Ok(None);
+        }
+        self.read_attachment(|work| work.get(proof_key(context, id)?))
+    }
+}

@@ -69,6 +69,7 @@ fn records(c: u8, n: u64, with_receipt: bool, text: &str) -> Result<(Vec<Mutatio
         Mutation::put(
             p,
             ProjectionValue {
+                attachment: None,
                 text: text.to_owned(),
                 binding: Vec::new(),
             }

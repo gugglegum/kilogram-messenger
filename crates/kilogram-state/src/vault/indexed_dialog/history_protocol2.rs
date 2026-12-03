@@ -1,5 +1,6 @@
 //! Closed protocol2 correspondence. Cryptography/native truth/current policy stay with the owner.
 use super::*;
+use kilogram_protocol::ordered_dialog_v2::is_user_event;
 use serde::{Deserialize, Serialize};
 #[path = "history_source_v2.rs"]
 pub(in crate::vault::indexed_dialog) mod source;
@@ -25,6 +26,8 @@ pub struct HistoryReadable2 {
     pub auth: Vec<HistoryAuth>,
     pub readable_author_ref: Id,
     pub receiver_receipt: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<HistoryAttachment>,
 }
 #[derive(Clone, Serialize)]
 pub enum HistoryProtocol2Operation {
@@ -480,7 +483,7 @@ impl<
         n: u64,
     ) -> Result<Option<Vec<u8>>> {
         let (e, _) = self.runtime_event(c, role, n)?;
-        if e.kind != 3 {
+        if !is_user_event(e.kind) {
             return Err(Error::Conflict);
         }
         let (_, heads) = self.history_view(c)?;
@@ -553,7 +556,7 @@ impl<
         if self.proto_binding(c)?.is_some()
             && !matches!(
                 op,
-                HistoryOperation::QueueAccept { .. } | HistoryOperation::RepairCredit(_)
+                HistoryOperation::QueueAccept { .. } | HistoryOperation::QueueAttachment { .. } | HistoryOperation::RepairCredit(_)
             )
         {
             return Err(Error::Bound("protocol2 managed writer required"));
@@ -658,6 +661,7 @@ impl<
             let final_ref = f_id(&self.hrequired(final_key(c, heads.view, e.id)?)?)?;
             if raw != row.source
                 || projection.text != row.text
+                || projection.attachment != row.attachment
                 || final_ref != row.readable_author_ref
             {
                 return Err(Error::Integrity("protocol2 retry source/projection/F"));
@@ -762,7 +766,7 @@ impl<
         self.resolve_auth(c, f, p.certs[usize::from(e.role)], &empty, &empty)?;
         let marker = self.hget(receipt(c, e.role, e.n)?)?;
         let wire = self.hget(wire_receipt_key(c, binding.view, e.role, e.n)?)?;
-        if e.kind == 3 && e.role != b.role {
+        if is_user_event(e.kind) && e.role != b.role {
             let captured = self.hrequired(Key::hash(c, Namespace::Admission, id)?)?;
             if captured.len() != 65 || captured[0] != 5 || captured[1..33] != e.author {
                 return Err(Error::Integrity("admission evidence"));
@@ -779,7 +783,7 @@ impl<
             return Err(Error::Integrity("receipt marker/wire"));
         }
         if let Some(w) = wire {
-            if e.kind != 3 || marker.as_deref() != Some(&id[..]) {
+            if !is_user_event(e.kind) || marker.as_deref() != Some(&id[..]) {
                 return Err(Error::Integrity("receipt slot"));
             }
             self.check_receipt(c, receipt_raw(&w)?, &e, &b, &p, &empty)?;
@@ -846,13 +850,16 @@ impl<
         for row in rows {
             let e = read_event2(&row.source)?;
             self.check_scope(&e, b, fresh)?;
-            if genesis != (e.n == 0) {
+            if genesis != (e.n == 0)
+                || (e.kind == 4) != row.attachment.is_some()
+                || e.kind == 4 && self.root.layout != RootLayout::RuntimeAttachments9
+            {
                 return Err(Error::Conflict);
             }
             let role = usize::from(e.role);
             let map = inputs(&row.auth)?;
             let mut authority = vec![];
-            if e.kind == 3 && e.role != b.role {
+            if is_user_event(e.kind) && e.role != b.role {
                 let pending = self.hrequired(Key::ordinal(c, Namespace::Pending, e.n)?)?;
                 if credits::pending_view(&pending)?.body != row.source {
                     return Err(Error::Conflict);
@@ -888,7 +895,7 @@ impl<
                 &staged_auth,
             )?);
             let mut needed = vec![row.readable_author_ref];
-            if e.kind == 3 && e.role != b.role {
+            if is_user_event(e.kind) && e.role != b.role {
                 let raw = row
                     .receiver_receipt
                     .as_deref()
@@ -992,7 +999,7 @@ impl<
                     let (p, _) = self
                         .history_projection(c, *parent, &heads.view)?
                         .ok_or(Error::Conflict)?;
-                    if p.kind != 3 {
+                    if !is_user_event(p.kind) {
                         return Err(Error::Conflict);
                     }
                     (p.role, p.ordinal)
@@ -1030,6 +1037,7 @@ impl<
                 parents,
                 text: row.text,
                 extras,
+                attachment: row.attachment,
             });
             links.push((
                 e.id,
@@ -1294,7 +1302,7 @@ impl<
             } => {
                 let e = read_event2(&source)?;
                 self.check_scope(&e, &b, &fresh)?;
-                if e.kind != 3 || e.role == b.role {
+                if !is_user_event(e.kind) || e.role == b.role {
                     return Err(Error::Conflict);
                 }
                 let map = inputs(&auth)?;

@@ -13,6 +13,7 @@ use std::{
 
 pub(super) struct Prepared {
     directory: PathBuf,
+    file_fixture_root: PathBuf,
     scope: String,
     background_position: Option<[i32; 2]>,
 }
@@ -29,6 +30,7 @@ impl Prepared {
         let allowed = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../.tmp/usable-peer-chat")
             .canonicalize()?;
+        let file_fixture_root = directory.join("attachment-fixtures");
         let directory = directory.canonicalize()?;
         let relative = directory
             .strip_prefix(&allowed)
@@ -59,6 +61,7 @@ impl Prepared {
         getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("Window nonce: {e}"))?;
         Ok(Self {
             directory,
+            file_fixture_root,
             scope: nonce.iter().map(|b| format!("{b:02x}")).collect(),
             background_position,
         })
@@ -92,6 +95,7 @@ enum Command {
     Watch {
         text: String,
     },
+    FilePicker { export: bool, name: String },
     Screenshot,
     Close,
 }
@@ -134,6 +138,8 @@ pub(super) struct Qualification {
     release: Option<(u64, String, egui::Id, egui::Pos2)>,
     background: bool,
     native_focused: Option<bool>,
+    file_fixture_root: PathBuf,
+    file_pick: Option<(bool, PathBuf)>,
 }
 impl Qualification {
     pub fn start(prepared: Prepared, ctx: egui::Context) -> Result<Self> {
@@ -141,6 +147,7 @@ impl Qualification {
         let (output, receiver) = mpsc::sync_channel(32);
         let fault = Arc::new(AtomicBool::new(false));
         let directory = prepared.directory;
+        let file_fixture_root = prepared.file_fixture_root;
         let scope = prepared.scope;
         let outgoing_scope = scope.clone();
         let background_position = prepared.background_position;
@@ -232,7 +239,14 @@ impl Qualification {
             release: None,
             background: background_position.is_some(),
             native_focused: None,
+            file_fixture_root,
+            file_pick: None,
         })
+    }
+
+    pub fn choose_file(&mut self, export: bool) -> Option<PathBuf> {
+        let (expected, path) = self.file_pick.take()?;
+        (expected == export).then_some(path)
     }
     fn emit(&self, value: Value) {
         if self
@@ -263,7 +277,7 @@ impl Qualification {
         self.emit(json!({"kind":"private-copied-invitation","invitation":link}));
     }
     pub fn applied(&self, batch: &HistoryBatch, selected: bool) {
-        self.emit(json!({"kind":"history-applied","batch":batch.id,"context":batch.context,"background":batch.background,"selected":selected,"has_more":batch.continuation.is_some(),"problem":batch.problem,"items":batch.rows.iter().map(|r|json!({"event_id":r.event_id,"request_id":r.request_id,"role":r.role,"ordinal":r.ordinal,"incoming":r.incoming,"text":r.text.as_str()})).collect::<Vec<_>>()}));
+        self.emit(json!({"kind":"history-applied","batch":batch.id,"context":batch.context,"background":batch.background,"selected":selected,"has_more":batch.continuation.is_some(),"problem":batch.problem,"items":batch.rows.iter().map(attachment_history_row).collect::<Vec<_>>()}));
     }
     pub fn failed(&self) -> bool {
         self.fault.load(Ordering::Acquire)
@@ -355,6 +369,16 @@ impl Qualification {
         let seq = next.seq;
         match next.command {
             Command::Inspect => self.inspect = Some(seq),
+            Command::FilePicker { export, name } => {
+                let name = std::path::Path::new(&name);
+                ensure!(name.file_name() == Some(name.as_os_str()) && name.as_os_str().len() <= 240, "Fixture file name");
+                let root = self.file_fixture_root.canonicalize()?;
+                let expected_parent = self.file_fixture_root.parent().context("Disposable file case")?.canonicalize()?;
+                ensure!(root.file_name().is_some_and(|name| name == "attachment-fixtures")
+                    && root.parent() == Some(expected_parent.as_path()), "Fixture directory must be physically inside the disposable case");
+                self.file_pick = Some((export, self.file_fixture_root.join(name)));
+                self.inspect = Some(seq);
+            }
             Command::Click { widget, id } => {
                 let tag = widget;
                 let widget = self.widgets.get(&tag).context("No displayed widget")?;
@@ -444,7 +468,7 @@ impl Qualification {
         let Some((seq, text)) = &self.watch else {
             return;
         };
-        if row.text.as_str() != text {
+        if row.attachment.as_ref().map_or_else(|| row.text.as_str(), |file| file.name.as_str()) != text {
             return;
         }
         let rect = response.rect.intersect(ui.clip_rect());
@@ -791,7 +815,8 @@ impl AccountDesktopApp {
             return;
         };
         let active = self.active.as_ref().and_then(|c| self.history.get(c));
-        let history:Vec<_>=active.into_iter().flat_map(|h|h.rows.iter()).map(|r|json!({"event_id":r.event_id,"request_id":r.request_id,"role":r.role,"ordinal":r.ordinal,"incoming":r.incoming,"text":r.text.as_str()})).collect();
+        let history:Vec<_>=active.into_iter().flat_map(|h|h.rows.iter()).map(attachment_history_row).collect();
+        let files = self.handle.as_ref().zip(self.target.as_ref()).and_then(|(handle,target)|handle.file_status(target));
         let pointer=ctx.input(|i|json!({"down":i.pointer.any_down(),"click":i.pointer.primary_clicked(),"dragging":i.pointer.is_decidedly_dragging(),"position":i.pointer.latest_pos().map(|p|[p.x,p.y]),"events":i.events.iter().filter_map(|e|match e {egui::Event::PointerMoved(p)=>Some(json!({"move":[p.x,p.y]})),egui::Event::PointerButton{pos,pressed,..}=>Some(json!({"button":[pos.x,pos.y],"pressed":pressed})),egui::Event::PointerGone=>Some(json!({"gone":true})),_=>None}).collect::<Vec<_>>()}));
         let hits =
             ctx.interaction_snapshot(|s| s.contains_pointer.iter().copied().collect::<Vec<_>>());
@@ -811,6 +836,20 @@ impl AccountDesktopApp {
         if let (Some(base), Some(extra)) = (snapshot.as_object_mut(), extension.as_object()) {
             base.extend(extra.clone());
         }
+        if let Some(files) = files {
+            snapshot["file_action"] = json!(files.action);
+            snapshot["files"] = json!(files.records.iter().map(|card|json!({"object":card.object,"attachment":card.attachment,
+                "revision":card.revision,"name":card.name,"size":card.size,"state":card.state,"event":card.event,"chunks":card.chunks})).collect::<Vec<_>>());
+        }
         q.snapshot(snapshot);
     }
+}
+
+fn attachment_history_row(row: &HistoryRow) -> Value {
+    let mut value = json!({"event_id":row.event_id,"request_id":row.request_id,"role":row.role,
+        "ordinal":row.ordinal,"incoming":row.incoming,"text":row.text.as_str()});
+    if let Some(file) = &row.attachment {
+        value["attachment"] = json!({"id":file.id,"name":file.name,"size":file.size});
+    }
+    value
 }

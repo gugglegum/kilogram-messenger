@@ -123,6 +123,17 @@ pub struct Header {
     pub network_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composer: Option<crate::composer::Descriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<AttachmentHeader>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentHeader {
+    pub source_generation: u64,
+    pub source_digest: String,
+    pub token: String,
+    pub ready: bool,
 }
 pub struct Profile {
     pub home: PathBuf,
@@ -165,6 +176,7 @@ impl Profile {
                 migration: None,
                 network_digest: None,
                 composer: None,
+                attachments: None,
             };
             model::write(&file, &serde_json::to_vec_pretty(&header)?, false)?;
             header
@@ -204,6 +216,7 @@ impl Profile {
             }),
             network_digest: Some(network_hash),
             composer: None,
+            attachments: None,
         };
         Self::validate(&setup.home, &header)?;
         // Same retained file object; the v2 fence PRECEDES the DB conversion.
@@ -224,15 +237,21 @@ impl Profile {
     }
     fn validate(home: &Path, h: &Header) -> Result<()> {
         ensure!(
-            matches!(h.version, 2 | 3) && h.profile_mode == ACCOUNT_BOOTSTRAP_MODE,
+            matches!(h.version, 2..=4) && h.profile_mode == ACCOUNT_BOOTSTRAP_MODE,
             "Unsupported account header"
         );
         ensure!(
-            (h.version == 3) == h.composer.is_some(),
+            (h.version >= 3) == h.composer.is_some(),
             "Account composer version fence"
         );
         if let Some(d) = &h.composer {
             d.validate()?;
+        }
+        ensure!((h.version == 4) == h.attachments.is_some(), "Account attachment version fence");
+        if let Some(attachments) = &h.attachments {
+            artifact::canonical_id(&attachments.source_digest)?;
+            artifact::canonical_id(&attachments.token)?;
+            ensure!(attachments.source_generation > 0 && h.composer.as_ref().is_some_and(|d| d.ready), "Attachment predecessor");
         }
         artifact::canonical_id(&h.local_id)?;
         ensure!(
@@ -261,6 +280,31 @@ impl Profile {
             );
         }
         Ok(())
+    }
+
+    pub fn read_header(home: &Path) -> Result<Header> {
+        let header = serde_json::from_slice(&model::read(&home.join("setup.json"), 256 * 1024)?)?;
+        Self::validate(home, &header)?;
+        Ok(header)
+    }
+
+    pub fn begin_attachments(&mut self, source_generation: u64, source_digest: String) -> Result<AttachmentHeader> {
+        ensure!(self.header.version == 3, "Attachment initialization predecessor");
+        let attachment = AttachmentHeader { source_generation, source_digest, token: artifact::id()?, ready: false };
+        let mut next = self.header.clone();
+        next.version = 4;
+        next.attachments = Some(attachment.clone());
+        self.persist(next)?;
+        Ok(attachment)
+    }
+
+    pub fn finish_attachments(&mut self, pending: &AttachmentHeader) -> Result<()> {
+        ensure!(!pending.ready && self.header.attachments.as_ref() == Some(pending), "Attachment initialization changed");
+        let mut next = self.header.clone();
+        let mut ready = pending.clone();
+        ready.ready = true;
+        next.attachments = Some(ready);
+        self.persist(next)
     }
     pub fn persist(&mut self, next: Header) -> Result<()> {
         ensure!(

@@ -51,6 +51,19 @@ pub struct RuntimeDeviceMaterial {
     pub signing: Zeroizing<Id>,
     pub encryption: Zeroizing<Id>,
 }
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AttachmentUpgrade {
+    pub source_generation: u64,
+    pub source_digest: Id,
+    pub token: Id,
+}
+
+pub struct AttachmentLayout {
+    pub generation: u64,
+    pub digest: Id,
+    pub upgrade: Option<AttachmentUpgrade>,
+}
+
 #[derive(Clone, Serialize)]
 pub enum AccountOperation {
     /// Caller already owns the same profile/DB and has durably fenced v1 UI
@@ -74,6 +87,8 @@ pub enum AccountOperation {
         raw: Vec<u8>,
         expected_policy: u64,
     },
+    InitializeAttachments(AttachmentUpgrade),
+    Attachments(AttachmentChange),
 }
 #[derive(Clone, Serialize)]
 pub enum RelationshipTransition {
@@ -153,6 +168,17 @@ impl RuntimeAccountProfile {
     }
 }
 impl RuntimeRepository {
+    pub fn attachment_layout(&mut self) -> Result<AttachmentLayout> {
+        self.account_profile()?;
+        let root = &self.store.root;
+        let contacts = root.contacts.as_ref().ok_or(Error::UnsupportedRuntimeProfile)?;
+        Ok(AttachmentLayout {
+            generation: root.generation,
+            digest: *blake3::hash(&root.encode()).as_bytes(),
+            upgrade: contacts.attachment_upgrade.clone(),
+        })
+    }
+
     pub fn account_id(&self) -> Result<Id> {
         if self.store.poisoned {
             return Err(Error::ReopenRequired);
@@ -236,7 +262,7 @@ impl RuntimeRepository {
         Ok(this)
     }
     pub fn is_contacts(&self) -> bool {
-        self.store.root.layout == RootLayout::RuntimeContacts8
+        self.store.root.layout.is_contacts()
     }
     pub fn account_profile(&mut self) -> Result<RuntimeAccountProfile> {
         if self.store.poisoned {
@@ -466,7 +492,7 @@ impl<
         self.save_account(&account)
     }
     pub(super) fn set_runtime_scope(&mut self, op: &RuntimeOperation) -> Result<()> {
-        if self.root.layout != RootLayout::RuntimeContacts8 {
+        if !self.root.layout.is_contacts() {
             return Ok(());
         }
         let c = match op {
@@ -501,10 +527,32 @@ impl<
         Ok(())
     }
     pub(super) fn account_check(&mut self, op: &AccountOperation, retry: bool) -> Result<()> {
+        if let AccountOperation::InitializeAttachments(upgrade) = op {
+            self.account_profile()?;
+            let contacts = self.root.contacts.as_ref().ok_or(Error::UnsupportedRuntimeProfile)?;
+            return if self.root.layout == RootLayout::RuntimeContacts8
+                && upgrade.source_generation == self.root.generation
+                && upgrade.source_digest == *blake3::hash(&self.root.encode()).as_bytes()
+                && upgrade.token != [0; 32]
+                && !retry
+                || self.root.layout == RootLayout::RuntimeAttachments9
+                    && contacts.attachment_upgrade.as_ref() == Some(upgrade)
+                    && retry
+            {
+                Ok(())
+            } else {
+                Err(Error::Conflict)
+            };
+        }
         if retry {
             return Ok(());
         }
         match op {
+            AccountOperation::InitializeAttachments(_) => Err(Error::Conflict),
+            AccountOperation::Attachments(_) => {
+                self.attachment_catalogue()?;
+                Ok(())
+            }
             AccountOperation::PinOwnAuthority {
                 revision,
                 raw,
@@ -528,7 +576,7 @@ impl<
                 relationship,
                 metadata,
             } => {
-                if self.root.layout == RootLayout::RuntimeContacts8 {
+                if self.root.layout.is_contacts() {
                     let p = self.account_profile()?;
                     return if p.directory.relationships.first() == Some(relationship)
                         && p.relationships
@@ -673,6 +721,13 @@ impl<
     }
     pub(super) fn account_apply(&mut self, op: AccountOperation) -> Result<()> {
         match op {
+            AccountOperation::InitializeAttachments(upgrade) => {
+                let contacts = self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?;
+                contacts.attachment_upgrade = Some(upgrade);
+                self.root.layout = RootLayout::RuntimeAttachments9;
+                self.initialize_attachment_catalogue()
+            }
+            AccountOperation::Attachments(change) => self.apply_attachment_change(change),
             AccountOperation::PinOwnAuthority { revision, raw, .. } => {
                 let mut p = self.account_profile()?;
                 if p.enrollment.authority_revision == revision && p.enrollment.authority == raw {
@@ -696,7 +751,7 @@ impl<
                 relationship,
                 metadata,
             } => {
-                if self.root.layout == RootLayout::RuntimeContacts8 {
+                if self.root.layout.is_contacts() {
                     return Ok(());
                 }
                 let p = self.runtime_profile()?;

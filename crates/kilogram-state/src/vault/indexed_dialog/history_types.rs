@@ -1,6 +1,7 @@
 //! Trusted local adapter claims. These types do not verify wire/native cryptography.
 use super::{Error, Id, Reader, Result};
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct HistoryScope {
@@ -66,6 +67,88 @@ pub struct PreparedReadable {
     pub parents: Vec<HistoryParent>,
     pub text: String,
     pub extras: HistoryExtras,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<HistoryAttachment>,
+}
+
+/// A checked, canonical private FileEvent payload. Dropping this value clears the
+/// encoded content key. Only the metadata projection is returned to presenters.
+#[derive(Clone, Eq, PartialEq, Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct HistoryAttachment(Vec<u8>);
+
+impl std::fmt::Debug for HistoryAttachment {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("HistoryAttachment").finish_non_exhaustive()
+    }
+}
+
+impl HistoryAttachment {
+    pub fn from_event(event: &kilogram_protocol::attachments_v1::FileEvent1) -> Result<Self> {
+        use kilogram_protocol::ordered_dialog_v2::encode;
+        Ok(Self(encode(&event.payload(), 4096).map_err(|_| Error::Bound("file history payload"))?))
+    }
+
+    pub fn from_bytes(raw: Vec<u8>) -> Result<Self> {
+        if raw.len() > 4096 {
+            return Err(Error::Bound("file history payload"));
+        }
+        Ok(Self(raw))
+    }
+
+    pub fn event(&self, context: Id) -> Result<kilogram_protocol::attachments_v1::FileEvent1> {
+        use kilogram_protocol::{attachments_v1::FileEvent1, ordered_dialog_v2::decode};
+        let value = Zeroizing::new(decode(&self.0, 4096).map_err(|_| Error::Integrity("file history payload encoding"))?);
+        FileEvent1::parse_payload(&value, context).map_err(|_| Error::Integrity("file history payload binding"))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for HistoryAttachment {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.zeroize();
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum HistoryBody {
+    Text(String),
+    File(HistoryAttachment),
+}
+
+impl HistoryBody {
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(text) => text.as_bytes(),
+            Self::File(attachment) => attachment.as_bytes(),
+        }
+    }
+    pub(super) fn digest(&self, context: Id) -> Result<Id> {
+        match self {
+            Self::Text(text) => Ok(hash_parts(b"kg:history2:request-body\0", &[text.as_bytes()])),
+            Self::File(attachment) => attachment.event(context)?.descriptor.digest()
+                .map_err(|_| Error::Integrity("file history descriptor digest")),
+        }
+    }
+
+    pub(super) fn kind(&self) -> u8 {
+        match self {
+            Self::Text(_) => 3,
+            Self::File(_) => kilogram_protocol::attachments_v1::FILE_KIND,
+        }
+    }
+
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct HistoryAttachmentView {
+    pub attachment: Id,
+    pub name: String,
+    pub size: u64,
 }
 
 impl PreparedReadable {
@@ -75,6 +158,9 @@ impl PreparedReadable {
     pub(super) fn check_bound(&self) -> Result<()> {
         if self.source.len() > 16 * 1024 || self.text.len() > 4096 || self.parents.len() > 2 {
             return Err(Error::Bound("history row input"));
+        }
+        if (self.kind == 4) != self.attachment.is_some() || self.attachment.is_some() && !self.text.is_empty() {
+            return Err(Error::Integrity("history row kind and body"));
         }
         validate_scope(&self.scope)?;
         self.event_id()?;
@@ -174,6 +260,7 @@ pub enum HistoryOperation {
         event: Id,
         auth: Vec<HistoryAuth>,
     },
+    QueueAttachment { request: [u8; 16], attachment: HistoryAttachment },
 }
 impl HistoryOperation {
     pub(super) fn check_bound(&self) -> Result<()> {
@@ -202,6 +289,7 @@ impl HistoryOperation {
                     return Err(Error::Bound("history queue text"));
                 }
             }
+            Self::QueueAttachment { .. } => () ,
             Self::AcceptPending(p) => {
                 validate_scope(&p.scope)?;
                 if p.source.len() > 16 * 1024 || p.ordinal == 0 {
@@ -235,6 +323,7 @@ pub struct HistoryRow {
     pub sequence: u64,
     pub request: [u8; 16],
     pub text: String,
+    pub attachment: Option<HistoryAttachmentView>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -427,7 +516,7 @@ impl Binding {
         {
             return Err(Error::Integrity("history binding fields"));
         }
-        if self.kind == 3 {
+        if self.kind == 3 || (self.kind == 4 && self.format == 2) {
             if self.ordinal == 0 || self.previous.is_none() {
                 return Err(Error::Integrity("history Text"));
             }
@@ -553,10 +642,11 @@ pub(super) struct RequestRecord {
     pub request: [u8; 16],
     pub body_hash: Id,
     pub event: Option<Id>,
+    pub kind: u8,
 }
 impl RequestRecord {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = b"HRQ1".to_vec();
+        let mut out = if self.kind == 4 { b"HRQ2" } else { b"HRQ1" }.to_vec();
         out.push(u8::from(self.event.is_some()));
         out.extend(self.queue.to_be_bytes());
         out.extend(self.request);
@@ -566,9 +656,11 @@ impl RequestRecord {
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let mut r = Reader::new(raw);
-        if r.take(4)? != b"HRQ1" {
-            return Err(Error::Integrity("history Request codec"));
-        }
+        let kind = match r.take(4)? {
+            b"HRQ1" => 3,
+            b"HRQ2" => 4,
+            _ => return Err(Error::Integrity("history Request codec")),
+        };
         let state = r.byte()?;
         let queue = r.u64()?;
         let request = r
@@ -586,6 +678,7 @@ impl RequestRecord {
             request,
             body_hash,
             event,
+            kind,
         })
     }
 }

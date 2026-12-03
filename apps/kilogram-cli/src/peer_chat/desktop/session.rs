@@ -133,7 +133,7 @@ impl AppHandle {
                 let upgraded=if exists {
                     let record:Value=serde_json::from_slice(&model::read(&setup_path,256*1024)?)?;
                     match record["version"].as_u64() {
-                        Some(2|3)=>None,
+                        Some(2..=4)=>None,
                         Some(1)=>{
                             let selected=Setup::open_terminal(&options.home).map_err(|e|anyhow::anyhow!("Прежний профиль недоступен: {e:?}"))?;
                             let state=PeerNetwork::from_legacy(&NetworkState::load(&options.home)?);
@@ -562,12 +562,13 @@ impl AppHandle {
         }
         result
     }
-    pub fn acknowledge_history(&self, batch: &HistoryBatch) -> Result<()> {
+    /// False leaves the exact batch available for acknowledgment on the next frame.
+    pub fn acknowledge_history(&self, batch: &HistoryBatch) -> Result<bool> {
         ensure!(
             Arc::ptr_eq(&batch.scope, &self.port.scope),
             "History window mismatch"
         );
-        self.port.try_update(|s| {
+        self.port.try_update_view(|s| {
             if s.view
                 .history
                 .iter()
@@ -583,13 +584,14 @@ impl AppHandle {
             }
         })
     }
-    pub fn acknowledge_receipt(&self, receipt: &ActionReceipt) -> Result<()> {
+    /// False leaves the exact receipt available for acknowledgment on the next frame.
+    pub fn acknowledge_receipt(&self, receipt: &ActionReceipt) -> Result<bool> {
         ensure!(
             Arc::ptr_eq(&receipt.scope, &self.port.scope),
             "Receipt belongs to another window"
         );
         let id = receipt.id;
-        self.port.try_update(|s| {
+        self.port.try_update_view(|s| {
             if s.view.receipts.iter().any(|r| r.id == id && r.completed) {
                 s.view.receipts.retain(|r| r.id != id);
                 s.send_refs.remove(&id);

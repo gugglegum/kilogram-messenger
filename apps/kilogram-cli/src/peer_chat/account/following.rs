@@ -174,8 +174,11 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                                 return Ok(());
                             }
                             if row["role"].as_u64() != position.role {
-                                ensure!(host.ui.emitted("message",&format!("{}: {}",pair.label,row["text"].as_str().unwrap_or_default()),
-                                json!({"relationship":id,"label":pair.label,"context":context,"event_id":row["event_id"],"text":row["text"],"role":row["role"]})),"History output unconfirmed");
+                                let mut projection = row.clone();
+                                projection["relationship"] = json!(id);
+                                projection["label"] = json!(pair.label);
+                                projection["context"] = json!(context);
+                                ensure!(host.ui.emitted("message", &format!("{}: {}", pair.label, display::history_text(row)), projection), "History output unconfirmed");
                             }
                         }
                     }

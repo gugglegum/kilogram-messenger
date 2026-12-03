@@ -541,6 +541,48 @@ fn a3_s3_c01_roundtrip_28_and_mixed_receipts() -> TestResult {
     Ok(())
 }
 #[test]
+fn attachment_receipt_binds_the_exact_file_event() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut core = fixture.events[2].core().clone();
+    core.kind = crate::attachments_v1::FILE_KIND;
+    // This verifies the signed outer event and receipt. The payload/MAC is
+    // checked separately by the receiving native-session trial.
+    let file = sign_event(core, &fixture.packets[2], &fixture.actors.devices[0])?;
+    let verified = file
+        .clone()
+        .verify(&fixture.selection, &fixture.actors.credentials[0])?;
+    assert!(
+        fixture
+            .receipt()?
+            .verify(
+                &verified,
+                &fixture.selection,
+                &fixture.actors.credentials[1]
+            )
+            .is_err()
+    );
+
+    let mut fields = fixture.receipt()?.fields().clone();
+    fields.event = file.id();
+    let receipt = ParsedReceipt2::sign(fields, &fixture.actors.devices[1])?;
+    receipt.clone().verify(
+        &verified,
+        &fixture.selection,
+        &fixture.actors.credentials[1],
+    )?;
+
+    let text = fixture.events[2]
+        .clone()
+        .verify(&fixture.selection, &fixture.actors.credentials[0])?;
+    assert!(
+        receipt
+            .verify(&text, &fixture.selection, &fixture.actors.credentials[1])
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn a3_s3_c04_c05_c06_c07_c09_static_verification() -> TestResult {
     let f = Fixture::new()?;
     let author = &f.actors.credentials[0];

@@ -558,6 +558,7 @@ impl ProducedRows {
                 self.put(
                     Key::hash(c, Namespace::Projection, id)?,
                     &ProjectionValue {
+                        attachment: None,
                         text: p.text.clone(),
                         binding,
                     }

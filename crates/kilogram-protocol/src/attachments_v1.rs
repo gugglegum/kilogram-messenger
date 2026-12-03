@@ -1,0 +1,776 @@
+//! Canonical attachment metadata and commitments for Ordered Dialog v2.
+//! Authority and admission are checked by the account runtime.
+
+use kilogram_identity::{DeviceId, DeviceIdentity, IdentityError};
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::ordered_dialog_v1::{self as wire, Id, Value, a, b, decode, encode, hash, u};
+
+pub const ALPN: &[u8] = b"kilogram/m1/ordered-dialog/cbor/2/files/1";
+pub const FILE_KIND: u8 = 4;
+pub const CHUNK_SIZE: usize = 256 * 1024;
+pub const MAX_CHUNKS: usize = 512;
+pub const MAX_SIZE: u64 = (CHUNK_SIZE * MAX_CHUNKS) as u64;
+pub const MAX_MANIFEST: usize = 32 * 1024;
+pub const MAX_DESCRIPTOR: usize = 2 * 1024;
+pub const MAX_FRAME: usize = 272 * 1024;
+pub const MAX_FRAME_HEADER: usize = 4 * 1024;
+pub const SEALED_OVERHEAD: usize = 1 + 24 + 16;
+const VERSION: u64 = 1;
+const MEDIA_TYPE: &[u8] = b"application/octet-stream";
+const DESCRIPTOR_DIGEST: &[u8] = b"kg:od2:file-descriptor/v1\0";
+const CHUNK_AAD: &[u8] = b"kg:od2:file-chunk/v1\0";
+const MANIFEST_AAD: &[u8] = b"kg:od2:file-manifest/v1\0";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Part {
+    Manifest,
+    Chunk(usize),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PartRequest {
+    pub binding: Id,
+    pub context: Id,
+    pub event: Id,
+    pub attachment: Id,
+    pub descriptor: Id,
+    pub original: [u8; 16],
+    pub part: Part,
+}
+
+impl PartRequest {
+    fn value(self) -> Value {
+        a([
+            b(self.binding),
+            b(self.context),
+            b(self.event),
+            b(self.attachment),
+            b(self.descriptor),
+            b(self.original),
+            wire::opt(match self.part {
+                Part::Manifest => None,
+                Part::Chunk(index) => Some(u(index as u64)),
+            }),
+        ])
+    }
+
+    fn parse(value: &Value) -> Result<Self> {
+        let fields = value.fields(7)?;
+        let part = match fields[6].option()? {
+            None => Part::Manifest,
+            Some(index) if index.uint()? < MAX_CHUNKS as u64 => Part::Chunk(index.uint()? as usize),
+            Some(_) => return Err(Error::Invalid("chunk index")),
+        };
+        Ok(Self {
+            binding: fields[0].fixed()?,
+            context: fields[1].fixed()?,
+            event: fields[2].fixed()?,
+            attachment: fields[3].fixed()?,
+            descriptor: fields[4].fixed()?,
+            original: fields[5].fixed()?,
+            part,
+        })
+    }
+
+    pub fn payload_limit(self) -> usize {
+        match self.part {
+            Part::Manifest => MAX_MANIFEST,
+            Part::Chunk(_) => CHUNK_SIZE + SEALED_OVERHEAD,
+        }
+    }
+}
+
+pub enum FileFrameHeader {
+    Feature(Vec<u8>),
+    Pull(PartRequest),
+    Part { request: PartRequest, length: usize },
+    Unavailable(PartRequest),
+    Verified(PeerVerifiedAck1),
+    AckStored(PartRequest),
+}
+
+const VERIFIED_SIGN: &[u8] = b"kg:od2:file-verified/v1\0";
+
+/// A recipient's signed observation after its durable full-content check.
+pub struct PeerVerifiedAck1 {
+    pub request: PartRequest,
+    pub digest: Id,
+    pub size: u64,
+    signature: [u8; 64],
+}
+
+impl PeerVerifiedAck1 {
+    pub fn sign(
+        request: PartRequest,
+        digest: Id,
+        size: u64,
+        recipient: &DeviceIdentity,
+    ) -> Result<Self> {
+        let mut ack = Self {
+            request,
+            digest,
+            size,
+            signature: [0; 64],
+        };
+        ack.signature = recipient.sign(&ack.signing_bytes()?);
+        Ok(ack)
+    }
+
+    pub fn verify(&self, recipient: DeviceId) -> Result<()> {
+        recipient.verify(&self.signing_bytes()?, &self.signature)?;
+        Ok(())
+    }
+
+    fn signing_bytes(&self) -> Result<Vec<u8>> {
+        if self.size > MAX_SIZE || self.request.part != Part::Manifest {
+            return Err(Error::Invalid("verified acknowledgement scope"));
+        }
+        Ok(wire::signing_bytes(
+            VERIFIED_SIGN,
+            &a([self.request.value(), b(self.digest), u(self.size)]),
+            MAX_FRAME_HEADER,
+        )?)
+    }
+
+    fn value(&self) -> Value {
+        a([
+            self.request.value(),
+            b(self.digest),
+            u(self.size),
+            b(self.signature),
+        ])
+    }
+
+    fn parse(value: &Value) -> Result<Self> {
+        let fields = value.fields(4)?;
+        let ack = Self {
+            request: PartRequest::parse(&fields[0])?,
+            digest: fields[1].fixed()?,
+            size: fields[2].uint()?,
+            signature: fields[3].fixed()?,
+        };
+        ack.signing_bytes()?;
+        Ok(ack)
+    }
+}
+
+impl FileFrameHeader {
+    fn value(&self) -> Result<Value> {
+        let (tag, body) = match self {
+            Self::Feature(raw) if raw.len() <= PROOF_CAP => (0, b(raw)),
+            Self::Feature(_) => return Err(Error::Invalid("feature frame length")),
+            Self::Pull(request) => (1, request.value()),
+            Self::Part { request, length }
+                if (SEALED_OVERHEAD..=request.payload_limit()).contains(length) =>
+            {
+                (2, a([request.value(), u(*length as u64)]))
+            }
+            Self::Part { .. } => return Err(Error::Invalid("part frame length")),
+            Self::Unavailable(request) => (3, request.value()),
+            Self::Verified(ack) => (4, ack.value()),
+            Self::AckStored(request) => (5, request.value()),
+        };
+        Ok(a([u(VERSION), u(tag), body]))
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        Ok(encode(&self.value()?, MAX_FRAME_HEADER)?)
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        let value = decode(raw, MAX_FRAME_HEADER)?;
+        let fields = value.fields(3)?;
+        if fields[0].uint()? != VERSION {
+            return Err(Error::Invalid("file frame version"));
+        }
+        let frame = match fields[1].uint()? {
+            0 => Self::Feature(fields[2].bytes()?.to_vec()),
+            1 => Self::Pull(PartRequest::parse(&fields[2])?),
+            2 => {
+                let part = fields[2].fields(2)?;
+                Self::Part {
+                    request: PartRequest::parse(&part[0])?,
+                    length: usize::try_from(part[1].uint()?)
+                        .map_err(|_| Error::Invalid("part frame length"))?,
+                }
+            }
+            3 => Self::Unavailable(PartRequest::parse(&fields[2])?),
+            4 => Self::Verified(PeerVerifiedAck1::parse(&fields[2])?),
+            5 => Self::AckStored(PartRequest::parse(&fields[2])?),
+            _ => return Err(Error::Invalid("file frame kind")),
+        };
+        frame.value()?;
+        Ok(frame)
+    }
+
+    pub fn payload_len(&self) -> usize {
+        match self {
+            Self::Part { length, .. } => *length,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("Attachment {0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Wire(#[from] wire::Error),
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
+}
+
+const PROOF_CAP: usize = 1024;
+const PROOF_SIGN: &[u8] = b"kg:od2:file-support/v1\0";
+const PROOF_ID: &[u8] = b"kg:od2:file-support-id/v1\0";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FeatureClaims {
+    pub context: Id,
+    pub dialog: Id,
+    pub epoch: Id,
+    pub mode: Id,
+    pub consent: Id,
+    pub certificates: [Id; 2],
+    pub not_before: u64,
+    pub expires: u64,
+    pub negotiation_binding: Id,
+}
+
+impl FeatureClaims {
+    fn value(self) -> Value {
+        a([
+            u(VERSION),
+            b(self.context),
+            b(self.dialog),
+            b(self.epoch),
+            b(self.mode),
+            b(self.consent),
+            a(self.certificates.map(b)),
+            a([u(MAX_SIZE), u(CHUNK_SIZE as u64), u(MAX_MANIFEST as u64)]),
+            u(self.not_before),
+            u(self.expires),
+            b(self.negotiation_binding),
+        ])
+    }
+
+    fn parse(value: &Value) -> Result<Self> {
+        let fields = value.fields(11)?;
+        let certs = fields[6].fields(2)?;
+        let limits = fields[7].fields(3)?;
+        let claims = Self {
+            context: fields[1].fixed()?,
+            dialog: fields[2].fixed()?,
+            epoch: fields[3].fixed()?,
+            mode: fields[4].fixed()?,
+            consent: fields[5].fixed()?,
+            certificates: [certs[0].fixed()?, certs[1].fixed()?],
+            not_before: fields[8].uint()?,
+            expires: fields[9].uint()?,
+            negotiation_binding: fields[10].fixed()?,
+        };
+        if fields[0].uint()? != VERSION
+            || limits != [u(MAX_SIZE), u(CHUNK_SIZE as u64), u(MAX_MANIFEST as u64)]
+            || claims.not_before >= claims.expires
+            || claims.certificates[0] == claims.certificates[1]
+        {
+            return Err(Error::Invalid("feature claims"));
+        }
+        Ok(claims)
+    }
+
+    pub fn valid_at(self, now: u64) -> bool {
+        self.not_before <= now && now < self.expires
+    }
+}
+
+#[derive(Clone)]
+pub struct FileFeatureProof1 {
+    claims: FeatureClaims,
+    signatures: [Option<[u8; 64]>; 2],
+}
+
+impl FileFeatureProof1 {
+    pub fn offer(claims: FeatureClaims) -> Self {
+        Self {
+            claims,
+            signatures: [None, None],
+        }
+    }
+
+    pub fn claims(&self) -> FeatureClaims {
+        self.claims
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        Ok(encode(
+            &a([
+                self.claims.value(),
+                a(self
+                    .signatures
+                    .iter()
+                    .map(|signature| wire::opt(signature.map(b)))),
+            ]),
+            PROOF_CAP,
+        )?)
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        let value = decode(raw, PROOF_CAP)?;
+        let fields = value.fields(2)?;
+        let signatures = fields[1].fields(2)?;
+        let signature = |role: usize| signatures[role].option()?.map(Value::fixed).transpose();
+        Ok(Self {
+            claims: FeatureClaims::parse(&fields[0])?,
+            signatures: [signature(0)?, signature(1)?],
+        })
+    }
+
+    fn signature_input(&self, role: usize) -> Result<Vec<u8>> {
+        if role >= 2 {
+            return Err(Error::Invalid("feature signer role"));
+        }
+        Ok(wire::signing_bytes(
+            PROOF_SIGN,
+            &a([u(role as u64), self.claims.value()]),
+            PROOF_CAP,
+        )?)
+    }
+
+    pub fn sign(&mut self, role: usize, signer: &DeviceIdentity) -> Result<()> {
+        let message = self.signature_input(role)?;
+        self.signatures[role] = Some(signer.sign(&message));
+        Ok(())
+    }
+
+    pub fn verify_signer(&self, role: usize, signer: DeviceId) -> Result<()> {
+        let message = self.signature_input(role)?;
+        let signature = self.signatures[role]
+            .as_ref()
+            .ok_or(Error::Invalid("missing feature signature"))?;
+        signer.verify(&message, signature)?;
+        Ok(())
+    }
+
+    pub fn verify(&self, signers: [DeviceId; 2]) -> Result<Id> {
+        for (role, signer) in signers.into_iter().enumerate() {
+            self.verify_signer(role, signer)?;
+        }
+        Ok(hash(PROOF_ID, &self.encode()?))
+    }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileScope {
+    pub context: Id,
+    pub sender_account: Id,
+    pub sender_device: Id,
+    pub recipient_account: Id,
+    pub recipient_device: Id,
+}
+
+impl FileScope {
+    fn value(self) -> Value {
+        a([
+            b(self.context),
+            b(self.sender_account),
+            b(self.sender_device),
+            b(self.recipient_account),
+            b(self.recipient_device),
+        ])
+    }
+
+    fn parse(value: &Value) -> Result<Self> {
+        let fields = value.fields(5)?;
+        Ok(Self {
+            context: fields[0].fixed()?,
+            sender_account: fields[1].fixed()?,
+            sender_device: fields[2].fixed()?,
+            recipient_account: fields[3].fixed()?,
+            recipient_device: fields[4].fixed()?,
+        })
+    }
+}
+
+/// Safe display metadata. The name is never used as a path without a chooser.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileMetadata {
+    name: String,
+    size: u64,
+}
+
+impl FileMetadata {
+    pub fn new(name: String, size: u64) -> Result<Self> {
+        if size > MAX_SIZE {
+            return Err(Error::Invalid("size"));
+        }
+        if name.is_empty()
+            || name.len() > 240
+            || name.chars().count() > 128
+            || matches!(name.as_str(), "." | "..")
+            || name.chars().any(|ch| {
+                ch.is_control()
+                    || matches!(ch, '/' | '\\' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return Err(Error::Invalid("display name"));
+        }
+        Ok(Self { name, size })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+/// Contains the attachment key and is restricted to authenticated storage and
+/// the ratchet payload. Use `FileMetadata` for UI and terminal projections.
+#[derive(Clone)]
+pub struct FileDescriptor1 {
+    pub attachment_id: Id,
+    pub scope: FileScope,
+    pub metadata: FileMetadata,
+    pub plaintext_digest: Id,
+    pub manifest_digest: Id,
+    key: Zeroizing<Id>,
+}
+
+impl FileDescriptor1 {
+    pub fn new(
+        attachment_id: Id,
+        scope: FileScope,
+        metadata: FileMetadata,
+        plaintext_digest: Id,
+        manifest_digest: Id,
+        key: Zeroizing<Id>,
+    ) -> Self {
+        Self {
+            attachment_id,
+            scope,
+            metadata,
+            plaintext_digest,
+            manifest_digest,
+            key,
+        }
+    }
+
+    pub fn key(&self) -> &Id {
+        &self.key
+    }
+
+    pub fn binding(&self) -> FileBinding {
+        FileBinding {
+            attachment_id: self.attachment_id,
+            scope: self.scope,
+            size: self.metadata.size,
+        }
+    }
+
+    fn value(&self) -> Zeroizing<Value> {
+        Zeroizing::new(a([
+            u(VERSION),
+            b(self.attachment_id),
+            self.scope.value(),
+            u(self.metadata.size),
+            u(CHUNK_SIZE as u64),
+            u(self.binding().chunk_count() as u64),
+            b(self.plaintext_digest),
+            b(self.manifest_digest),
+            b(self.key.as_slice()),
+            b(self.metadata.name.as_bytes()),
+            b(MEDIA_TYPE),
+        ]))
+    }
+
+    fn parse_value(value: &Value) -> Result<Self> {
+        let fields = value.fields(11)?;
+        let metadata = FileMetadata::new(fields[9].text()?.to_owned(), fields[3].uint()?)?;
+        let descriptor = Self::new(
+            fields[1].fixed()?,
+            FileScope::parse(&fields[2])?,
+            metadata,
+            fields[6].fixed()?,
+            fields[7].fixed()?,
+            Zeroizing::new(fields[8].fixed()?),
+        );
+        if fields[0].uint()? != VERSION
+            || fields[4].uint()? != CHUNK_SIZE as u64
+            || fields[5].uint()? != descriptor.binding().chunk_count() as u64
+            || fields[10].bytes()? != MEDIA_TYPE
+        {
+            return Err(Error::Invalid(
+                "descriptor version, chunk layout, or media type",
+            ));
+        }
+        Ok(descriptor)
+    }
+
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        Ok(Zeroizing::new(encode(&self.value(), MAX_DESCRIPTOR)?))
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        Self::parse_value(&Zeroizing::new(decode(raw, MAX_DESCRIPTOR)?))
+    }
+
+    pub fn digest(&self) -> Result<Id> {
+        Ok(hash(DESCRIPTOR_DIGEST, &self.encode()?))
+    }
+}
+
+pub struct FileEvent1 {
+    pub descriptor: FileDescriptor1,
+    pub feature_proof: Id,
+}
+
+impl FileEvent1 {
+    pub fn payload(&self) -> Zeroizing<Value> {
+        let descriptor = self.descriptor.value();
+        Zeroizing::new(a([
+            u(VERSION),
+            (*descriptor).clone(),
+            b(self.feature_proof),
+        ]))
+    }
+
+    pub fn parse_payload(value: &Value, scope_context: Id) -> Result<Self> {
+        let fields = value.fields(3)?;
+        if fields[0].uint()? != VERSION {
+            return Err(Error::Invalid("file event version"));
+        }
+        let descriptor = FileDescriptor1::parse_value(&fields[1])?;
+        if descriptor.scope.context != scope_context {
+            return Err(Error::Invalid("file event context"));
+        }
+        Ok(Self {
+            descriptor,
+            feature_proof: fields[2].fixed()?,
+        })
+    }
+}
+
+/// Immutable binding shared by the draft worker and descriptor projection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileBinding {
+    pub attachment_id: Id,
+    pub scope: FileScope,
+    size: u64,
+}
+
+impl FileBinding {
+    pub fn new(attachment_id: Id, scope: FileScope, size: u64) -> Result<Self> {
+        if size > MAX_SIZE {
+            return Err(Error::Invalid("size"));
+        }
+        Ok(Self {
+            attachment_id,
+            scope,
+            size,
+        })
+    }
+
+    pub fn size(self) -> u64 {
+        self.size
+    }
+
+    pub fn chunk_count(self) -> usize {
+        self.size.div_ceil(CHUNK_SIZE as u64) as usize
+    }
+
+    pub fn chunk_len(self, index: usize) -> Result<usize> {
+        if index >= self.chunk_count() {
+            return Err(Error::Invalid("chunk index"));
+        }
+        Ok((self.size - (index * CHUNK_SIZE) as u64).min(CHUNK_SIZE as u64) as usize)
+    }
+
+    fn value(self) -> [Value; 4] {
+        [
+            u(VERSION),
+            b(self.attachment_id),
+            self.scope.value(),
+            u(self.size),
+        ]
+    }
+
+    pub fn chunk_aad(self, index: usize) -> Result<Vec<u8>> {
+        let len = self.chunk_len(index)?;
+        let fields = self
+            .value()
+            .into_iter()
+            .chain([u(index as u64), u(len as u64)]);
+        Ok(wire::signing_bytes(
+            CHUNK_AAD,
+            &a(fields),
+            MAX_FRAME_HEADER,
+        )?)
+    }
+
+    pub fn manifest_aad(self) -> Result<Vec<u8>> {
+        let fields = self
+            .value()
+            .into_iter()
+            .chain([u(self.chunk_count() as u64)]);
+        Ok(wire::signing_bytes(
+            MANIFEST_AAD,
+            &a(fields),
+            MAX_FRAME_HEADER,
+        )?)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChunkCommitment {
+    pub ciphertext_digest: Id,
+    pub plaintext_len: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Manifest1 {
+    binding: FileBinding,
+    chunks: Vec<ChunkCommitment>,
+}
+
+impl Manifest1 {
+    pub fn new(binding: FileBinding, chunks: Vec<ChunkCommitment>) -> Result<Self> {
+        if chunks.len() != binding.chunk_count() {
+            return Err(Error::Invalid("manifest chunk count"));
+        }
+        for (index, chunk) in chunks.iter().enumerate() {
+            if chunk.plaintext_len != binding.chunk_len(index)? {
+                return Err(Error::Invalid("manifest chunk length"));
+            }
+        }
+        Ok(Self { binding, chunks })
+    }
+
+    pub fn chunks(&self) -> &[ChunkCommitment] {
+        &self.chunks
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let entries = a(self
+            .chunks
+            .iter()
+            .map(|chunk| a([b(chunk.ciphertext_digest), u(chunk.plaintext_len as u64)])));
+        let fields = self
+            .binding
+            .value()
+            .into_iter()
+            .chain([u(self.chunks.len() as u64), entries]);
+        Ok(encode(&a(fields), MAX_MANIFEST - SEALED_OVERHEAD)?)
+    }
+
+    pub fn decode(raw: &[u8], binding: FileBinding) -> Result<Self> {
+        let value = decode(raw, MAX_MANIFEST - SEALED_OVERHEAD)?;
+        let fields = value.fields(6)?;
+        if fields[..4] != binding.value() || fields[4].uint()? != binding.chunk_count() as u64 {
+            return Err(Error::Invalid("manifest binding"));
+        }
+        let entries = fields[5].fields(binding.chunk_count())?;
+        let chunks = entries
+            .iter()
+            .map(|entry| {
+                let fields = entry.fields(2)?;
+                Ok(ChunkCommitment {
+                    ciphertext_digest: fields[0].fixed()?,
+                    plaintext_len: usize::try_from(fields[1].uint()?)
+                        .map_err(|_| Error::Invalid("manifest length"))?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Self::new(binding, chunks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope() -> FileScope {
+        FileScope {
+            context: [1; 32],
+            sender_account: [2; 32],
+            sender_device: [3; 32],
+            recipient_account: [4; 32],
+            recipient_device: [5; 32],
+        }
+    }
+
+    #[test]
+    fn attachment_descriptor_and_manifest_bind_context_and_chunk_layout() -> Result<()> {
+        let metadata = FileMetadata::new("проверка-資料.bin".into(), MAX_SIZE)?;
+        let descriptor = FileDescriptor1::new(
+            [6; 32],
+            scope(),
+            metadata,
+            [7; 32],
+            [8; 32],
+            Zeroizing::new([9; 32]),
+        );
+        let encoded = descriptor.encode()?;
+        let decoded = FileDescriptor1::decode(&encoded)?;
+        assert_eq!(decoded.digest()?, descriptor.digest()?);
+        let event = FileEvent1 {
+            descriptor: decoded,
+            feature_proof: [10; 32],
+        };
+        assert!(FileEvent1::parse_payload(&event.payload(), [2; 32]).is_err());
+        assert!(FileMetadata::new("../bad.bin".into(), 1).is_err());
+        assert!(FileMetadata::new("oversize.bin".into(), MAX_SIZE + 1).is_err());
+        let binding = event.descriptor.binding();
+        let commitments = vec![
+            ChunkCommitment {
+                ciphertext_digest: [11; 32],
+                plaintext_len: CHUNK_SIZE
+            };
+            MAX_CHUNKS
+        ];
+        let manifest = Manifest1::new(binding, commitments)?;
+        let raw = manifest.encode()?;
+        assert_eq!(Manifest1::decode(&raw, binding)?, manifest);
+        let wrong = FileBinding::new([12; 32], scope(), MAX_SIZE)?;
+        assert!(Manifest1::decode(&raw, wrong).is_err());
+        assert!(Manifest1::decode(&raw[..raw.len() - 1], binding).is_err());
+        assert_ne!(binding.chunk_aad(0)?, binding.chunk_aad(1)?);
+        assert_ne!(binding.chunk_aad(0)?, binding.manifest_aad()?);
+        Ok(())
+    }
+
+    #[test]
+    fn attachment_capability_requires_both_roles_and_authenticates_the_binding() -> Result<()> {
+        let a = DeviceIdentity::from_secret_bytes([3; 32]);
+        let b = DeviceIdentity::from_secret_bytes([4; 32]);
+        let device_ids = [a.device_id(), b.device_id()];
+        let claims = FeatureClaims {
+            context: [1; 32],
+            dialog: [2; 32],
+            epoch: [3; 32],
+            mode: [4; 32],
+            consent: [5; 32],
+            certificates: [[6; 32], [7; 32]],
+            not_before: 100,
+            expires: 200,
+            negotiation_binding: [8; 32],
+        };
+        let mut proof = FileFeatureProof1::offer(claims);
+        proof.sign(0, &a)?;
+        assert!(proof.verify(device_ids).is_err());
+        proof.sign(1, &b)?;
+        let verified = FileFeatureProof1::decode(&proof.encode()?)?;
+        assert_eq!(verified.verify(device_ids)?, proof.verify(device_ids)?);
+        assert!(verified.claims().valid_at(100));
+        assert!(!verified.claims().valid_at(200));
+        proof.claims.negotiation_binding[0] ^= 1;
+        assert!(proof.verify(device_ids).is_err());
+        Ok(())
+    }
+}

@@ -227,7 +227,7 @@ pub(in crate::vault::indexed_dialog) fn read_event2(raw: &[u8]) -> Result<EventF
     yes(
         c[0].uint()? == 2
             && c[5].uint()? <= 1
-            && (1..=3).contains(&c[9].uint()?)
+            && (1..=4).contains(&c[9].uint()?)
             && h[0].uint()? <= 1,
         "Core/header fields",
     )?;
@@ -252,7 +252,7 @@ pub(in crate::vault::indexed_dialog) fn read_event2(raw: &[u8]) -> Result<EventF
         if n == 0 {
             kind == role + 1 && previous.is_none() && parents.is_empty()
         } else {
-            kind == 3 && previous.is_some()
+            kilogram_protocol::ordered_dialog_v2::is_user_event(kind) && previous.is_some()
         },
         "genesis shape",
     )?;

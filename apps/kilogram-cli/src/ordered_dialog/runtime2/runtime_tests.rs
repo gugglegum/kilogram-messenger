@@ -11,6 +11,24 @@ mod discovery_tests;
 mod locator_stability_tests;
 #[path = "multi_contact_runtime_tests.rs"]
 mod multi_contact_runtime_tests;
+
+// The discovery probe negotiates the legacy ALPN, whose admission frames
+// carry no routing byte. Its guarded writes use the same transport writer.
+async fn write_admission(
+    send: &mut iroh::endpoint::SendStream,
+    frame: &wire::ParsedFrame2,
+    permit: Option<&AdmissionPermit2>,
+) -> Result<()> {
+    let result = transport::write_checked(send, frame, || {
+        permit.map_or(Ok(()), AdmissionPermit2::check)
+    })
+    .await;
+    if result.is_err() {
+        let _ = send.reset(0u32.into());
+    }
+    result
+}
+
 #[allow(dead_code)]
 mod support {
     include!(concat!(

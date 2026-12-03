@@ -20,8 +20,17 @@ foreach($name in $names){[IO.File]::Copy((Join-Path $source $name),(Join-Path $a
 [IO.File]::Copy((Join-Path $repo 'ai-docs/usable-peer-chat-desktop-guide.md'),(Join-Path $kit 'README.md'),$false)
 $licenses=Join-Path $kit 'licenses/fonts';[void][IO.Directory]::CreateDirectory($licenses)
 foreach($name in @('OFL-CJK.txt','OFL-Emoji.txt','NOTICE.md','provenance.json')){[IO.File]::Copy((Join-Path $fontRoot $name),(Join-Path $licenses $name),$false)}
+$chooserLicense='apps/kilogram-windows/assets/licenses/rfd-MIT.txt'
+$chooserPin=$inputs.PSObject.Properties[$chooserLicense]
+if($chooserPin){
+    $chooserLicensePath=Join-Path $repo $chooserLicense
+    if((Get-FileHash -LiteralPath $chooserLicensePath).Hash.ToLowerInvariant() -cne $chooserPin.Value){throw 'File chooser license differs from the source inventory'}
+    [IO.File]::Copy($chooserLicensePath,(Join-Path $kit 'licenses/rfd-MIT.txt'),$false)
+}
 $files=[ordered]@{};foreach($file in @(Get-ChildItem -LiteralPath $kit -File -Recurse|Sort-Object FullName)){$files[$file.FullName.Substring($kit.Length+1).Replace('\','/')]=(Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()}
-@{v=1;candidate=$true;build_receipt_sha256=(Get-FileHash -LiteralPath $BuildReceipt).Hash.ToLowerInvariant();source_inventory_sha256=$receipt.source_inventory_sha256;files=$files;embedded_fonts=$fontProvenance.fonts;font_loading='Unmodified bytes embedded in GUI; no runtime file/network/system-font lookup';accounts_keys_history_included=$false;manual_only=$true}|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $kit 'SHA256.json') -Encoding UTF8
+$manifest=@{v=1;candidate=$true;build_receipt_sha256=(Get-FileHash -LiteralPath $BuildReceipt).Hash.ToLowerInvariant();source_inventory_sha256=$receipt.source_inventory_sha256;files=$files;embedded_fonts=$fontProvenance.fonts;font_loading='Unmodified bytes embedded in GUI; no runtime file/network/system-font lookup';accounts_keys_history_included=$false;manual_only=$true}
+if($chooserPin){$manifest.file_chooser=@{name='rfd';version='0.16.1';crate_sha256='f4fe518b6db89699d59862e4d1e3a0226316090f4e4ec09f7dd686be25634c7c';license='licenses/rfd-MIT.txt'}}
+$manifest|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $kit 'SHA256.json') -Encoding UTF8
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($kit,(Join-Path $Out 'Kilogram-Desktop.zip'))
 Get-FileHash -LiteralPath (Join-Path $Out 'Kilogram-Desktop.zip') -Algorithm SHA256

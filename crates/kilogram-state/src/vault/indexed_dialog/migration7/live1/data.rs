@@ -335,6 +335,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             self.put(
                 Key::hash(c, Namespace::Projection, e.id)?,
                 &ProjectionValue {
+                    attachment: None,
                     text: text.clone(),
                     binding,
                 }

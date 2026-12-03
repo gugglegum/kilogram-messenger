@@ -6,15 +6,28 @@ pub type Id = [u8; 32];
 pub struct ProjectionValue {
     pub text: String,
     pub binding: Vec<u8>,
+    pub attachment: Option<super::HistoryAttachment>,
 }
 impl ProjectionValue {
+    pub(super) fn body_bytes(&self) -> &[u8] {
+        match &self.attachment {
+            Some(file) => file.as_bytes(),
+            None => self.text.as_bytes(),
+        }
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.text.len() > 4096 || self.binding.len() > 2304 {
             return Err(Error::Bound("projection fields"));
         }
-        let mut out = vec![5];
-        out.extend((self.text.len() as u16).to_be_bytes());
-        out.extend(self.text.as_bytes());
+        let (tag, body) = match &self.attachment {
+            Some(attachment) if self.text.is_empty() => (6, attachment.as_bytes()),
+            Some(_) => return Err(Error::Integrity("projection contains two bodies")),
+            None => (5, self.text.as_bytes()),
+        };
+        let mut out = vec![tag];
+        out.extend((body.len() as u16).to_be_bytes());
+        out.extend(body);
         out.extend((self.binding.len() as u16).to_be_bytes());
         out.extend(&self.binding);
         Ok(out)
@@ -24,23 +37,24 @@ impl ProjectionValue {
     }
     fn decode_fields(raw: &[u8]) -> Result<Self> {
         let mut r = Reader::new(raw);
-        if r.byte()? != 5 {
-            return Err(Error::Integrity("projection version"));
-        }
+        let version = r.byte()?;
         let len = usize::from(r.u16()?);
         if len > 4096 {
             return Err(Error::Integrity("projection text bound"));
         }
-        let text = std::str::from_utf8(r.take(len)?)
-            .map_err(|_| Error::Integrity("projection UTF8"))?
-            .to_owned();
+        let body = r.take(len)?;
+        let (text, attachment) = match version {
+            5 => (std::str::from_utf8(body).map_err(|_| Error::Integrity("projection UTF8"))?.to_owned(), None),
+            6 => (String::new(), Some(super::HistoryAttachment::from_bytes(body.to_vec())?)),
+            _ => return Err(Error::Integrity("projection version")),
+        };
         let len = usize::from(r.u16()?);
         if len > 2304 {
             return Err(Error::Integrity("projection binding bound"));
         }
         let binding = r.take(len)?.to_vec();
         r.end()?;
-        Ok(Self { text, binding })
+        Ok(Self { text, binding, attachment })
     }
 }
 pub const MAX_VALUE: usize = 512 * 1024;

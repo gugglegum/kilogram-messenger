@@ -12,6 +12,10 @@ mod session;
 pub use session::AppHandle;
 #[path = "desktop/drafts.rs"]
 mod drafts;
+#[path = "desktop/files.rs"]
+mod files;
+pub use files::{FileCard, FileStatus};
+pub(super) use files::FileIntent;
 
 pub(in crate::peer_chat) struct Port {
     pub scope: Arc<()>,
@@ -24,6 +28,7 @@ pub(in crate::peer_chat) struct Port {
     reads: Mutex<Option<mpsc::SyncSender<Read>>>,
     composers: Mutex<Option<kilogram_first_dialog::composer::Handle>>,
     abandon_unsaved_drafts: AtomicBool,
+    files: Mutex<files::FilePort>,
 }
 struct State {
     view: AccountView,
@@ -101,6 +106,7 @@ impl Port {
     fn new(repaint: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self {
             scope: Arc::new(()),
+            files: Mutex::new(files::FilePort::default()),
             state: Mutex::new(State {
                 next: 0,
                 presented_frame: 0,
@@ -167,10 +173,15 @@ impl Port {
         Ok(state.next)
     }
     fn try_update(&self, apply: impl FnOnce(&mut State)) -> Result<()> {
-        let mut state = self
-            .state
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("Представление занято"))?;
+        ensure!(self.try_update_view(apply)?, "Представление занято");
+        Ok(())
+    }
+    fn try_update_view(&self, apply: impl FnOnce(&mut State)) -> Result<bool> {
+        let mut state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(_)) => bail!("Представление недоступно"),
+        };
         let revision = state
             .view
             .revision
@@ -180,7 +191,7 @@ impl Port {
         state.view.revision = revision;
         drop(state);
         (self.repaint)();
-        Ok(())
+        Ok(true)
     }
     fn admit(
         &self,
@@ -221,6 +232,8 @@ impl Port {
             let new_message = matches!(input.intent, decision::Intent::Message { .. });
             if new_message {
                 let key = reference.context_key();
+                ensure!(!self.files.lock().map_err(|_| anyhow::anyhow!("File actions unavailable"))?.blocks_send(&key),
+                    "Сначала проверьте отправку файла; текст остался в черновике");
                 ensure!(
                     state
                         .view
@@ -973,6 +986,20 @@ pub(in crate::peer_chat) struct Read {
 fn history_row(value: &Value, role: u64) -> Result<HistoryRow> {
     let text = value["text"].as_str().context("History text")?;
     ensure!(text.len() <= 4096, "History text cap");
+    let attachment = if value["kind"] == "file" {
+        ensure!(text.is_empty(), "File history cannot contain text");
+        let file = &value["attachment"];
+        let id = file["id"].as_str().context("Attachment ID")?;
+        kilogram_runtime_ipc::ordered2::id(id)?;
+        let metadata = kilogram_protocol::attachments_v1::FileMetadata::new(
+            file["name"].as_str().context("Attachment name")?.into(),
+            file["size"].as_u64().context("Attachment size")?,
+        )?;
+        Some(HistoryAttachment { id: id.into(), name: metadata.name().to_owned(), size: metadata.size() })
+    } else {
+        ensure!(value["kind"].is_null() || value["kind"] == "text", "Unknown history content kind");
+        None
+    };
     Ok(HistoryRow {
         event_id: value["event_id"].as_str().context("History ID")?.into(),
         request_id: value["request_id"].as_str().unwrap_or_default().into(),
@@ -980,5 +1007,6 @@ fn history_row(value: &Value, role: u64) -> Result<HistoryRow> {
         ordinal: value["ordinal"].as_u64().unwrap_or(0),
         text: Zeroizing::new(text.into()),
         incoming: value["role"].as_u64() != Some(role),
+        attachment,
     })
 }

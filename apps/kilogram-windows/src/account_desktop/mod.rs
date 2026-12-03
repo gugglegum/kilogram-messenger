@@ -32,6 +32,7 @@ macro_rules! qualify_widget {
         let _ = &$response;
     };
 }
+mod files;
 mod draft_persistence;
 use draft_persistence::DraftAction;
 
@@ -247,8 +248,11 @@ impl History {
 pub(crate) struct AccountDesktopApp {
     handle: Option<AppHandle>,
     view: Option<AccountView>,
+    view_ack_pending: bool,
     frame: u64,
     target: Option<PresentedTarget>,
+    file_picker: Option<files::Picker>,
+    file_export: Option<files::ExportSelection>,
     decision: Option<PresentedDecision>,
     cancel: Option<PresentedCancel>,
     drawn_cancel: Option<CancelOffer>,
@@ -368,8 +372,11 @@ impl AccountDesktopApp {
         Self {
             handle,
             view: None,
+            view_ack_pending: false,
             frame: 0,
             target: None,
+            file_picker: None,
+            file_export: None,
             decision: None,
             cancel: None,
             drawn_cancel: None,
@@ -451,11 +458,10 @@ impl AccountDesktopApp {
             self.close_report = Some(report);
         }
         if let Some(view) = handle.view() {
-            if self
-                .view
-                .as_ref()
-                .is_none_or(|v| v.revision != view.revision)
+            if self.view_ack_pending
+                || self.view.as_ref().is_none_or(|v| v.revision != view.revision)
             {
+                self.view_ack_pending = false;
                 if view.problem.is_some()
                     && self.view.as_ref().and_then(|v| v.problem.as_ref()) != view.problem.as_ref()
                 {
@@ -471,8 +477,9 @@ impl AccountDesktopApp {
                             }
                             #[cfg(not(debug_assertions))]
                             let _ = new;
-                            if let Err(e) = handle.acknowledge_history(batch) {
-                                self.problem = Some(e.to_string());
+                            match handle.acknowledge_history(batch) {
+                                Ok(updated) => self.view_ack_pending |= !updated,
+                                Err(e) => self.problem = Some(e.to_string()),
                             }
                         }
                         Err(e) => self.problem = Some(e),
@@ -496,8 +503,9 @@ impl AccountDesktopApp {
                     if let Some(problem) = &receipt.problem {
                         self.problem = Some(problem.clone());
                     }
-                    if let Err(e) = handle.acknowledge_receipt(receipt) {
-                        self.problem = Some(e.to_string());
+                    match handle.acknowledge_receipt(receipt) {
+                        Ok(updated) => self.view_ack_pending |= !updated,
+                        Err(e) => self.problem = Some(e.to_string()),
                     }
                 }
                 for pending in &view.pending {
@@ -528,6 +536,9 @@ impl AccountDesktopApp {
                 self.view = Some(view);
                 ctx.request_repaint();
             }
+        }
+        if self.view_ack_pending {
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
     fn observe_send(
@@ -973,6 +984,11 @@ impl AccountDesktopApp {
                 return;
             };
             let key=conversation.choice.key();
+            let file_target = self.gesture_target.as_ref().filter(|target| target.key() == key).cloned();
+            let file_view = self.handle.as_ref().zip(file_target.as_ref()).and_then(|(handle, target)| handle.file_status(target));
+            if self.file_export.as_ref().is_some_and(|export| file_target.as_ref().is_none_or(|target| !export.matches(target))) {
+                self.file_export = None;
+            }
             let context=conversation.choice.draft_binding();
             let draft_binding_matches=!self.drafts.get(&key).is_some_and(|d|d.context.as_ref().is_some_and(|old|*old!=context)||d.reference.as_ref().is_some_and(|r|!r.matches_choice(&conversation.choice)));
             ui.heading(safe(&contact.label));
@@ -1007,7 +1023,68 @@ impl AccountDesktopApp {
             history_scroller(&key,ui.available_height()-composer_height).show(ui,|ui|{
                 for row in &history.rows {
                     let layout=if row.incoming{egui::Layout::left_to_right(egui::Align::TOP)}else{egui::Layout::right_to_left(egui::Align::TOP)};
-                    ui.with_layout(layout,|ui|{egui::Frame::group(ui.style()).show(ui,|ui|{let response=history_message(ui,row.text.as_str());
+                    ui.with_layout(layout,|ui|{egui::Frame::group(ui.style()).show(ui,|ui|{
+                        if let Some(file)=&row.attachment {
+                            ui.push_id(("attachment", &row.event_id), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_max_width(ui.available_width().min(520.0));
+                                    ui.horizontal_wrapped(|ui| {
+                                        let name = ui.add(egui::Label::new(safe(&file.name)).wrap());
+                                        let _ = &name;
+                                        #[cfg(debug_assertions)]
+                                        if let Some(q) = &mut self.qualification {
+                                            q.message(ui, row, &name);
+                                        }
+                                        ui.small(files::size_label(file.size));
+                                    });
+                                    let (Some(handle), Some(target)) = (&self.handle, &file_target) else {
+                                        return;
+                                    };
+                                    let card = file_view.as_ref().and_then(|view| view.records.iter().find(|card| card.event.as_deref() == Some(&row.event_id)));
+                                    let state = card.map(|card| card.state.as_str());
+                                    let can_save = matches!(state, Some("verified" | "delivered" | "in-flight" | "peer-verified"));
+                                    let can_download = !can_save && row.incoming && file_view.as_ref().is_some_and(|view| view.supported);
+                                    if let Some(message) = match state {
+                                        Some("peer-verified") => Some("Собеседник подтвердил проверку файла"),
+                                        Some("unavailable") => Some("У собеседника сейчас нет доступной копии"),
+                                        Some("storage-error") => Some("Не удалось записать часть файла. Проверьте свободное место перед продолжением."),
+                                        Some("storage-cleanup") => Some("Запись прервана, неполная часть осталась. После устранения ошибки скачивание можно продолжить."),
+                                        Some("storage-integrity") => Some("Проверка части файла не прошла. Можно удалить локальную копию и скачать файл заново."),
+                                        _ => None,
+                                    } {
+                                        ui.add(egui::Label::new(egui::RichText::new(message).small()).wrap());
+                                    }
+                                    if can_download && let Some(chunks) = card.and_then(|card| card.chunks) {
+                                        ui.small(format!("Проверено частей: {chunks}"));
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        if can_save {
+                                            let save = ui.button("Сохранить как…");
+                                            qualify_widget!(self, &format!("file-save:{}", row.event_id), save);
+                                            if save.clicked() {
+                                                self.file_picker = Some(files::Picker::Export(target.clone(), row.clone()));
+                                            }
+                                        } else if can_download {
+                                            let downloading = state == Some("downloading");
+                                            let pull = ui.button(if downloading { "Приостановить" } else { "Скачать" });
+                                            qualify_widget!(self, &format!("file-download:{}", row.event_id), pull);
+                                            if pull.clicked() && let Err(error) = handle.download_file(target, row, downloading) {
+                                                self.problem = Some(error.to_string());
+                                            }
+                                        }
+                                        if let Some(card) = card.filter(|card| matches!(card.state.as_str(), "delivered" | "peer-verified" | "verified" | "paused" | "unavailable" | "storage-error" | "storage-cleanup" | "storage-integrity")) {
+                                            let remove = files::copy_removal(ui, card);
+                                            qualify_widget!(self, &format!("file-remove:{}", card.object), remove);
+                                            if remove.clicked() && let Err(error) = handle.retire_file(target, card) {
+                                                self.problem = Some(error.to_string());
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                            return;
+                        }
+                        let response=history_message(ui,row.text.as_str());
                         let _=&response;
                         #[cfg(debug_assertions)]
                         if let Some(q)=&mut self.qualification{q.message(ui,row,&response);}
@@ -1041,6 +1118,7 @@ impl AccountDesktopApp {
                 ui.horizontal(|ui|{ui.label("Есть текст без адресата");let transfer=ui.push_id(("transfer-unbound",&key,self.unbound.revision,self.gesture_target.as_ref().map(PresentedTarget::generation)),|ui|ui.add_enabled(!self.close_prompt&&!self.closing&&self.draft_action.is_none()&&self.gesture_target.as_ref().is_some_and(|t|t.key()==key),egui::Button::new("Вставить этот черновик сюда"))).inner;qualify_widget!(self,"draft-transfer",transfer);if transfer.clicked(){self.start_transfer(&key);}});
             }
             let target_ready=self.gesture_target.as_ref().is_some_and(|t|t.key()==key) && !self.input_consumed && !self.closing && !self.close_prompt && !self.add_open && !self.help_open && self.problem.is_none() && !(self.decision_open && view.decision.is_some());
+            self.file_controls(ui, file_target.as_ref(), file_view.as_ref(), target_ready);
             let ready=conversation.installed && conversation.queue_ready && conversation.permission_is_current() && !view.network_waiting && !self.ime.waiting() && target_ready && self.draft_action.is_none() && self.pending.get(&key).is_none_or(|s|!s.blocks_new_message());
             if conversation.installed && conversation.permission_is_current() && !conversation.queue_ready {ui.small("Готовлю переписку к первой отправке. Текст остаётся в черновике.");}
             if !self.drafts.contains_key(&key) && self.drafts.len() >= 8 {ui.colored_label(ui.visuals().warn_fg_color,"Сохранено восемь черновиков. Откройте прежние черновики и явно удалите ненужный; текст не удаляется автоматически.");return;}
@@ -1545,8 +1623,9 @@ impl eframe::App for AccountDesktopApp {
         }
         input.events = retained;
     }
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.paint(ctx);
+        self.run_file_picker(frame);
     }
 }
 impl AccountDesktopApp {

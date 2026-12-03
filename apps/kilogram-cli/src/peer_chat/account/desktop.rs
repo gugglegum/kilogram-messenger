@@ -2,7 +2,7 @@
 //! No profile, writer, signer, consent engine or network endpoint is duplicated.
 use super::super::decision::selection::Binding;
 use super::super::decision::{Input, Intent};
-use super::super::desktop::{Port, Read};
+use super::super::desktop::{FileIntent, FileStatus, Port, Read};
 use super::*;
 use kilogram_first_dialog::send_recovery::RequestOperation;
 use std::collections::BTreeSet;
@@ -135,6 +135,7 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
         .context("Typed presenter port")?
         .clone();
     let readers = readers(&host, &port)?;
+    let files = tokio::spawn(file_presenter(host.clone(), port.clone()));
     let mut jobs = tokio::task::JoinSet::<(String, Option<u64>, bool, Result<()>)>::new();
     let mut busy = BTreeSet::<String>::new();
     let mut known = BTreeMap::new();
@@ -253,6 +254,7 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
     }.await;
     host.ui.stop.store(true, Ordering::Release);
     let mut cleanup = None;
+    if let Err(error) = files.await { cleanup = Some(anyhow::Error::from(error)); }
     while let Some(job) = jobs.join_next().await {
         match job {
             Ok((_, action, send, result)) => {
@@ -279,6 +281,103 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
         (Err(e), None) => Err(e),
         (Ok(()), Some(e)) => Err(e),
         (Ok(()), None) => Ok(()),
+    }
+}
+
+async fn file_presenter(host: Arc<Host>, port: Arc<Port>) {
+    let target_for = |binding: &Binding| ContextRef3 {
+        relationship: artifact::hex(&binding.context.relationship),
+        context: artifact::hex(&binding.context.context),
+    };
+    let mut actions = BTreeMap::<String, String>::new();
+    let mut exports = BTreeMap::<String, String>::new();
+    let mut export_acks = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut unknown = BTreeMap::<String, (ContextRef3, [u8; 16])>::new();
+    while !host.ui.stop.load(Ordering::Acquire) {
+        if let Some(input) = port.next_file_command() {
+            let target = target_for(&input.target.binding);
+            let context = target.context.clone();
+            let original = match &input.intent { FileIntent::Send { request, .. } => Some(*request), _ => None };
+            if !host.ui.prompts.selection.is_current(&input.target) {
+                if let FileIntent::Export { id, .. } = &input.intent {
+                    port.reject_unstarted_export(&context, id);
+                }
+                port.finish_file_action(&context, original, true, "changed", None);
+                continue;
+            }
+            let command = match input.intent {
+                FileIntent::Import(path) => json!({"op":"import-file","target":target,"path":path}),
+                FileIntent::Send { object, revision, request } => json!({"op":"send-file","target":target,"object":object,"revision":revision,"request":artifact::hex(&request)}),
+                FileIntent::Download { event, paused } => json!({"op":"download-file","target":target,"event":event,"paused":paused}),
+                FileIntent::Export { id, event, path, replace } => {
+                    let reply = host.client.command(json!({"op":"export-file","target":target,"id":id,"event":event,"destination":path,"replace":replace})).await;
+                    exports.insert(context.clone(), id.clone());
+                    if reply.is_ok() {
+                        port.finish_file_action(&context, None, true, "writing", Some(&id));
+                    }
+                    continue;
+                }
+                FileIntent::Retire { object, revision } => json!({"op":"retire-file","target":target,"object":object,"revision":revision}),
+                FileIntent::CancelExport { id } => json!({"op":"cancel-file-export","target":target,"id":id}),
+                FileIntent::ResolveExport { id } => json!({"op":"acknowledge-export","target":target,"id":id,"manual":true}),
+            };
+            match host.client.command(command).await {
+                Ok(reply) => {
+                    let id = reply["id"].as_str();
+                    if let Some(id) = id { actions.insert(context.clone(), id.into()); }
+                    port.finish_file_action(&context, original, true, reply["state"].as_str().unwrap_or("accepted"), id);
+                }
+                Err(_) if original.is_some() => {
+                    if let Some(request) = original { unknown.insert(context.clone(), (target, request)); }
+                    port.finish_file_action(&context, original, false, "unknown", None);
+                }
+                Err(_) => { port.finish_file_action(&context, None, true, "failed", None); }
+            }
+        }
+        if let Some(selected) = host.ui.prompts.selection.capture() {
+            let target = target_for(&selected.binding);
+            let context = target.context.clone();
+            if let Some((scoped, request)) = unknown.get(&context) {
+                if let Ok(reply) = host.client.command(json!({"op":"file-request","target":scoped,"request":artifact::hex(request)})).await {
+                    if let Some(state @ ("queued" | "absent")) = reply["state"].as_str() {
+                        port.finish_file_action(&context, Some(*request), true, state, None);
+                        unknown.remove(&context);
+                    }
+                }
+            }
+            if let Some(id) = actions.get(&context) {
+                if let Ok(reply) = host.client.command(json!({"op":"file-action-status","id":id})).await {
+                    if let Some(state @ ("ready" | "saved" | "conflict" | "failed" | "unknown" | "cancelled" | "removed")) = reply["state"].as_str() {
+                        port.finish_file_action(&context, None, true, state, None);
+                        actions.remove(&context);
+                    }
+                }
+            }
+            if let Some(id) = exports.get(&context)
+                && let Ok(reply) = host.client.command(json!({"op":"export-status","target":target,"id":id})).await
+                && let Some(state) = reply["state"].as_str().filter(|state| *state != "writing")
+                && (reply["acknowledge"] != true || export_acks.values().map(BTreeSet::len).sum::<usize>() < 64)
+                && port.finish_file_export(&context, id, if state == "absent" { "unknown" } else { state })
+            {
+                if reply["acknowledge"] == true {
+                    export_acks.entry(context.clone()).or_default().insert(id.clone());
+                }
+                exports.remove(&context);
+            }
+            if let Some(receipts) = export_acks.get_mut(&context) {
+                if let Some(id) = receipts.first()
+                    && host.client.command(json!({"op":"acknowledge-export","target":target,"id":id,"manual":false})).await.is_ok()
+                {
+                    receipts.pop_first();
+                }
+            }
+            if let Ok(files) = host.client.command(json!({"op":"files","target":target})).await {
+                if let Ok(view) = serde_json::from_value::<FileStatus>(files) {
+                    port.publish_files(context, view);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 pub(super) fn apply_initial(host: &Host, pair: &Arc<Pair>, input: &Input) -> Result<()> {

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Exe,[Parameter(Mandatory)][string]$Evidence,[ValidateRange(1,100)][int]$Samples=62,[switch]$Smoke,[switch]$SendFixture,[switch]$Continuity,[string]$MigrationFixture,[switch]$Background,[switch]$Drafts,[string]$DraftDormantFixture,[switch]$ContactFlow,[switch]$Unicode)
+param([Parameter(Mandatory)][string]$Exe,[Parameter(Mandatory)][string]$Evidence,[ValidateRange(1,100)][int]$Samples=62,[switch]$Smoke,[switch]$SendFixture,[switch]$Continuity,[string]$MigrationFixture,[switch]$Background,[switch]$Drafts,[string]$DraftDormantFixture,[switch]$ContactFlow,[switch]$Unicode,[switch]$Attachments,[string]$AttachmentPreviousExe,[switch]$AttachmentLegacySeed,[string]$AttachmentLegacyEvidence)
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 $repo=Split-Path $PSScriptRoot -Parent;$Evidence=[IO.Path]::GetFullPath($Evidence);$Exe=[IO.Path]::GetFullPath($Exe)
 if($SendFixture -and ($Smoke -or $Continuity -or $MigrationFixture)){throw 'Isolated send fixture preparation only'}
@@ -6,6 +6,14 @@ if($Drafts -and (!$Background -or $Smoke -or $SendFixture -or $Continuity -or $M
 if($DraftDormantFixture -and !$Drafts){throw 'Dormant fixture requires isolated background drafts'}
 if($ContactFlow -and (!$Background -or $Smoke -or $SendFixture -or $Continuity -or $MigrationFixture -or $Drafts -or $DraftDormantFixture)){throw 'Contact flow uses the isolated background public mode'}
 if($Unicode -and (!$Background -or $Smoke -or $SendFixture -or $Continuity -or $MigrationFixture -or $Drafts -or $DraftDormantFixture -or $ContactFlow)){throw 'Unicode uses the isolated background public mode'}
+if($Attachments -and (!$Background -or $Smoke -or $SendFixture -or $Continuity -or $MigrationFixture -or $Drafts -or $ContactFlow -or $Unicode)){throw 'Attachments use the isolated background public mode'}
+if(($AttachmentLegacySeed -or $AttachmentLegacyEvidence) -and (!$Attachments -or ($AttachmentLegacySeed -and ($AttachmentLegacyEvidence -or $AttachmentPreviousExe -or $Samples -ne 1)))){throw 'The attachment predecessor seed is a separate disposable text-only run'}
+if($AttachmentLegacyEvidence){$AttachmentLegacyEvidence=[IO.Path]::GetFullPath($AttachmentLegacyEvidence)}
+if($AttachmentPreviousExe){
+    $AttachmentPreviousExe=[IO.Path]::GetFullPath($AttachmentPreviousExe)
+    $fixtureRoot=[IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat'))+'\'
+    if(!$Attachments -or !$AttachmentPreviousExe.StartsWith($fixtureRoot,[StringComparison]::OrdinalIgnoreCase) -or (Split-Path $AttachmentPreviousExe -Leaf) -ine 'kilogram-windows.exe'){throw 'Only a disposable predecessor image may be used for attachment profile refusal'}
+}
 if(!(Split-Path $Evidence -Parent).Equals([IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat')),[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $Evidence) -or !(Split-Path $Evidence -Leaf).StartsWith('gui-public-')){throw 'Fresh direct disposable GUI evidence required'}
 if($Exe -ine [IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat/gui-bin/kilogram-windows.exe'))){throw 'Use the chosen stable GUI executable path'}
 [void][IO.Directory]::CreateDirectory($Evidence)
@@ -14,11 +22,30 @@ $pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inp
 if($Drafts){$draftDriver=Join-Path $PSScriptRoot 'test-peer-chat-drafts.py';$pins[$draftDriver]=(Get-FileHash -LiteralPath $draftDriver).Hash.ToLowerInvariant();$pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8;Copy-Item -LiteralPath $draftDriver -Destination (Join-Path $Evidence 'draft-driver.py')}
 if($ContactFlow){$contactDriver=Join-Path $PSScriptRoot 'test-peer-chat-contact-flow.py';$pins[$contactDriver]=(Get-FileHash -LiteralPath $contactDriver).Hash.ToLowerInvariant();$draftIoFixture=Join-Path $PSScriptRoot 'test-peer-chat-drafts.py';$pins[$draftIoFixture]=(Get-FileHash -LiteralPath $draftIoFixture).Hash.ToLowerInvariant();$pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8;Copy-Item -LiteralPath $contactDriver -Destination (Join-Path $Evidence 'contact-flow-driver.py');Copy-Item -LiteralPath $draftIoFixture -Destination (Join-Path $Evidence 'draft-io-fixture.py')}
 if($Unicode){$unicodeDriver=Join-Path $PSScriptRoot 'test-peer-chat-unicode.py';$pins[$unicodeDriver]=(Get-FileHash -LiteralPath $unicodeDriver).Hash.ToLowerInvariant();$pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8;Copy-Item -LiteralPath $unicodeDriver -Destination (Join-Path $Evidence 'unicode-driver.py')}
+if($Attachments){
+    $attachmentDriver=Join-Path $PSScriptRoot 'test-peer-chat-attachments.py'
+    $pins[$attachmentDriver]=(Get-FileHash -LiteralPath $attachmentDriver).Hash.ToLowerInvariant()
+    if($AttachmentPreviousExe){
+        foreach($name in @('kilogram-windows.exe','kilogram-cli.exe','kilogram-peer.exe','kilogram-bootstrap.exe')){
+            $path=Join-Path (Split-Path $AttachmentPreviousExe) $name
+            $pins[$path]=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+        }
+    }
+    if($AttachmentLegacyEvidence){
+        $allowed=[IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat'))
+        if((Split-Path $AttachmentLegacyEvidence -Parent) -ine $allowed -or (Split-Path $AttachmentLegacyEvidence -Leaf) -notlike 'gui-public-attachments-legacy-*'){throw 'Only a disposable predecessor case may be reopened'}
+        foreach($file in @('outer.json','inputs.json','before-upgrade.json','gui-public-case/attachments-result.json')){
+            $path=Join-Path $AttachmentLegacyEvidence $file;$pins[$path]=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+        }
+    }
+    $pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8
+    Copy-Item -LiteralPath $attachmentDriver -Destination (Join-Path $Evidence 'attachment-driver.py')
+}
 if($DraftDormantFixture){$DraftDormantFixture=[IO.Path]::GetFullPath($DraftDormantFixture);$prefix=[IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat'))+'\';if(!$DraftDormantFixture.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)){throw 'Own native fixture only'};$pins[$DraftDormantFixture]=(Get-FileHash -LiteralPath $DraftDormantFixture).Hash.ToLowerInvariant();$nativeOuter=Join-Path (Split-Path (Split-Path $DraftDormantFixture)) 'outer.json';$pins[$nativeOuter]=(Get-FileHash -LiteralPath $nativeOuter).Hash.ToLowerInvariant();$pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8}
 Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $Evidence 'runner.ps1');Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'test-peer-chat-desktop.py') -Destination (Join-Path $Evidence 'driver.py')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'peer_chat_gui_background.py') -Destination (Join-Path $Evidence 'background-observer.py')
 $work=if($Smoke -or $SendFixture){300}else{1500};$whole=$work+60;$active=$work-60
-@{samples=$(if($ContactFlow -or $Unicode){0}else{$Samples});send_fixture=[bool]$SendFixture;smoke=[bool]$Smoke;continuity=[bool]$Continuity;drafts=[bool]$Drafts;contact_flow=[bool]$ContactFlow;unicode=[bool]$Unicode;background=[bool]$Background;active_seconds=$active;work_seconds=$work;whole_seconds=$whole;physical_network=$false;latency=$(if($Background){'offscreen pointer-down controller clock to actual receiver GPU widget readback; not visible/DWM/native input'}else{'one causal pointer-down controller clock to actual receiver GPU widget readback; no native keyboard-focus claim'});p95_ms=500;minimum_qualifying_samples=62;p95_gate_applied=($Samples -ge 62 -and !$SendFixture -and !$Drafts -and !$ContactFlow -and !$Unicode);max_ms=2000}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $Evidence 'invocation.json') -Encoding UTF8
+@{samples=$(if($ContactFlow -or $Unicode){0}else{$Samples});send_fixture=[bool]$SendFixture;smoke=[bool]$Smoke;continuity=[bool]$Continuity;drafts=[bool]$Drafts;contact_flow=[bool]$ContactFlow;unicode=[bool]$Unicode;attachments=[bool]$Attachments;background=[bool]$Background;active_seconds=$active;work_seconds=$work;whole_seconds=$whole;physical_network=$false;latency=$(if($Background){'offscreen pointer-down controller clock to actual receiver GPU widget readback; not visible/DWM/native input'}else{'one causal pointer-down controller clock to actual receiver GPU widget readback; no native keyboard-focus claim'});p95_ms=500;minimum_qualifying_samples=62;p95_gate_applied=($Samples -ge 62 -and !$SendFixture -and !$Drafts -and !$ContactFlow -and !$Unicode);max_ms=2000}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $Evidence 'invocation.json') -Encoding UTF8
 . (Join-Path $PSScriptRoot 'migration-s5-l1-deadline.ps1');$guard=[KilogramS5Deadline]::new($work,$whole,[KilogramS5Deadline]::TickNow());$p=$null;$exit=$null;$primary=$null;$oeof=$false;$eeof=$false;$same=$false
 try {
  $si=[Diagnostics.ProcessStartInfo]::new();$si.FileName='C:/Users/Paul/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe'
@@ -26,6 +53,10 @@ try {
  if($Drafts){$si.Arguments='-X utf8 -B "'+$draftDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active}
  if($ContactFlow){$si.Arguments='-X utf8 -B "'+$contactDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active}
  if($Unicode){$si.Arguments='-X utf8 -B "'+$unicodeDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active}
+ if($Attachments){$si.Arguments='-X utf8 -B "'+$attachmentDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples}
+ if($AttachmentPreviousExe){$si.Arguments+=' --previous-exe "'+$AttachmentPreviousExe+'"'}
+ if($AttachmentLegacySeed){$si.Arguments+=' --seed-legacy'}
+ if($AttachmentLegacyEvidence){$si.Arguments+=' --legacy-evidence "'+$AttachmentLegacyEvidence+'"'}
  if($DraftDormantFixture){$si.Arguments+=' --dormant-fixture "'+$DraftDormantFixture+'"'}
  if($Background){$si.Arguments+=' --background'}
  if($Continuity){$si.Arguments+=' --continuity'}

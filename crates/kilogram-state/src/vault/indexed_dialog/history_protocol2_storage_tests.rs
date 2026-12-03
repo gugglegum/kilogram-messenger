@@ -319,6 +319,7 @@ impl Fixture {
     }
     fn readable(&self, s: &Source) -> HistoryReadable2 {
         HistoryReadable2 {
+            attachment: None,
             source: s.raw(),
             text: if s.n == 0 {
                 String::new()
@@ -1011,6 +1012,7 @@ fn a3_s3_s07_genesis_normalization_and_fragment_correspondence() -> TestResult {
         w.put(
             key,
             &ProjectionValue {
+                attachment: None,
                 text: projected.text,
                 binding: bad.encode()?,
             }

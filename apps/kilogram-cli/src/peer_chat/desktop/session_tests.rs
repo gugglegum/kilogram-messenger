@@ -514,7 +514,11 @@ fn desktop_history_enqueue_repaints_but_checkpoint_waits_for_exact_applied_ack()
     ensure!(h.view().context("view")?.history.len() == 1);
     let other = fixture()?;
     ensure!(other.acknowledge_history(&offered.history[0]).is_err());
-    h.acknowledge_history(&offered.history[0])?;
+    let locked = h.port.state.lock().map_err(|_| anyhow::anyhow!("view"))?;
+    ensure!(!h.acknowledge_history(&offered.history[0])?);
+    ensure!(locked.view.history.len() == 1 && locked.applied.is_empty());
+    drop(locked);
+    ensure!(h.acknowledge_history(&offered.history[0])?);
     ensure!(h.port.observer_page("context", &rows, "cursor", 0)?);
     ensure!(h.port.observer_applied("context", &rows, "cursor"));
     h.port.observer_checkpointed("context");
@@ -539,7 +543,11 @@ fn desktop_receipts_stay_until_ack_and_close_bypasses_locked_full_presentation()
     h.port.complete(Some(receipts[0].id), None);
     let done = h.view().context("view")?.receipts[0].clone();
     ensure!(fixture()?.acknowledge_receipt(&done).is_err());
-    h.acknowledge_receipt(&done)?;
+    let locked = h.port.state.lock().map_err(|_| anyhow::anyhow!("view"))?;
+    ensure!(!h.acknowledge_receipt(&done)?);
+    ensure!(locked.view.receipts.len() == 16);
+    drop(locked);
+    ensure!(h.acknowledge_receipt(&done)?);
     ensure!(h.view().context("view")?.receipts.len() == 15);
     let state = h.port.state.lock().map_err(|_| anyhow::anyhow!("view"))?;
     let started = std::time::Instant::now();

@@ -4,7 +4,7 @@ use super::*;
 pub struct RuntimeQueueItem {
     pub sequence: u64,
     pub request: [u8; 16],
-    pub text: String,
+    pub body: HistoryBody,
 }
 pub struct RuntimeSource {
     pub id: Id,
@@ -112,11 +112,17 @@ impl RuntimeRepository {
         c: u8,
         request: [u8; 16],
     ) -> Result<Option<(HistoryRequestOutcome, String)>> {
+        self.request_body(c, request)?.map(|(outcome, body)| match body {
+            HistoryBody::Text(text) => Ok((outcome, text)),
+            HistoryBody::File(_) => Err(Error::Conflict),
+        }).transpose()
+    }
+    pub fn request_body(&mut self, c: u8, request: [u8; 16]) -> Result<Option<(HistoryRequestOutcome, HistoryBody)>> {
         read_work!(self, w, { w.runtime_request(c, request) })
     }
     /// 0 queued, 1 materialized, 2 durably acknowledged by the opposite receiver.
     pub fn request_delivery(&mut self, c: u8, request: [u8; 16]) -> Result<Option<u8>> {
-        let Some((outcome, _)) = self.request(c, request)? else {
+        let Some((outcome, _)) = self.request_body(c, request)? else {
             return Ok(None);
         };
         let Some(id) = outcome.event else {
@@ -152,19 +158,19 @@ impl RuntimeRepository {
             let request = handle[..16]
                 .try_into()
                 .map_err(|_| Error::Integrity("queue request"))?;
-            let (record, text) = self
-                .request(c, request)?
+            let (record, typed) = self
+                .request_body(c, request)?
                 .ok_or(Error::Integrity("queue request missing"))?;
             if record.queue_sequence != sequence
                 || record.event.is_some()
-                || text.as_bytes() != body
+                || typed.as_bytes() != body
             {
                 return Err(Error::Integrity("queue request correspondence"));
             }
             out.push(RuntimeQueueItem {
                 sequence,
                 request,
-                text,
+                body: typed,
             });
         }
         Ok(out)
@@ -313,6 +319,10 @@ impl RuntimeRepository {
     ) -> Result<HistoryPosition> {
         self.store.history_position(c, completed)
     }
+    pub fn history_file(&mut self, c: u8, event: Id) -> Result<Option<HistoryAttachment>> {
+        read_work!(self, w, { w.history_file(c, event) })
+    }
+
     pub fn history_point(&mut self, c: u8, event: Id) -> Result<Option<HistoryRow>> {
         self.store.history_point(c, event)
     }

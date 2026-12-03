@@ -74,6 +74,141 @@ fn enrollment() -> RuntimeEnrollment {
         authority_revision: 1,
     }
 }
+
+#[test]
+fn attachment_layout_conversion_pins_the_exact_predecessor_and_reopens() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config::default();
+    let mut repo = RuntimeRepository::create_account(
+        StateDirectoryLock::acquire(dir.path())?,
+        AccountCreationClaim { account: [1; 32], claim: [2; 32], signing_secret: Zeroizing::new([3; 32]), encryption_secret: Zeroizing::new([4; 32]) },
+        enrollment(),
+        config,
+    )?;
+    let profile = repo.account_profile()?;
+    let layout = repo.attachment_layout()?;
+    assert!(layout.upgrade.is_none());
+    let upgrade = AttachmentUpgrade { source_generation: layout.generation, source_digest: layout.digest, token: [9; 32] };
+    let mut wrong = upgrade.clone();
+    wrong.source_digest[0] ^= 1;
+    assert!(matches!(repo.account_commit(layout.generation, wrong.token, AccountOperation::InitializeAttachments(wrong), &mut || Ok(())), Err(Error::Conflict)));
+    assert_eq!(repo.generation(), layout.generation);
+    repo.account_commit(layout.generation, upgrade.token, AccountOperation::InitializeAttachments(upgrade.clone()), &mut || Ok(()))?;
+    assert_eq!(repo.attachment_layout()?.upgrade, Some(upgrade.clone()));
+    assert!(repo.attachment_copies()?.is_empty());
+    drop(repo);
+    let mut repo = RuntimeRepository::open(StateDirectoryLock::acquire(dir.path())?, ExpectedOwner { account: [1; 32], claim: [2; 32] }, config)?;
+    let reopened = repo.account_profile()?;
+    assert_eq!(reopened.incarnation, profile.incarnation);
+    assert_eq!(reopened.next_author_sequence, profile.next_author_sequence);
+    assert_eq!(reopened.directory, profile.directory);
+    assert_eq!(repo.attachment_layout()?.upgrade, Some(upgrade));
+    Ok(())
+}
+
+#[test]
+fn attachment_export_receipts_stay_bounded_and_preserve_unresolved_results() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config::default();
+    let mut repo = RuntimeRepository::create_account(
+        StateDirectoryLock::acquire(dir.path())?,
+        AccountCreationClaim {
+            account: [1; 32], claim: [2; 32], signing_secret: Zeroizing::new([3; 32]),
+            encryption_secret: Zeroizing::new([4; 32]),
+        },
+        enrollment(), config,
+    )?;
+    for (pair, n) in [10, 40].into_iter().enumerate() {
+        let relationship = relation(n)?;
+        repo.account_commit(repo.generation(), [n + 20; 32], AccountOperation::Register {
+            relationship: relationship.clone(), metadata: vec![n],
+        }, &mut || Ok(()))?;
+        install(&mut repo, pair, &relationship, n)?;
+    }
+    let layout = repo.attachment_layout()?;
+    repo.account_commit(layout.generation, [9; 32], AccountOperation::InitializeAttachments(AttachmentUpgrade {
+        source_generation: layout.generation, source_digest: layout.digest, token: [9; 32],
+    }), &mut || Ok(()))?;
+
+    let apply = |repo: &mut RuntimeRepository, change| -> Result<()> {
+        let generation = repo.generation();
+        let id = *blake3::hash(&generation.to_le_bytes()).as_bytes();
+        repo.account_commit(generation, id, AccountOperation::Attachments(change), &mut || Ok(()))?;
+        Ok(())
+    };
+    let begin = |repo: &mut RuntimeRepository, object, id, destination: &str| -> Result<()> {
+        let revision = repo.attachment_copies()?.into_iter().find(|copy| copy.object == object).ok_or(Error::Conflict)?.revision;
+        apply(repo, AttachmentChange::BeginExport { object, revision, id, destination: destination.into(), replace: false })
+    };
+    let pending = [90; 32];
+    let ambiguous = [91; 32];
+    let cleanup = [92; 32];
+    let old_terminal = [93; 32];
+    for (context, object) in [(0, pending), (2, ambiguous), (2, cleanup), (0, old_terminal), (0, [94; 32]), (2, [95; 32])] {
+        apply(&mut repo, AttachmentChange::SeedVerifiedCopy { context, object })?;
+    }
+    let interrupted_destination = dir.path().join("pending.bin");
+    std::fs::write(&interrupted_destination, b"pre-existing destination")?;
+    let interrupted_path = interrupted_destination.to_str().ok_or(Error::Conflict)?;
+    begin(&mut repo, pending, pending, interrupted_path)?;
+    begin(&mut repo, ambiguous, ambiguous, "unknown.bin")?;
+    begin(&mut repo, cleanup, cleanup, "cleanup.bin")?;
+    begin(&mut repo, old_terminal, old_terminal, "legacy.bin")?;
+    let unknown_cleanup = ExportResult::WithCleanup { primary: ExportIssue::Unknown, temporary_name: Some(".tmp-owned".into()), os_error: Some(5) };
+    let refused_cleanup = ExportResult::WithCleanup { primary: ExportIssue::Refused, temporary_name: Some(".tmp-refused".into()), os_error: Some(5) };
+    for (id, result) in [(ambiguous, unknown_cleanup.clone()), (cleanup, refused_cleanup.clone()), (old_terminal, ExportResult::Saved)] {
+        apply(&mut repo, AttachmentChange::FinishExport { id, result })?;
+    }
+    let ack = |context, id, manual| AttachmentChange::AcknowledgeExport { context, id, manual };
+    assert!(matches!(apply(&mut repo, ack(0, pending, false)), Err(Error::Conflict)));
+    assert!(matches!(apply(&mut repo, ack(2, ambiguous, false)), Err(Error::Conflict)));
+    assert!(matches!(apply(&mut repo, ack(0, ambiguous, true)), Err(Error::Conflict)));
+    assert!(matches!(begin(&mut repo, [94; 32], [97; 32], "unknown.bin"), Err(Error::PolicyRejected(_))));
+
+    for i in 1..=96u8 {
+        if i == 49 {
+            drop(repo);
+            repo = RuntimeRepository::open(StateDirectoryLock::acquire(dir.path())?, ExpectedOwner {
+                account: [1; 32], claim: [2; 32],
+            }, config)?;
+            assert_eq!(repo.export_result(pending)?, Some(ExportResult::Pending));
+            assert_eq!(repo.export_result(old_terminal)?, Some(ExportResult::Saved));
+            assert!(repo.export_recovery_needed()?);
+            apply(&mut repo, AttachmentChange::RecoverExports)?;
+            assert_eq!(repo.export_result(pending)?, Some(ExportResult::Unknown));
+            assert_eq!(repo.export_result(old_terminal)?, None);
+            assert_eq!(repo.unresolved_exports(0)?[0].destination, interrupted_path);
+            assert_eq!(std::fs::read(&interrupted_destination)?, b"pre-existing destination");
+            assert!(!repo.export_recovery_needed()?);
+        }
+        let context = if i % 2 == 0 { 0 } else { 2 };
+        let object = if context == 0 { [94; 32] } else { [95; 32] };
+        let id = *blake3::hash(&[i]).as_bytes();
+        let outcome = [ExportResult::Saved, ExportResult::Conflict, ExportResult::Refused, ExportResult::Cancelled][usize::from(i % 4)].clone();
+        begin(&mut repo, object, id, "save-as.bin")?;
+        assert_eq!(repo.export_result(id)?, Some(ExportResult::Pending));
+        assert!(matches!(apply(&mut repo, ack(context, id, false)), Err(Error::Conflict)));
+        apply(&mut repo, AttachmentChange::FinishExport { id, result: outcome.clone() })?;
+        assert_eq!(repo.export_result(id)?, Some(outcome));
+        assert!(matches!(apply(&mut repo, ack(2 - context, id, false)), Err(Error::Conflict)));
+        apply(&mut repo, ack(context, id, false))?;
+        apply(&mut repo, ack(context, id, false))?;
+        assert_eq!(repo.export_result(id)?, None);
+        assert!(matches!(apply(&mut repo, AttachmentChange::FinishExport { id, result: ExportResult::Saved }), Err(Error::Conflict)));
+        assert_eq!(repo.export_result(ambiguous)?, Some(unknown_cleanup.clone()));
+        assert_eq!(repo.export_result(cleanup)?, Some(refused_cleanup.clone()));
+    }
+    assert_eq!(repo.unresolved_exports(2)?.len(), 2);
+    assert_eq!(repo.unresolved_exports(0)?.len(), 1);
+    // Model an older catalogue after a copy was removed while its outcome was unknown.
+    apply(&mut repo, AttachmentChange::DetachLegacyCopy { object: ambiguous })?;
+    assert!(repo.unresolved_exports(0)?.iter().any(|export| export.id == ambiguous && export.orphaned));
+    assert!(matches!(apply(&mut repo, ack(0, ambiguous, false)), Err(Error::Conflict)));
+    apply(&mut repo, ack(0, ambiguous, true))?;
+    assert_eq!(repo.export_result(ambiguous)?, None);
+    assert_eq!(repo.attachment_copies()?.len(), 5);
+    Ok(())
+}
 fn relation(n: u8) -> Result<contacts::Relationship> {
     let contexts = [[n; 32], [n + 1; 32]];
     let invitation = [n + 2; 32];

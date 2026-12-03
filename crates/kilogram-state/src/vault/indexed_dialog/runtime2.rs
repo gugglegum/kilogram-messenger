@@ -378,6 +378,12 @@ pub enum RuntimeOperation {
         fence: RuntimeFence,
         raw: Vec<u8>,
     },
+    QueueFile {
+        context: u8,
+        fence: RuntimeFence,
+        request: [u8; 16],
+        attachment: HistoryAttachment,
+    },
 }
 
 /// Owns the exclusive profile lock; never exposes a writable component vault.
@@ -675,7 +681,7 @@ impl<
         capacity: usize,
     ) -> Result<()> {
         if key.namespace == Namespace::RuntimeProfile
-            && self.root.layout == RootLayout::RuntimeContacts8
+            && self.root.layout.is_contacts()
         {
             let raw = packed(value, capacity)?;
             let profile: RuntimeProfile = unpack(&raw, capacity)?;
@@ -686,7 +692,7 @@ impl<
             Namespace::Runtime | Namespace::RuntimeProfile
         ) || !matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::RuntimeContacts8
+            RootLayout::Runtime6 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9
         ) {
             return Err(Error::Bound("runtime metadata purpose"));
         }
@@ -765,7 +771,7 @@ impl<
         self.runtime_put_key(key(c, name)?, value, capacity)
     }
     pub(super) fn runtime_profile(&mut self) -> Result<RuntimeProfile> {
-        if self.root.layout == RootLayout::RuntimeContacts8 {
+        if self.root.layout.is_contacts() {
             return self.runtime_projection(
                 self.runtime_scope
                     .ok_or(Error::Bound("runtime projection scope"))?,

@@ -305,8 +305,9 @@ async fn network(
         tokio::select! {biased;_=stop.wait_for(|v|*v)=>return Ok(()),_=changed.changed()=>{}}
     }
     let mut last = None;
+    let files = handle.call(|owner| Ok(owner.files.is_some())).await?;
     let endpoint = loop {
-        let bound = tokio::select! {biased;_=stop.wait_for(|v|*v)=>return Ok(()),bound=kilogram_transport_iroh::ordered2::bind_fresh(&route)=>bound};
+        let bound = tokio::select! {biased;_=stop.wait_for(|v|*v)=>return Ok(()),bound=kilogram_transport_iroh::ordered2::bind_fresh_with_files(&route, files)=>bound};
         match bound {
             Ok(endpoint) => break endpoint,
             Err(error) if retryable(&error) => {

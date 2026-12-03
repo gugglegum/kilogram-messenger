@@ -1107,7 +1107,7 @@ pub(super) async fn run(
                         &format!(
                             "{}: {}",
                             pair.label,
-                            row["text"].as_str().unwrap_or_default()
+                            history_text(&row)
                         ),
                         row.clone(),
                     );
@@ -1150,4 +1150,13 @@ pub(super) async fn run(
         }
         send_message(&host, rel, pair, slot, text, None, None, None).await?;
     }
+}
+
+pub(super) fn history_text(row: &Value) -> String {
+    if row["kind"] == "file" {
+        let name = row["attachment"]["name"].as_str().unwrap_or_default();
+        let size = row["attachment"]["size"].as_u64().unwrap_or(0);
+        return format!("Файл «{name}» ({size} Б)");
+    }
+    row["text"].as_str().unwrap_or_default().into()
 }

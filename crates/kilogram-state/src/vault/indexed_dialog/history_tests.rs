@@ -69,6 +69,7 @@ pub(super) fn prepared(
     let kind = if n == 0 { role + 1 } else { 3 };
     let sequence = n * 2 + u64::from(role);
     let mut row = PreparedReadable {
+        attachment: None,
         scope,
         format: 1,
         source: Vec::new(),
@@ -415,6 +416,7 @@ fn history_codecs_exact_maxima_and_strict_roundtrips() -> TestResult {
     page.frontiers = [u64::MAX; 2];
     page.finished = false;
     let row = HistoryRow {
+        attachment: None,
         id: [255; 32],
         role: 1,
         ordinal: u64::MAX,
@@ -470,6 +472,7 @@ fn history_codecs_exact_maxima_and_strict_roundtrips() -> TestResult {
     assert_eq!(heads.encode().len(), 118);
     assert_eq!(Heads::decode(&heads.encode())?, heads);
     let request = RequestRecord {
+        kind: 3,
         queue: u64::MAX,
         request: [1; 16],
         body_hash: [2; 32],
@@ -1172,6 +1175,7 @@ fn history_generic_credit_fence_uses_actual_global_author_owner() -> TestResult 
             Mutation::put(
                 p,
                 ProjectionValue {
+                    attachment: None,
                     text: "raw C1".into(),
                     binding: vec![],
                 }
@@ -1237,6 +1241,7 @@ fn history_private_selection_errors_on_blocked_remaining_and_selects_min_eligibl
         parents,
     };
     let row = |id, role| HistoryRow {
+        attachment: None,
         id: [id; 32],
         role,
         ordinal: 1,

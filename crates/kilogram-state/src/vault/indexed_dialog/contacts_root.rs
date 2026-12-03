@@ -5,6 +5,7 @@ use contacts::{Directory, Peer, Relationship};
 
 pub(super) const ACCOUNT_OWNER: usize = contacts::MAX_CONTEXTS;
 const HEADER: &[u8; 11] = b"\x08KGOD2AC\0\x00\x01";
+const HEADER_ATTACHMENTS: &[u8; 11] = b"\x09KGOD2AF\0\x00\x01";
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct ContactsRoot {
@@ -16,6 +17,7 @@ pub(super) struct ContactsRoot {
     /// metadata leaves may need 512 additional node bytes on its first write.
     pub upgrade_reserve: [u64; 2],
     pub context_quotas: [u64; 2],
+    pub attachment_upgrade: Option<AttachmentUpgrade>,
 }
 impl ContactsRoot {
     pub fn empty(context_quotas: [u64; 2]) -> Self {
@@ -26,6 +28,7 @@ impl ContactsRoot {
             account_quota: contacts::CATALOGUE_CAP as u64,
             upgrade_reserve: [0; 2],
             context_quotas,
+            attachment_upgrade: None,
         }
     }
 }
@@ -137,7 +140,7 @@ impl Root {
     }
     pub(super) fn encode_contacts(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(16 * 1024));
-        out.extend(HEADER);
+        out.extend(if self.layout == RootLayout::RuntimeAttachments9 { HEADER_ATTACHMENTS } else { HEADER });
         for id in [
             self.incarnation,
             self.account,
@@ -198,13 +201,20 @@ impl Root {
         for ledger in &contacts.extra_ledgers {
             ledger.encode(&mut out);
         }
+        if let Some(upgrade) = &contacts.attachment_upgrade {
+            out.extend(upgrade.source_generation.to_be_bytes());
+            out.extend(upgrade.source_digest);
+            out.extend(upgrade.token);
+        }
         out
     }
     pub(super) fn decode_contacts(raw: &[u8]) -> Result<Self> {
         let mut r = Reader::new(raw);
-        if r.take(HEADER.len())? != HEADER {
-            return Err(Error::Integrity("contacts anchor version"));
-        }
+        let layout = match r.take(HEADER.len())? {
+            raw if raw == HEADER => RootLayout::RuntimeContacts8,
+            raw if raw == HEADER_ATTACHMENTS => RootLayout::RuntimeAttachments9,
+            _ => return Err(Error::Integrity("contacts anchor version")),
+        };
         let incarnation = r.id()?;
         let account = r.id()?;
         let claim = r.id()?;
@@ -281,9 +291,18 @@ impl Root {
         for _ in 0..6 {
             extra_ledgers.push(credits::Ledger::decode(&mut r)?);
         }
+        let attachment_upgrade = if layout == RootLayout::RuntimeAttachments9 {
+            let source_generation = r.u64()?;
+            if source_generation >= generation {
+                return Err(Error::Integrity("attachment anchor predecessor"));
+            }
+            Some(AttachmentUpgrade { source_generation, source_digest: r.id()?, token: r.id()? })
+        } else {
+            None
+        };
         r.end()?;
         let result = Self {
-            layout: RootLayout::RuntimeContacts8,
+            layout,
             incarnation,
             account,
             claim,
@@ -302,6 +321,7 @@ impl Root {
                 account_quota,
                 upgrade_reserve,
                 context_quotas,
+                attachment_upgrade,
             })),
         };
         result.check_contacts()?;
@@ -312,6 +332,14 @@ impl Root {
             .contacts
             .as_ref()
             .ok_or(Error::Integrity("contacts extension missing"))?;
+        if (self.layout == RootLayout::RuntimeAttachments9) != extension.attachment_upgrade.is_some()
+            || extension.attachment_upgrade.as_ref().is_some_and(|upgrade| {
+                upgrade.source_generation == 0 || upgrade.source_generation > self.generation
+                    || upgrade.source_digest == [0; 32] || upgrade.token == [0; 32]
+            })
+        {
+            return Err(Error::Integrity("attachment anchor conversion witness"));
+        }
         extension.directory.validate()?;
         if extension
             .directory
@@ -343,10 +371,11 @@ impl Root {
         {
             return Err(Error::Integrity("contacts metadata reserve/configuration"));
         }
-        if self.roots[58].count != 1
+        let attachment_capacity = if self.layout == RootLayout::RuntimeAttachments9 { attachments::CAPACITY as u64 + 1097 } else { 0 };
+        if self.roots[58].count != 1 + u64::from(attachment_capacity != 0)
             || self.roots[58].used[ACCOUNT_OWNER]
                 .checked_add(self.roots[58].reserved[ACCOUNT_OWNER])
-                != Some(contacts_runtime::ACCOUNT_BYTES as u64 + 1097)
+                != Some(contacts_runtime::ACCOUNT_BYTES as u64 + 1097 + attachment_capacity)
         {
             return Err(Error::Integrity("account catalogue prepaid root"));
         }

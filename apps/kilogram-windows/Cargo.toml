@@ -24,6 +24,9 @@ tokio = { workspace = true, features = ["process"] }
 tempfile.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "=0.16.1", default-features = false }
+
 [dev-dependencies]
 kilogram-state = { path = "../../crates/kilogram-state" }
 tempfile.workspace = true

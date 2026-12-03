@@ -195,7 +195,7 @@ fn io_at<'a>(
     }
 }
 
-fn destination_parent(path: &Path) -> Result<&Path, LocalSaveError> {
+pub(crate) fn destination_parent(path: &Path) -> Result<&Path, LocalSaveError> {
     let invalid = || LocalSaveError::InvalidDestination(path.to_path_buf());
     let parent = path.parent().ok_or_else(invalid)?;
     let separator = |byte: &u8| *byte == b'/' || cfg!(windows) && *byte == b'\\';

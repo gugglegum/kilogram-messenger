@@ -14,6 +14,7 @@ use kilogram_runtime_ipc::ordered2::{
 };
 use kilogram_runtime_ipc::{RuntimeIpcCommand, RuntimeIpcResponse, RuntimeIpcServer};
 use kilogram_transport_iroh::ordered2 as transport;
+use kilogram_protocol::attachments_v1 as file_wire;
 use network::{AckProgress2, Dispatch2, PrefixPlan2};
 use owner::Owner2;
 use std::{
@@ -36,6 +37,8 @@ pub(super) struct Handle2 {
     pub(super) catalogue_changes: tokio::sync::watch::Sender<()>,
     transport_changes: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
     pub(super) diagnostics: Arc<Counters>,
+    pub(super) file_pull: Arc<Semaphore>,
+    pub(super) file_serve: Arc<Semaphore>,
 }
 impl Handle2 {
     pub async fn call<T: Send + 'static, F: FnOnce(&mut Owner2) -> Result<T> + Send + 'static>(
@@ -68,6 +71,8 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
         transport_changes: owner.transport_changes.clone(),
         catalogue_changes: owner.catalogue_changes.clone(),
         diagnostics: owner.diagnostics.clone(),
+        file_pull: Arc::new(Semaphore::new(1)),
+        file_serve: Arc::new(Semaphore::new(1)),
     };
     let join = std::thread::Builder::new()
         .name("kilogram-od2-owner".into())
@@ -98,8 +103,13 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
                     stop.store(true, Ordering::Release);
                     break;
                 }
+                if owner.poll_file_io() {
+                    worked = true;
+                }
                 // Each data turn has at most four native packets. All C share this round-robin.
-                if owner.enabled.is_empty() {
+                if owner.enabled.is_empty()
+                    || (owner.repository.is_contacts() && !owner.account_network_requested)
+                {
                     if !worked {
                         timing::idle_sleep(Duration::from_millis(10));
                     }
@@ -148,6 +158,7 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
             }
             owner.withdraw_lan_discovery();
             owner.invalidate();
+            owner.finish_files();
         })
         .context("spawn OD2 owner")?;
     Ok((handle, join))
@@ -157,10 +168,23 @@ async fn read_round(
 ) -> Result<(iroh::endpoint::SendStream, wire::ParsedFrame2)> {
     let _timing = timing::span(timing::Metric::ReadRound);
     let (send, mut receive) = connection.accept_bi().await?;
-    let frame = transport::read(&mut receive).await?;
+    let frame = read_data(connection, &mut receive).await?;
     // Retain only the response half; EOF of the input is required by the decoder.
     send.set_priority(0)?;
     Ok((send, frame))
+}
+async fn read_data(connection: &Connection, receive: &mut iroh::endpoint::RecvStream) -> Result<wire::ParsedFrame2> {
+    if connection.alpn() == file_wire::ALPN {
+        let mut lane = [0];
+        receive.read_exact(&mut lane).await?;
+        ensure!(lane == [0], "Expected Ordered Dialog lane");
+    }
+    transport::read(receive).await
+}
+
+async fn write_data_prefix(connection: &Connection, send: &mut iroh::endpoint::SendStream) -> Result<()> {
+    if connection.alpn() == file_wire::ALPN { send.write_all(&[0]).await?; }
+    Ok(())
 }
 async fn rpc(connection: &Connection, dispatch: Dispatch2) -> Result<wire::ParsedFrame2> {
     let _timing = timing::span(timing::Metric::Rpc);
@@ -171,8 +195,9 @@ async fn rpc(connection: &Connection, dispatch: Dispatch2) -> Result<wire::Parse
         let request = dispatch.frame.request();
         let (mut send, mut receive) = connection.open_bi().await?;
         dispatch.check(connection)?;
+        write_data_prefix(connection, &mut send).await?;
         transport::write(&mut send, &dispatch.frame).await?;
-        let reply = transport::read(&mut receive).await?;
+        let reply = read_data(connection, &mut receive).await?;
         ensure!(reply.request() == request, "round correlation");
         Ok(reply)
     })
@@ -199,8 +224,8 @@ async fn admission_rpc(
     tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
         let (mut send, mut receive) =
             admission_stream(permit, async { Ok(connection.open_bi().await?) }).await?;
-        write_admission(&mut send, frame, permit).await?;
-        let reply = transport::read(&mut receive).await?;
+        write_admission(connection, &mut send, frame, permit).await?;
+        let reply = read_data(connection, &mut receive).await?;
         ensure!(reply.request() == frame.request(), "admission correlation");
         Ok(reply)
     })
@@ -223,10 +248,13 @@ async fn admission_stream<T>(
 }
 
 async fn write_admission(
+    connection: &Connection,
     send: &mut iroh::endpoint::SendStream,
     frame: &wire::ParsedFrame2,
     permit: Option<&AdmissionPermit2>,
 ) -> Result<()> {
+    if let Some(permit) = permit { permit.check()?; }
+    write_data_prefix(connection, send).await?;
     let Some(permit) = permit else {
         return transport::write(send, frame).await;
     };
@@ -295,9 +323,19 @@ async fn admit_a(
         handle.call(move |owner| dial_peer(owner, c)).await?;
     let deadline = hint_deadline.map_or(deadline, |end| deadline.min(end));
     handle.diagnostics.stage(c, DialStage::Connect);
+    let (enable_files, fenced) = handle.call(move |owner| Ok((owner.files.is_some(), owner.repository.file_feature_id(c)?.is_some()))).await?;
     let connection = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline.min(Instant::now() + Duration::from_secs(15))),
-        endpoint.connect(remote, wire::ALPN),
+        async {
+            if enable_files {
+                match endpoint.connect(remote.clone(), file_wire::ALPN).await {
+                    Ok(connection) => return Ok(connection),
+                    Err(error) if !fenced && unsupported_files_alpn(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            endpoint.connect(remote, wire::ALPN).await
+        },
     )
     .await
     .context("TLS/connect deadline")??;
@@ -343,6 +381,21 @@ async fn admit_a(
     handle.diagnostics.lease(c);
     Ok((connection, link))
 }
+
+fn unsupported_files_alpn(error: &iroh::endpoint::ConnectError) -> bool {
+    use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError};
+    let underlying = match error {
+        ConnectError::Connection { source, .. }
+        | ConnectError::Connecting { source: ConnectingError::ConnectionError { source, .. }, .. } => source,
+        _ => return false,
+    };
+    const TLS_NO_APPLICATION_PROTOCOL: u64 = 0x100 + 120;
+    match underlying {
+        ConnectionError::TransportError(error) => u64::from(error.code) == TLS_NO_APPLICATION_PROTOCOL,
+        ConnectionError::ConnectionClosed(error) => u64::from(error.error_code) == TLS_NO_APPLICATION_PROTOCOL,
+        _ => false,
+    }
+}
 struct CloseOnFailure(Connection, bool);
 impl Drop for CloseOnFailure {
     fn drop(&mut self) {
@@ -383,6 +436,7 @@ async fn admit_b(
     let (c, g, own, permit) = handle
         .call(move |owner| {
             let c = owner.slot(id)?;
+            ensure!(conn.alpn() == file_wire::ALPN || owner.repository.file_feature_id(c)?.is_none(), "File-enabled context requires its negotiated ALPN");
             ensure!(owner.snapshot(c)?.head.role == 1, "B listener role");
             owner.observe_hello_authority(c, &conn, binding, &hello, pair.as_ref(), deadline)?;
             let (g, own, permit) =
@@ -391,7 +445,7 @@ async fn admit_b(
             Ok((c, g, own, permit))
         })
         .await?;
-    write_admission(&mut send, &own, permit.as_ref()).await?;
+    write_admission(connection, &mut send, &own, permit.as_ref()).await?;
     let (mut send, proof) = read_round(connection).await?;
     handle
         .call(move |owner| owner.accept_proof(c, g, proof))
@@ -399,7 +453,7 @@ async fn admit_b(
     let own = handle
         .call(move |owner| owner.admission_proof(c, g))
         .await?;
-    write_admission(&mut send, &own, permit.as_ref()).await?;
+    write_admission(connection, &mut send, &own, permit.as_ref()).await?;
     let (mut send, admitted) = read_round(connection).await?;
     let request = admitted.request();
     let own = handle
@@ -408,7 +462,7 @@ async fn admit_b(
     let link = handle
         .call(move |owner| owner.accept_admitted(c, g, admitted))
         .await?;
-    write_admission(&mut send, &own, permit.as_ref()).await?;
+    write_admission(connection, &mut send, &own, permit.as_ref()).await?;
     handle.diagnostics.event(Event::InboundLease);
     handle.diagnostics.lease(c);
     Ok(link)
@@ -831,7 +885,7 @@ async fn data_round_a(
     Ok(())
 }
 type PendingDelivery2 = ([u8; 16], Vec<Id>, Vec<Id>, window::RefPermit2, Instant);
-async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2) -> Result<()> {
+async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut data: Option<mpsc::Receiver<file_transfer::Stream>>) -> Result<()> {
     let _timing = timing::span(timing::Metric::ServerSession);
     let c = link.c;
     let mut pending: Option<PrefixPlan2> = None;
@@ -840,7 +894,12 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2) -> Res
     let mut pending_delivery: Option<PendingDelivery2> = None;
     loop {
         tokio::time::timeout(Duration::from_secs(15), async {
-            let (mut send, frame) = read_round(connection).await?;
+            let (mut send, frame) = if let Some(data) = &mut data {
+                let (send, mut receive) = data.recv().await.context("Data stream router closed")?;
+                (send, transport::read(&mut receive).await?)
+            } else {
+                read_round(connection).await?
+            };
             verify(handle, link, &frame).await?;
             let request = frame.request();
             let body = frame.body().value().clone();
@@ -1025,6 +1084,7 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2) -> Res
             let evidence = ack_evidence(&dispatch.frame)?;
             hooks::transport_barrier(c, kind, &evidence).await?;
             dispatch.check(connection)?;
+            write_data_prefix(connection, &mut send).await?;
             transport::write(&mut send, &dispatch.frame).await?;
             if let Some(progress) = ack_progress {
                 handle
@@ -1157,7 +1217,16 @@ pub(super) fn start_transport(
                             let peer=handle.call(move|owner|{let s=owner.snapshot(c)?;Ok(s.spec.accounts[usize::from(1-s.head.role)])}).await?;
                             let _peer=handle.resources.peer(peer)?;
                             drop(handshake);drop(handshake_count);
-                            serve_b(&handle,&connection,&link).await
+                            if connection.alpn() == file_wire::ALPN {
+                                let (tx, rx) = mpsc::channel(2);
+                                tokio::try_join!(
+                                    file_transfer::route(&handle, &connection, &link, Some(tx)),
+                                    file_transfer::pull(&handle, &connection, &link),
+                                    serve_b(&handle,&connection,&link,Some(rx)),
+                                ).map(|_| ())
+                            } else {
+                                serve_b(&handle,&connection,&link,None).await
+                            }
                         },Ok(Err(e))=>Err(e),Err(e)=>Err(e.into())};
                         connection.close(0u32.into(),b"bounded connection ended");result}.await;
                     timing::event(timing::Event::InboundStage,255,if result.is_ok(){6}else{7});
@@ -1276,11 +1345,22 @@ async fn outbound_with_handshake(
             handle.diagnostics.fresh(c, fresh.is_ok());
             fresh?;
             handle.diagnostics.stage(c, DialStage::Serving);
-            let mut cursor = 1;
-            loop {
-                data_round_a(handle, &connection, &link, &mut cursor).await?;
-                tokio::time::sleep(Duration::from_millis(25)).await;
+            let data = async {
+                let mut cursor = 1;
+                loop {
+                    data_round_a(handle, &connection, &link, &mut cursor).await?;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                #[allow(unreachable_code)]
+                Ok::<_, anyhow::Error>(())
+            };
+            if connection.alpn() == file_wire::ALPN {
+                file_transfer::negotiate(handle, &connection, &link).await?;
+                tokio::try_join!(file_transfer::route(handle, &connection, &link, None), file_transfer::pull(handle, &connection, &link), data)?;
+            } else {
+                data.await?;
             }
+            Ok(())
         }
         .await;
         if let Err(error) = outcome {

@@ -3,6 +3,7 @@ use crate::vault::indexed_dialog::history::protocol2::source::{
     read_event2, read_fresh_binding2, read_runtime_locator, read_runtime_offer, read_runtime_ready,
     runtime_credential_parts,
 };
+use kilogram_protocol::ordered_dialog_v2::is_user_event;
 
 #[derive(Clone, Copy)]
 enum LocatorPurpose {
@@ -175,6 +176,7 @@ impl RuntimeOperation {
             | Self::Genesis { context, fence, .. }
             | Self::Ready { context, fence, .. }
             | Self::Queue { context, fence, .. }
+            | Self::QueueFile { context, fence, .. }
             | Self::Materialize { context, fence, .. }
             | Self::AcceptPending { context, fence, .. }
             | Self::Drain { context, fence, .. }
@@ -211,6 +213,46 @@ impl<
             return Err(Error::PolicyRejected("NeedHandshake/Blocked"));
         }
         Ok(())
+    }
+
+    fn runtime_queue_body(&mut self, c: u8, request: [u8; 16], body: HistoryBody) -> Result<()> {
+        let context = self.root.context_id(c)?;
+        let digest = body.digest(context)?;
+        let global = if self.root.layout.is_contacts() {
+            let mut key = Key::request(c, request)?;
+            key.namespace = Namespace::GlobalRequest;
+            if let Some(raw) = self.get(key)? {
+                if history::decode_global_request(&raw)? != (context, body.kind(), digest) {
+                    return Err(Error::Conflict);
+                }
+            }
+            // Also covers legacy requests that predate the global index.
+            for other in 0..self.root.context_count() as u8 {
+                if other != c && self.get(Key::request(other, request)?)?.is_some() {
+                    return Err(Error::Conflict);
+                }
+            }
+            Some(key)
+        } else {
+            None
+        };
+        if let Some((_, old)) = self.runtime_request(c, request)? {
+            return if old == body { Ok(()) } else { Err(Error::Conflict) };
+        }
+        if let Some(key) = global {
+            let mut value = match &body {
+                HistoryBody::File(_) => vec![1, body.kind()],
+                HistoryBody::Text(_) => Vec::new(),
+            };
+            value.extend(context);
+            value.extend(digest);
+            self.put(key, &value, 0, false)?;
+        }
+        let operation = match body {
+            HistoryBody::Text(text) => HistoryOperation::QueueAccept { request, text },
+            HistoryBody::File(attachment) => HistoryOperation::QueueAttachment { request, attachment },
+        };
+        self.history_apply(c, operation)
     }
     fn rt_finish(
         &mut self,
@@ -284,7 +326,7 @@ impl<
         let p = self.runtime_profile()?;
         if let Some((c, f)) = op.context_fence() {
             let h = self.rt_head(c)?;
-            let account_policy = if self.root.layout == RootLayout::RuntimeContacts8 {
+            let account_policy = if self.root.layout.is_contacts() {
                 Some(self.account_profile()?.policy_generation)
             } else {
                 None
@@ -393,9 +435,14 @@ impl<
             } => {
                 if self
                     .runtime_request(*context, *request)?
-                    .is_none_or(|(_, old)| old != *text)
+                    .is_none_or(|(_, old)| old != HistoryBody::Text(text.clone()))
                 {
                     return Err(Error::Integrity("queue retry"));
+                }
+            }
+            RuntimeOperation::QueueFile { context, request, attachment, .. } => {
+                if self.runtime_request(*context, *request)?.is_none_or(|(_, old)| old != HistoryBody::File(attachment.clone())) {
+                    return Err(Error::Integrity("file queue retry"));
                 }
             }
             RuntimeOperation::PrepareOffer {
@@ -859,54 +906,15 @@ impl<
                 if h.phase != 3 || h.blocked.is_some() {
                     return Err(Error::PolicyRejected("NeedHandshake/Blocked"));
                 }
-                let mut global = None;
-                if self.root.layout == RootLayout::RuntimeContacts8 {
-                    let mut key = Key::request(c, request)?;
-                    key.namespace = Namespace::GlobalRequest;
-                    if let Some(raw) = self.get(key)? {
-                        if raw.len() != 64
-                            || raw[..32] != self.root.context_id(c)?
-                            || raw[32..]
-                                != history_types::hash_parts(
-                                    b"kg:history2:request-body\0",
-                                    &[text.as_bytes()],
-                                )
-                        {
-                            return Err(Error::Conflict);
-                        }
-                        global = Some(key);
-                    }
-                    // A fixed maximum of eight authenticated point lookups also
-                    // covers legacy request records without rewriting history.
-                    for other in 0..self.root.context_count() as u8 {
-                        if other != c && self.get(Key::request(other, request)?)?.is_some() {
-                            return Err(Error::Conflict);
-                        }
-                    }
+                self.runtime_queue_body(c, request, HistoryBody::Text(text))?;
+            }
+            RuntimeOperation::QueueFile { request, attachment, .. } => {
+                Self::rt_active(&h)?;
+                if self.root.layout != RootLayout::RuntimeAttachments9 {
+                    return Err(Error::UnsupportedRuntimeProfile);
                 }
-                if let Some((_, old)) = self.runtime_request(c, request)? {
-                    return if old == text {
-                        Ok(())
-                    } else {
-                        Err(Error::Conflict)
-                    };
-                }
-                if global.is_some() {
-                    return Err(Error::Integrity("global request without context record"));
-                }
-                if self.root.layout == RootLayout::RuntimeContacts8 {
-                    let mut key = Key::request(c, request)?;
-                    key.namespace = Namespace::GlobalRequest;
-                    let mut value = self.root.context_id(c)?.to_vec();
-                    value.extend(history_types::hash_parts(
-                        b"kg:history2:request-body\0",
-                        &[text.as_bytes()],
-                    ));
-                    // This immutable account index is paid by the originating
-                    // context at queue admission, outside the bounded catalogue.
-                    self.put(key, &value, 0, false)?;
-                }
-                self.history_apply(c, HistoryOperation::QueueAccept { request, text })?;
+                self.consume_file_draft(c, request, &attachment)?;
+                self.runtime_queue_body(c, request, HistoryBody::File(attachment))?;
             }
             RuntimeOperation::Materialize { rows, native, .. }
             | RuntimeOperation::Drain { rows, native, .. } => {
@@ -917,7 +925,7 @@ impl<
                 }
                 for row in &rows {
                     let e = read_event2(&row.source)?;
-                    if e.n == 0 || e.kind != 3 || e.role != role {
+                    if e.n == 0 || !is_user_event(e.kind) || e.role != role {
                         return Err(Error::Conflict);
                     }
                     if e.role == h.role {

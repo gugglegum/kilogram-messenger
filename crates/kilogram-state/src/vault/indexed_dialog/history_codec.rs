@@ -1,5 +1,5 @@
 //! Only the unsigned/bstr/array CBOR subset used by the local history DTO.
-use super::{Error, HistoryPage, Result};
+use super::{Error, HistoryAttachmentView, HistoryPage, Result};
 use serde::Serialize;
 
 const CBOR_CAP: usize = 256 * 1024;
@@ -44,6 +44,8 @@ struct JsonRow<'a> {
     sequence: u64,
     request: String,
     text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachment: Option<&'a HistoryAttachmentView>,
 }
 #[derive(Serialize)]
 struct JsonPage<'a> {
@@ -63,6 +65,7 @@ pub(super) fn row_json_bytes(row: &super::HistoryRow) -> Result<usize> {
         sequence: row.sequence,
         request: hex(&row.request),
         text: &row.text,
+        attachment: row.attachment.as_ref(),
     })
     .map(|raw| raw.len())
     .map_err(|_| Error::Bound("history JSON row"))
@@ -99,7 +102,15 @@ impl HistoryPage {
             head(&mut out, 0, row.ordinal);
             head(&mut out, 0, row.sequence);
             bytes(&mut out, &row.request);
-            bytes(&mut out, row.text.as_bytes());
+            if let Some(attachment) = &row.attachment {
+                head(&mut out, 4, 4);
+                head(&mut out, 0, 4);
+                bytes(&mut out, &attachment.attachment);
+                bytes(&mut out, attachment.name.as_bytes());
+                head(&mut out, 0, attachment.size);
+            } else {
+                bytes(&mut out, row.text.as_bytes());
+            }
         }
         if out.len() > CBOR_CAP {
             return Err(Error::Bound("history CBOR response"));
@@ -124,6 +135,7 @@ impl HistoryPage {
                     sequence: row.sequence,
                     request: hex(&row.request),
                     text: &row.text,
+                    attachment: row.attachment.as_ref(),
                 })
                 .collect(),
         };

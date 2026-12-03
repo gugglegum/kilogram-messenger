@@ -283,6 +283,7 @@ impl Node {
         self.max_blob = self.max_blob.max(after.len());
         self.max_guard = self.max_guard.max(trial.guard.encode()?.len());
         let row = db::HistoryReadable2 {
+            attachment: None,
             source: event.raw().to_vec(),
             text,
             auth,

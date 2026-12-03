@@ -362,7 +362,7 @@ impl Owner2 {
                 credential: &original[0],
                 sequence: s.profile.next_author_sequence,
                 request: [0; 16],
-                text: String::new(),
+                body: db::HistoryBody::Text(String::new()),
             },
         )?;
         let after = private.seal(&s.profile, &target, &self.encryption)?;
@@ -436,6 +436,7 @@ impl Owner2 {
         let after = private.seal(&s.profile, &target, &self.encryption)?;
         let mut steps = vec![db::RuntimeGenesisStep {
             row: db::HistoryReadable2 {
+                attachment: None,
                 source: raw,
                 text: String::new(),
                 auth: auth(&[&originals[peer]]),
@@ -463,7 +464,7 @@ impl Owner2 {
                     credential: &originals[1],
                     sequence: s.profile.next_author_sequence,
                     request: [0; 16],
-                    text: String::new(),
+                    body: db::HistoryBody::Text(String::new()),
                 },
             )?;
             let final_blob = private.seal(&s.profile, &target, &self.encryption)?;

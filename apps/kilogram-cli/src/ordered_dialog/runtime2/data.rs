@@ -1,4 +1,5 @@
 use super::*;
+use kilogram_protocol::attachments_v1::{FILE_KIND, FileEvent1, FileScope};
 use kilogram_ratchet::ordered_v2::{self as guard, Seen, SeenObservation};
 use native::Native2;
 use owner::{Owner2, Purpose2};
@@ -9,7 +10,7 @@ pub(super) struct SendInput2<'a> {
     pub credential: &'a wire::RootVerifiedCredential,
     pub sequence: u64,
     pub request: [u8; 16],
-    pub text: String,
+    pub body: db::HistoryBody,
 }
 /// At most four authenticated trial results. Discarded on every batch exit;
 /// these observations never become an accepted source/checkpoint before commit.
@@ -73,11 +74,16 @@ impl Owner2 {
             credential,
             sequence,
             mut request,
-            text,
+            body,
         } = input;
         let g = private.guard()?;
         let n = g.own().next;
-        let kind = if n == 0 { s.head.role + 1 } else { 3 };
+        let (text, attachment) = match body {
+            db::HistoryBody::Text(text) => (text, None),
+            db::HistoryBody::File(file) => (String::new(), Some(file)),
+        };
+        ensure!(n > 0 || attachment.is_none(), "File requires completed genesis");
+        let kind = if n == 0 { s.head.role + 1 } else if attachment.is_some() { FILE_KIND } else { 3 };
         if n == 0 {
             let id = if s.head.role == 0 {
                 selected.proof().proof().offer_id()
@@ -114,7 +120,7 @@ impl Owner2 {
         };
         let offer = wire::ParsedControl2::parse(&chosen.offer)?;
         let grant = wire::ParsedControl2::parse(&chosen.grant)?;
-        let payload = match kind {
+        let payload = Zeroizing::new(match kind {
             1 => a([
                 b(offer.id()),
                 b(grant.id()),
@@ -133,9 +139,15 @@ impl Owner2 {
                 b(core.sid.as_bytes()),
                 b(g.peer().first.context("A0 first")?),
             ]),
+            FILE_KIND => {
+                let file = attachment.as_ref().context("missing file body")?.event(core.c)?;
+                check_file_scope(s, &file, core.role)?;
+                self.verify_file_event(s, &file)?;
+                (*file.payload()).clone()
+            }
             _ => a([b(text.as_bytes())]),
-        };
-        let plain = Zeroizing::new(wire::inner2(&core, payload)?);
+        });
+        let plain = Zeroizing::new(wire::inner2(&core, (*payload).clone())?);
         let expected = guard::EventMeta {
             role: core.role,
             n,
@@ -201,6 +213,7 @@ impl Owner2 {
                 auth: auth(&[credential]),
                 readable_author_ref: credential.reference(),
                 receiver_receipt: None,
+                attachment,
             },
         ))
     }
@@ -212,7 +225,7 @@ impl Owner2 {
         selected: &wire::StaticSelection2,
         chosen: &db::RuntimeSelection,
         verified: &wire::VerifiedEvent2,
-    ) -> Result<String> {
+    ) -> Result<db::HistoryBody> {
         let _timing = timing::span(timing::Metric::TrialReceive);
         let event = verified.event();
         let meta = event.meta();
@@ -259,8 +272,13 @@ impl Owner2 {
         });
         hooks::after_native_trial(c, self.trial_number())?;
         let payload = verified.verify_inner(&plain)?;
-        let text = if meta.kind == 3 {
-            payload.value().fields(1)?[0].text()?.to_owned()
+        let body = if meta.kind == FILE_KIND {
+            let file = FileEvent1::parse_payload(payload.value(), s.head.context)?;
+            check_file_scope(s, &file, meta.role)?;
+            self.verify_file_event(s, &file)?;
+            db::HistoryBody::File(db::HistoryAttachment::from_event(&file)?)
+        } else if meta.kind == 3 {
+            db::HistoryBody::Text(payload.value().fields(1)?[0].text()?.to_owned())
         } else {
             let p = payload.value().fields(4)?;
             let offer = wire::ParsedControl2::parse(&chosen.offer)?;
@@ -289,11 +307,11 @@ impl Owner2 {
                     "Confirm A0/SID"
                 );
             }
-            String::new()
+            db::HistoryBody::Text(String::new())
         };
         private.guard_mut()?.apply(step, &meta, event.id(), seen)?;
         self.record_trial(event, seen)?;
-        Ok(text)
+        Ok(body)
     }
     pub fn queue(
         &mut self,
@@ -378,7 +396,7 @@ impl Owner2 {
                             .checked_add(offset as u64)
                             .context("author sequence")?,
                         request: item.request,
-                        text: item.text,
+                        body: item.body,
                     },
                 )?;
                 ids.push(event.id());
@@ -462,7 +480,7 @@ impl Owner2 {
         let selected = self.selected(&s)?;
         let event = wire::ParsedEvent2::parse(&raw)?;
         ensure!(
-            event.core().role == 1 - s.head.role && event.core().kind == 3 && event.core().n > 0,
+            event.core().role == 1 - s.head.role && wire::is_user_event(event.core().kind) && event.core().n > 0,
             "peer Text role"
         );
         let old = if let Some(old) = self
@@ -477,7 +495,7 @@ impl Owner2 {
             return Ok(event.id());
         }
         let original = self.credential(c, event.core().author_auth, supplied)?;
-        event.clone().verify(&selected, &original)?;
+        let verified = event.clone().verify(&selected, &original)?;
         if let Some(old) = old {
             self.block(
                 c,
@@ -486,6 +504,14 @@ impl Owner2 {
                 vec![old, raw, original.raw().to_vec()],
             )?;
             anyhow::bail!("signed source fork");
+        }
+        if event.core().kind == FILE_KIND {
+            self.current_file_feature(&s, &current)?;
+            let frontier = self.repository.frontiers(c)?.next[usize::from(event.core().role)];
+            ensure!(event.core().n == frontier, "File descriptor must reach the native frontier first");
+            let mut private = self.native(c, &s)?;
+            ensure!(matches!(self.trial_receive(c, &s, &mut private, &selected, &s.selection, &verified)?, db::HistoryBody::File(_)),
+                "Invalid attachment payload");
         }
         let peer = &current.peers[usize::from(1 - s.head.role)];
         self.commit(
@@ -567,7 +593,7 @@ impl Owner2 {
                 if missing {
                     break;
                 }
-                let text = match self.trial_receive(
+                let body = match self.trial_receive(
                     c,
                     &s,
                     &mut private,
@@ -575,7 +601,7 @@ impl Owner2 {
                     &s.selection,
                     &verified,
                 ) {
-                    Ok(text) => text,
+                    Ok(body) => body,
                     Err(error) => {
                         if error.downcast_ref::<db::Error>().is_none()
                             && !matches!(
@@ -610,12 +636,17 @@ impl Owner2 {
                     &self.device,
                 )?;
                 receipt.clone().verify(&verified, &selected, own)?;
+                let (text, attachment) = match body {
+                    db::HistoryBody::Text(text) => (text, None),
+                    db::HistoryBody::File(file) => (String::new(), Some(file)),
+                };
                 rows.push(db::HistoryReadable2 {
                     source: pending.body,
                     text,
                     auth: auth(&[own, peer]),
                     readable_author_ref: peer.reference(),
                     receiver_receipt: Some(receipt.raw().to_vec()),
+                    attachment,
                 });
                 events.push((event, private.guard()?.clone()));
             }
@@ -727,4 +758,23 @@ impl Owner2 {
         )?;
         Ok(())
     }
+}
+
+fn check_file_scope(s: &db::RuntimeSnapshot, file: &FileEvent1, role: u8) -> Result<()> {
+    let sender = usize::from(role);
+    let recipient = usize::from(1 - role);
+    let credential = |index: usize| -> Result<_> {
+        Ok(wire::ParsedCredentialBundle::parse(&s.spec.credentials[index])?.verify_root()?)
+    };
+    let author = credential(sender)?;
+    let peer = credential(recipient)?;
+    let expected = FileScope {
+        context: s.head.context,
+        sender_account: s.spec.accounts[sender],
+        sender_device: *author.certificate().device_id().as_bytes(),
+        recipient_account: s.spec.accounts[recipient],
+        recipient_device: *peer.certificate().device_id().as_bytes(),
+    };
+    ensure!(file.descriptor.scope == expected, "File descriptor author or recipient scope");
+    Ok(())
 }

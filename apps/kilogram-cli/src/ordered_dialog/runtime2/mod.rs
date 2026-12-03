@@ -11,6 +11,8 @@ const MAX_CONTEXTS: usize = db::contacts::MAX_CONTEXTS;
 pub mod admin;
 pub mod account;
 mod admission;
+mod attachments;
+mod file_transfer;
 pub mod config;
 pub mod continuity;
 mod data;

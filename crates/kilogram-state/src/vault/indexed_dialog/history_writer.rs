@@ -1,5 +1,6 @@
 //! Private lowering; the public API cannot construct this plan or its credit refs.
 use super::*;
+use kilogram_protocol::ordered_dialog_v2::is_user_event;
 #[path = "history_protocol2.rs"]
 pub mod protocol2;
 
@@ -62,6 +63,7 @@ impl Plan {
 fn credit_context(action: &CreditAction) -> u8 {
     match action {
         CreditAction::Queue { context, .. }
+        | CreditAction::QueueFile { context, .. }
         | CreditAction::Grant { context, .. }
         | CreditAction::CancelGrant { context, .. }
         | CreditAction::Refill { context, .. }
@@ -287,7 +289,7 @@ impl<
     }
     fn history_fresh(&self, c: u8) -> Result<()> {
         self.root.context_id(c)?;
-        if self.root.layout == RootLayout::RuntimeContacts8 {
+        if self.root.layout.is_contacts() {
             let owner = usize::from(c);
             let base = self.root.context_base(owner)?;
             let (used, reserved) = self.root.all_totals()?;
@@ -392,34 +394,11 @@ impl<
                 self.history_rows(c, &identity, heads, rows, native, false)?
             }
             HistoryOperation::QueueAccept { request, text } => {
-                if let Some((_, old_text)) = self.history_request_record(c, request, &heads.view)? {
-                    return if old_text == text {
-                        Ok(())
-                    } else {
-                        Err(Error::Conflict)
-                    };
-                }
-                let mut p = Plan::new(c, Purpose::Queue);
-                let q = self.root.generation;
-                if self.hget(Key::ordinal(c, Namespace::Queue, q)?)?.is_some() {
-                    return Err(Error::Conflict);
-                }
-                let r = RequestRecord {
-                    queue: q,
-                    request,
-                    body_hash: hash_parts(b"kg:history2:request-body\0", &[text.as_bytes()]),
-                    event: None,
-                };
-                p.put(Key::request(c, request)?, r.encode())?;
-                let mut handle = [0; 32];
-                handle[..16].copy_from_slice(&request);
-                p.credits.push(CreditAction::Queue {
-                    context: c,
-                    sequence: q,
-                    id: handle,
-                    body: text.into_bytes(),
-                });
-                p
+                return self.history_enqueue(c, heads.view, request, HistoryBody::Text(text));
+            }
+            HistoryOperation::QueueAttachment { request, attachment } => {
+                if self.root.layout != RootLayout::RuntimeAttachments9 { return Err(Error::UnsupportedRuntimeProfile); }
+                return self.history_enqueue(c, heads.view, request, HistoryBody::File(attachment));
             }
             HistoryOperation::AcceptPending(pending) => {
                 if pending.scope != identity.init.scope {
@@ -552,6 +531,36 @@ impl<
         }
         self.history_execute(plan)
     }
+
+    fn history_enqueue(&mut self, c: u8, view: Id, request: [u8; 16], body: HistoryBody) -> Result<()> {
+        if let Some((_, old)) = self.history_request_record(c, request, &view)? {
+            return if old == body { Ok(()) } else { Err(Error::Conflict) };
+        }
+        let sequence = self.root.generation;
+        if self.hget(Key::ordinal(c, Namespace::Queue, sequence)?)?.is_some() {
+            return Err(Error::Conflict);
+        }
+        let record = RequestRecord {
+            queue: sequence,
+            request,
+            body_hash: body.digest(self.root.context_id(c)?)?,
+            event: None,
+            kind: body.kind(),
+        };
+        let mut plan = Plan::new(c, Purpose::Queue);
+        plan.put(Key::request(c, request)?, record.encode())?;
+        let mut id = [0; 32];
+        id[..16].copy_from_slice(&request);
+        plan.credits.push(match body {
+            HistoryBody::Text(text) => CreditAction::Queue {
+                context: c, sequence, id, body: text.into_bytes(),
+            },
+            HistoryBody::File(body) => CreditAction::QueueFile {
+                context: c, sequence, id, body,
+            },
+        });
+        self.history_execute(plan)
+    }
     fn history_rows(
         &mut self,
         c: u8,
@@ -575,6 +584,9 @@ impl<
         for row in rows {
             if row.scope != identity.init.scope {
                 return Err(Error::Conflict);
+            }
+            if row.kind == 4 && self.root.layout != RootLayout::RuntimeAttachments9 {
+                return Err(Error::UnsupportedRuntimeProfile);
             }
             let id = row.event_id()?;
             let binding = Binding {
@@ -601,7 +613,7 @@ impl<
             binding.check()?;
             let role = usize::from(binding.role);
             if genesis {
-                if binding.kind == 3
+                if is_user_event(binding.kind)
                     || !row.text.is_empty()
                     || heads.tails[role].is_some()
                     || (role == 1 && heads.tails[0].is_none())
@@ -609,7 +621,7 @@ impl<
                 {
                     return Err(Error::Conflict);
                 }
-            } else if binding.kind != 3
+            } else if !is_user_event(binding.kind)
                 || heads.tails.contains(&None)
                 || binding.ordinal != heads.frontiers[role]
                 || binding.previous != heads.tails[role]
@@ -631,7 +643,7 @@ impl<
                     b
                 };
                 if parent.event == id
-                    || parent_binding.kind != 3
+                    || !is_user_event(parent_binding.kind)
                     || parent_binding.role != parent.role
                     || parent_binding.ordinal != parent.ordinal
                     || parent.ordinal >= heads.frontiers[usize::from(parent.role)]
@@ -652,10 +664,14 @@ impl<
             let origin = if genesis {
                 Origin::Genesis
             } else if binding.role == identity.init.own_role {
-                let (mut request, text) = self
+                let (mut request, body) = self
                     .history_request_record(c, binding.request, &heads.view)?
                     .ok_or(Error::Conflict)?;
-                if request.event.is_some() || text != row.text {
+                let corresponding = match &body {
+                    HistoryBody::Text(text) => row.attachment.is_none() && *text == row.text,
+                    HistoryBody::File(file) => row.text.is_empty() && row.attachment.as_ref() == Some(file),
+                };
+                if request.event.is_some() || !corresponding {
                     return Err(Error::Conflict);
                 }
                 let first = Key::ordinal(c, Namespace::Queue, queue_start)?;
@@ -702,6 +718,7 @@ impl<
                 ProjectionValue {
                     text: row.text,
                     binding: binding.encode()?,
+                    attachment: row.attachment,
                 }
                 .encode()?,
             )?;
@@ -729,8 +746,8 @@ impl<
                     0 => Namespace::Author0,
                     1 => Namespace::Author1,
                     2 => Namespace::Author2,
-                    3 if self.root.layout == RootLayout::RuntimeContacts8 => Namespace::Author3,
-                    4 if self.root.layout == RootLayout::RuntimeContacts8 => Namespace::Author4,
+                    3 if self.root.layout.is_contacts() => Namespace::Author3,
+                    4 if self.root.layout.is_contacts() => Namespace::Author4,
                     _ => return Err(Error::Bound("history Author slot")),
                 };
                 let key = Key::ordinal(c, ns, binding.sequence)?;
@@ -820,7 +837,7 @@ impl<
             }
             let slot = key.slot()?;
             if key.namespace.global() {
-                if value.len() != 64 || value[..32] != self.root.context_id(c)? {
+                if !self.valid_global_scope(key.namespace, c, value)? {
                     return Err(Error::Conflict);
                 }
                 if let Some(leaf) = self
@@ -915,7 +932,7 @@ impl<
             binding.verify_source(row.event, source)?;
             match row.origin {
                 Origin::Genesis => {
-                    if binding.kind == 3 || !projection.text.is_empty() {
+                    if is_user_event(binding.kind) || !projection.text.is_empty() || projection.attachment.is_some() {
                         return Err(Error::Conflict);
                     }
                 }
@@ -931,15 +948,21 @@ impl<
                             .get(&Key::request(c, binding.request)?)
                             .ok_or(Error::Conflict)?,
                     )?;
-                    if binding.kind != 3
+                    let projected = match &projection.attachment {
+                        Some(file) => HistoryBody::File(file.clone()),
+                        None => HistoryBody::Text(projection.text.clone()),
+                    };
+                    if !is_user_event(binding.kind)
                         || row.role != identity.init.own_role
                         || ticket != handle
                         || handle != expected_handle
-                        || body != projection.text.as_bytes()
+                        || body != projection.body_bytes()
                         || request.queue != queue
                         || request.request != binding.request
                         || request.event != Some(row.event)
-                        || request.body_hash != hash_parts(b"kg:history2:request-body\0", &[&body])
+                        || request.kind != binding.kind
+                        || request.kind != projected.kind()
+                        || request.body_hash != projected.digest(self.root.context_id(c)?)?
                     {
                         return Err(Error::Conflict);
                     }
@@ -951,7 +974,7 @@ impl<
                         row.ordinal,
                     )?)?)?;
                     let receipt = receipt(c, row.role, row.ordinal)?;
-                    if binding.kind != 3
+                    if !is_user_event(binding.kind)
                         || row.role == identity.init.own_role
                         || pending.event != row.event
                         || pending.body != *source
@@ -1017,7 +1040,7 @@ impl<
                     action,
                     CreditAction::Materialize { .. } | CreditAction::Readable { .. }
                 ),
-                Purpose::Queue => matches!(action, CreditAction::Queue { .. }),
+                Purpose::Queue => matches!(action, CreditAction::Queue { .. } | CreditAction::QueueFile { .. }),
                 Purpose::Pending => matches!(
                     action,
                     CreditAction::Pending { .. } | CreditAction::CapturePending { .. }

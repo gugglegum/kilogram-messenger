@@ -10,6 +10,19 @@ use kilogram_state::StateDirectoryLock;
 enum Command {
     Catalogue,
     NetworkStart,
+    AttachmentLayout,
+    InitializeAttachments { token: String },
+    Files { target: ContextRef3 },
+    ImportFile { target: ContextRef3, path: String },
+    SendFile { target: ContextRef3, object: String, revision: u64, request: String },
+    DownloadFile { target: ContextRef3, event: String, paused: bool },
+    ExportFile { target: ContextRef3, id: String, event: String, destination: String, replace: bool },
+    RetireFile { target: ContextRef3, object: String, revision: u64 },
+    CancelFileExport { target: ContextRef3, id: String },
+    ExportStatus { target: ContextRef3, id: String },
+    AcknowledgeExport { target: ContextRef3, id: String, manual: bool },
+    FileActionStatus { id: String },
+    FileRequest { target: ContextRef3, request: String },
     Metadata {
         relationship: String,
         offset: usize,
@@ -350,7 +363,72 @@ fn execute(
     ensure!(raw.len() <= 96 * 1024, "Account command cap");
     let command: Command = serde_json::from_slice(raw)?;
     match command {
+        Command::Files { target } => owner.file_view(resolve(owner, &target)?),
+        Command::ImportFile { target, path } => {
+            ensure!(!path.is_empty() && path.len() <= 4096, "Attachment source path bound");
+            let id = owner.import_file(resolve(owner, &target)?, path.into())?;
+            Ok(json!({"id":hex(&id),"state":"preparing"}))
+        }
+        Command::SendFile { target, object, revision, request } => {
+            let request = kilogram_first_dialog::artifact::unhex(&request, 16)?;
+            let request = request.as_slice().try_into().map_err(|_| anyhow::anyhow!("File request ID"))?;
+            let outcome = owner.queue_file(resolve(owner, &target)?, parse_id(&object)?, revision, request)?;
+            Ok(json!({"state":"queued","event":outcome.event.map(|event|hex(&event))}))
+        }
+        Command::DownloadFile { target, event, paused } => {
+            owner.download_file(resolve(owner, &target)?, parse_id(&event)?, paused)?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::ExportFile { target, id, event, destination, replace } => {
+            let id = owner.export_file(resolve(owner, &target)?, parse_id(&id)?, parse_id(&event)?, destination, replace)?;
+            Ok(json!({"id":hex(&id),"state":"writing"}))
+        }
+        Command::RetireFile { target, object, revision } => {
+            let object = parse_id(&object)?;
+            owner.retire_file(resolve(owner, &target)?, object, revision)?;
+            Ok(json!({"id":hex(&object),"state":"retiring"}))
+        }
+        Command::CancelFileExport { target, id } => {
+            owner.cancel_file_export(resolve(owner, &target)?, parse_id(&id)?)?;
+            Ok(json!({"state":"cancelling"}))
+        }
+        Command::ExportStatus { target, id } => {
+            let (state, acknowledge) = owner.file_export_status(resolve(owner, &target)?, parse_id(&id)?)?;
+            Ok(json!({"state":state,"acknowledge":acknowledge}))
+        }
+        Command::AcknowledgeExport { target, id, manual } => {
+            owner.acknowledge_file_export(resolve(owner, &target)?, parse_id(&id)?, manual)?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::FileActionStatus { id } => Ok(json!({"state":owner.file_outcome(parse_id(&id)?)})),
+        Command::FileRequest { target, request } => {
+            let request = kilogram_first_dialog::artifact::unhex(&request, 16)?;
+            let request = request.as_slice().try_into().map_err(|_| anyhow::anyhow!("File request ID"))?;
+            let c = resolve(owner, &target)?;
+            match owner.repository.request_body(c, request)? {
+                None => Ok(json!({"state":"absent"})),
+                Some((outcome, db::HistoryBody::File(_))) => Ok(json!({"state":"queued","event":outcome.event.map(|event|hex(&event))})),
+                Some((_, db::HistoryBody::Text(_))) => anyhow::bail!("File request kind conflict"),
+            }
+        }
+        Command::AttachmentLayout => attachment_layout(&mut owner.repository),
+        Command::InitializeAttachments { token } => {
+            ensure!(!owner.account_network_requested, "Attachment conversion at account startup only");
+            let header = Profile::read_header(&doc.home)?.attachments.context("Missing attachment initialization")?;
+            ensure!(!header.ready && header.token == token, "Exact attachment initialization token");
+            let upgrade = attachment_upgrade(&header)?;
+            let layout = owner.repository.attachment_layout()?;
+            if layout.upgrade.as_ref() != Some(&upgrade) {
+                commit_pair(owner, &token, Some(header.source_generation), db::AccountOperation::InitializeAttachments(upgrade))?;
+            }
+            attachment_layout(&mut owner.repository)
+        }
         Command::NetworkStart => {
+            if let Some(upgrade) = owner.repository.attachment_layout()?.upgrade {
+                let header = Profile::read_header(&doc.home)?.attachments.context("Missing attachment profile fence")?;
+                ensure!(header.ready && attachment_upgrade(&header)? == upgrade, "Attachment profile has not reached Ready");
+                owner.start_files(&doc.home)?;
+            }
             owner.account_network_requested = true;
             owner.catalogue_changes.send_replace(());
             Ok(json!({"network_requested":true}))
@@ -639,7 +717,7 @@ fn execute(
                 .map(|s| db::HistoryCursor::from_base64(&s))
                 .transpose()?;
             let page = owner.repository.history(c, cursor.as_ref(), limit)?;
-            let rows:Vec<_>=page.items.into_iter().map(|r|json!({"event_id":hex(&r.id),"role":r.role,"ordinal":r.ordinal,"sequence":r.sequence,"request_id":hex(&r.request),"text":r.text})).collect();
+            let rows:Vec<_>=page.items.into_iter().map(history_row_value).collect();
             Ok(
                 json!({"items":rows,"cursor":page.cursor.to_base64(),"finished":page.finished,"has_more":!page.finished,"authenticated_local_history":true,"target":target}),
             )
@@ -647,7 +725,7 @@ fn execute(
         Command::HistoryPoint { target, event } => {
             let c = resolve(owner, &target)?;
             let row = owner.repository.history_point(c, parse_id(&event)?)?;
-            Ok(row.map(|r|json!({"event_id":hex(&r.id),"role":r.role,"ordinal":r.ordinal,"text":r.text})).unwrap_or(Json::Null))
+            Ok(row.map(history_row_value).unwrap_or(Json::Null))
         }
         Command::HistoryPosition { target, completed } => {
             let c = resolve(owner, &target)?;
@@ -793,6 +871,31 @@ fn execute(
             result
         }
     }
+}
+
+fn history_row_value(row: db::HistoryRow) -> Json {
+    let mut value = json!({"event_id":hex(&row.id),"role":row.role,"ordinal":row.ordinal,"sequence":row.sequence,
+        "request_id":hex(&row.request),"text":row.text});
+    if let Some(file) = row.attachment {
+        value["kind"] = json!("file");
+        value["attachment"] = json!({"id":hex(&file.attachment),"name":file.name,"size":file.size});
+    }
+    value
+}
+
+fn attachment_upgrade(header: &kilogram_first_dialog::account::AttachmentHeader) -> Result<db::AttachmentUpgrade> {
+    Ok(db::AttachmentUpgrade {
+        source_generation: header.source_generation,
+        source_digest: parse_id(&header.source_digest)?,
+        token: parse_id(&header.token)?,
+    })
+}
+
+fn attachment_layout(repository: &mut db::RuntimeRepository) -> Result<Json> {
+    let layout = repository.attachment_layout()?;
+    Ok(json!({"generation":layout.generation,"digest":hex(&layout.digest),
+        "upgrade":layout.upgrade.map(|upgrade|json!({"source_generation":upgrade.source_generation,
+            "source_digest":hex(&upgrade.source_digest),"token":hex(&upgrade.token)}))}))
 }
 
 /// Same lock/master/incarnation, one closed conversion. The caller has already

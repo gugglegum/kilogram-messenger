@@ -1,0 +1,573 @@
+use super::{admission::Link2, owner::Owner2, runtime::Handle2, *};
+use db::{AttachmentChange as Change, AttachmentCopy, AttachmentState as State};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use kilogram_protocol::attachments_v1::{
+    CHUNK_SIZE, FileDescriptor1, FileFeatureProof1, FileFrameHeader as Header, MAX_FRAME,
+    MAX_FRAME_HEADER, Part, PartRequest, PeerVerifiedAck1,
+};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{sync::mpsc, task::JoinSet};
+
+const FILE_LANE: u8 = 1;
+const CHUNK_ROUND: Duration = Duration::from_secs(15);
+const TRANSFER_RATE: usize = 1024 * 1024;
+const WRITE_SEGMENT: usize = 16 * 1024;
+
+pub(super) type Stream = (SendStream, RecvStream);
+
+async fn read_frame(receive: &mut RecvStream, already_routed: bool) -> Result<(Header, Vec<u8>)> {
+    if !already_routed {
+        let mut lane = [0];
+        receive.read_exact(&mut lane).await?;
+        ensure!(lane == [FILE_LANE], "File reply lane");
+    }
+    let mut length = [0; 2];
+    receive.read_exact(&mut length).await?;
+    let length = usize::from(u16::from_be_bytes(length));
+    ensure!(
+        (1..=MAX_FRAME_HEADER).contains(&length),
+        "File frame header bound"
+    );
+    let mut raw = vec![0; length];
+    receive.read_exact(&mut raw).await?;
+    let header = Header::decode(&raw)?;
+    ensure!(
+        3 + length + header.payload_len() <= MAX_FRAME,
+        "File frame bound"
+    );
+    let mut payload = vec![0; header.payload_len()];
+    receive.read_exact(&mut payload).await?;
+    let mut trailing = [0];
+    ensure!(
+        receive.read(&mut trailing).await?.is_none(),
+        "Trailing file bytes"
+    );
+    Ok((header, payload))
+}
+
+async fn write_frame(
+    send: &mut SendStream,
+    link: &Link2,
+    header: Header,
+    payload: &[u8],
+) -> Result<()> {
+    let check = || -> Result<()> {
+        ensure!(
+            link.valid.load(Ordering::Acquire) && Instant::now() < link.deadline,
+            "File stream lease expired"
+        );
+        Ok(())
+    };
+    check()?;
+    let raw = header.encode()?;
+    ensure!(
+        header.payload_len() == payload.len() && 3 + raw.len() + payload.len() <= MAX_FRAME,
+        "File frame length"
+    );
+    send.set_priority(-1)?;
+    send.write_all(&[FILE_LANE]).await?;
+    send.write_all(&(raw.len() as u16).to_be_bytes()).await?;
+    send.write_all(&raw).await?;
+    for segment in payload.chunks(WRITE_SEGMENT) {
+        check()?;
+        send.write_all(segment).await?;
+    }
+    check()?;
+    send.finish()?;
+    Ok(())
+}
+
+fn deadline(link: &Link2) -> tokio::time::Instant {
+    tokio::time::Instant::from_std(link.deadline.min(Instant::now() + CHUNK_ROUND))
+}
+
+pub(super) async fn negotiate(
+    handle: &Handle2,
+    connection: &Connection,
+    link: &Link2,
+) -> Result<()> {
+    let owned = link.clone();
+    let offer = handle.call(move |owner| owner.offer_files(&owned)).await?;
+    let response = tokio::time::timeout_at(deadline(link), async {
+        let (mut send, mut receive) = connection.open_bi().await?;
+        write_frame(&mut send, link, Header::Feature(offer.encode()?), &[]).await?;
+        read_frame(&mut receive, false).await
+    })
+    .await??;
+    let (Header::Feature(raw), _) = response else {
+        anyhow::bail!("File support reply")
+    };
+    let owned = link.clone();
+    handle
+        .call(move |owner| owner.finish_file_offer(&owned, FileFeatureProof1::decode(&raw)?))
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn route(
+    handle: &Handle2,
+    connection: &Connection,
+    link: &Link2,
+    data: Option<mpsc::Sender<Stream>>,
+) -> Result<()> {
+    let mut jobs = JoinSet::new();
+    loop {
+        tokio::select! {
+            stream = connection.accept_bi() => {
+                let (send, mut receive) = stream?;
+                let mut lane = [0];
+                tokio::time::timeout(Duration::from_secs(1), receive.read_exact(&mut lane)).await??;
+                match lane[0] {
+                    0 => {
+                        send.set_priority(0)?;
+                        data.as_ref().context("Unexpected inbound data lane")?.try_send((send, receive))?;
+                    }
+                    FILE_LANE if jobs.is_empty() => {
+                        let handle = handle.clone();
+                        let link = link.clone();
+                        jobs.spawn(async move {
+                            let _ = tokio::time::timeout_at(deadline(&link), serve(&handle, &link, send, receive)).await;
+                        });
+                    }
+                    FILE_LANE => drop((send, receive)),
+                    _ => anyhow::bail!("Unknown stream lane"),
+                }
+            }
+            item = jobs.join_next(), if !jobs.is_empty() => { item.transpose()?; }
+        }
+    }
+}
+
+async fn serve(
+    handle: &Handle2,
+    link: &Link2,
+    mut send: SendStream,
+    mut receive: RecvStream,
+) -> Result<()> {
+    let (header, _) = read_frame(&mut receive, true).await?;
+    match header {
+        Header::Feature(raw) => {
+            let owned = link.clone();
+            let proof = handle
+                .call(move |owner| {
+                    owner.finish_file_offer(&owned, FileFeatureProof1::decode(&raw)?)
+                })
+                .await?;
+            write_frame(&mut send, link, Header::Feature(proof.encode()?), &[]).await
+        }
+        Header::Pull(request) => {
+            let _permit = handle.file_serve.acquire().await?;
+            let started = Instant::now();
+            let owned = link.clone();
+            let Some((io, object, descriptor, cancelled)) = handle
+                .call(move |owner| owner.serve_file(&owned, request))
+                .await?
+            else {
+                return write_frame(&mut send, link, Header::Unavailable(request), &[]).await;
+            };
+            let io_cancelled = cancelled.clone();
+            let part = io
+                .submit(move |store, _| {
+                    ensure!(!io_cancelled.load(Ordering::Acquire), "File copy removed");
+                    match request.part {
+                        Part::Manifest => Ok(store.read_manifest(object, &descriptor)?),
+                        Part::Chunk(index) => {
+                            let manifest = store.read_open_manifest(object, &descriptor)?;
+                            Ok(store.read_chunk(object, &manifest, index)?)
+                        }
+                    }
+                })?
+                .await??;
+            let owned = link.clone();
+            handle
+                .call(move |owner| owner.file_link(&owned).map(|_| ()))
+                .await?;
+            ensure!(!cancelled.load(Ordering::Acquire), "File copy removed");
+            write_frame(
+                &mut send,
+                link,
+                Header::Part {
+                    request,
+                    length: part.len(),
+                },
+                &part,
+            )
+            .await?;
+            pace(started, part.len()).await;
+            Ok(())
+        }
+        Header::Verified(ack) => {
+            let request = ack.request;
+            let owned = link.clone();
+            handle
+                .call(move |owner| owner.receive_file_ack(&owned, ack))
+                .await?;
+            write_frame(&mut send, link, Header::AckStored(request), &[]).await
+        }
+        _ => anyhow::bail!("Unexpected incoming attachment frame"),
+    }
+}
+
+async fn pace(started: Instant, bytes: usize) {
+    let period = Duration::from_micros((bytes * 1_000_000 / TRANSFER_RATE) as u64);
+    if let Some(remaining) = period.checked_sub(started.elapsed()) {
+        tokio::time::sleep(remaining).await;
+    }
+}
+
+enum Next {
+    Pull(PartRequest),
+    Verify,
+    Report(PeerVerifiedAck1),
+}
+
+struct Transfer {
+    copy: AttachmentCopy,
+    descriptor: FileDescriptor1,
+    next: Next,
+    cancelled: Arc<AtomicBool>,
+}
+
+async fn download_io_result<T>(
+    handle: &Handle2,
+    link: &Link2,
+    object: Id,
+    revision: u64,
+    result: Result<T>,
+) -> Result<Option<T>> {
+    use db::{DownloadProblem, attachment_store::AttachmentIoError};
+    let Err(error) = result else {
+        return result.map(Some);
+    };
+    let reason = match error.downcast_ref::<AttachmentIoError>() {
+        Some(AttachmentIoError::Io(_)) => DownloadProblem::Storage,
+        Some(AttachmentIoError::PartCleanup { .. }) => DownloadProblem::Cleanup,
+        Some(
+            AttachmentIoError::ContentMismatch
+            | AttachmentIoError::InvalidObject
+            | AttachmentIoError::Cipher(_)
+            | AttachmentIoError::Metadata(_),
+        ) => DownloadProblem::Integrity,
+        _ => return Err(error),
+    };
+    let link = link.clone();
+    handle
+        .call(move |owner| {
+            owner.file_link(&link)?;
+            owner.note_file_problem(link.c, object, revision, reason)
+        })
+        .await?;
+    Ok(None)
+}
+
+pub(super) async fn pull(handle: &Handle2, connection: &Connection, link: &Link2) -> Result<()> {
+    let mut previous = None;
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ensure!(
+            Instant::now() < link.deadline && link.valid.load(Ordering::Acquire),
+            "File pull lease expired"
+        );
+        let owned = link.clone();
+        let Some((io, transfer)) = handle
+            .call(move |owner| owner.next_file_pull(&owned, previous))
+            .await?
+        else {
+            continue;
+        };
+        previous = Some(transfer.copy.object);
+        let _permit = tokio::time::timeout_at(deadline(link), handle.file_pull.acquire()).await??;
+        let started = Instant::now();
+        let result = tokio::time::timeout_at(deadline(link), async {
+            let object = transfer.copy.object;
+            let revision = transfer.copy.revision;
+            let descriptor = transfer.descriptor;
+            let cancelled = transfer.cancelled;
+            let owned = link.clone();
+            handle
+                .call(move |owner| {
+                    owner.file_link(&owned)?;
+                    ensure!(
+                        owner.file_copy(owned.c, object)?.revision == revision,
+                        "File download changed"
+                    );
+                    Ok(())
+                })
+                .await?;
+            let (change, bytes) = match transfer.next {
+                Next::Report(ack) => {
+                    let request = ack.request;
+                    let (mut send, mut receive) = connection.open_bi().await?;
+                    write_frame(&mut send, link, Header::Verified(ack), &[]).await?;
+                    let response = read_frame(&mut receive, false).await?;
+                    ensure!(
+                        matches!(response.0, Header::AckStored(echo) if echo == request),
+                        "File verification reply scope"
+                    );
+                    (Change::VerificationReported { object, revision }, 0)
+                }
+                Next::Verify => {
+                    let result = io
+                        .submit(move |store, stop| {
+                            Ok(store.verify(object, &descriptor, || {
+                                stop.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire)
+                            })?)
+                        })?
+                        .await?;
+                    if download_io_result(handle, link, object, revision, result)
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
+                    (Change::Verified { object, revision }, 0)
+                }
+                Next::Pull(request) => {
+                    let (mut send, mut receive) = connection.open_bi().await?;
+                    write_frame(&mut send, link, Header::Pull(request), &[]).await?;
+                    let (header, bytes) = read_frame(&mut receive, false).await?;
+                    if matches!(header, Header::Unavailable(echo) if echo == request) {
+                        let owned = link.clone();
+                        handle
+                            .call(move |owner| {
+                                owner.file_link(&owned)?;
+                                owner.note_file_problem(
+                                    owned.c,
+                                    object,
+                                    revision,
+                                    db::DownloadProblem::Unavailable,
+                                )
+                            })
+                            .await?;
+                        return Ok(());
+                    }
+                    let Header::Part {
+                        request: returned, ..
+                    } = header
+                    else {
+                        anyhow::bail!("Attachment part unavailable")
+                    };
+                    ensure!(request == returned, "Attachment part reply scope");
+                    let length = bytes.len();
+                    let result = io
+                        .submit(move |store, _| {
+                            ensure!(!cancelled.load(Ordering::Acquire), "File download removed");
+                            store.reopen_download(object)?;
+                            match request.part {
+                                Part::Manifest => {
+                                    store.store_uncommitted_manifest(
+                                        object,
+                                        &descriptor,
+                                        &bytes,
+                                    )?;
+                                    Ok(Change::ManifestStored { object, revision })
+                                }
+                                Part::Chunk(index) => {
+                                    let manifest = store.read_open_manifest(object, &descriptor)?;
+                                    store.store_uncommitted_chunk(
+                                        object,
+                                        &descriptor,
+                                        &manifest,
+                                        index,
+                                        &bytes,
+                                    )?;
+                                    Ok(Change::ChunkStored {
+                                        object,
+                                        revision,
+                                        index,
+                                    })
+                                }
+                            }
+                        })?
+                        .await?;
+                    let Some(change) =
+                        download_io_result(handle, link, object, revision, result).await?
+                    else {
+                        return Ok(());
+                    };
+                    (change, length)
+                }
+            };
+            let owned = link.clone();
+            handle
+                .call(move |owner| {
+                    owner.file_link(&owned)?;
+                    owner.change_file(change)
+                })
+                .await?;
+            pace(started, bytes).await;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        if !matches!(result, Ok(Ok(()))) {
+            drop(_permit);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+impl Owner2 {
+    fn receive_file_ack(&mut self, link: &Link2, ack: PeerVerifiedAck1) -> Result<()> {
+        let (_, _, descriptor, _) = self
+            .serve_file(link, ack.request)?
+            .context("Missing outgoing attachment")?;
+        let (snapshot, current) = self.file_link(link)?;
+        ensure!(
+            ack.size == descriptor.metadata.size() && ack.digest == descriptor.plaintext_digest,
+            "File verification content mismatch"
+        );
+        ack.verify(
+            current.peers[usize::from(1 - snapshot.head.role)]
+                .certificate()
+                .device_id(),
+        )?;
+        let copy = self
+            .copy_for_event(link.c, ack.request.event)?
+            .context("Outgoing attachment retired")?;
+        if copy.verified_peer.is_none() {
+            self.change_file(Change::PeerVerified {
+                object: copy.object,
+                revision: copy.revision,
+                proof: Header::Verified(ack).encode()?,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn serve_file(
+        &mut self,
+        link: &Link2,
+        request: PartRequest,
+    ) -> Result<
+        Option<(
+            super::attachments::FileIo,
+            Id,
+            FileDescriptor1,
+            Arc<AtomicBool>,
+        )>,
+    > {
+        let (snapshot, current) = self.file_link(link)?;
+        self.current_file_feature(&snapshot, &current)?;
+        ensure!(
+            request.binding == link.binding && request.context == snapshot.head.context,
+            "Attachment request lease/scope"
+        );
+        let Some(copy) = self.copy_for_event(link.c, request.event)? else {
+            return Ok(None);
+        };
+        let State::Outgoing { request: original } = copy.state else {
+            return Ok(None);
+        };
+        let file = self
+            .repository
+            .history_file(link.c, request.event)?
+            .context("Attachment request history")?
+            .event(request.context)?;
+        let descriptor = file.descriptor;
+        ensure!(
+            original == request.original
+                && descriptor.attachment_id == request.attachment
+                && descriptor.digest()? == request.descriptor,
+            "Attachment request identity"
+        );
+        Ok(Some((
+            self.file_io()?,
+            copy.object,
+            descriptor,
+            self.copy_cancellation(copy.object)?,
+        )))
+    }
+
+    fn next_file_pull(
+        &mut self,
+        link: &Link2,
+        previous: Option<Id>,
+    ) -> Result<Option<(super::attachments::FileIo, Transfer)>> {
+        let mut copies = self.repository.attachment_copies()?;
+        copies.sort_unstable_by_key(|copy| {
+            (previous.is_some_and(|id| copy.object <= id), copy.object)
+        });
+        for copy in copies {
+            if copy.context != link.c {
+                continue;
+            }
+            let (event, part, report) = match copy.state {
+                State::Downloading {
+                    event,
+                    manifest,
+                    chunks,
+                    paused: false,
+                } => {
+                    let part = if manifest {
+                        (0..copy.size.div_ceil(CHUNK_SIZE as u64) as usize)
+                            .find(|index| chunks[index / 64] & (1 << (index % 64)) == 0)
+                            .map(Part::Chunk)
+                    } else {
+                        Some(Part::Manifest)
+                    };
+                    (event, part, false)
+                }
+                State::Verified { event } if !copy.verification_reported => {
+                    (event, Some(Part::Manifest), true)
+                }
+                _ => continue,
+            };
+            // Idle links need no policy or signature verification on each poll.
+            // A selected operation still validates the current lease and proof.
+            let (snapshot, current) = self.file_link(link)?;
+            if self.current_file_feature(&snapshot, &current).is_err() {
+                return Ok(None);
+            }
+            let row = self
+                .repository
+                .history_point(link.c, event)?
+                .context("Missing download history")?;
+            let descriptor = self
+                .repository
+                .history_file(link.c, event)?
+                .context("Missing download descriptor")?
+                .event(snapshot.head.context)?
+                .descriptor;
+            let next = match part {
+                Some(part) => {
+                    let request = PartRequest {
+                        binding: link.binding,
+                        context: snapshot.head.context,
+                        event,
+                        attachment: descriptor.attachment_id,
+                        descriptor: descriptor.digest()?,
+                        original: row.request,
+                        part,
+                    };
+                    if report {
+                        Next::Report(PeerVerifiedAck1::sign(
+                            request,
+                            descriptor.plaintext_digest,
+                            descriptor.metadata.size(),
+                            &self.device,
+                        )?)
+                    } else {
+                        Next::Pull(request)
+                    }
+                }
+                None => Next::Verify,
+            };
+            return Ok(Some((
+                self.file_io()?,
+                Transfer {
+                    cancelled: self.copy_cancellation(copy.object)?,
+                    copy,
+                    descriptor,
+                    next,
+                },
+            )));
+        }
+        Ok(None)
+    }
+}
