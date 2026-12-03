@@ -241,7 +241,7 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
             jobs.spawn(async move {
                 let result=match &input.intent {
                     Intent::Message{request}=>display::send_message(&h,id.clone(),pair,slot,&input.text,Some(*request),None,action).await,
-                    Intent::Request{request,retry}=>display::send_message(&h,id.clone(),pair,slot,"",Some(*request),Some(if *retry{RequestOperation::Retry}else{RequestOperation::Status}),action).await,
+                    Intent::Request{request,retry}=>display::send_message(&h,id.clone(),pair,slot,&input.text,Some(*request),Some(if *retry{RequestOperation::Retry}else{RequestOperation::Status}),action).await,
                     Intent::Renew|Intent::RenewAccept|Intent::RenewDecline=>tokio::task::spawn_blocking(move||->Result<()> {
                         let report=display::continuity(&h,&pair,Some(&input),true)?;
                         if h.ui.desktop.as_ref().is_some_and(|p|p.preferred_contact().as_ref()==Some(&preferred_id)) && let Some(prompt)=&report.prompt {super::super::continuity::show_prompt(&pair.local,&h.ui,prompt,&mut String::new())?;}

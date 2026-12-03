@@ -354,9 +354,23 @@ def main():
         save('chat-render.json',B.screenshot())
         before_cancel=A.inspect();B_permit=next(c for c in before_cancel['contacts'] if c['label']=='B')
         A.add('Cancelled')
-        A.wait(lambda v:any(c['label']=='Cancelled' and c['can_cancel'] for c in v['contacts']),60)
-        A.click('cancel-invitation')
-        after_cancel=A.wait(lambda v:all(c['label']!='Cancelled' for c in v['contacts']) and not v['invitation_available'],60)
+        cancellable=A.wait(lambda v:v['invitation_available'] and any(c['label']=='Cancelled' and c['can_cancel'] for c in v['contacts']),60)
+        cancel_relationship=next(c['relationship'] for c in cancellable['contacts'] if c['label']=='Cancelled')
+        cancel_attempts=[]
+        for attempt in range(3):
+            # The async invitation export can legitimately supersede a displayed
+            # cancellation ticket. Refusal stays refusal; a new explicit gesture
+            # is allowed only after observing the SAME still-unsigned relation.
+            fresh=A.inspect();subject=next(c for c in fresh['contacts'] if c['label']=='Cancelled')
+            assert subject['relationship']==cancel_relationship and subject['can_cancel'] and not subject['approved'] and subject['peer_account'] is None
+            A.click('cancel-invitation')
+            after_cancel=A.wait(lambda v:(all(c['label']!='Cancelled' for c in v['contacts']) and not v['invitation_available']) or v['problem'] is not None,20)
+            cancel_attempts.append(dict(attempt=attempt+1,relationship=cancel_relationship,problem=after_cancel['problem']))
+            if after_cancel['problem'] is None:break
+            assert after_cancel['problem']=='Приглашение изменилось; требуется новое действие',after_cancel['problem']
+            A.click('problem-ack');A.wait(lambda v:v['problem'] is None,10)
+        else:raise RuntimeError('Cancellation subject did not stabilize within three fresh gestures')
+        save('cancel-gesture-attempts.json',dict(attempts=cancel_attempts,original_relationship=cancel_relationship,scope='same unsigned invitation only; no retry of other errors or qualification refusals'))
         assert before_cancel['account']==after_cancel['account'] and before_cancel['owner']==after_cancel['owner']
         B_after=next(c for c in after_cancel['contacts'] if c['label']=='B')
         assert [c['permission_id'] for c in B_permit['contexts']]==[c['permission_id'] for c in B_after['contexts']]

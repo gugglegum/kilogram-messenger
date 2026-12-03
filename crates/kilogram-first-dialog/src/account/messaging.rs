@@ -9,6 +9,7 @@ use kilogram_runtime_ipc::{
     },
 };
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 pub struct AccountMessenger {
     runtime: ScopedRuntime,
@@ -169,6 +170,14 @@ impl AccountMessenger {
     }
     pub fn refresh(&mut self) {
         self.recovery.refresh(&mut self.runtime);
+    }
+    pub fn resume_original(
+        &mut self,
+        slot: u8,
+        request: [u8; 16],
+        text: Zeroizing<String>,
+    ) -> RequestResult {
+        self.recovery.resume(&mut self.runtime, slot, request, text)
     }
     pub fn projection(&self) -> Projection {
         self.recovery.projection()

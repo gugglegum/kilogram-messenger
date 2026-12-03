@@ -45,7 +45,7 @@ impl State {
         if self.sends.get(&key).is_some_and(|s| {
             s.reference.same_request(&update.reference)
                 && s.state.is_saved()
-                && matches!(update.state, SendState::Checking | SendState::Unconfirmed)
+                && matches!(update.state, SendState::Checking | SendState::Unconfirmed | SendState::NotFound)
         }) {
             return;
         }
@@ -196,10 +196,15 @@ impl Port {
                 request,
                 action: id,
                 draft_revision,
+                original_text: Arc::new(Zeroizing::new(input.text.clone())),
             };
             let new_message = matches!(input.intent, decision::Intent::Message { .. });
             if new_message {
                 let key = reference.context_key();
+                ensure!(state.view.contacts.iter().flat_map(|c| &c.conversations).any(|c|
+                    c.choice.choice.binding == reference.target.binding
+                    && c.installed && c.queue_ready && c.permission_is_current()),
+                    "Переписка ещё готовится; текст сохранён в черновике");
                 ensure!(
                     state
                         .sends
@@ -388,6 +393,11 @@ impl Port {
                                     status["history_ready"] == true
                                 } else {
                                     old_context.is_some_and(|v| v.history_ready)
+                                },
+                                queue_ready: if has_sample {
+                                    status["phase"] == 3 && status["active"] == true && status["history_ready"] == true
+                                } else {
+                                    old_context.is_some_and(|v| v.queue_ready)
                                 },
                                 permission_current: if has_sample {
                                     status["permission_current"] == true
@@ -586,6 +596,7 @@ impl Port {
                                 Some("materialized") => SendState::Materialized,
                                 Some("delivered") => SendState::Delivered,
                                 Some("retry_available") => SendState::RetryAvailable,
+                                Some("unknown") => SendState::NotFound,
                                 _ => SendState::Unconfirmed,
                             };
                             let update = SendUpdate {
@@ -781,6 +792,7 @@ impl Port {
             request: item.request,
             action: 0,
             draft_revision: 0,
+            original_text: Arc::new(item.text.clone()),
         };
         if self.state.lock().is_ok_and(|s| {
             s.view.pending.iter().any(|p| {

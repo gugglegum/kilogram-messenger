@@ -255,6 +255,32 @@ struct FakeRuntime {
     reply: IpcResult<SendReceipt2>,
     seen: Option<[u8; 16]>,
 }
+#[test]
+fn desktop_resume_original_after_preparation_miss_preserves_id_body_and_lost_reply() -> Result<()> {
+    use crate::send_recovery::{RequestOperation,RequestState};
+    let tmp=tempfile::tempdir()?;let home=fs::canonicalize(tmp.path())?;
+    let mut runtime=FakeRuntime{store:store(&home),trace:Vec::new(),status:Err(MessageError2::Unavailable),reply:Err(MessageError2::Unavailable),seen:None};
+    let mut r=Recovery::new(Ok(store(&home)));let original=[0x4a;16];
+    ensure!(r.request(&mut runtime,0,original,RequestOperation::Send(Zeroizing::new(TEXT.into()))).is_err());
+    ensure!(runtime.store.load()?.is_none() && runtime.seen.is_none());
+    ensure!(r.resume(&mut runtime,0,original,Zeroizing::new(TEXT.into())).is_err());
+    ensure!(runtime.store.load()?.is_none() && runtime.seen.is_none());
+    runtime.status=Ok(None);
+    ensure!(r.request(&mut runtime,0,original,RequestOperation::Status).map_err(anyhow::Error::msg)?.state==RequestState::Unknown);
+    ensure!(runtime.store.load()?.is_none() && runtime.seen.is_none(),"Status created a send");
+    let report=r.resume(&mut runtime,0,original,Zeroizing::new(TEXT.into())).map_err(anyhow::Error::msg)?;
+    ensure!(report.state==RequestState::Unconfirmed && report.protected==Some(true));
+    let intent=runtime.store.load()?.context("protected original")?;
+    ensure!(intent.request==original && intent.text==TEXT && runtime.seen==Some(original));
+    ensure!(runtime.trace.iter().filter(|s|**s=="send").count()==1);
+    ensure!(r.resume(&mut runtime,0,original,Zeroizing::new("changed body".into())).err()==Some("text_conflict"));
+    ensure!(r.resume(&mut runtime,1,original,Zeroizing::new(TEXT.into())).err()==Some("context_conflict"));
+    runtime.status=Ok(Some(RequestStatus2{receipt:SendReceipt2{queue_sequence:1,event:None},delivery:Delivery2::Queued}));
+    ensure!(r.resume(&mut runtime,0,original,Zeroizing::new(TEXT.into())).map_err(anyhow::Error::msg)?.state==RequestState::Queued);
+    ensure!(runtime.trace.iter().filter(|s|**s=="send").count()==1,"Lost reply made a duplicate send");
+    println!("ORIGINAL_RESUME_PASS actual_DPAPI=true unavailable_no_write=true Status_no_write=true original_ID_body=true lost_reply_modelled=true send_count=1");
+    Ok(())
+}
 impl SendRuntime for FakeRuntime {
     fn check_send(&mut self, _: u8) -> IpcResult<()> {
         Ok(())

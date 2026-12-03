@@ -114,6 +114,8 @@ pub struct ConversationView {
     pub choice: ChoiceRef,
     pub installed: bool,
     pub history_ready: bool,
+    /// Local context initialization; independent of whether the peer is online.
+    pub queue_ready: bool,
     pub has_history: bool,
     pub permission_current: bool,
     pub permission_expires: Option<u64>,
@@ -187,6 +189,7 @@ pub enum SendState {
     Delivered,
     RetryAvailable,
     Refused,
+    NotFound,
     Unconfirmed,
     Blocked,
 }
@@ -198,7 +201,11 @@ impl SendState {
     pub fn blocks_new_message(&self) -> bool {
         matches!(
             self,
-            Self::Checking | Self::Unconfirmed | Self::RetryAvailable | Self::Blocked
+            Self::Checking
+                | Self::Unconfirmed
+                | Self::RetryAvailable
+                | Self::NotFound
+                | Self::Blocked
         )
     }
 }
@@ -215,6 +222,7 @@ pub struct SendRef {
     pub(super) target: Arc<decision::selection::Target>,
     pub(super) request: [u8; 16],
     pub(super) action: u64,
+    pub(super) original_text: Arc<Zeroizing<String>>,
     pub draft_revision: u64,
 }
 impl SendRef {
@@ -231,6 +239,9 @@ impl SendRef {
     }
     pub fn action_id(&self) -> u64 {
         self.action
+    }
+    pub fn original_text(&self) -> &str {
+        self.original_text.as_str()
     }
 }
 #[derive(Clone)]
@@ -264,12 +275,19 @@ impl SendPresentation {
             return None;
         }
         if self.state.is_saved()
-            && matches!(update.state, SendState::Checking | SendState::Unconfirmed)
+            && matches!(
+                update.state,
+                SendState::Checking | SendState::Unconfirmed | SendState::NotFound
+            )
         {
             return None; // A lost/late reply cannot undo prior same-ID evidence.
         }
         self.state = update.state.clone();
-        (update.protected == Some(true) || update.state.is_saved())
+        // A protected preparation is not runtime queue admission. Keep the
+        // draft until this exact request has queue/history evidence.
+        update
+            .state
+            .is_saved()
             .then_some(self.reference.draft_revision)
     }
 }

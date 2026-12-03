@@ -869,20 +869,30 @@ impl AccountDesktopApp {
                 for pending in view.pending.iter().filter(|p|p.reference.context_key()==key && !history.rows.iter().any(|r|r.request_id==p.reference.request_id())) {
                     egui::Frame::group(ui.style()).show(ui,|ui|{history_message(ui,pending.text.as_str());ui.small("Сохранено на этом устройстве; проверяю доставку");});
                 }
+                if let Some(current)=self.pending.get(&key)
+                    && current.state().blocks_new_message()
+                    && !view.pending.iter().any(|p|p.reference.same_request(current.reference()))
+                    && !history.rows.iter().any(|r|r.request_id==current.reference().request_id()) {
+                    egui::Frame::group(ui.style()).show(ui,|ui|{
+                        history_message(ui,current.reference().original_text());
+                        ui.small("Исходный текст сохранён в этом окне; результат отправки ещё проверяется");
+                    });
+                }
             });
             if let Some(current)=self.pending.get(&key).cloned(){
                 let reference=current.reference();let state=current.state().clone();
-                ui.horizontal(|ui|{
-                    ui.label(match state{SendState::Checking=>"Сохраняю…",SendState::Queued=>"В очереди на этом устройстве",SendState::Materialized=>"В локальной истории; доставка не подтверждена",SendState::Delivered=>"На устройстве собеседника",SendState::Refused=>"Не отправлено; черновик сохранён",SendState::Blocked=>"Отправка заблокирована; данные сохранены",_=>"Проверяю исходную отправку"});
-                    if matches!(state,SendState::Unconfirmed|SendState::RetryAvailable) && ui.button("Проверить отправку").clicked(){if let Some(handle)=&self.handle{if let Err(e)=handle.inspect_send(&reference,false){self.problem=Some(e.to_string());}}}
-                    if state==SendState::RetryAvailable && ui.button("Повторить исходную операцию").clicked(){if let Some(handle)=&self.handle{if let Err(e)=handle.inspect_send(&reference,true){self.problem=Some(e.to_string());}}}
+                ui.label(match state{SendState::Checking=>"Сохраняю…",SendState::Queued=>"В очереди на этом устройстве",SendState::Materialized=>"В локальной истории; доставка не подтверждена",SendState::Delivered=>"На устройстве собеседника",SendState::Refused=>"Не отправлено; черновик сохранён",SendState::NotFound=>"Исходный запрос не найден в локальной очереди",SendState::Blocked=>"Отправка заблокирована; данные сохранены",_=>"Проверяю исходную отправку"});
+                ui.horizontal_wrapped(|ui|{
+                    if matches!(state,SendState::Unconfirmed|SendState::RetryAvailable|SendState::NotFound) {let inspect=ui.button("Проверить отправку");qualify_widget!(self,"send-inspect",inspect);if inspect.clicked(){if let Some(handle)=&self.handle{if let Err(e)=handle.inspect_send(&reference,false){self.problem=Some(e.to_string());}}}}
+                    if matches!(state,SendState::RetryAvailable|SendState::NotFound) {let retry=ui.button("Повторить исходную операцию");qualify_widget!(self,"send-resume",retry);if retry.clicked(){if let Some(handle)=&self.handle{if let Err(e)=handle.inspect_send(&reference,true){self.problem=Some(e.to_string());}}}}
                 });
             }
             if !self.unbound.is_empty(){
                 ui.horizontal(|ui|{ui.label("Есть текст без адресата");let transfer=ui.push_id(("transfer-unbound",&key,self.unbound.revision,self.gesture_target.as_ref().map(PresentedTarget::generation)),|ui|ui.add_enabled(self.gesture_target.as_ref().is_some_and(|t|t.key()==key),egui::Button::new("Вставить этот черновик сюда"))).inner;if transfer.clicked(){let draft=self.drafts.entry(key.clone()).or_default();if draft.append(self.unbound.text.as_str()){self.unbound.clear_revision(self.unbound.revision);}}});
             }
             let target_ready=self.gesture_target.as_ref().is_some_and(|t|t.key()==key) && !self.input_consumed && !self.closing && !self.close_prompt && !self.add_open && !self.help_open && self.problem.is_none() && !(self.decision_open && view.decision.is_some());
-            let ready=conversation.installed && conversation.permission_is_current() && !view.network_waiting && !self.ime.waiting() && target_ready && self.pending.get(&key).is_none_or(|s|!s.state().blocks_new_message());
+            let ready=conversation.installed && conversation.queue_ready && conversation.permission_is_current() && !view.network_waiting && !self.ime.waiting() && target_ready && self.pending.get(&key).is_none_or(|s|!s.state().blocks_new_message());
+            if conversation.installed && conversation.permission_is_current() && !conversation.queue_ready {ui.small("Готовлю переписку к первой отправке. Текст остаётся в черновике.");}
             let draft=self.drafts.entry(key.clone()).or_default();
             let response=draft.edit(ui,editor_id(&key));self.last_editor=Some(key.clone());
             focus_composer(&mut self.composer_focus,&key,self.navigation_epoch,target_ready,&response);
@@ -1047,6 +1057,7 @@ impl AccountDesktopApp {
         }
         egui::Window::new("Закрыть Kilogram?").id(egui::Id::new("close-review")).collapsible(false).resizable(false).show(ctx,|ui|{
             ui.label("Неотправленные черновики останутся только до закрытия окна. Сохранённые отправки и история сохранятся.");
+            if self.pending.values().any(|s|s.state().blocks_new_message()){ui.label("Исход отправки ещё не подтверждён. Вернитесь и проверьте исходную операцию; неподтверждённый текст в окне может ещё не быть сохранён в очереди.");}
             if self.secret.is_some(){ui.label("Сохранение слов восстановления не подтверждено. Повторного показа не будет.");}
             ui.horizontal(|ui|{
                 let back=ui.button("Вернуться");let close=ui.button("Закрыть и убрать черновики");
@@ -1405,6 +1416,7 @@ impl AccountDesktopApp {
                     if self.secret.is_some()
                         || !self.unbound.is_empty()
                         || self.drafts.values().any(|d| !d.is_empty())
+                        || self.pending.values().any(|s|s.state().blocks_new_message())
                     {
                         self.close_prompt = true;
                     } else {

@@ -348,6 +348,32 @@ impl Recovery {
         }
     }
 
+    /// Explicitly resume the captured original, never a newly generated ID.
+    /// A definitive read-only miss permits preparation with that same body;
+    /// unavailable/conflicting reads never authorize a new dispatch.
+    pub(super) fn resume(
+        &mut self,
+        runtime: &mut impl SendRuntime,
+        slot: u8,
+        request: [u8; 16],
+        text: Zeroizing<String>,
+    ) -> RequestResult {
+        if !valid_text(&text) {
+            return Err("invalid_text");
+        }
+        if let Some(intent) = self.pending()? {
+            if intent.request == request && intent.text != text.as_str() {
+                return Err("text_conflict");
+            }
+        }
+        match self.request(runtime, slot, request, RequestOperation::Retry) {
+            Err("unknown_request") => {
+                self.request(runtime, slot, request, RequestOperation::Send(text))
+            }
+            result => result,
+        }
+    }
+
     fn request_report(&self) -> RequestResult {
         let state = match self.progress {
             Progress::Unconfirmed => RequestState::Unconfirmed,

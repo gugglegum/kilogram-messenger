@@ -599,6 +599,7 @@ pub(super) async fn send_message(
         operation.unwrap_or_else(|| RequestOperation::Send(Zeroizing::new(text.to_owned())));
     let h = host.clone();
     let relationship = rel.clone();
+    let resume_text = (!text.is_empty()).then(|| Zeroizing::new(text.to_owned()));
     let report = tokio::task::spawn_blocking(move || -> Result<_> {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
@@ -608,7 +609,11 @@ pub(super) async fn send_message(
                     RequestOperation::Status => RequestOperation::Status,
                     RequestOperation::Retry => RequestOperation::Retry,
                 };
-                Ok(m.request(slot as u8, request, operation))
+                Ok(if matches!(operation, RequestOperation::Retry) && resume_text.is_some() {
+                    m.resume_original(slot as u8, request, resume_text.clone().context("Captured original")?)
+                } else {
+                    m.request(slot as u8, request, operation)
+                })
             })?;
             if matches!(result, Err("pending_request")) && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));

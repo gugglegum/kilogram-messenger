@@ -415,8 +415,9 @@ impl AppHandle {
         );
         let mut request = [0; 16];
         getrandom::fill(&mut request).map_err(|e| anyhow::anyhow!("Request ID: {e}"))?;
+        let original_text = Arc::new(text);
         let input = decision::Input {
-            text: text.as_str().to_owned(),
+            text: original_text.as_str().to_owned(),
             ticket: None,
             target: Some(target.offer.target.clone()),
             selection: None,
@@ -432,6 +433,7 @@ impl AppHandle {
             request,
             action,
             draft_revision,
+            original_text,
         })
     }
     pub fn decide(&self, shown: &PresentedDecision, decision: Decision) -> Result<u64> {
@@ -476,7 +478,7 @@ impl AppHandle {
     pub fn inspect_send(&self, original: &SendRef, retry: bool) -> Result<u64> {
         self.scope(&original.scope)?;
         let input = decision::Input {
-            text: String::new(),
+            text: original.original_text().to_owned(),
             ticket: None,
             target: Some(original.target.clone()),
             selection: None,
