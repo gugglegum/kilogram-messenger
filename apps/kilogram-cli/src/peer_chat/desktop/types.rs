@@ -166,7 +166,102 @@ pub struct ContactView {
     pub active: bool,
     pub approved: bool,
     pub needs_decision: bool,
+    pub setup: ContactSetup,
     pub conversations: Vec<ConversationView>,
+}
+/// Local presentation facts only, never consent or send authority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContactSetup {
+    #[default]
+    Unknown,
+    Invitation,
+    Approval,
+    PeerReply,
+    Exchange,
+    LocalReady,
+}
+impl ContactSetup {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Invitation => "invitation",
+            Self::Approval => "approval",
+            Self::PeerReply => "peer_reply",
+            Self::Exchange => "exchange",
+            Self::LocalReady => "local_ready",
+        }
+    }
+    pub(super) fn approved(self) -> bool {
+        matches!(self, Self::PeerReply | Self::Exchange | Self::LocalReady)
+    }
+}
+impl ContactView {
+    /// Roster summary of initial setup or the primary conversation. An open
+    /// chat must use conversation_label with its exact selected context.
+    pub fn setup_label(&self, own_network_waiting: bool) -> &'static str {
+        self.label_for(self.conversations.first(), own_network_waiting)
+    }
+    /// Presentation only; no permission, recipient or draft ACK is granted.
+    pub fn conversation_label(
+        &self,
+        conversation: &ConversationView,
+        own_network_waiting: bool,
+    ) -> &'static str {
+        self.label_for(Some(conversation), own_network_waiting)
+    }
+    fn label_for(
+        &self,
+        conversation: Option<&ConversationView>,
+        own_network_waiting: bool,
+    ) -> &'static str {
+        match self.setup {
+            ContactSetup::Unknown => return "Проверяю подготовку переписки…",
+            ContactSetup::Invitation => {
+                return "Приглашение готово. Отправьте одну ссылку собеседнику.";
+            }
+            ContactSetup::Approval => return "Нужно ваше решение. Сверьте аккаунт собеседника.",
+            _ => {}
+        }
+        if let Some(conversation) = conversation.filter(|c| c.installed) {
+            if conversation
+                .observed_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+            {
+                return "Проверяю готовность переписки…";
+            }
+            if !conversation.permission_is_current() {
+                let expired = conversation.permission_expires.is_some_and(|expires| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .is_ok_and(|now| now.as_secs() >= expires)
+                });
+                return if expired {
+                    "Разрешение истекло. История доступна локально."
+                } else {
+                    "Разрешение сейчас недоступно. История доступна локально."
+                };
+            }
+            if own_network_waiting {
+                return "Подготавливаю связь этого устройства. История доступна локально.";
+            }
+            if conversation.queue_ready {
+                if !conversation.connected {
+                    return "Можно отправлять в очередь. Связь с собеседником пока не установлена.";
+                }
+                return match conversation.route.as_deref() {
+                    Some("direct") => "Можно писать · Напрямую",
+                    Some("relay") => "Можно писать · Через ретранслятор",
+                    _ => "Можно писать. Защищённая связь установлена.",
+                };
+            }
+            return "Подготавливаю локальную переписку; текст остаётся в черновике.";
+        }
+        match self.setup {
+            ContactSetup::PeerReply => "Вы разрешили переписку. Жду ответ собеседника.",
+            ContactSetup::Exchange => "Разрешения получены. Завершаю защищённый обмен.",
+            _ => "Подготавливаю локальную переписку; текст остаётся в черновике.",
+        }
+    }
 }
 #[derive(Clone)]
 pub struct DecisionView {
@@ -176,6 +271,8 @@ pub struct DecisionView {
     pub kind: DecisionKind,
     pub not_before: Option<u64>,
     pub expires: Option<u64>,
+    /// UI association only. The full immutable ticket still authorizes input.
+    pub relationship: Option<String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DecisionKind {
@@ -393,6 +490,8 @@ pub struct AccountView {
     pub control_network_ready: bool,
     pub problem: Option<String>,
     pub contacts: Vec<ContactView>,
+    /// A pending contact can be focused without granting any text recipient.
+    pub focused_contact: Option<String>,
     pub selected: Option<TargetOffer>,
     pub decision: Option<DecisionView>,
     pub invitation: Option<Zeroizing<String>>,

@@ -565,9 +565,42 @@ pub(super) fn show_initial_for(host: &Host, relationship: Option<&str>) -> Resul
     {
         return Ok(());
     }
-    if let Some((pair, _, artifact, subject)) = initial_matching(host, relationship, None)? {
-        host.ui.prompts.publish_confirmation("/accept",&subject,||host.ui.emitted("confirm",
-            &format!("{}: разрешить переписку с аккаунтом {}? Сверьте identity. /accept — подтвердить.",pair.label,artifact.sender.account),json!({"command":"/accept","label":pair.label})))?;
+    // Missing membership is conclusive only while the roster is actually read.
+    // An old snapshot must not withdraw a successor reinserted under that ID.
+    if let Some(port) = &host.ui.desktop
+        && let Some(id) = port.initial_relationship()
+        && let Ok(pairs) = host.pairs.try_lock()
+        && !pairs.contains_key(&id)
+    {
+        port.contact_setup(&host.ui, &id, None, super::super::desktop::ContactSetup::Unknown);
+    }
+    let mut published = false;
+    for (id, pair) in host.snapshot()? {
+        let Ok(local) = pair.local.try_lock() else { continue };
+        let Ok(pairs) = host.pairs.try_lock() else { continue };
+        if !pairs.get(&id).is_some_and(|current| Arc::ptr_eq(current, &pair)) { continue; }
+        // Keep Local held through observation/publication, as apply_initial
+        // does. A same-subject technical leg preserves the original ticket;
+        // a completed/replaced choice retires only that exact visual offer.
+        let subject = local.approval.as_ref().map(|(peer, artifact)|
+            serde_json::to_vec(&(peer.to_string(), artifact)).map(|raw| hash(&raw))).transpose()?;
+        if let Some(port) = &host.ui.desktop {
+            use super::super::desktop::ContactSetup;
+            let phase = if subject.is_some() { ContactSetup::Approval }
+                else if local.account_approved != Some(true) { ContactSetup::Invitation }
+                else if local.ready { ContactSetup::LocalReady }
+                else if local.setup.as_ref().and_then(|s| s.record.consent.as_ref())
+                    .is_some_and(|s| s.proposal.is_some() || s.final_artifact.is_some()) { ContactSetup::Exchange }
+                else { ContactSetup::PeerReply };
+            port.contact_setup(&host.ui, &id, subject.as_deref(), phase);
+        }
+        if !published && relationship.is_none_or(|wanted| wanted == id)
+            && let (Some((_, artifact)), Some(subject)) = (&local.approval, subject)
+        {
+            host.ui.prompts.publish_confirmation("/accept",&subject,||host.ui.emitted("confirm",
+                &format!("{}: разрешить переписку с аккаунтом {}? Сверьте identity. /accept — подтвердить.",pair.label,artifact.sender.account),json!({"command":"/accept","label":pair.label,"relationship":id})))?;
+            published = true;
+        }
     }
     Ok(())
 }

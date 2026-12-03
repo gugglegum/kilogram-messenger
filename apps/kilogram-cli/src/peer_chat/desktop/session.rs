@@ -170,7 +170,12 @@ impl AppHandle {
         })
     }
     pub fn view(&self) -> Option<AccountView> {
-        let mut view = self.port.state.try_lock().ok()?.view.clone();
+        let mut view = {
+            let state = self.port.state.try_lock().ok()?;
+            let mut view = state.view.clone();
+            view.focused_contact = state.preferred_contact.clone();
+            view
+        };
         if let Some(offer) = &view.selected {
             // An inconclusive read is not a new observation of no recipient.
             // Presentation/admission still use their original fail-closed locks.

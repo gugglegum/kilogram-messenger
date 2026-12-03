@@ -196,6 +196,25 @@ impl Prompts {
             .filter(|t| t.revoked == self.revoked.load(Ordering::Acquire))
             .cloned())
     }
+    /// Withdraw only this exact, non-modal initial offer. The caller has a
+    /// conclusive current Local/membership observation; lock contention is not
+    /// absence. A replacement, renewal or reserved confirmation is untouched.
+    pub fn retire_initial(&self, expected: &Arc<Ticket>) -> Result<bool> {
+        if !matches!(&expected.subject, Subject::Confirmation { command, .. } if command == "/accept") {
+            return Ok(false);
+        }
+        let mut display = self.display.try_lock().map_err(|_| anyhow::anyhow!("Decision observation unavailable"))?;
+        if display.exclusive.is_some() {
+            return Ok(false);
+        }
+        if display.current.as_ref().is_some_and(|t| Arc::ptr_eq(t, expected)) {
+            self.visible.store(0, Ordering::Release);
+            display.current = None;
+        }
+        // A different current ticket is also conclusive proof that the old
+        // visual projection may be forgotten, without revoking that successor.
+        Ok(true)
+    }
     #[cfg(test)]
     pub(in crate::peer_chat) fn while_observation_locked<T>(&self, inspect:impl FnOnce()->T)->Result<T> {
         let _held=self.display.lock().map_err(|_|anyhow::anyhow!("Test decision lock"))?;

@@ -79,6 +79,103 @@ fn decision(handle: &AppHandle, subject: &str, frame: u64) -> Result<PresentedDe
 }
 
 #[test]
+fn contact_flow_facade_retirement_is_exact_and_busy_observation_is_not_absence() -> Result<()> {
+    let h = fixture()?;
+    let listed = choices(&h)?;
+    let selected = target(&h, &listed[0], 1)?;
+    let relationship = artifact::hex(&listed[0].binding.context.relationship);
+    let other = artifact::hex(&listed[1].binding.context.relationship);
+    let old = decision(&h, "X", 2)?;
+    h.port.emit(&h.ui, "confirm", "controlled X", json!({"command":"/accept","relationship":relationship}));
+    h.port.contact_setup(&h.ui, &relationship, Some("X"), ContactSetup::Approval);
+    ensure!(h.view().context("View")?.decision.as_ref().is_some_and(|d| d.offer.generation() == old.generation()));
+    h.ui.prompts.while_observation_locked(|| -> Result<()> {
+        h.port.contact_setup(&h.ui, &relationship, None, ContactSetup::PeerReply);
+        ensure!(h.port.fixture_view().decision.is_some(), "Busy observation erased the visual card");
+        ensure!(h.view().is_none(), "Busy prompt lock manufactured absence");
+        Ok(())
+    })??;
+    ensure!(h.view().context("After busy")?.decision.is_some());
+    h.port.contact_setup(&h.ui, &relationship, None, ContactSetup::PeerReply);
+    ensure!(h.view().context("Retired")?.decision.is_none());
+    ensure!(h.decide(&old, Decision::Accept).is_err());
+    let successor = decision(&h, "Y", 3)?;
+    h.port.emit(&h.ui, "confirm", "controlled Y", json!({"command":"/accept","relationship":other}));
+    h.port.contact_setup(&h.ui, &relationship, None, ContactSetup::LocalReady);
+    ensure!(h.view().context("Unrelated contact")?.decision.as_ref().is_some_and(|d| d.offer.generation() == successor.generation()));
+    ensure!(h.ui.prompts.retire_initial(&old.offer.ticket)?);
+    ensure!(h.ui.prompts.offer().as_ref().is_some_and(|t| Arc::ptr_eq(t,&successor.offer.ticket)), "Old retirement revoked a successor");
+    h.port.contact_setup(&h.ui, &other, Some("Y"), ContactSetup::Approval);
+    ensure!(h.ui.prompts.offer().as_ref().is_some_and(|t| Arc::ptr_eq(t,&successor.offer.ticket)), "Same subject lost its ticket");
+    h.port.contact_setup(&h.ui, &other, Some("Z"), ContactSetup::Approval);
+    ensure!(h.view().context("Replacement")?.decision.is_none());
+    ensure!(h.decide(&successor, Decision::Accept).is_err());
+    let fresh = decision(&h, "Z", 4)?;
+    h.decide(&fresh, Decision::Accept)?;
+    let queued = h.ui.input.lock().map_err(|_|anyhow::anyhow!("Input"))?.try_recv()?;
+    ensure!(queued.ticket.as_ref().is_some_and(|t| Arc::ptr_eq(t,&fresh.offer.ticket)));
+    ensure!(h.view().context("Selection retained")?.selected.as_ref().is_some_and(|s| s.key() == selected.key()));
+    Ok(())
+}
+
+#[test]
+fn contact_flow_reserved_preview_and_readonly_views_do_not_retire_or_approve() -> Result<()> {
+    let h = fixture()?;
+    let listed = choices(&h)?;
+    let relationship = artifact::hex(&listed[0].binding.context.relationship);
+    h.ui.prompts.reserve_confirmation("/accept", "modal")?;
+    h.ui.prompts.publish_confirmation("/accept", "modal", || h.port.emit(&h.ui,"confirm","controlled modal",json!({"command":"/accept"})))?;
+    let ticket = h.ui.prompts.offer().context("Reserved offer")?;
+    ensure!(!h.ui.prompts.retire_initial(&ticket)?);
+    h.port.contact_setup(&h.ui, &relationship, None, ContactSetup::PeerReply);
+    for _ in 0..3 { ensure!(h.view().context("Read-only view")?.decision.is_some()); }
+    ensure!(h.ui.prompts.offer().as_ref().is_some_and(|t| Arc::ptr_eq(t,&ticket)));
+    ensure!(h.ui.input.lock().map_err(|_|anyhow::anyhow!("Input"))?.try_recv().is_err());
+    h.ui.prompts.release_confirmation("/accept", "modal");
+    Ok(())
+}
+
+#[test]
+fn contact_flow_status_distinguishes_initial_setup_local_queue_and_actual_route() -> Result<()> {
+    let h = fixture()?;
+    let _listed = choices(&h)?;
+    let mut contact = h.port.fixture_view().contacts.into_iter().next().context("Contact")?;
+    contact.setup = ContactSetup::Approval;
+    ensure!(contact.setup_label(false).contains("ваше решение"));
+    contact.setup = ContactSetup::PeerReply;
+    contact.conversations[0].installed = false;
+    ensure!(contact.setup_label(false).contains("Жду ответ"));
+    contact.setup = ContactSetup::Exchange;
+    ensure!(contact.setup_label(false).contains("защищённый обмен"));
+    contact.setup = ContactSetup::LocalReady;
+    let context = &mut contact.conversations[0];
+    context.installed = true;
+    context.observed_at = Some(std::time::Instant::now());
+    context.permission_current = true;
+    context.permission_expires = None;
+    context.queue_ready = false;
+    context.connected = false;
+    context.route = Some("direct".into());
+    ensure!(contact.setup_label(false).contains("локальную переписку"));
+    contact.conversations[0].queue_ready = true;
+    ensure!(contact.setup_label(false).contains("в очередь") && !contact.setup_label(false).contains("Напрямую"));
+    contact.conversations[0].connected = true;
+    contact.conversations[0].route = Some("relay".into());
+    ensure!(contact.setup_label(false).contains("ретранслятор"));
+    contact.conversations[0].route = Some("direct".into());
+    ensure!(contact.setup_label(false).contains("Напрямую"));
+    contact.conversations[0].observed_at = Some(std::time::Instant::now()-Duration::from_secs(3));
+    ensure!(contact.setup_label(false).starts_with("Проверяю"));
+    contact.conversations[0].observed_at = Some(std::time::Instant::now());
+    contact.conversations[0].permission_expires = Some(1);
+    ensure!(contact.setup_label(false).contains("истекло"));
+    ensure!(!contact.setup_label(false).contains("черновик сохран"));
+    contact.conversations[0].permission_expires = None;
+    ensure!(!contact.setup_label(true).starts_with("Можно"));
+    Ok(())
+}
+
+#[test]
 fn desktop_busy_observation_is_not_absence_and_never_grants_an_action() -> Result<()> {
     let h = fixture()?;
     let listed = choices(&h)?;

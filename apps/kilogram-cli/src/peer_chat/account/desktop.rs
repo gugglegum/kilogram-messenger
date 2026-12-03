@@ -175,8 +175,6 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
                 }
             }
             let preferred=port.preferred_contact();
-            let observations:Vec<_>=host.snapshot()?.into_iter().filter_map(|(id,pair)|pair.local.try_lock().ok().map(|l|(id,l.approval.is_some()))).collect();
-            port.decision_contacts(&observations);
             display::show_initial_for(&host,preferred.as_deref())?;
             if tokio::time::Instant::now()>=next_renewal && !port.confirming.load(Ordering::Acquire) {
                 for (id,pair) in host.snapshot()? {

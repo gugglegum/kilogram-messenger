@@ -9,6 +9,32 @@ use kilogram_identity::DeviceIdentity;
 use kilogram_state::{StateDirectoryLock, indexed_dialog as db};
 use std::fs;
 
+#[test]
+fn contact_flow_initial_retirement_cannot_consume_a_real_renewal_subject() -> Result<()> {
+    let [own, _peer] = pair()?;
+    let (ui, ingress) = Ui::channel(true);
+    let local = local(own, &ui)?;
+    let (packet, baseline) = {
+        let locked = local.lock().map_err(|_| anyhow::anyhow!("Fixture"))?;
+        let setup = locked.setup.as_ref().context("Setup")?;
+        (draft(setup, "81", 600)?, actual(setup)?)
+    };
+    seed(&local, packet.clone(), baseline.0.clone())?;
+    display(&local, &ui)?;
+    let ticket = ui.prompts.offer().context("Actual renewal subject")?;
+    ensure!(matches!(&ticket.subject, decision::Subject::Renewal(_)));
+    for _ in 0..3 {
+        ensure!(!ui.prompts.retire_initial(&ticket)?);
+        ensure!(ui.prompts.offer().as_ref().is_some_and(|t| Arc::ptr_eq(t,&ticket)));
+    }
+    ingress.line("/help".into())?;
+    ingress.line("/status".into())?;
+    ensure!(ui.input.lock().map_err(|_|anyhow::anyhow!("Input"))?.try_recv().is_err());
+    unapproved(&local, &packet.body.id, &baseline)?;
+    println!("CONTACT_FLOW_RENEWAL_PRESERVED actual_saved_profile_signatures=true no_approval_or_install=true readonly_inputs=true");
+    Ok(())
+}
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }

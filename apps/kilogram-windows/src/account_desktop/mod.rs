@@ -18,6 +18,8 @@ mod qualification;
 use draft::Draft;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod contact_status_tests;
 macro_rules! qualify_widget {
     ($app:expr,$tag:expr,$response:expr) => {
         #[cfg(debug_assertions)]
@@ -845,8 +847,12 @@ impl AccountDesktopApp {
                                     self.problem = Some(e.to_string());
                                 }
                             }
-                            ui.small("Обмен ещё не завершён");
                         }
+                        let summary = contact.setup_label(view.network_waiting);
+                        let status = ui.small(if contact.conversations.iter().skip(1).any(|c| c.has_history) {
+                            format!("Основная: {summary}")
+                        } else { summary.to_owned() });
+                        qualify_widget!(self, format!("contact-status:{}", contact.relationship), status);
                         if let Some(offer) = &contact.cancel {
                             let response = cancel_button(
                                 ui,
@@ -943,8 +949,17 @@ impl AccountDesktopApp {
             }
             let conversation=self.active.as_ref().and_then(|key|view.contacts.iter().flat_map(|c|c.conversations.iter().map(move|v|(c,v))).find(|(_,v)|v.choice.key()==*key));
             let Some((contact,conversation))=conversation else{
-                ui.heading(if view.contacts.is_empty(){"Добро пожаловать в Kilogram"}else{"Выберите переписку"});
-                ui.label("История хранится на ваших устройствах. Добавьте собеседника одним приглашением.");
+                let pending = view.focused_contact.as_ref().and_then(|id| view.contacts.iter().find(|c| &c.relationship == id))
+                    .or_else(|| if view.contacts.len() == 1 { view.contacts.first().filter(|c| c.conversations.is_empty()) } else { None });
+                if let Some(contact) = pending {
+                    ui.heading(format!("Добавление: {}", safe(&contact.label)));
+                    let status = ui.label(contact.setup_label(view.network_waiting));
+                    qualify_widget!(self, "setup-status", status);
+                    ui.small("Пока переписка готовится, текст ниже остаётся без адресата.");
+                } else {
+                    ui.heading(if view.contacts.is_empty(){"Добро пожаловать в Kilogram"}else{"Выберите переписку"});
+                    ui.label("История хранится на ваших устройствах. Добавьте собеседника одним приглашением.");
+                }
                 ui.separator();ui.label("Черновик без адресата. Он не будет отправлен автоматически.");
                 let enabled=!self.closing&&!self.close_prompt&&self.draft_action.is_none()&&!view.composers.as_ref().is_some_and(|s|s.loading);
                 let response=ui.add_enabled_ui(enabled,|ui|self.unbound.edit(ui,egui::Id::new("unbound-draft"))).inner;
@@ -958,7 +973,9 @@ impl AccountDesktopApp {
             let key=conversation.choice.key();
             let context=conversation.choice.draft_binding();
             let draft_binding_matches=!self.drafts.get(&key).is_some_and(|d|d.context.as_ref().is_some_and(|old|*old!=context)||d.reference.as_ref().is_some_and(|r|!r.matches_choice(&conversation.choice)));
-            ui.horizontal(|ui|{ui.heading(safe(&contact.label));ui.label(conversation.route_label());});
+            ui.heading(safe(&contact.label));
+            let setup = ui.label(contact.conversation_label(conversation, view.network_waiting));
+            qualify_widget!(self,"setup-status",setup);
             if let Some(issue)=&view.network_issue{ui.colored_label(ui.visuals().warn_fg_color,safe(issue));}
             ui.small("История доступна локально. Доставка на устройство не означает прочтение.");
             if conversation.installed && !conversation.permission_is_current() {

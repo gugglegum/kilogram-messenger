@@ -7,6 +7,10 @@ use std::collections::BTreeSet;
 #[path = "draft_startup_tests.rs"]
 mod draft_startup_tests;
 
+#[cfg(windows)]
+#[path = "contact_flow_tests.rs"]
+mod contact_flow_tests;
+
 /// Production registration against an actual owner. A controlled unrelated
 /// commit makes the original generation stale; reply loss is modeled only
 /// AFTER the second actual commit. No fresh invitation/operation is substituted.

@@ -124,6 +124,7 @@ impl Port {
                     control_network_ready: false,
                     problem: None,
                     contacts: Vec::new(),
+                    focused_contact: None,
                     selected: None,
                     decision: None,
                     invitation: None,
@@ -495,7 +496,8 @@ impl Port {
                             scope: self.scope.clone(),
                             relationship: relationship.clone(),
                         },
-                        cancel: if p["active"] == false
+                        cancel: if !previous.is_some_and(|c| c.setup.approved())
+                            && p["active"] == false
                             && p["irreversible"] == false
                             && p["retired"] == false
                             && p["approved"] == false
@@ -531,6 +533,7 @@ impl Port {
                         active: p["active"] == true,
                         approved: p["approved"] == true,
                         needs_decision: previous.is_some_and(|c| c.needs_decision),
+                        setup: previous.map_or(ContactSetup::Unknown, |c| c.setup),
                         conversations,
                     }
                 })
@@ -602,6 +605,7 @@ impl Port {
                             kind: decision_kind,
                             not_before: value["not_before"].as_u64(),
                             expires: value["expires"].as_u64(),
+                            relationship: value["relationship"].as_str().map(str::to_owned),
                         });
                     }
                 }
@@ -702,23 +706,33 @@ impl Port {
     pub fn preferred_contact(&self) -> Option<String> {
         self.state.try_lock().ok()?.preferred_contact.clone()
     }
-    pub fn decision_contacts(&self, observations: &[(String, bool)]) {
-        if self.state.lock().is_ok_and(|s| {
-            observations.iter().all(|(id, pending)| {
-                s.view
-                    .contacts
-                    .iter()
-                    .find(|c| &c.relationship == id)
-                    .is_none_or(|c| c.needs_decision == *pending)
-            })
-        }) {
-            return;
-        }
+    pub fn initial_relationship(&self) -> Option<String> {
+        let state = self.state.try_lock().ok()?;
+        state.view.decision.as_ref().filter(|d| d.kind == DecisionKind::Peer)?.relationship.clone()
+    }
+    /// Caller holds this pair's Local mutex (or conclusively observes absent
+    /// membership). No UI snapshot or failed try_lock supplies that authority.
+    pub fn contact_setup(&self, ui: &Ui, id: &str, subject: Option<&str>, phase: ContactSetup) {
+        let old = self.state.try_lock().ok().and_then(|s| s.view.decision.as_ref()
+            .filter(|d| d.kind == DecisionKind::Peer && d.relationship.as_deref() == Some(id))
+            .map(|d| d.offer.ticket.clone()));
+        let retired = old.as_ref().filter(|ticket| !matches!(&ticket.subject,
+            decision::Subject::Confirmation { command, subject: current } if command == "/accept" && subject == Some(current.as_str())))
+            .filter(|ticket| ui.prompts.retire_initial(ticket).is_ok_and(|retired| retired)).cloned();
+        let changed = self.state.lock().is_ok_and(|s| {
+            retired.as_ref().is_some_and(|old| s.view.decision.as_ref().is_some_and(|d| Arc::ptr_eq(&d.offer.ticket, old)))
+            || s.view.contacts.iter().find(|c| c.relationship == id).is_some_and(|c|
+                c.setup != phase || c.needs_decision != subject.is_some() || phase.approved() && c.cancel.is_some())
+        });
+        if !changed { return; }
         self.update(|s| {
-            for (id, pending) in observations {
-                if let Some(contact) = s.view.contacts.iter_mut().find(|c| &c.relationship == id) {
-                    contact.needs_decision = *pending;
-                }
+            if retired.as_ref().is_some_and(|old| s.view.decision.as_ref().is_some_and(|d| Arc::ptr_eq(&d.offer.ticket, old))) {
+                s.view.decision = None;
+            }
+            if let Some(contact) = s.view.contacts.iter_mut().find(|c| c.relationship == id) {
+                contact.needs_decision = subject.is_some();
+                contact.setup = phase;
+                if phase.approved() { contact.cancel = None; }
             }
         });
     }
