@@ -8,20 +8,39 @@ import argparse, hashlib, json, math, os, socket, subprocess, threading, time, t
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
+BACKGROUND=False
+
+def background_observer(path,deadline):
+    import importlib.util
+    spec=importlib.util.spec_from_file_location('peer_chat_gui_background',ROOT/'scripts/peer_chat_gui_background.py')
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    return module.BackgroundObservation(path,deadline)
 
 class Window:
-    def __init__(self,exe,out,name,deadline,ttl=1800,extra_env=None,directory=None):
+    def __init__(self,exe,out,name,deadline,ttl=1800,extra_env=None,directory=None,background=None):
         self.exe,self.out,self.name,self.deadline=exe,out,name,deadline
         self.directory=(directory or out/name.split('-')[0]).resolve();self.directory.mkdir(parents=True,exist_ok=True)
         assert ROOT/'.tmp/usable-peer-chat' in self.directory.parents and self.directory.relative_to(ROOT/'.tmp/usable-peer-chat').parts[0].startswith('gui-public-')
-        self.home=self.directory/'profile';self.events=[];self.condition=threading.Condition();self.seq=0;self.scope=None;self.frame=None;self.closed=False;self.closure=None
+        self.home=self.directory/'profile';self.events=[];self.condition=threading.Condition();self.seq=0;self.scope=None;self.frame=None;self.closed=False;self.closure=None;self.cleaning_up=False
         self.log=(out/(name+'.jsonl')).open('x',encoding='utf-8');self.stderr=(out/(name+'.stderr.bin')).open('xb')
         env=dict(os.environ,KILOGRAM_GUI_QUALIFICATION='1',KILOGRAM_TEST_ACCOUNT_STAGES='1',KILOGRAM_PEER_PERMISSION_SECONDS=str(ttl))
         if extra_env:env.update(extra_env)
-        self.process=subprocess.Popen([str(exe),'--profile',str(self.home),'--qualification-case',str(self.directory)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.stderr,env=env,creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS|subprocess.CREATE_NO_WINDOW)
+        background=BACKGROUND if background is None else background
+        self.background_observation=background_observer(out/(name+'-background.json'),deadline) if background else None
+        command=[str(exe),'--profile',str(self.home),'--qualification-case',str(self.directory)]
+        if self.background_observation:command+=['--qualification-background',*map(str,self.background_observation.position)]
+        self.process=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.stderr,env=env,creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS|subprocess.CREATE_NO_WINDOW)
+        if self.background_observation:self.background_observation.bind(self.process)
         self.reader=threading.Thread(target=self.read,name='gui-read-'+name,daemon=True);self.reader.start()
-        _,hello=self.until(lambda e:e.get('kind')=='hello',15);self.scope=hello['scope']
-        assert hello['pid']==self.process.pid and hello['real_eframe'] and hello['raw_input_only']
+        try:
+            _,hello=self.until(lambda e:e.get('kind')=='hello',15);self.scope=hello['scope']
+            assert hello['pid']==self.process.pid and hello['real_eframe'] and hello['raw_input_only']
+            assert hello.get('background',False)==bool(background),'Background opt-in was not acknowledged'
+        except Exception as primary:
+            if self.background_observation:
+                try:self.background_observation.finish()
+                except Exception as diagnostic:primary.add_note('Separate background diagnostic failure: '+repr(diagnostic))
+            raise
     def read(self):
         try:
             for raw in self.process.stdout:
@@ -41,12 +60,15 @@ class Window:
         with self.condition:
             index=since
             while True:
+                if self.background_observation and not self.cleaning_up:self.background_observation.check()
                 for when,event in self.events[index:]:
                     if predicate(event):return when,event
                     if event.get('kind') in ('eof','driver-error','qualification-refused'):
                         raise RuntimeError(self.name+' stopped/refused before required observation: '+json.dumps(event,ensure_ascii=False))
                 index=len(self.events);left=cutoff-time.perf_counter()
-                if left<=0:raise TimeoutError(self.name+' GUI observation deadline; last kinds='+str([e.get('kind') for _,e in self.events[-8:]]))
+                if left<=0:
+                    if self.background_observation:self.background_observation.checkpoint()
+                    raise TimeoutError(self.name+' GUI observation deadline; last kinds='+str([e.get('kind') for _,e in self.events[-8:]]))
                 self.condition.wait(min(.1,left))
     def command(self,kind,**fields):
         assert self.scope is not None and not self.closed
@@ -55,7 +77,10 @@ class Window:
         self.process.stdin.write(encoded);self.process.stdin.flush();return self.seq
     def inspect(self):
         seq=self.command('inspect');_,frame=self.until(lambda e:e.get('kind')=='frame' and e['seq']==seq)
-        self.frame=frame;return frame['view']
+        self.frame=frame
+        if self.background_observation and not self.cleaning_up:
+            assert frame['view']['background'] and frame['view']['modeled_local_focus'] and frame['view']['native_focused'] is False
+        return frame['view']
     def wait(self,predicate,seconds=120):
         cutoff=min(self.deadline-60,time.perf_counter()+seconds)
         while time.perf_counter()<cutoff:
@@ -118,16 +143,45 @@ class Window:
         row=canonical(view)[0]
         return start,dict(request_id=row['request_id'],event_id=row['event_id'],text=row['text'],context=view['selected'],state='Materialized',source='new-canonical-sender-history')
     def history(self):
-        context=self.inspect()['selected'];mark=self.mark();self.click('history-first');rows=[]
+        context=self.inspect()['selected']
+        def ready(view):
+            assert view['selected']==context,'History selection changed'
+            model=next((m for m in view['history_model'] if m['context']==context),None)
+            if model and model['problem']:raise RuntimeError('GUI history problem: '+model['problem'])
+            return bool(model and model['loaded'] and not model['loading'])
+        # Initial selection can still have an automatic foreground query in
+        # flight. Establish its actual applied batch BEFORE the next gesture.
+        view=self.wait(ready);last=next(m for m in view['history_model'] if m['context']==context)['last_query']
+        self.ready_widget('history-first');mark=self.mark();self.click('history-first');rows=[]
         for _ in range(256):
-            _,page=self.until(lambda e:e.get('kind')=='history-applied' and not e['background'] and e['context']==context,30,mark)
+            _,page=self.until(lambda e:e.get('kind')=='history-applied' and not e['background'] and e['context']==context and (last is None or e['batch']>last),30,mark)
             assert page['problem'] is None
+            applied=self.wait(lambda v:ready(v) and next(m for m in v['history_model'] if m['context']==context)['last_query']==page['batch'])
             rows+=page['items']
             if not page['has_more']:return rows
-            mark=self.mark();self.click('history-next')
+            last=page['batch'];self.ready_widget('history-next');mark=self.mark();self.click('history-next')
         raise RuntimeError('GUI bounded fixture history page count')
     def close(self,expected_failure=False):
         if self.closed:return
+        self.cleaning_up=True;primary=None
+        try:
+            self._close(expected_failure)
+        except Exception as error:
+            primary=error
+            raise
+        finally:
+            if self.background_observation:
+                try:
+                    observation=self.background_observation.finish()
+                    if self.closure is not None:self.closure['background_observation']=observation
+                    if primary is None:assert observation['passed'],'Background isolation/closure observation failed'
+                except Exception as diagnostic_error:
+                    if primary is None:raise
+                    # Preserve the primary UI/closure error; diagnostics are separate.
+                    try:(self.out/(self.name+'-background-diagnostic-error.json')).write_text(json.dumps(dict(primary=repr(primary),diagnostic=repr(diagnostic_error)))+'\n',encoding='utf-8')
+                    except OSError as write_error:primary.add_note('Separate background diagnostic persistence failure: '+repr(diagnostic_error)+'; '+repr(write_error))
+            self.cleaning_up=False
+    def _close(self,expected_failure=False):
         if self.process.poll() is None:
             self.inspect();seq=self.command('close')
             _,self.frame=self.until(lambda e:e.get('kind')=='frame' and e['seq']==seq)
@@ -283,8 +337,10 @@ def migration(exe,out,end,case):
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--exe',type=Path,required=True);parser.add_argument('--evidence',type=Path,required=True);parser.add_argument('--seconds',type=int,default=1440);parser.add_argument('--smoke',action='store_true');parser.add_argument('--send-fixture',action='store_true');parser.add_argument('--continuity',action='store_true');parser.add_argument('--samples',type=int,default=62);parser.add_argument('--migration-fixture',type=Path)
+    global BACKGROUND
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--exe',type=Path,required=True);parser.add_argument('--evidence',type=Path,required=True);parser.add_argument('--seconds',type=int,default=1440);parser.add_argument('--smoke',action='store_true');parser.add_argument('--send-fixture',action='store_true');parser.add_argument('--continuity',action='store_true');parser.add_argument('--samples',type=int,default=62);parser.add_argument('--migration-fixture',type=Path);parser.add_argument('--background',action='store_true')
     args=parser.parse_args();assert 1<=args.samples<=100 and 120<=args.seconds<=1440
+    BACKGROUND=args.background
     out=args.evidence.resolve();assert ROOT in out.parents and '.tmp' in out.parts and out.name.startswith('gui-public-');out.mkdir(parents=True,exist_ok=False)
     exe=args.exe.resolve();assert exe.name=='kilogram-windows.exe' and exe.parent.name=='gui-bin'
     end=time.perf_counter()+args.seconds

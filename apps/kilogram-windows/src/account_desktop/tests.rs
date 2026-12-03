@@ -292,6 +292,22 @@ fn desktop_portable_profile_comes_from_executable_not_cwd_and_relative_override_
 }
 
 #[test]
+fn desktop_background_arguments_need_scoped_case_and_bounded_coordinates() {
+    let exe = std::path::Path::new("C:/portable/Kilogram/app/kilogram-windows.exe");
+    for coordinates in [
+        vec!["-8192", "-8192"],
+        vec!["0", "0"],
+        vec!["NaN", "-8192"],
+        vec!["-1000001", "-8192"],
+        vec!["-8192"],
+    ] {
+        let mut args = vec!["--qualification-background".into()];
+        args.extend(coordinates.into_iter().map(std::ffi::OsString::from));
+        assert!(Options::for_executable(&args, exe).is_err());
+    }
+}
+
+#[test]
 fn desktop_cancel_widget_needs_fresh_presentation_across_replacement_aba() -> anyhow::Result<()> {
     let ctx = egui::Context::default();
     let draw = |input, generation, shown| -> anyhow::Result<egui::Response> {

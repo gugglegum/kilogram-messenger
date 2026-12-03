@@ -1,19 +1,21 @@
-param([Parameter(Mandatory)][string]$Exe,[Parameter(Mandatory)][string]$Evidence,[ValidateRange(1,100)][int]$Samples=62,[switch]$Smoke,[switch]$SendFixture,[switch]$Continuity,[string]$MigrationFixture)
+param([Parameter(Mandatory)][string]$Exe,[Parameter(Mandatory)][string]$Evidence,[ValidateRange(1,100)][int]$Samples=62,[switch]$Smoke,[switch]$SendFixture,[switch]$Continuity,[string]$MigrationFixture,[switch]$Background)
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 $repo=Split-Path $PSScriptRoot -Parent;$Evidence=[IO.Path]::GetFullPath($Evidence);$Exe=[IO.Path]::GetFullPath($Exe)
 if($SendFixture -and ($Smoke -or $Continuity -or $MigrationFixture)){throw 'Isolated send fixture preparation only'}
 if(!(Split-Path $Evidence -Parent).Equals([IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat')),[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $Evidence) -or !(Split-Path $Evidence -Leaf).StartsWith('gui-public-')){throw 'Fresh direct disposable GUI evidence required'}
 if($Exe -ine [IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat/gui-bin/kilogram-windows.exe'))){throw 'Use the chosen stable GUI executable path'}
 [void][IO.Directory]::CreateDirectory($Evidence)
-$pins=[ordered]@{};foreach($p in @($PSCommandPath,(Join-Path $PSScriptRoot 'test-peer-chat-desktop.py'),(Join-Path $PSScriptRoot 'migration-s5-l1-deadline.ps1'),$Exe,(Join-Path (Split-Path $Exe) 'kilogram-cli.exe'),(Join-Path (Split-Path $Exe) 'kilogram-bootstrap.exe'))){$pins[$p]=(Get-FileHash -LiteralPath $p).Hash.ToLowerInvariant()}
+$pins=[ordered]@{};foreach($p in @($PSCommandPath,(Join-Path $PSScriptRoot 'test-peer-chat-desktop.py'),(Join-Path $PSScriptRoot 'peer_chat_gui_background.py'),(Join-Path $PSScriptRoot 'migration-s5-l1-deadline.ps1'),$Exe,(Join-Path (Split-Path $Exe) 'kilogram-cli.exe'),(Join-Path (Split-Path $Exe) 'kilogram-peer.exe'),(Join-Path (Split-Path $Exe) 'kilogram-bootstrap.exe'))){$pins[$p]=(Get-FileHash -LiteralPath $p).Hash.ToLowerInvariant()}
 $pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8
 Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $Evidence 'runner.ps1');Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'test-peer-chat-desktop.py') -Destination (Join-Path $Evidence 'driver.py')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'peer_chat_gui_background.py') -Destination (Join-Path $Evidence 'background-observer.py')
 $work=if($Smoke -or $SendFixture){300}else{1500};$whole=$work+60;$active=$work-60
-@{samples=$Samples;send_fixture=[bool]$SendFixture;smoke=[bool]$Smoke;continuity=[bool]$Continuity;active_seconds=$active;work_seconds=$work;whole_seconds=$whole;physical_network=$false;latency='one causal pointer-down controller clock to actual receiver GPU widget readback; no native keyboard-focus claim';p95_ms=500;minimum_qualifying_samples=62;p95_gate_applied=($Samples -ge 62 -and !$SendFixture);max_ms=2000}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $Evidence 'invocation.json') -Encoding UTF8
+@{samples=$Samples;send_fixture=[bool]$SendFixture;smoke=[bool]$Smoke;continuity=[bool]$Continuity;background=[bool]$Background;active_seconds=$active;work_seconds=$work;whole_seconds=$whole;physical_network=$false;latency=$(if($Background){'offscreen pointer-down controller clock to actual receiver GPU widget readback; not visible/DWM/native input'}else{'one causal pointer-down controller clock to actual receiver GPU widget readback; no native keyboard-focus claim'});p95_ms=500;minimum_qualifying_samples=62;p95_gate_applied=($Samples -ge 62 -and !$SendFixture);max_ms=2000}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $Evidence 'invocation.json') -Encoding UTF8
 . (Join-Path $PSScriptRoot 'migration-s5-l1-deadline.ps1');$guard=[KilogramS5Deadline]::new($work,$whole,[KilogramS5Deadline]::TickNow());$p=$null;$exit=$null;$primary=$null;$oeof=$false;$eeof=$false;$same=$false
 try {
  $si=[Diagnostics.ProcessStartInfo]::new();$si.FileName='C:/Users/Paul/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe'
  $si.Arguments='-X utf8 -B "'+(Join-Path $PSScriptRoot 'test-peer-chat-desktop.py')+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples+$(if($Smoke){' --smoke'}else{''})
+ if($Background){$si.Arguments+=' --background'}
  if($Continuity){$si.Arguments+=' --continuity'}
  if($SendFixture){$si.Arguments+=' --send-fixture'}
  if($MigrationFixture){

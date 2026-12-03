@@ -14,9 +14,14 @@ use std::{
 pub(super) struct Prepared {
     directory: PathBuf,
     scope: String,
+    background_position: Option<[i32; 2]>,
 }
 impl Prepared {
-    pub fn load(directory: PathBuf, home: &std::path::Path) -> Result<Self> {
+    pub fn load(
+        directory: PathBuf,
+        home: &std::path::Path,
+        background_position: Option<[i32; 2]>,
+    ) -> Result<Self> {
         ensure!(
             std::env::var("KILOGRAM_GUI_QUALIFICATION").is_ok_and(|v| v == "1"),
             "Explicit disposable qualification environment required"
@@ -55,7 +60,11 @@ impl Prepared {
         Ok(Self {
             directory,
             scope: nonce.iter().map(|b| format!("{b:02x}")).collect(),
+            background_position,
         })
+    }
+    pub fn background_position(&self) -> Option<[i32; 2]> {
+        self.background_position
     }
 }
 #[derive(Deserialize)]
@@ -123,6 +132,8 @@ pub(super) struct Qualification {
     finishing: bool,
     joined: bool,
     release: Option<(u64, String, egui::Id, egui::Pos2)>,
+    background: bool,
+    native_focused: Option<bool>,
 }
 impl Qualification {
     pub fn start(prepared: Prepared, ctx: egui::Context) -> Result<Self> {
@@ -132,11 +143,12 @@ impl Qualification {
         let directory = prepared.directory;
         let scope = prepared.scope;
         let outgoing_scope = scope.clone();
+        let background_position = prepared.background_position;
         let writer_fault = fault.clone();
         let writer=std::thread::Builder::new().name("gui-qualification-output".into()).spawn(move||->Result<()> {
             let result=(||->Result<()> {
                 let stdout=std::io::stdout();let mut stdout=stdout.lock();
-                let hello=json!({"kind":"hello","scope":outgoing_scope,"pid":std::process::id(),"real_eframe":true,"raw_input_only":true});
+                let hello=json!({"kind":"hello","scope":outgoing_scope,"pid":std::process::id(),"real_eframe":true,"raw_input_only":true,"background":background_position.is_some(),"offscreen_position":background_position,"modeled_local_focus":background_position.is_some()});
                 serde_json::to_writer(&mut stdout,&hello)?;stdout.write_all(b"\n")?;stdout.flush()?;
                 let mut message_proof_saved=false;
                 while let Ok(event)=receiver.recv(){
@@ -218,6 +230,8 @@ impl Qualification {
             finishing: false,
             joined: false,
             release: None,
+            background: background_position.is_some(),
+            native_focused: None,
         })
     }
     fn emit(&self, value: Value) {
@@ -267,6 +281,21 @@ impl Qualification {
         input: &mut egui::RawInput,
         secret_visible: bool,
     ) -> Result<()> {
+        // Keep the OS observation distinct from the test-local egui focus.
+        // No Windows focus/input API is invoked by this channel.
+        self.native_focused = Some(input.focused);
+        if self.background {
+            ensure!(!input.focused, "Background native focus invariant failed");
+            input.focused = true;
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .focused = Some(true);
+            input
+                .events
+                .retain(|event| !matches!(event, egui::Event::WindowFocused(_)));
+        }
         for event in &input.events {
             if let egui::Event::Screenshot {
                 user_data, image, ..
@@ -543,6 +572,8 @@ mod tests {
                 finishing: false,
                 joined: false,
                 release: None,
+                background: false,
+                native_focused: None,
             },
             sender,
         )
@@ -567,6 +598,87 @@ mod tests {
             });
         });
         clicked
+    }
+    #[test]
+    fn desktop_background_native_options_are_opt_in_and_ordinary_builder_is_unchanged() {
+        for background in [None, Some([-8192, -8192])] {
+            let options = Options {
+                home: PathBuf::new(),
+                helpers: PathBuf::new(),
+                relay: None,
+                qualification: background.map(|position| Prepared {
+                    directory: PathBuf::new(),
+                    scope: "builder-only-fixture".into(),
+                    background_position: Some(position),
+                }),
+            };
+            let mut native = eframe::NativeOptions::default();
+            native.viewport = native
+                .viewport
+                .with_title("ordinary")
+                .with_inner_size([900.0, 720.0]);
+            let before = native.viewport.clone();
+            options.configure_native(&mut native);
+            if background.is_none() {
+                assert_eq!(native.viewport, before);
+            } else {
+                assert_eq!(native.viewport.active, Some(false));
+                assert_eq!(native.viewport.visible, Some(false));
+                assert_eq!(native.viewport.taskbar, Some(false));
+                assert_eq!(native.viewport.position, Some(egui::pos2(-8192.0, -8192.0)));
+            }
+        }
+    }
+    #[test]
+    fn desktop_background_input_models_only_local_focus_and_refuses_native_focus() -> Result<()> {
+        let ctx = egui::Context::default();
+        let (mut q, _sender) = fixture();
+        q.background = true;
+        let mut input = raw(vec![egui::Event::WindowFocused(false)]);
+        input.focused = false;
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        q.begin(&ctx, &mut input, false)?;
+        assert_eq!(q.native_focused, Some(false));
+        assert!(input.focused && input.viewports[&egui::ViewportId::ROOT].focused == Some(true));
+        assert!(input.viewports[&egui::ViewportId::ROOT].close_requested());
+        assert!(input.events.is_empty());
+        let mut focused = raw(vec![]);
+        focused.focused = true;
+        assert!(q.begin(&ctx, &mut focused, false).is_err());
+        assert_eq!(q.native_focused, Some(true));
+        Ok(())
+    }
+    #[test]
+    fn desktop_background_still_refuses_stale_scope_and_widget() -> Result<()> {
+        for wrong_scope in [false, true] {
+            let ctx = egui::Context::default();
+            let (mut q, sender) = fixture();
+            q.background = true;
+            draw(&ctx, &mut q, raw(vec![]));
+            let id = q.widgets["create-account"].id.value();
+            sender.send(Ok(Input {
+                scope: if wrong_scope {
+                    "other-window".into()
+                } else {
+                    q.scope.clone()
+                },
+                seq: 1,
+                command: Command::Click {
+                    widget: "create-account".into(),
+                    id: if wrong_scope { id } else { id ^ 1 },
+                },
+            }))?;
+            let mut input = raw(vec![]);
+            input.focused = false;
+            assert!(q.begin(&ctx, &mut input, false).is_err());
+            assert!(q.release.is_none() && input.events.is_empty());
+        }
+        Ok(())
     }
     #[test]
     fn desktop_modelled_click_owns_motion_but_keeps_native_inspect_and_escape() -> Result<()> {
@@ -680,7 +792,7 @@ impl AccountDesktopApp {
             ctx.interaction_snapshot(|s| s.contains_pointer.iter().copied().collect::<Vec<_>>());
         let hit_details:Vec<_>=hits.into_iter().filter_map(|id|ctx.read_response(id).map(|r|json!({"id":id.value(),"rect":[r.rect.min.x,r.rect.min.y,r.rect.max.x,r.rect.max.y],"sense":format!("{:?}",r.sense),"enabled":r.enabled(),"down":r.is_pointer_button_down_on()}))).collect();
         let interaction=ctx.interaction_snapshot(|s|json!({"clicked":s.clicked.map(|id|id.value()),"dragged":s.dragged.map(|id|id.value()),"hits":hit_details}));
-        q.snapshot(json!({"frame":self.frame,"lifecycle":format!("{:?}",view.lifecycle),"native_focused":ctx.input(|i|i.focused),"qualification_pointer":pointer,"qualification_interaction":interaction,"ime_pending":self.ime.waiting(),"account":view.account,"device":view.device,"owner":view.owner.as_ref().map(|o|json!({"pid":o.pid,"instance":o.instance,"incarnation":o.incarnation})),"selected":self.active,"notice":view.notice,"network_issue":view.network_issue,"problem":self.problem,"network_waiting":view.network_waiting,"control_network_ready":view.control_network_ready,
+        q.snapshot(json!({"frame":self.frame,"lifecycle":format!("{:?}",view.lifecycle),"native_focused":q.native_focused,"egui_focused":ctx.input(|i|i.focused),"background":q.background,"modeled_local_focus":q.background,"qualification_pointer":pointer,"qualification_interaction":interaction,"ime_pending":self.ime.waiting(),"account":view.account,"device":view.device,"owner":view.owner.as_ref().map(|o|json!({"pid":o.pid,"instance":o.instance,"incarnation":o.incarnation})),"selected":self.active,"notice":view.notice,"network_issue":view.network_issue,"problem":self.problem,"network_waiting":view.network_waiting,"control_network_ready":view.control_network_ready,
             "contacts":view.contacts.iter().map(|c|json!({"label":c.label,"relationship":c.relationship,"peer_account":c.peer_account,"approved":c.approved,"can_cancel":c.cancel.is_some(),"needs_decision":c.needs_decision,"contexts":c.conversations.iter().map(|v|json!({"context":v.choice.key(),"installed":v.installed,"history_ready":v.history_ready,"queue_ready":v.queue_ready,"permission_current":v.permission_is_current(),"permission_id":v.permission_id,"expires":v.permission_expires,"connected":v.connected,"route":v.route_label(),"unread":self.history.get(&v.choice.key()).map_or(0,|h|h.unread)})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "decision":view.decision.as_ref().map(|d|json!({"generation":d.offer.generation(),"renewal":d.renewal,"presented":self.decision.as_ref().is_some_and(|p|p.generation()==d.offer.generation())})),"invitation_available":view.invitation.is_some(),"history":history,
             "history_model":self.history.iter().map(|(context,h)|json!({"context":context,"loaded":h.loaded,"loading":h.loading,"has_more":h.continuation.is_some(),"problem":h.problem,"last_query":h.last_query,"rows":h.rows.len()})).collect::<Vec<_>>(),

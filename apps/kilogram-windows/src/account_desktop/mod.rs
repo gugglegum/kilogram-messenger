@@ -56,6 +56,8 @@ impl Options {
         let mut relay = None;
         #[cfg(debug_assertions)]
         let mut qualification_case = None;
+        #[cfg(debug_assertions)]
+        let mut background_position = None;
         let mut args = arguments.iter();
         while let Some(arg) = args.next() {
             if arg == "--profile" {
@@ -69,6 +71,31 @@ impl Options {
                         .to_string_lossy()
                         .to_string(),
                 );
+            } else if arg == "--qualification-background" {
+                #[cfg(debug_assertions)]
+                {
+                    if background_position.is_some() {
+                        return Err("Background qualification already selected".into());
+                    }
+                    let mut position = [0i32; 2];
+                    for coordinate in &mut position {
+                        *coordinate = args
+                            .next()
+                            .and_then(|v| v.to_str())
+                            .and_then(|v| v.parse().ok())
+                            .ok_or("Background qualification needs two offscreen coordinates")?;
+                        if !(-1_000_000..=-4096).contains(coordinate) {
+                            return Err(
+                                "Background coordinates must be bounded and offscreen".into()
+                            );
+                        }
+                    }
+                    background_position = Some(position);
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    return Err("Qualification is unavailable in this build".into());
+                }
             } else if arg == "--qualification-case" {
                 #[cfg(debug_assertions)]
                 {
@@ -101,8 +128,14 @@ impl Options {
             return Err("Запустите Kilogram из папки app готового комплекта. Для отдельного теста укажите --profile с абсолютным путём.".into());
         };
         #[cfg(debug_assertions)]
+        if background_position.is_some() && qualification_case.is_none() {
+            return Err(
+                "Background mode requires an explicit disposable qualification case".into(),
+            );
+        }
+        #[cfg(debug_assertions)]
         let qualification = qualification_case
-            .map(|case| qualification::Prepared::load(case, &home))
+            .map(|case| qualification::Prepared::load(case, &home, background_position))
             .transpose()
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -112,6 +145,28 @@ impl Options {
             #[cfg(debug_assertions)]
             qualification,
         })
+    }
+    pub(crate) fn configure_native(&self, native: &mut eframe::NativeOptions) {
+        #[cfg(debug_assertions)]
+        if let Some(position) = self
+            .qualification
+            .as_ref()
+            .and_then(|q| q.background_position())
+        {
+            // Eframe 0.33.3 forcibly shows the first rendered frame. Keep a
+            // drawable offscreen viewport and winit's non-activating first show.
+            // Fully hiding this backend stalled the required GPU readback.
+            native.viewport = native
+                .viewport
+                .clone()
+                .with_active(false)
+                .with_visible(false)
+                .with_taskbar(false)
+                .with_position([position[0] as f32, position[1] as f32]);
+            native.centered = false;
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = native;
     }
 }
 #[derive(Default)]
@@ -1416,7 +1471,10 @@ impl AccountDesktopApp {
                     if self.secret.is_some()
                         || !self.unbound.is_empty()
                         || self.drafts.values().any(|d| !d.is_empty())
-                        || self.pending.values().any(|s|s.state().blocks_new_message())
+                        || self
+                            .pending
+                            .values()
+                            .any(|s| s.state().blocks_new_message())
                     {
                         self.close_prompt = true;
                     } else {
