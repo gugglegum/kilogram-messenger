@@ -105,9 +105,20 @@ def main():
         A.ready();B.ready();A.connected();B.connected();connected=time.perf_counter()
         save('connection.json',dict(seconds=connected-start,local_two_processes=True,physical_LAN=False,physical_cross_network=False))
         print('public pairing/consent/connect complete',flush=True)
+        header=out/'A/profile/setup.json';public=json.loads(header.read_text(encoding='utf-8-sig'))['public']
+        protected=[header,*[Path(public[k]) for k in ('credential_file','certificate_file','authority_file','device_list_file','receipt_file')]]
+        before_lock={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in protected}
         duplicate=subprocess.run([str(exe),'--profile',str(out/'A/profile'),'--jsonl'],input=b'/quit\n',capture_output=True,timeout=10,creationflags=subprocess.CREATE_NO_WINDOW|subprocess.BELOW_NORMAL_PRIORITY_CLASS)
-        assert duplicate.returncode!=0 and not duplicate.stdout and b'Close the existing account window first' in duplicate.stderr
-        save('locked-profile.json',dict(passed=True,exit=duplicate.returncode,stdout_empty=True,refusal_before_network_key_or_account_mutation=True))
+        frames=[json.loads(line) for line in duplicate.stdout.splitlines()]
+        # Current account mode emits Opening BEFORE taking the profile lease.
+        # This is not a second owner/ready acknowledgement. Keep the legacy
+        # refusal accepted, but no network/account/key-producing event.
+        assert all(e.get('type')=='phase' and e.get('value',{}).get('phase') in ('opening','Opening') for e in frames), 'Unexpected duplicate process event; no authority event permitted'
+        known_lock=(b'Close the existing account window first' in duplicate.stderr or b'This setup is already open in another window' in duplicate.stderr or duplicate.stderr.strip()==b'Error: Account ownership: Locked')
+        after_lock={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in protected}
+        save('locked-profile-observation.json',dict(exit=duplicate.returncode,stdout=frames,stderr=duplicate.stderr.decode('utf-8','replace'),static_before=before_lock,static_after=after_lock,original_frontend_alive=A.process.poll() is None))
+        assert duplicate.returncode!=0 and known_lock and before_lock==after_lock and A.process.poll() is None
+        save('locked-profile.json',dict(passed=True,exit=duplicate.returncode,stdout_empty=not frames,opening_only=True,static_authority_unchanged=True,refusal_before_network_key_or_account_mutation=True))
         nonce=uuid.uuid4().hex
         for direction,sender,receiver in [('A-B',A,B),('B-A',B,A)]:
             for n in range(a.samples):

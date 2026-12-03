@@ -47,12 +47,16 @@ pub struct ChatStatus {
     pub live_admitted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lan_discovery: Option<kilogram_runtime_ipc::ordered2::DiscoveryStatus2>,
-    #[serde(skip_serializing_if="no_selected_routes")]
-    pub selected_routes: [Option<kilogram_runtime_ipc::ordered2::SelectedRoute2>;2],
+    #[serde(skip_serializing_if = "no_selected_routes")]
+    pub selected_routes: [Option<kilogram_runtime_ipc::ordered2::SelectedRoute2>; 2],
     #[serde(skip)]
     pub own_roles: [u8; 2],
 }
-fn no_selected_routes(routes:&[Option<kilogram_runtime_ipc::ordered2::SelectedRoute2>;2])->bool {routes.iter().all(Option::is_none)}
+fn no_selected_routes(
+    routes: &[Option<kilogram_runtime_ipc::ordered2::SelectedRoute2>; 2],
+) -> bool {
+    routes.iter().all(Option::is_none)
+}
 
 pub struct Chat {
     setup_dir: PathBuf,
@@ -114,8 +118,14 @@ impl Chat {
         chat.initial_setup = Some(setup);
         chat
     }
-    pub fn from_recoverable_setup(setup:Setup,executable:PathBuf,returned:mpsc::SyncSender<Setup>)->Self{
-        let mut chat=Self::from_owned_setup(setup,executable);chat.return_setup=Some(returned);chat
+    pub fn from_recoverable_setup(
+        setup: Setup,
+        executable: PathBuf,
+        returned: mpsc::SyncSender<Setup>,
+    ) -> Self {
+        let mut chat = Self::from_owned_setup(setup, executable);
+        chat.return_setup = Some(returned);
+        chat
     }
 
     pub fn connect(&mut self, mode: Mode, instance: Option<&str>) -> Result<ChatStatus> {
@@ -335,6 +345,7 @@ impl Chat {
                             state: RequestState::Unconfirmed,
                             protected: None,
                             event_id: None,
+                            draft_clear_pending: false,
                         })
                     })
             }
@@ -378,7 +389,9 @@ impl Chat {
                                 stop.graceful && stop.reaped && stop.eof && stop.exit == Some(0)
                             }) && !setup.home.join("connection/ipc.json").exists()));
                     self.cleanup_unconfirmed |= !stopped;
-                    if stopped && self.return_setup.is_some() {self.initial_setup=Some(setup);}
+                    if stopped && self.return_setup.is_some() {
+                        self.initial_setup = Some(setup);
+                    }
                     break;
                 }
                 if Instant::now() >= end {
@@ -398,11 +411,15 @@ impl Chat {
 }
 
 impl Drop for Chat {
-    fn drop(&mut self){
+    fn drop(&mut self) {
         // A caller can resume administrative work only after the same strict
         // ordinary worker/EOF/descriptor closure. Transfer the SAME file lock.
-        if self.session.is_none()&&!self.cleanup_unconfirmed {
-            if let (Some(returned),Some(setup))=(self.return_setup.take(),self.initial_setup.take()) {let _=returned.try_send(setup);}
+        if self.session.is_none() && !self.cleanup_unconfirmed {
+            if let (Some(returned), Some(setup)) =
+                (self.return_setup.take(), self.initial_setup.take())
+            {
+                let _ = returned.try_send(setup);
+            }
         }
     }
 }
@@ -574,7 +591,10 @@ impl Observer {
             contexts: self.profile.contexts.clone(),
             live_admitted,
             lan_discovery: status.lan_discovery.as_ref().map(|view| view.state),
-            selected_routes: [status.installed(0)?.selected_route,status.installed(1)?.selected_route],
+            selected_routes: [
+                status.installed(0)?.selected_route,
+                status.installed(1)?.selected_route,
+            ],
             own_roles: [status.installed(0)?.role, status.installed(1)?.role],
         })
     }

@@ -121,6 +121,8 @@ pub struct Header {
     pub acknowledged: bool,
     pub migration: Option<Migration>,
     pub network_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer: Option<crate::composer::Descriptor>,
 }
 pub struct Profile {
     pub home: PathBuf,
@@ -133,7 +135,16 @@ impl Profile {
         let (home, ownership) = Setup::account_ownership(home)?;
         let file = home.join("setup.json");
         let header = if file.try_exists()? {
-            let header: Header = serde_json::from_slice(&model::read(&file, 256 * 1024)?)?;
+            let raw = model::read(&file, 256 * 1024)?;
+            let shape: serde_json::Value = serde_json::from_slice(&raw)?;
+            ensure!(
+                !(shape["version"] == 2
+                    && shape
+                        .as_object()
+                        .is_some_and(|o| o.contains_key("composer"))),
+                "Inactive composer field in v2 header"
+            );
+            let header: Header = serde_json::from_slice(&raw)?;
             Self::validate(&home, &header)?;
             header
         } else {
@@ -153,6 +164,7 @@ impl Profile {
                 acknowledged: false,
                 migration: None,
                 network_digest: None,
+                composer: None,
             };
             model::write(&file, &serde_json::to_vec_pretty(&header)?, false)?;
             header
@@ -191,6 +203,7 @@ impl Profile {
                 pair,
             }),
             network_digest: Some(network_hash),
+            composer: None,
         };
         Self::validate(&setup.home, &header)?;
         // Same retained file object; the v2 fence PRECEDES the DB conversion.
@@ -211,9 +224,16 @@ impl Profile {
     }
     fn validate(home: &Path, h: &Header) -> Result<()> {
         ensure!(
-            h.version == 2 && h.profile_mode == ACCOUNT_BOOTSTRAP_MODE,
+            matches!(h.version, 2 | 3) && h.profile_mode == ACCOUNT_BOOTSTRAP_MODE,
             "Unsupported account header"
         );
+        ensure!(
+            (h.version == 3) == h.composer.is_some(),
+            "Account composer version fence"
+        );
+        if let Some(d) = &h.composer {
+            d.validate()?;
+        }
         artifact::canonical_id(&h.local_id)?;
         ensure!(
             h.workspace == home.join(format!("account-{}", h.local_id)),
@@ -244,6 +264,10 @@ impl Profile {
     }
     pub fn persist(&mut self, next: Header) -> Result<()> {
         ensure!(
+            self.ownership.owns_profile(&self.home),
+            "Account header/retained lease mismatch"
+        );
+        ensure!(
             serde_json::to_value(&self.header)?
                 == serde_json::from_slice::<serde_json::Value>(&model::read(
                     &self.home.join("setup.json"),
@@ -252,13 +276,76 @@ impl Profile {
             "Account header changed"
         );
         Self::validate(&self.home, &next)?;
-        model::write(
+        let publication = model::write(
             &self.home.join("setup.json"),
             &serde_json::to_vec_pretty(&next)?,
             true,
-        )?;
-        self.header = next;
-        Ok(())
+        );
+        let actual = model::read(&self.home.join("setup.json"), 256 * 1024)
+            .and_then(|b| Ok(serde_json::from_slice::<serde_json::Value>(&b)?));
+        if actual
+            .as_ref()
+            .is_ok_and(|a| serde_json::to_value(&next).is_ok_and(|n| n == *a))
+        {
+            self.header = next;
+            return Ok(());
+        }
+        publication?;
+        anyhow::bail!("Account header publication unconfirmed; preserve profile")
+    }
+    pub fn prepare_composer(
+        &mut self,
+        incarnation: String,
+        pairs: &[PairRecord],
+    ) -> Result<(crate::composer::ProfileBinding, crate::composer::Descriptor)> {
+        ensure!(
+            self.ownership.owns_profile(&self.home),
+            "Composer conversion/retained lease mismatch"
+        );
+        let info = self.ready()?;
+        ensure!(pairs.len() <= 4, "Composer import capacity");
+        for pair in pairs {
+            pair.validate(&self.home, &info)?;
+        }
+        let binding = crate::composer::ProfileBinding {
+            local_id: self.header.local_id.clone(),
+            home: self.home.clone(),
+            workspace: self.header.workspace.clone(),
+            account: info.account_id.to_string(),
+            device: info.device_id.to_string(),
+            claim: info.claim.clone(),
+            incarnation,
+        };
+        if let Some(descriptor) = self.header.composer.as_ref().filter(|d| d.ready) {
+            return Ok((binding, descriptor.clone()));
+        }
+        let (sources, originals) = crate::composer::conversion_sources(pairs)?;
+        let descriptor = if let Some(d) = &self.header.composer {
+            ensure!(
+                !d.ready && d.sources == sources,
+                "Composer initialization sources changed; preserve profile"
+            );
+            d.clone()
+        } else {
+            let d = crate::composer::Descriptor {
+                format: 1,
+                epoch: crate::composer::token()?,
+                ready: false,
+                sources,
+            };
+            let mut next = self.header.clone();
+            next.version = 3;
+            next.composer = Some(d.clone());
+            self.persist(next)?;
+            d
+        };
+        crate::composer::initialize(binding.clone(), &descriptor, originals)?;
+        let mut next = self.header.clone();
+        let mut ready = descriptor;
+        ready.ready = true;
+        next.composer = Some(ready.clone());
+        self.persist(next)?;
+        Ok((binding, ready))
     }
     pub fn accept(&mut self, mut output: AccountBootstrapOutput) -> Result<()> {
         ensure!(

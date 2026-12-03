@@ -7,6 +7,8 @@ use kilogram_runtime_ipc::account3::{Client3, ContextRef3, Profile3Document};
 use kilogram_runtime_ipc::ordered2::{ProfileRoute2, ProfileRoutePolicy2};
 use std::collections::BTreeMap;
 
+#[path = "account/composers.rs"]
+mod composers;
 #[path = "account/control.rs"]
 mod control;
 #[path = "account/control_budget.rs"]
@@ -14,10 +16,10 @@ mod control_budget;
 #[cfg(test)]
 #[path = "account/correction_tests.rs"]
 mod correction_tests;
-#[path = "account/display.rs"]
-mod display;
 #[path = "account/desktop.rs"]
 mod desktop;
+#[path = "account/display.rs"]
+mod display;
 #[path = "account/following.rs"]
 mod following;
 fn trace(stage: &str) {
@@ -62,6 +64,7 @@ impl Pair {
                 id,
                 &host.doc,
                 host.client.clone(),
+                host.composer()?,
             )?);
         }
         apply(slot.as_mut().context("Scoped messenger")?)
@@ -80,8 +83,16 @@ struct Host {
     policy: RoutePolicy,
     ui: Ui,
     helper_failed: AtomicBool,
+    composers: Mutex<Option<kilogram_first_dialog::composer::Handle>>,
 }
 impl Host {
+    fn composer(&self) -> Result<kilogram_first_dialog::composer::Handle> {
+        self.composers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Composer ownership unavailable"))?
+            .clone()
+            .context("Composer not opened")
+    }
     fn snapshot(&self) -> Result<Vec<(String, Arc<Pair>)>> {
         Ok(self
             .pairs
@@ -171,6 +182,7 @@ impl Host {
                 id,
                 &self.doc,
                 self.client.clone(),
+                self.composer()?,
             )?)
         } else {
             None
@@ -223,7 +235,13 @@ impl Host {
         }))
     }
     fn catalogue(&self) -> Result<Value> {
-        self.client.blocking(json!({"op":"catalogue"}))
+        let mut value = self.client.blocking(json!({"op":"catalogue"}))?;
+        if let Ok(handle) = self.composer()
+            && let Some(s) = handle.snapshot()
+        {
+            value["composer"] = json!({"available":s.available,"drafts":s.slots.iter().filter(|s|!s.text.is_empty()).count(),"generation":s.generation});
+        }
+        Ok(value)
     }
     fn target(&self, id: &str, slot: usize, pair: &Pair) -> Result<ContextRef3> {
         let context = pair
@@ -360,12 +378,7 @@ pub(super) async fn run(
         } else {
             ui.emit("notice", "Создаётся ваш защищённый аккаунт…", Value::Null);
             let output = tokio::task::spawn_blocking(move || {
-                helper::run_account(
-                    &bootstrap,
-                    &path,
-                    &claim,
-                    cancel,
-                )
+                helper::run_account(&bootstrap, &path, &claim, cancel)
             })
             .await??;
             profile.accept(output)?;
@@ -466,7 +479,9 @@ pub(super) async fn run(
         },
         ui: ui.clone(),
         helper_failed: AtomicBool::new(false),
+        composers: Mutex::new(None),
     });
+    let mut composer_service = None;
     let initialized = (|| -> Result<Value> {
         ui.check_open()?;
         let catalogue = host.catalogue()?;
@@ -484,6 +499,7 @@ pub(super) async fn run(
             )?);
             profile.pin_network(digest)?;
         }
+        composer_service = Some(composers::start(&host, &mut profile, &catalogue)?);
         Ok(catalogue)
     })();
     let result = async {
@@ -511,7 +527,11 @@ pub(super) async fn run(
             let host = host.clone();
             move || following::run(host)
         });
-        let foreground = if ui.desktop.is_some(){Box::pin(desktop::run(host.clone())).await}else{Box::pin(display::run(host.clone(), join, first_command)).await};
+        let foreground = if ui.desktop.is_some() {
+            Box::pin(desktop::run(host.clone())).await
+        } else {
+            Box::pin(display::run(host.clone(), join, first_command)).await
+        };
         ui.stop.store(true, Ordering::Release);
         let network = network.await.context("Account control task")?;
         let follower = follower.await.context("Account history reader")?;
@@ -521,19 +541,31 @@ pub(super) async fn run(
     ui.stop.store(true, Ordering::Release);
     ui.prompts.selection.close();
     ui.prompts.clear();
+    let abandoned_drafts = ui
+        .desktop
+        .as_ref()
+        .is_some_and(|p| p.abandons_unsaved_drafts());
+    let composer_stop = composer_service.as_mut().map_or(Ok(()), |s| {
+        if abandoned_drafts {
+            s.abandon_unsaved_drafts_and_finish()
+        } else {
+            s.finish()
+        }
+    });
+    let composer_joined = composer_service.as_ref().is_none_or(|s| s.joined);
     let stop = tokio::task::spawn_blocking(move || {
         let stop = session.finish();
         drop(session);
         stop
     })
     .await?;
-    ui.emit("account_closed","Аккаунт закрыт.",json!({"graceful":stop.graceful,"forced":stop.forced,"reaped":stop.reaped,"exit":stop.exit,"eof":stop.eof,"helper_cleanup_confirmed":!host.helper_failed.load(Ordering::Acquire)}));
+    ui.emit("account_closed","Аккаунт закрыт.",json!({"graceful":stop.graceful,"forced":stop.forced,"reaped":stop.reaped,"exit":stop.exit,"eof":stop.eof,"helper_cleanup_confirmed":!host.helper_failed.load(Ordering::Acquire),"composer_joined":composer_joined,"composer_drafts_abandoned":abandoned_drafts,"composer_flush_confirmed":!abandoned_drafts&&composer_stop.is_ok()}));
     let cleanup = if !stop.graceful {
         Err(anyhow::anyhow!("Account shutdown unconfirmed: {stop:?}"))
     } else if host.helper_failed.load(Ordering::Acquire) {
         Err(anyhow::anyhow!("Account helper cleanup unconfirmed"))
     } else {
-        Ok(())
+        composer_stop
     };
     match (result, cleanup) {
         (Err(primary), Err(cleanup)) => {

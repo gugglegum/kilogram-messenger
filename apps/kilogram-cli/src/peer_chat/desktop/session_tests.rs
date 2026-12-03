@@ -42,9 +42,9 @@ fn choices(handle: &AppHandle) -> Result<Vec<Choice>> {
         ("B".into(), binding(3)),
         ("C".into(), binding(4)),
     ]))?;
-    let listed=handle.ui.prompts.selection.listed();
-    let catalogue=json!({"pairs":listed.iter().map(|c|json!({"relationship":artifact::hex(&c.binding.context.relationship),"label":c.label,"active":true,"approved":true,"status":[{"installed":true,"active":true,"phase":3,"history_ready":true,"permission_current":true}]})).collect::<Vec<_>>()});
-    handle.port.catalogue(&handle.ui,&catalogue,false);
+    let listed = handle.ui.prompts.selection.listed();
+    let catalogue = json!({"pairs":listed.iter().map(|c|json!({"relationship":artifact::hex(&c.binding.context.relationship),"label":c.label,"active":true,"approved":true,"status":[{"installed":true,"active":true,"phase":3,"history_ready":true,"permission_current":true}]})).collect::<Vec<_>>()});
+    handle.port.catalogue(&handle.ui, &catalogue, false);
     Ok(listed)
 }
 fn target(handle: &AppHandle, choice: &Choice, frame: u64) -> Result<PresentedTarget> {
@@ -467,38 +467,159 @@ fn send_result(h: &AppHandle, original: &SendRef, state: &str) {
     );
 }
 #[test]
-fn desktop_first_send_waits_for_local_init_but_offline_send_and_same_original_resume_work() -> Result<()> {
-    let h=fixture()?;let listed=choices(&h)?;let b=target(&h,&listed[0],1)?;
-    h.port.try_update(|s|{let c=&mut s.view.contacts[0].conversations[0];c.history_ready=false;c.queue_ready=false;c.connected=false;})?;
-    ensure!(h.send(&b,7,Zeroizing::new("Привет".into())).is_err());
+fn desktop_queue_proof_without_captured_clear_keeps_original_guard_through_inquiry_refusal()
+-> Result<()> {
+    let h = fixture()?;
+    let listed = choices(&h)?;
+    let target = target(&h, &listed[0], 1)?;
+    let original = h.send(&target, 7, Zeroizing::new("immutable X".into()))?;
+    let mut shown = SendPresentation::new(original.clone(), SendState::Checking);
+    h.port.emit(&h.ui,"result","actual queue proof/modelled pending clear",json!({"request_id":original.request_id(),"context":original.context_key(),"relationship":artifact::hex(&original.target.binding.context.relationship),"state":"materialized","protected":true,"event_id":"aa".repeat(32),"draft_clear_pending":true}));
+    let receipt = h.view().context("View")?.receipts[0]
+        .send
+        .clone()
+        .context("Receipt")?;
+    ensure!(
+        shown.observe(&receipt).is_none()
+            && shown.blocks_new_message()
+            && shown.draft_clear_pending()
+    );
+    ensure!(
+        h.send(&target, 8, Zeroizing::new("newer Y".into()))
+            .is_err(),
+        "Queue proof incorrectly released clear guard"
+    );
+    let inquiry = h.inspect_send(&original, false)?;
+    h.port.send_problem(
+        Some(inquiry),
+        false,
+        "Controlled busy inquiry refusal".into(),
+    );
+    let refused = h
+        .view()
+        .context("View")?
+        .receipts
+        .into_iter()
+        .find(|r| r.id == inquiry)
+        .context("Inquiry")?;
+    ensure!(refused.send.is_none() && refused.problem.is_some() && shown.blocks_new_message());
+    ensure!(
+        h.send(&target, 8, Zeroizing::new("newer Y".into()))
+            .is_err()
+    );
+    send_result(&h, &original, "materialized");
+    let cleared = h.view().context("View")?.receipts[0]
+        .send
+        .clone()
+        .context("Clear receipt")?;
+    ensure!(shown.observe(&cleared) == Some(7) && !shown.blocks_new_message());
+    ensure!(h.send(&target, 8, Zeroizing::new("newer Y".into())).is_ok());
+    Ok(())
+}
+#[test]
+fn desktop_first_send_waits_for_local_init_but_offline_send_and_same_original_resume_work()
+-> Result<()> {
+    let h = fixture()?;
+    let listed = choices(&h)?;
+    let b = target(&h, &listed[0], 1)?;
+    h.port.try_update(|s| {
+        let c = &mut s.view.contacts[0].conversations[0];
+        c.history_ready = false;
+        c.queue_ready = false;
+        c.connected = false;
+    })?;
+    ensure!(h.send(&b, 7, Zeroizing::new("Привет".into())).is_err());
     ensure!(h.view().context("view")?.receipts.is_empty());
-    ensure!(h.ui.input.lock().map_err(|_|anyhow::anyhow!("input"))?.try_recv().is_err());
+    ensure!(
+        h.ui.input
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input"))?
+            .try_recv()
+            .is_err()
+    );
     // The local handshake/index becomes ready, while the peer remains offline.
-    h.port.try_update(|s|{let c=&mut s.view.contacts[0].conversations[0];c.history_ready=true;c.queue_ready=true;})?;
-    let original=h.send(&b,7,Zeroizing::new("Привет".into()))?;
-    let admitted=h.ui.input.lock().map_err(|_|anyhow::anyhow!("input"))?.try_recv()?;
-    ensure!(matches!(admitted.intent,decision::Intent::Message{request} if request==original.request));
-    h.port.send_problem(Some(original.action),false,"controlled lookup unavailable before preparation".into());
-    let receipt=h.view().context("view")?.receipts[0].clone();h.acknowledge_receipt(&receipt)?;
-    let mut shown=SendPresentation::new(original.clone(),SendState::Unconfirmed);
-    let inquiry=h.inspect_send(&original,false)?;
-    let input=h.ui.input.lock().map_err(|_|anyhow::anyhow!("input"))?.try_recv()?;
-    ensure!(matches!(input.intent,decision::Intent::Request{request,retry:false} if request==original.request));
+    h.port.try_update(|s| {
+        let c = &mut s.view.contacts[0].conversations[0];
+        c.history_ready = true;
+        c.queue_ready = true;
+    })?;
+    let original = h.send(&b, 7, Zeroizing::new("Привет".into()))?;
+    let admitted =
+        h.ui.input
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input"))?
+            .try_recv()?;
+    ensure!(
+        matches!(admitted.intent,decision::Intent::Message{request} if request==original.request)
+    );
+    h.port.send_problem(
+        Some(original.action),
+        false,
+        "controlled lookup unavailable before preparation".into(),
+    );
+    let receipt = h.view().context("view")?.receipts[0].clone();
+    h.acknowledge_receipt(&receipt)?;
+    let mut shown = SendPresentation::new(original.clone(), SendState::Unconfirmed);
+    let inquiry = h.inspect_send(&original, false)?;
+    let input =
+        h.ui.input
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input"))?
+            .try_recv()?;
+    ensure!(
+        matches!(input.intent,decision::Intent::Request{request,retry:false} if request==original.request)
+    );
     h.port.emit(&h.ui,"result","read-only miss",json!({"request_id":original.request_id(),"context":original.context_key(),"relationship":artifact::hex(&original.target.binding.context.relationship),"state":"unknown","protected":null}));
-    let receipt=h.view().context("view")?.receipts.into_iter().find(|r|r.id==inquiry).context("inquiry")?;
-    let miss=receipt.send.as_ref().context("unknown result")?;
-    ensure!(miss.state==SendState::NotFound && shown.observe(miss).is_none() && shown.state().blocks_new_message());
+    let receipt = h
+        .view()
+        .context("view")?
+        .receipts
+        .into_iter()
+        .find(|r| r.id == inquiry)
+        .context("inquiry")?;
+    let miss = receipt.send.as_ref().context("unknown result")?;
+    ensure!(
+        miss.state == SendState::NotFound
+            && shown.observe(miss).is_none()
+            && shown.state().blocks_new_message()
+    );
     h.acknowledge_receipt(&receipt)?;
     // An edited composer cannot become the body of this earlier operation.
-    ensure!(h.send(&b,8,Zeroizing::new("другой черновик".into())).is_err());
-    h.inspect_send(&original,true)?;
-    let resumed=h.ui.input.lock().map_err(|_|anyhow::anyhow!("input"))?.try_recv()?;
-    ensure!(resumed.text=="Привет" && original.original_text()=="Привет");
-    ensure!(matches!(resumed.intent,decision::Intent::Request{request,retry:true} if request==original.request));
-    ensure!(resumed.target.as_ref().is_some_and(|t|t.binding==original.target.binding));
+    ensure!(
+        h.send(&b, 8, Zeroizing::new("другой черновик".into()))
+            .is_err()
+    );
+    h.inspect_send(&original, true)?;
+    let resumed =
+        h.ui.input
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input"))?
+            .try_recv()?;
+    ensure!(resumed.text == "Привет" && original.original_text() == "Привет");
+    ensure!(
+        matches!(resumed.intent,decision::Intent::Request{request,retry:true} if request==original.request)
+    );
+    ensure!(
+        resumed
+            .target
+            .as_ref()
+            .is_some_and(|t| t.binding == original.target.binding)
+    );
     // Protection alone never silently clears an unadmitted original draft.
-    ensure!(shown.observe(&SendUpdate{reference:original.clone(),state:SendState::Unconfirmed,protected:Some(true),event_id:None}).is_none());
-    println!("FIRST_SEND_INGRESS_PASS early_no_admission=true offline_allowed=true status_read_only=true retry_same_ID_body=true unadmitted_draft_retained=true");
+    ensure!(
+        shown
+            .observe(&SendUpdate {
+                reference: original.clone(),
+                state: SendState::Unconfirmed,
+                protected: Some(true),
+                draft_clear_pending: false,
+                event_id: None
+            })
+            .is_none()
+    );
+    println!(
+        "FIRST_SEND_INGRESS_PASS early_no_admission=true offline_allowed=true status_read_only=true retry_same_ID_body=true unadmitted_draft_retained=true"
+    );
     Ok(())
 }
 #[test]
@@ -519,6 +640,7 @@ fn desktop_saved_original_is_not_downgraded_by_late_uncertain_reply() -> Result<
             reference: pending.reference,
             state: pending.state,
             protected: None,
+            draft_clear_pending: false,
             event_id: pending.event_id
         }) == Some(1)
     );
@@ -550,12 +672,14 @@ fn projection(
         &artifact::hex(&original.target.binding.context.relationship),
         Projection {
             busy: false,
+            draft_clear_pending: false,
             progress,
             event: Some([0xaa; 32]),
             item: Some(Arc::new(Submitted {
                 slot: 0,
                 context: original.target.binding.context.context,
                 request: original.request,
+                capture: None,
                 text: Zeroizing::new("stored predecessor".into()),
             })),
         },
@@ -586,6 +710,7 @@ fn desktop_send_current_request_survives_old_projection_late_receipt_and_failed_
                 reference: old.reference.clone(),
                 state: old.state.clone(),
                 protected: None,
+                draft_clear_pending: false,
                 event_id: old.event_id.clone()
             })
             .is_none()
@@ -1009,84 +1134,254 @@ fn desktop_typed_control_outage_is_not_lost_when_local_ready_arrives_later() -> 
 
 #[test]
 fn desktop_actual_owner_resumes_same_original_after_modelled_pre_dispatch_loss() -> Result<()> {
-    use kilogram_runtime_ipc::{RuntimeIpcDescriptor,account3::{Client3,ContextRef3,Profile3Document}};
-    let Some(home)=std::env::var_os("KILOGRAM_FIRST_SEND_RECOVERY_PROFILE") else {
-        println!("NOT_EXERCISED actual owner resume requires an explicitly closed disposable GUI profile");return Ok(());
+    use kilogram_runtime_ipc::{
+        RuntimeIpcDescriptor,
+        account3::{Client3, ContextRef3, Profile3Document},
     };
-    let allowed=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/usable-peer-chat").canonicalize()?;
-    let home=PathBuf::from(home).canonicalize()?;let relative=home.strip_prefix(&allowed)?;
-    ensure!(home.file_name().is_some_and(|p|p=="profile") && relative.components().next().is_some_and(|p|p.as_os_str().to_string_lossy().starts_with("gui-public-")),"Own disposable profile only");
-    let helpers=PathBuf::from(std::env::var_os("KILOGRAM_CS_TEST_IMAGE_ROOT").context("Stable helpers")?).canonicalize()?;
-    ensure!(helpers==allowed.join("gui-bin").canonicalize()?,"Stable own helper directory");
-    let before_public:Value=serde_json::from_slice(&std::fs::read(home.join("setup.json"))?)?;
-    let mut h=AppHandle::open(OpenOptions{home:home.clone(),helper_directory:helpers,relay:None,qualification:false},Arc::new(||{}))?;
-    fn wait(h:&AppHandle,ready:impl Fn(&AccountView)->bool)->Result<AccountView> {
-        let until=std::time::Instant::now()+Duration::from_secs(60);
+    let Some(home) = std::env::var_os("KILOGRAM_FIRST_SEND_RECOVERY_PROFILE") else {
+        println!(
+            "NOT_EXERCISED actual owner resume requires an explicitly closed disposable GUI profile"
+        );
+        return Ok(());
+    };
+    let allowed = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/usable-peer-chat")
+        .canonicalize()?;
+    let home = PathBuf::from(home).canonicalize()?;
+    let relative = home.strip_prefix(&allowed)?;
+    ensure!(
+        home.file_name().is_some_and(|p| p == "profile")
+            && relative
+                .components()
+                .next()
+                .is_some_and(|p| p.as_os_str().to_string_lossy().starts_with("gui-public-")),
+        "Own disposable profile only"
+    );
+    let helpers =
+        PathBuf::from(std::env::var_os("KILOGRAM_CS_TEST_IMAGE_ROOT").context("Stable helpers")?)
+            .canonicalize()?;
+    ensure!(
+        helpers == allowed.join("gui-bin").canonicalize()?,
+        "Stable own helper directory"
+    );
+    let before_public: Value = serde_json::from_slice(&std::fs::read(home.join("setup.json"))?)?;
+    let mut h = AppHandle::open(
+        OpenOptions {
+            home: home.clone(),
+            helper_directory: helpers,
+            relay: None,
+            qualification: false,
+        },
+        Arc::new(|| {}),
+    )?;
+    fn wait(h: &AppHandle, ready: impl Fn(&AccountView) -> bool) -> Result<AccountView> {
+        let until = std::time::Instant::now() + Duration::from_secs(60);
         loop {
-            if let Some(v)=h.view(){if ready(&v){return Ok(v)};ensure!(v.lifecycle!=Lifecycle::Failed,"Actual account failed: {:?}",v.problem);}
-            ensure!(std::time::Instant::now()<until,"Actual owner resume observation deadline");std::thread::sleep(Duration::from_millis(20));
+            if let Some(v) = h.view() {
+                if ready(&v) {
+                    return Ok(v);
+                };
+                ensure!(
+                    v.lifecycle != Lifecycle::Failed,
+                    "Actual account failed: {:?}",
+                    v.problem
+                );
+            }
+            ensure!(
+                std::time::Instant::now() < until,
+                "Actual owner resume observation deadline"
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
-    let result=(||->Result<()> {
-        let v=wait(&h,|v|v.contacts.iter().flat_map(|c|&c.conversations).any(|c|c.queue_ready && c.permission_is_current()))?;
-        let choice=v.contacts[0].conversations[0].choice.clone();h.choose(&choice)?;
-        let v=wait(&h,|v|v.selected.as_ref().is_some_and(|t|t.key()==choice.key()))?;
-        let target=h.present_target(v.selected.as_ref().context("shown target")?,1)?;
+    let result = (|| -> Result<()> {
+        let v = wait(&h, |v| {
+            v.contacts
+                .iter()
+                .flat_map(|c| &c.conversations)
+                .any(|c| c.queue_ready && c.permission_is_current())
+        })?;
+        let choice = v.contacts[0].conversations[0].choice.clone();
+        h.choose(&choice)?;
+        let v = wait(&h, |v| {
+            v.selected.as_ref().is_some_and(|t| t.key() == choice.key())
+        })?;
+        let target = h.present_target(v.selected.as_ref().context("shown target")?, 1)?;
         // Let ordinary initial continuity jobs finish before controlling ingress.
         std::thread::sleep(Duration::from_millis(1500));
-        let text=format!("actual-resume-{}",artifact::id()?);
-        let rx=h.ui.input.lock().map_err(|_|anyhow::anyhow!("own ingress"))?;
-        let original=h.send(&target,41,Zeroizing::new(text.clone()))?;
-        let not_dispatched=rx.recv_timeout(Duration::from_secs(1))?;
-        ensure!(matches!(not_dispatched.intent,decision::Intent::Message{request} if request==original.request));
-        ensure!(not_dispatched.text==text);drop(rx);
+        let text = format!("actual-resume-{}", artifact::id()?);
+        let rx =
+            h.ui.input
+                .lock()
+                .map_err(|_| anyhow::anyhow!("own ingress"))?;
+        let original = h.send(&target, 41, Zeroizing::new(text.clone()))?;
+        let not_dispatched = rx.recv_timeout(Duration::from_secs(1))?;
+        ensure!(
+            matches!(not_dispatched.intent,decision::Intent::Message{request} if request==original.request)
+        );
+        ensure!(not_dispatched.text == text);
+        drop(rx);
         // Model ONLY the lost worker dispatch before any business request. All
         // subsequent inquiry, DPAPI, queue, history and close use real paths.
-        h.port.send_problem(Some(original.action),false,"modelled pre-dispatch loss".into());
-        let failed=h.view().context("view")?.receipts.into_iter().find(|r|r.id==original.action).context("original receipt")?;h.acknowledge_receipt(&failed)?;
-        let doc:Profile3Document=serde_json::from_slice(&std::fs::read(home.join("account-connection/profile.json"))?)?;doc.validate()?;
-        let client=Client3::new(RuntimeIpcDescriptor::load(&doc.ipc_file)?,doc.public.account_id,doc.public.device_id)?;
-        let target=ContextRef3{relationship:choice.relationship_key(),context:original.context_key()};
-        let before=client.blocking(json!({"op":"request","target":target,"request":original.request_id()}))?;
-        ensure!(before["accepted"]==false);
-        let inquiry=h.inspect_send(&original,false)?;
-        let v=wait(&h,|v|v.receipts.iter().any(|r|r.id==inquiry && r.completed))?;
-        let r=v.receipts.iter().find(|r|r.id==inquiry).context("actual inquiry")?;
-        ensure!(r.problem.is_none() && r.send.as_ref().is_some_and(|s|s.state==SendState::NotFound));h.acknowledge_receipt(r)?;
-        let readonly=client.blocking(json!({"op":"request","target":target,"request":original.request_id()}))?;
-        ensure!(readonly["accepted"]==false,"Status created an original send");
-        ensure!(h.send(&h.present_target(h.view().context("view")?.selected.as_ref().context("selection")?,2)?,42,Zeroizing::new("replacement forbidden".into())).is_err());
-        let retry=h.inspect_send(&original,true)?;
-        let v=wait(&h,|v|v.receipts.iter().any(|r|r.id==retry && r.completed))?;
-        let r=v.receipts.iter().find(|r|r.id==retry).context("actual resume")?;
-        ensure!(r.problem.is_none() && r.send.as_ref().is_some_and(|s|s.reference.same_request(&original) && s.state.is_saved()));h.acknowledge_receipt(r)?;
-        let until=std::time::Instant::now()+Duration::from_secs(30);
-        let first=loop {
-            let status=client.blocking(json!({"op":"request","target":target,"request":original.request_id()}))?;
-            if status["event_id"].is_string(){break status}
-            ensure!(std::time::Instant::now()<until,"Original materialization deadline");std::thread::sleep(Duration::from_millis(20));
+        h.port.send_problem(
+            Some(original.action),
+            false,
+            "modelled pre-dispatch loss".into(),
+        );
+        let failed = h
+            .view()
+            .context("view")?
+            .receipts
+            .into_iter()
+            .find(|r| r.id == original.action)
+            .context("original receipt")?;
+        h.acknowledge_receipt(&failed)?;
+        let doc: Profile3Document = serde_json::from_slice(&std::fs::read(
+            home.join("account-connection/profile.json"),
+        )?)?;
+        doc.validate()?;
+        let client = Client3::new(
+            RuntimeIpcDescriptor::load(&doc.ipc_file)?,
+            doc.public.account_id,
+            doc.public.device_id,
+        )?;
+        let target = ContextRef3 {
+            relationship: choice.relationship_key(),
+            context: original.context_key(),
         };
-        let retry=h.inspect_send(&original,true)?;
-        let v=wait(&h,|v|v.receipts.iter().any(|r|r.id==retry && r.completed))?;
-        let r=v.receipts.iter().find(|r|r.id==retry).context("cached original")?;
-        ensure!(r.problem.is_none());h.acknowledge_receipt(r)?;
-        let after=client.blocking(json!({"op":"request","target":target,"request":original.request_id()}))?;
-        ensure!(first["queue_sequence"]==after["queue_sequence"] && first["event_id"]==after["event_id"]);
-        let page=client.blocking(json!({"op":"history","target":target,"cursor":null,"limit":8}))?;
-        let rows=page["items"].as_array().context("history")?;
-        ensure!(rows.iter().filter(|r|r["request_id"]==original.request_id()).count()==1);
-        ensure!(rows.iter().any(|r|r["request_id"]==original.request_id() && r["text"]==text));
-        let after_public:Value=serde_json::from_slice(&std::fs::read(home.join("setup.json"))?)?;
-        ensure!(before_public["public"]==after_public["public"]);
-        println!("ACTUAL_ORIGINAL_RESUME_PASS {}",json!({"request_id":original.request_id(),"context":original.context_key(),"queue_sequence":after["queue_sequence"],"event_id":after["event_id"],"original_text_equal":true,"actual_owner_IPC":true,"Status_read_only":true,"same_original_twice_one_history_row":true,"same_public_identity":true,"loss_before_dispatch_modelled":true,"no_GUI_or_physical_network_claim":true}));
+        let before = client
+            .blocking(json!({"op":"request","target":target,"request":original.request_id()}))?;
+        ensure!(before["accepted"] == false);
+        let inquiry = h.inspect_send(&original, false)?;
+        let v = wait(&h, |v| {
+            v.receipts.iter().any(|r| r.id == inquiry && r.completed)
+        })?;
+        let r = v
+            .receipts
+            .iter()
+            .find(|r| r.id == inquiry)
+            .context("actual inquiry")?;
+        ensure!(
+            r.problem.is_none()
+                && r.send
+                    .as_ref()
+                    .is_some_and(|s| s.state == SendState::NotFound)
+        );
+        h.acknowledge_receipt(r)?;
+        let readonly = client
+            .blocking(json!({"op":"request","target":target,"request":original.request_id()}))?;
+        ensure!(
+            readonly["accepted"] == false,
+            "Status created an original send"
+        );
+        ensure!(
+            h.send(
+                &h.present_target(
+                    h.view()
+                        .context("view")?
+                        .selected
+                        .as_ref()
+                        .context("selection")?,
+                    2
+                )?,
+                42,
+                Zeroizing::new("replacement forbidden".into())
+            )
+            .is_err()
+        );
+        let retry = h.inspect_send(&original, true)?;
+        let v = wait(&h, |v| {
+            v.receipts.iter().any(|r| r.id == retry && r.completed)
+        })?;
+        let r = v
+            .receipts
+            .iter()
+            .find(|r| r.id == retry)
+            .context("actual resume")?;
+        ensure!(
+            r.problem.is_none()
+                && r.send
+                    .as_ref()
+                    .is_some_and(|s| s.reference.same_request(&original) && s.state.is_saved())
+        );
+        h.acknowledge_receipt(r)?;
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        let first = loop {
+            let status = client.blocking(
+                json!({"op":"request","target":target,"request":original.request_id()}),
+            )?;
+            if status["event_id"].is_string() {
+                break status;
+            }
+            ensure!(
+                std::time::Instant::now() < until,
+                "Original materialization deadline"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let retry = h.inspect_send(&original, true)?;
+        let v = wait(&h, |v| {
+            v.receipts.iter().any(|r| r.id == retry && r.completed)
+        })?;
+        let r = v
+            .receipts
+            .iter()
+            .find(|r| r.id == retry)
+            .context("cached original")?;
+        ensure!(r.problem.is_none());
+        h.acknowledge_receipt(r)?;
+        let after = client
+            .blocking(json!({"op":"request","target":target,"request":original.request_id()}))?;
+        ensure!(
+            first["queue_sequence"] == after["queue_sequence"]
+                && first["event_id"] == after["event_id"]
+        );
+        let page =
+            client.blocking(json!({"op":"history","target":target,"cursor":null,"limit":8}))?;
+        let rows = page["items"].as_array().context("history")?;
+        ensure!(
+            rows.iter()
+                .filter(|r| r["request_id"] == original.request_id())
+                .count()
+                == 1
+        );
+        ensure!(
+            rows.iter()
+                .any(|r| r["request_id"] == original.request_id() && r["text"] == text)
+        );
+        let after_public: Value = serde_json::from_slice(&std::fs::read(home.join("setup.json"))?)?;
+        ensure!(before_public["public"] == after_public["public"]);
+        println!(
+            "ACTUAL_ORIGINAL_RESUME_PASS {}",
+            json!({"request_id":original.request_id(),"context":original.context_key(),"queue_sequence":after["queue_sequence"],"event_id":after["event_id"],"original_text_equal":true,"actual_owner_IPC":true,"Status_read_only":true,"same_original_twice_one_history_row":true,"same_public_identity":true,"loss_before_dispatch_modelled":true,"no_GUI_or_physical_network_claim":true})
+        );
         Ok(())
     })();
-    h.begin_close();let until=std::time::Instant::now()+Duration::from_secs(60);
-    let cleanup=loop {
-        if let Some(close)=h.poll_closed(){println!("ACTUAL_ORIGINAL_CLOSE {}",json!({"clean":close.clean(),"owner_started":close.owner_started,"worker_joined":close.worker_joined,"lease_released":close.lease_released,"empty_owned_job":close.empty_owned_job,"forced":close.forced}));break if close.clean(){Ok(())}else{Err(anyhow::anyhow!("Actual original fixture close incomplete"))}}
-        if std::time::Instant::now()>=until{break Err(anyhow::anyhow!("Actual original fixture close deadline"))};std::thread::sleep(Duration::from_millis(20));
+    h.begin_close();
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let cleanup = loop {
+        if let Some(close) = h.poll_closed() {
+            println!(
+                "ACTUAL_ORIGINAL_CLOSE {}",
+                json!({"clean":close.clean(),"owner_started":close.owner_started,"worker_joined":close.worker_joined,"lease_released":close.lease_released,"empty_owned_job":close.empty_owned_job,"forced":close.forced})
+            );
+            break if close.clean() {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("Actual original fixture close incomplete"))
+            };
+        }
+        if std::time::Instant::now() >= until {
+            break Err(anyhow::anyhow!("Actual original fixture close deadline"));
+        };
+        std::thread::sleep(Duration::from_millis(20));
     };
-    if let Err(e)=&result{eprintln!("Primary actual original fixture: {e:#}");}
-    if let Err(e)=&cleanup{eprintln!("Separate actual original cleanup: {e:#}");}
-    result?;cleanup
+    if let Err(e) = &result {
+        eprintln!("Primary actual original fixture: {e:#}");
+    }
+    if let Err(e) = &cleanup {
+        eprintln!("Separate actual original cleanup: {e:#}");
+    }
+    result?;
+    cleanup
 }

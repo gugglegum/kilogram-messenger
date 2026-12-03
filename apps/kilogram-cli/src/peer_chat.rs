@@ -36,6 +36,8 @@ mod availability;
 mod continuity;
 #[path = "peer_chat/decision.rs"]
 mod decision;
+#[path = "peer_chat/desktop.rs"]
+pub(crate) mod desktop;
 #[path = "peer_chat/local_discovery.rs"]
 mod local_discovery;
 #[path = "peer_chat/presentation.rs"]
@@ -44,8 +46,6 @@ mod presentation;
 mod reader;
 #[path = "peer_chat/terminal.rs"]
 mod terminal;
-#[path = "peer_chat/desktop.rs"]
-pub(crate) mod desktop;
 use account_network::PeerNetwork;
 const ALPN: &[u8] = b"kilogram/peer-setup/1";
 const CAP: usize = 1024 * 1024;
@@ -96,17 +96,29 @@ fn user_result(result: Result<()>) -> Result<()> {
     }
 }
 impl Ui {
-    fn diagnostic_input(&self)->bool {
+    fn diagnostic_input(&self) -> bool {
         #[cfg(debug_assertions)]
-        {self.jsonl || self.qualification}
+        {
+            self.jsonl || self.qualification
+        }
         #[cfg(not(debug_assertions))]
-        {self.jsonl}
+        {
+            self.jsonl
+        }
     }
     fn cli_exe(&self) -> Result<PathBuf> {
-        self.tools.as_ref().map(|t| Ok(t.cli.clone())).unwrap_or_else(cli_exe)
+        self.tools
+            .as_ref()
+            .map(|t| Ok(t.cli.clone()))
+            .unwrap_or_else(cli_exe)
     }
     fn bootstrap_exe(&self) -> Result<PathBuf> {
-        self.tools.as_ref().map(|t| Ok(t.bootstrap.clone())).unwrap_or_else(||Ok(std::env::current_exe()?.with_file_name("kilogram-bootstrap.exe")))
+        self.tools
+            .as_ref()
+            .map(|t| Ok(t.bootstrap.clone()))
+            .unwrap_or_else(
+                || Ok(std::env::current_exe()?.with_file_name("kilogram-bootstrap.exe")),
+            )
     }
     fn new(jsonl: bool) -> Self {
         let (ui, ingress) = Self::channel(jsonl);
@@ -128,7 +140,9 @@ impl Ui {
         }
     }
     fn emitted(&self, kind: &str, text: &str, value: Value) -> bool {
-        if let Some(port) = &self.desktop { return port.emit(self, kind, text, value); }
+        if let Some(port) = &self.desktop {
+            return port.emit(self, kind, text, value);
+        }
         let stdout = io::stdout();
         let mut out = stdout.lock();
         let result = if self.jsonl {
@@ -147,7 +161,9 @@ impl Ui {
         written
     }
     fn confirm(&self, text: &str, command: &str) -> Result<()> {
-        if let Some(port) = &self.desktop { return port.confirm(self, text, command); }
+        if let Some(port) = &self.desktop {
+            return port.confirm(self, text, command);
+        }
         let input = self
             .input
             .lock()
@@ -1099,8 +1115,7 @@ async fn run_inner(
     };
     let existing = home.join("setup.json").exists();
     if !existing
-        || serde_json::from_slice::<Value>(&model::read(&home.join("setup.json"), 256 * 1024)?)?["version"]
-            == 2
+        || matches!(serde_json::from_slice::<Value>(&model::read(&home.join("setup.json"), 256 * 1024)?)?["version"].as_u64(),Some(2|3))
     {
         return Box::pin(account::run(home, join, relay, diagnostic, ui, None)).await;
     }

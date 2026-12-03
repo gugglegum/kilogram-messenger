@@ -13,6 +13,19 @@ pub(in crate::peer_chat) struct Binding {
     pub peer_device: [u8; 32],
     pub peer_certificate: [u8; 32],
 }
+impl Binding {
+    pub fn draft_binding(&self) -> kilogram_first_dialog::composer::ContextBinding {
+        kilogram_first_dialog::composer::ContextBinding {
+            account: artifact::hex(&self.account),
+            incarnation: artifact::hex(&self.incarnation),
+            relationship: artifact::hex(&self.context.relationship),
+            context: artifact::hex(&self.context.context),
+            peer_account: artifact::hex(&self.peer_account),
+            peer_device: artifact::hex(&self.peer_device),
+            peer_certificate: artifact::hex(&self.peer_certificate),
+        }
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::peer_chat) struct Target {
     pub binding: Binding,
@@ -33,7 +46,9 @@ pub(in crate::peer_chat) struct Choice {
     pub binding: Binding,
 }
 impl Choice {
-    pub fn generation(&self)->u64{self.generation}
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 #[derive(Default)]
 struct Display {
@@ -53,47 +68,98 @@ pub(in crate::peer_chat) struct Selection {
     stopped: AtomicBool,
 }
 impl Selection {
-    pub fn suspend(&self)->Result<()> {
+    pub fn suspend(&self) -> Result<()> {
         self.revoke_visible()?;
-        if let Ok(mut d)=self.display.try_lock(){d.current=None;d.pending=0;}
+        if let Ok(mut d) = self.display.try_lock() {
+            d.current = None;
+            d.pending = 0;
+        }
         Ok(())
     }
-    pub fn defer_presentation(&self) { self.deferred_presentation.store(true, Ordering::Release); }
+    pub fn defer_presentation(&self) {
+        self.deferred_presentation.store(true, Ordering::Release);
+    }
     pub fn listed(&self) -> Vec<Choice> {
         self.try_listed().unwrap_or_default()
     }
     pub fn try_listed(&self) -> Result<Vec<Choice>> {
-        let d=self.display.try_lock().map_err(|_|anyhow::anyhow!("Choice observation unavailable"))?;
-        Ok(d.choices.iter().map(|(label,binding)| Choice {origin:d.origin.clone(),generation:d.choices_generation,label:label.clone(),binding:binding.clone()}).collect())
+        let d = self
+            .display
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Choice observation unavailable"))?;
+        Ok(d.choices
+            .iter()
+            .map(|(label, binding)| Choice {
+                origin: d.origin.clone(),
+                generation: d.choices_generation,
+                label: label.clone(),
+                binding: binding.clone(),
+            })
+            .collect())
     }
     pub fn begin_choice(&self, choice: &Choice, revoke: impl FnOnce()) -> Result<Change> {
         let generation = self.revoke_visible()?;
         revoke();
-        let mut d = self.display.try_lock().map_err(|_| anyhow::anyhow!("Selection busy; input remains unbound"))?;
-        ensure!(!d.closed && self.barrier.load(Ordering::Acquire) == generation, "Selection superseded");
+        let mut d = self
+            .display
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Selection busy; input remains unbound"))?;
+        ensure!(
+            !d.closed && self.barrier.load(Ordering::Acquire) == generation,
+            "Selection superseded"
+        );
         d.current = None;
         d.pending = generation;
-        let valid = Arc::ptr_eq(&d.origin,&choice.origin) && d.choices_generation == choice.generation
+        let valid = Arc::ptr_eq(&d.origin, &choice.origin)
+            && d.choices_generation == choice.generation
             && d.choices.get(&choice.label) == Some(&choice.binding);
-        Ok(Change {origin:d.origin.clone(),generation,choices:d.choices_generation,desired:valid.then(||choice.binding.clone())})
+        Ok(Change {
+            origin: d.origin.clone(),
+            generation,
+            choices: d.choices_generation,
+            desired: valid.then(|| choice.binding.clone()),
+        })
     }
     pub fn offered(&self) -> Option<Arc<Target>> {
         self.try_offered().ok().flatten()
     }
     pub fn try_offered(&self) -> Result<Option<Arc<Target>>> {
-        if self.stopped.load(Ordering::Acquire){return Ok(None)}
-        let display=self.display.try_lock().map_err(|_|anyhow::anyhow!("Selection observation unavailable"))?;
-        Ok(display.current.as_ref().filter(|t|self.barrier.load(Ordering::Acquire)==t.generation).cloned())
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let display = self
+            .display
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Selection observation unavailable"))?;
+        Ok(display
+            .current
+            .as_ref()
+            .filter(|t| self.barrier.load(Ordering::Acquire) == t.generation)
+            .cloned())
     }
     #[cfg(test)]
-    pub(in crate::peer_chat) fn while_observation_locked<T>(&self, inspect:impl FnOnce()->T)->Result<T> {
-        let _held=self.display.lock().map_err(|_|anyhow::anyhow!("Test selection lock"))?;
+    pub(in crate::peer_chat) fn while_observation_locked<T>(
+        &self,
+        inspect: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let _held = self
+            .display
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Test selection lock"))?;
         Ok(inspect())
     }
     pub fn present(&self, target: &Arc<Target>) -> Result<()> {
-        ensure!(!self.stopped.load(Ordering::Acquire),UserClosed);
-        let d = self.display.try_lock().map_err(|_| anyhow::anyhow!("Selection presentation busy"))?;
-        ensure!(!d.closed && self.barrier.load(Ordering::Acquire)==target.generation && d.current.as_ref().is_some_and(|t|Arc::ptr_eq(t,target)), "Selection changed before presentation");
+        ensure!(!self.stopped.load(Ordering::Acquire), UserClosed);
+        let d = self
+            .display
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Selection presentation busy"))?;
+        ensure!(
+            !d.closed
+                && self.barrier.load(Ordering::Acquire) == target.generation
+                && d.current.as_ref().is_some_and(|t| Arc::ptr_eq(t, target)),
+            "Selection changed before presentation"
+        );
         self.visible.store(target.generation, Ordering::Release);
         Ok(())
     }
@@ -130,7 +196,9 @@ impl Selection {
             .display
             .lock()
             .map_err(|_| anyhow::anyhow!("Selection unavailable"))?;
-        if display.choices==choices && !display.closed {return Ok(())}
+        if display.choices == choices && !display.closed {
+            return Ok(());
+        }
         self.revoke_visible()?;
         ensure!(!display.closed, UserClosed);
         display.choices_generation = display
@@ -152,7 +220,11 @@ impl Selection {
     ) -> Result<Option<Change>> {
         let label = command_label(text);
         let Some(label) = label else { return Ok(None) };
-        let prior=if text.starts_with("/use "){self.capture()}else{None};
+        let prior = if text.starts_with("/use ") {
+            self.capture()
+        } else {
+            None
+        };
         // This happens before lock acquisition as well as before channel send.
         let generation = self.revoke_visible()?;
         revoke_prompt();
@@ -167,14 +239,24 @@ impl Selection {
         );
         display.current = None;
         display.pending = generation;
-        let desired=if text.starts_with("/use ") {
+        let desired = if text.starts_with("/use ") {
             prior.and_then(|target| {
-                let name=display.choices.iter().find(|(_,b)|**b==target.binding)?.0;
-                let base=name.strip_suffix("/2").unwrap_or(name);
-                let name=if label=="1"{base.into()}else{format!("{base}/2")};
+                let name = display
+                    .choices
+                    .iter()
+                    .find(|(_, b)| **b == target.binding)?
+                    .0;
+                let base = name.strip_suffix("/2").unwrap_or(name);
+                let name = if label == "1" {
+                    base.into()
+                } else {
+                    format!("{base}/2")
+                };
                 display.choices.get(&name).cloned()
             })
-        }else{display.choices.get(label).cloned()};
+        } else {
+            display.choices.get(label).cloned()
+        };
         Ok(Some(Change {
             origin: display.origin.clone(),
             generation: display.pending,
@@ -214,11 +296,15 @@ impl Selection {
         });
         display.current = Some(target.clone());
         display.pending = 0;
-        if !self.deferred_presentation.load(Ordering::Acquire) { self.visible.store(target.generation, Ordering::Release); }
+        if !self.deferred_presentation.load(Ordering::Acquire) {
+            self.visible.store(target.generation, Ordering::Release);
+        }
         Ok(target)
     }
     pub fn capture(&self) -> Option<Arc<Target>> {
-        if self.stopped.load(Ordering::Acquire){return None}
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
         let generation = self.visible.load(Ordering::Acquire);
         if generation == 0 || self.barrier.load(Ordering::Acquire) != generation {
             return None;
@@ -233,11 +319,12 @@ impl Selection {
             })
             .cloned()
     }
-    pub fn is_current(&self,target:&Arc<Target>)->bool {
-        self.capture().is_some_and(|shown|Arc::ptr_eq(&shown,target))
+    pub fn is_current(&self, target: &Arc<Target>) -> bool {
+        self.capture()
+            .is_some_and(|shown| Arc::ptr_eq(&shown, target))
     }
     pub fn close(&self) {
-        self.stopped.store(true,Ordering::Release);
+        self.stopped.store(true, Ordering::Release);
         let _ = self.revoke_visible();
         if let Ok(mut display) = self.display.try_lock() {
             display.closed = true;

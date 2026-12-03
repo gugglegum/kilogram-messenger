@@ -183,9 +183,29 @@ class Window:
             self.cleaning_up=False
     def _close(self,expected_failure=False):
         if self.process.poll() is None:
-            self.inspect();seq=self.command('close')
-            _,self.frame=self.until(lambda e:e.get('kind')=='frame' and e['seq']==seq)
-            if self.widget('close-confirm'):self.click('close-confirm')
+            already_closed=any(e.get('kind')=='closed' for _,e in self.events)
+            existing_flow=bool(self.frame and (self.frame['view'].get('closing') or self.frame['view'].get('draft_saving')))
+            if not already_closed and not existing_flow:
+                self.inspect();seq=self.command('close')
+                _,self.frame=self.until(lambda e:e.get('kind')=='frame' and e['seq']==seq)
+                if self.widget('close-confirm'):self.click('close-confirm')
+            # Keep the private reader alive while the real editor flushes.
+            # EOF is needed for qualification-reader closure, not a substitute
+            # for a storage ACK. Old-image baseline probes have no such field.
+            if 'closing' in self.frame['view']:
+                until=min(self.deadline,time.perf_counter()+30)
+                while self.process.poll() is None and not self.frame['view'].get('closing') and not any(e.get('kind')=='closed' for _,e in self.events):
+                    if self.frame['view'].get('draft_close_error'):
+                        raise RuntimeError('GUI draft close flush not confirmed: '+self.frame['view']['draft_close_error'])
+                    assert time.perf_counter()<until,'GUI draft close phase timeout'
+                    # The ordinary worker can finish between the command and
+                    # its next frame. Its exact closed receipt is authoritative
+                    # too; EOF alone is never a draft/cleanup acknowledgement.
+                    seq=self.command('inspect')
+                    _,event=self.until(lambda e:e.get('kind')=='closed' or e.get('kind')=='frame' and e['seq']==seq)
+                    if event.get('kind')=='closed':break
+                    self.frame=event
+                    time.sleep(.02)
             self.process.stdin.close()
         code=self.process.wait(timeout=min(60,max(1,self.deadline-time.perf_counter())))
         self.reader.join(3)
@@ -200,25 +220,51 @@ class Window:
         assert not report['forced'] and report['empty_owned_job'] and report['worker_joined'] and report['lease_released']
         if report['owner_started']:assert report['graceful'] and report['reaped'] and report['eof'] and report['helper_cleanup_confirmed']
 
-def pair(left,right,label,during_pending=None,reopen_pending=None):
+def pair(left,right,label,during_pending=None,reopen_pending=None,fresh_stale_decisions=False):
     left.add(label);link=left.invitation();right.add('A',link);link=None
     if during_pending:during_pending()
     prior_decisions=[]
     if reopen_pending:left,right,prior_decisions=reopen_pending(left,right)
-    deadline=min(left.deadline-60,time.perf_counter()+240);decisions=list(prior_decisions);seen=set()
+    deadline=min(left.deadline-60,time.perf_counter()+240);decisions=list(prior_decisions);seen=set();last_gesture={};refusals={};relationships={}
+    expected_accounts={left.scope:right.inspect()['account'],right.scope:left.inspect()['account']}
     while time.perf_counter()<deadline:
         complete=True
         for actor,peer in ((left,label),(right,'A')):
             view=actor.inspect();contact=next((c for c in view['contacts'] if c['label']==peer),None)
-            if view.get('problem'):raise RuntimeError('GUI initial decision action refused: '+view['problem'])
+            if contact:
+                previous=relationships.setdefault(actor.scope,contact['relationship']);assert previous==contact['relationship'],'Pair relationship replaced'
+                assert contact['peer_account'] in (None,expected_accounts.get(actor.scope)), 'Unexpected peer in disposable pairing'
+            if view.get('problem'):
+                old=last_gesture.get(actor.scope);card=view.get('decision')
+                known=(fresh_stale_decisions and view['problem']=='Показанное решение изменилось; требуется новое действие' and old is not None
+                       and card is not None and not card['renewal'] and card['generation']>=old[1]
+                       and not any(c['needs_decision'] and c['label']!=peer for c in view['contacts'])
+                       and refusals.get(actor.scope,0)<2)
+                if not known:raise RuntimeError('GUI initial decision action refused: '+view['problem'])
+                refusals[actor.scope]=refusals.get(actor.scope,0)+1
+                with (actor.out/'pair-decision-refusals.jsonl').open('a',encoding='utf-8') as stream:
+                    stream.write(json.dumps(dict(actor=actor.name,scope=actor.scope,refused_generation=old[1],new_generation=card['generation'],problem=view['problem'],contact=contact,expected_peer=expected_accounts.get(actor.scope),fresh_gesture_required=True),ensure_ascii=False)+'\n')
+                decisions=[d for d in decisions if (d['actor'],d['generation'])!=old]
+                actor.click('problem-ack')
+                seen.discard((actor.scope,old[1]))
+                # The old input never moves to the replacement. A subsequent
+                # iteration obtains a NEW drawn widget/ticket for this one pair.
+                complete=False;continue
             if contact and contact['contexts'] and all(c['installed'] and c['permission_current'] for c in contact['contexts']):continue
             complete=False
+            # The joiner's preview acceptance already authorizes this exact
+            # peer. A published old card is not a request for another action
+            # while the inviter is being reopened/confirmed. Wait for the
+            # automatic technical exchange; require the full live gates below.
+            if contact and contact['approved'] and not contact['needs_decision']:
+                continue
             if view['decision'] is not None or any(c['needs_decision'] for c in view['contacts']):
                 if view['decision'] and (actor.scope,view['decision']['generation']) in seen:continue
                 if not actor.widget('decision-accept') and actor.widget('decision-open'):actor.click('decision-open')
                 if actor.widget('decision-accept') and actor.widget('decision-accept')['enabled']:
                     decisions.append(dict(actor=actor.name,generation=actor.frame['view']['decision']['generation']))
                     seen.add((actor.scope,actor.frame['view']['decision']['generation']))
+                    last_gesture[actor.scope]=(actor.name,actor.frame['view']['decision']['generation'])
                     actor.click('decision-accept')
         if complete:
             left.select(label);right.select('A');lv=left.live(label);rv=right.live('A')
@@ -388,7 +434,7 @@ def main():
         A.create();save('empty-account-render.json',A.screenshot())
         if args.smoke:
             A.close();closures.append('A');save('result.json',dict(passed=True,smoke=True,actual_eframe=True,recovery_secret_exported=False));return
-        B=start('B');B.create();save('AB-decisions.json',pair(A,B,'B'))
+        B=start('B');B.create();save('AB-decisions.json',pair(A,B,'B',fresh_stale_decisions=True))
         if args.send_fixture:
             for actor in (B,A):actor.close();closures.append(actor.name)
             save('result.json',dict(passed=True,preparation_only=True,actual_public_GUI_pair=True,profile_A=str(A.home),profile_B=str(B.home),ordinary_closures=closures,scope='Separate native send fixtures reopen these disposable accounts in place; no keys/profile cloning and no claim of the full public/latency outcome.'))
@@ -464,7 +510,7 @@ def main():
             assert saved['relationship']==pending['relationship'] and not saved['approved']
             save('pending-invitation-reopen.json',dict(passed=True,before=before,after=after,old_window_scope=left.scope,new_window_scope=A.scope,same_identity=True,no_new_invitation=True,old_window_closed=True,scope='ordinary durable pending inviter; actual interrupted CAS gaps are separate native evidence'))
             return A,right,[dict(actor=right.name,generation=generation)]
-        save('AC-decisions.json',pair(A,C,'C',while_C_waits,reopen_A_pending if args.continuity else None))
+        save('AC-decisions.json',pair(A,C,'C',while_C_waits,reopen_A_pending if args.continuity else None,fresh_stale_decisions=True))
         assert json.loads((A.home/'setup.json').read_text(encoding='utf-8'))['public']==identity
         assert identity_hashes=={k:hashlib.sha256(Path(identity[k]).read_bytes()).hexdigest() for k in identity_hashes}
         for sender,receiver,direction in ((A,C,'AC'),(C,A,'CA')):
@@ -531,10 +577,20 @@ def main():
             assert not any(p['text']==blocked for p in rejected['pending']) and A.history()==prior
             text=f'{nonce}-B-while-C-expired';_,accepted=B.send(text);expected['AB'].append(text)
             A.wait(lambda v:any(c['label']=='B' and c['contexts'][0]['unread']>0 for c in v['contacts']),30)
-            # Exercise the actual unsent-draft discard/close prompt, preserving the account.
+            # Default close now PROTECTS the unsent draft. Verify it under the
+            # same binding before renewal; a separate exact discard gesture is
+            # required before staging a different message.
             A.close();closures.append(A.name);A=start('A-after-expired-draft');A.wait(lambda v:v['lifecycle']=='Ready',180)
+            reopened_expired=A.select('C');expired_context=reopened_expired['selected']
+            recovered=A.wait(lambda v:any(d['context']==expired_context and d['text']==blocked and d['saved'] for d in v['drafts']))
+            assert not A.widget('send')['enabled'] and not any(p['text']==blocked for p in recovered['pending']) and A.history()==prior
+            save('protected-expired-draft-reopen.json',dict(passed=True,before=rejected,after=recovered,history=prior,no_automatic_send=True))
             renewed_C=renew(A,C,'C');B_after=next(c for c in A.inspect()['contacts'] if c['label']=='B')
             assert [s['permission_id'] for s in B_before['contexts']]==[s['permission_id'] for s in B_after['contexts']]
+            retained=A.select('C');assert any(d['context']==expired_context and d['text']==blocked and d['saved'] for d in retained['drafts'])
+            A.click('draft-discard');discarded=A.wait(lambda v:any(d['context']==expired_context and d['text']=='' and d['saved'] for d in v['drafts']))
+            assert not any(p['text']==blocked for p in discarded['pending'])
+            save('protected-draft-through-renewal-and-discard.json',dict(passed=True,before=retained,after=discarded,explicit_exact_discard=True,no_automatic_send=True))
             A.select('C');C.select('A');text=f'{nonce}-after-C-renewal';send(A,C,text,'after-renewal');expected['AC'].append(text)
             long_text=nonce+'\n'+('Длинная переписка · 中文 · 🙂 · العربية\n'*40)
             assert 2000<len(long_text.encode('utf-8'))<=4096

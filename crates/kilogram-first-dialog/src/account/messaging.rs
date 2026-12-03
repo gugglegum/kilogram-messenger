@@ -10,6 +10,10 @@ use kilogram_runtime_ipc::{
 };
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
+#[cfg(all(test, windows))]
+mod draft_conversion_tests;
+#[cfg(all(test, windows))]
+mod draft_tests;
 
 pub struct AccountMessenger {
     runtime: ScopedRuntime,
@@ -119,6 +123,7 @@ impl AccountMessenger {
         relationship: &str,
         profile: &Profile3Document,
         client: Client3,
+        composers: crate::composer::Handle,
     ) -> Result<Self> {
         setup.ready()?;
         ensure!(
@@ -144,7 +149,13 @@ impl AccountMessenger {
             logical_quota: None,
             physical_quota: None,
         };
-        let store = crate::send_intent::Store::new(setup, &projection)?;
+        let store = crate::send_intent::Store::new(setup, &projection).map(|validated| {
+            crate::composer::AccountIntentView {
+                handle: composers,
+                relationship: relationship.into(),
+                binding: validated.binding.clone(),
+            }
+        });
         let runtime = ScopedRuntime {
             client,
             targets: setup.record.contexts.each_ref().map(|c| ContextRef3 {
@@ -154,7 +165,7 @@ impl AccountMessenger {
         };
         let mut this = Self {
             runtime,
-            recovery: Recovery::new(Ok(store)),
+            recovery: Recovery::account(store),
         };
         this.recovery.refresh(&mut this.runtime);
         Ok(this)
@@ -170,6 +181,26 @@ impl AccountMessenger {
     }
     pub fn refresh(&mut self) {
         self.recovery.refresh(&mut self.runtime);
+    }
+    pub fn request_captured(
+        &mut self,
+        slot: u8,
+        request: [u8; 16],
+        operation: RequestOperation,
+        capture: Option<crate::composer::Capture>,
+    ) -> RequestResult {
+        self.recovery
+            .request_captured(&mut self.runtime, slot, request, operation, capture)
+    }
+    pub fn resume_captured(
+        &mut self,
+        slot: u8,
+        request: [u8; 16],
+        text: Zeroizing<String>,
+        capture: Option<crate::composer::Capture>,
+    ) -> RequestResult {
+        self.recovery
+            .resume_captured(&mut self.runtime, slot, request, text, capture)
     }
     pub fn resume_original(
         &mut self,

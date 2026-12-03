@@ -33,6 +33,9 @@ impl PresentedCancel {
     }
 }
 impl ChoiceRef {
+    pub fn draft_binding(&self) -> kilogram_first_dialog::composer::ContextBinding {
+        self.choice.binding.draft_binding()
+    }
     pub fn generation(&self) -> u64 {
         self.choice.generation()
     }
@@ -215,6 +218,7 @@ pub struct PendingSend {
     pub text: Zeroizing<String>,
     pub state: SendState,
     pub event_id: Option<String>,
+    pub draft_clear_pending: bool,
 }
 #[derive(Clone)]
 pub struct SendRef {
@@ -224,6 +228,7 @@ pub struct SendRef {
     pub(super) action: u64,
     pub(super) original_text: Arc<Zeroizing<String>>,
     pub draft_revision: u64,
+    pub(super) capture: Option<kilogram_first_dialog::composer::Capture>,
 }
 impl SendRef {
     pub fn same_request(&self, other: &Self) -> bool {
@@ -243,6 +248,19 @@ impl SendRef {
     pub fn original_text(&self) -> &str {
         self.original_text.as_str()
     }
+    pub fn draft_capture(&self) -> Option<&kilogram_first_dialog::composer::Capture> {
+        self.capture.as_ref()
+    }
+    pub fn confirms_draft_clear(
+        &self,
+        clear: &kilogram_first_dialog::composer::ClearReceipt,
+    ) -> bool {
+        self.request == clear.request
+            && self
+                .capture
+                .as_ref()
+                .is_some_and(|c| c.stamp == clear.stamp)
+    }
 }
 #[derive(Clone)]
 pub struct SendUpdate {
@@ -250,6 +268,7 @@ pub struct SendUpdate {
     pub state: SendState,
     pub protected: Option<bool>,
     pub event_id: Option<String>,
+    pub draft_clear_pending: bool,
 }
 /// One presenter's CURRENT attempt, independent of stored predecessor snapshots
 /// and short-lived inquiry actions. A presenter keeps at most one per context.
@@ -257,16 +276,27 @@ pub struct SendUpdate {
 pub struct SendPresentation {
     reference: SendRef,
     state: SendState,
+    clear_pending: bool,
 }
 impl SendPresentation {
     pub fn new(reference: SendRef, state: SendState) -> Self {
-        Self { reference, state }
+        Self {
+            reference,
+            state,
+            clear_pending: false,
+        }
     }
     pub fn reference(&self) -> &SendRef {
         &self.reference
     }
     pub fn state(&self) -> &SendState {
         &self.state
+    }
+    pub fn blocks_new_message(&self) -> bool {
+        self.clear_pending || self.state.blocks_new_message()
+    }
+    pub fn draft_clear_pending(&self) -> bool {
+        self.clear_pending
     }
     /// Returns only the matching draft revision eligible for a durable ACK.
     /// Rejected predecessor updates never change either the slot or the draft.
@@ -283,11 +313,10 @@ impl SendPresentation {
             return None; // A lost/late reply cannot undo prior same-ID evidence.
         }
         self.state = update.state.clone();
+        self.clear_pending = update.draft_clear_pending;
         // A protected preparation is not runtime queue admission. Keep the
         // draft until this exact request has queue/history evidence.
-        update
-            .state
-            .is_saved()
+        (update.state.is_saved() && !update.draft_clear_pending)
             .then_some(self.reference.draft_revision)
     }
 }
@@ -373,6 +402,38 @@ pub struct AccountView {
     pub pending: Vec<PendingSend>,
     pub history: Vec<HistoryBatch>,
     pub close: Option<CloseReport>,
+    pub composers: Option<kilogram_first_dialog::composer::Snapshot>,
+}
+
+#[derive(Clone)]
+pub struct DraftRef {
+    pub(super) scope: Arc<()>,
+    pub(super) binding: Option<kilogram_first_dialog::composer::ContextBinding>,
+    pub(super) stamp: kilogram_first_dialog::composer::Stamp,
+}
+impl DraftRef {
+    pub fn matches_choice(&self, choice: &ChoiceRef) -> bool {
+        Arc::ptr_eq(&self.scope, &choice.scope)
+            && self.binding.as_ref() == Some(&choice.choice.binding.draft_binding())
+    }
+    pub fn key(&self) -> &str {
+        self.binding
+            .as_ref()
+            .map_or(kilogram_first_dialog::composer::UNBOUND, |b| {
+                b.context.as_str()
+            })
+    }
+    pub fn stamp(&self, revision: u64) -> kilogram_first_dialog::composer::Stamp {
+        kilogram_first_dialog::composer::Stamp {
+            revision,
+            ..self.stamp
+        }
+    }
+}
+pub struct DraftWrite {
+    pub reference: DraftRef,
+    pub revision: u64,
+    pub text: Zeroizing<String>,
 }
 #[derive(Clone)]
 pub struct OwnerView {

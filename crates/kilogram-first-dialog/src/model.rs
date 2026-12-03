@@ -127,6 +127,7 @@ pub struct Setup {
     pub consent_confirmed: bool,
     pub(super) pre_spawn_cleanup_unconfirmed: bool,
     _lock: Arc<File>,
+    _lock_home: PathBuf,
     scoped: Option<Arc<dyn super::account::PairStore>>,
 }
 /// Retains the SAME exclusively locked file object across an in-process owner
@@ -134,16 +135,23 @@ pub struct Setup {
 #[derive(Clone)]
 pub struct SetupOwnership {
     _file: Arc<File>,
+    home: PathBuf,
+}
+impl SetupOwnership {
+    pub(crate) fn owns_profile(&self, home: &Path) -> bool {
+        self.home == home
+    }
 }
 impl Setup {
     pub fn retain_ownership(&self) -> SetupOwnership {
         SetupOwnership {
             _file: self._lock.clone(),
+            home: self._lock_home.clone(),
         }
     }
     /// Proof of the same retained file object, never an unlock/reopen bypass.
     pub fn retains_ownership(&self, held: &SetupOwnership) -> bool {
-        Arc::ptr_eq(&self._lock, &held._file)
+        Arc::ptr_eq(&self._lock, &held._file) && self._lock_home == held.home
     }
     pub fn pre_spawn_cleanup_unconfirmed(&self) -> bool {
         self.pre_spawn_cleanup_unconfirmed
@@ -275,13 +283,14 @@ impl Setup {
             false,
         )?;
         Ok(Self {
-            home,
+            home: home.clone(),
             record,
             phrase: None,
             incomplete: true,
             consent_confirmed: false,
             pre_spawn_cleanup_unconfirmed: false,
             _lock: Arc::new(lock),
+            _lock_home: home,
             scoped: None,
         })
     }
@@ -293,13 +302,14 @@ impl Setup {
     fn open_locked(home: PathBuf, lock: File, terminal: bool) -> Result<Self> {
         let record = Self::read_record(&home)?;
         let mut setup = Self {
-            home,
+            home: home.clone(),
             record,
             phrase: None,
             incomplete: true,
             consent_confirmed: false,
             pre_spawn_cleanup_unconfirmed: false,
             _lock: Arc::new(lock),
+            _lock_home: home,
             scoped: None,
         };
         setup.inspect_ready(terminal)?;
@@ -451,9 +461,10 @@ impl Setup {
     pub fn account_ownership(home: &Path) -> Result<(PathBuf, SetupOwnership)> {
         let (home, file) = terminal::account_lock(home)?;
         Ok((
-            home,
+            home.clone(),
             SetupOwnership {
                 _file: Arc::new(file),
+                home,
             },
         ))
     }
@@ -465,6 +476,10 @@ impl Setup {
     ) -> Result<Self> {
         store.validate(&record)?;
         store.check(&record)?;
+        ensure!(
+            home == ownership.home || home.starts_with(ownership.home.join("contacts")),
+            "Scoped Setup/retained profile binding"
+        );
         Ok(Self {
             home,
             record,
@@ -473,6 +488,7 @@ impl Setup {
             consent_confirmed: false,
             pre_spawn_cleanup_unconfirmed: false,
             _lock: ownership._file.clone(),
+            _lock_home: ownership.home.clone(),
             scoped: Some(store),
         })
     }

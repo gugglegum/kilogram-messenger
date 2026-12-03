@@ -3,11 +3,148 @@
 use super::*;
 use std::collections::BTreeSet;
 
+#[cfg(windows)]
+#[path = "draft_startup_tests.rs"]
+mod draft_startup_tests;
+
+/// Production registration against an actual owner. A controlled unrelated
+/// commit makes the original generation stale; reply loss is modeled only
+/// AFTER the second actual commit. No fresh invitation/operation is substituted.
+#[tokio::test]
+async fn protected_draft_registration_known_stale_retry_and_unknown_reply_binding() -> Result<()> {
+    let evidence = PathBuf::from(
+        std::env::var_os("KILOGRAM_DRAFT_TEST_EVIDENCE")
+            .context("Explicit registration evidence")?,
+    )
+    .canonicalize()?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/usable-peer-chat")
+        .canonicalize()?;
+    ensure!(evidence.starts_with(root), "Own registration fixture only");
+    let dir = tempfile::Builder::new()
+        .prefix("registration-")
+        .tempdir_in(&evidence)?
+        .keep();
+    let profile = create(&dir.join("A/profile")).await?;
+    let mut f = Fixture::open(profile, false).await?;
+    let result=async {
+        let host=f.host.clone();let ep=iroh::SecretKey::from_bytes(&[12u8;32]).public();
+        let before=host.catalogue()?;let original_generation=before["generation"].as_u64().context("Generation")?;
+        let mut warm=pair_record(&host,&f.profile,false,ep)?;warm.label="Temporary generation advance".into();
+        host.client.command(json!({"op":"register","operation":artifact::id()?,"expected_generation":original_generation,"pair":warm})).await?;
+        let raw=host.client.pair_bytes(&warm.relationship).await?;
+        host.client.command(json!({"op":"cancel","relationship":warm.relationship,"operation":artifact::id()?,"expected_hash":hash(&raw)})).await?;
+        ensure!(host.catalogue()?["pairs"].as_array().is_some_and(|p|p.is_empty()),"Warmup not conclusively cancelled");
+        let mut pair=pair_record(&host,&f.profile,false,ep)?;pair.label="Same original registration".into();
+        let commands=Arc::new(Mutex::new(Vec::new()));let capture=commands.clone();let client=host.client.clone();
+        display::register_pair_with(&host,&pair,original_generation,move|command|{
+            if let Ok(mut log)=capture.lock(){log.push(command.clone());}
+            let client=client.clone();async move{client.command(command).await?;anyhow::bail!("Controlled lost reply AFTER actual register commit")}
+        }).await?;
+        let submitted=commands.lock().map_err(|_|anyhow::anyhow!("Commands"))?.clone();
+        ensure!(submitted.len()==2 && submitted[0]["operation"]==submitted[1]["operation"] && submitted[0]["pair"]==submitted[1]["pair"] && submitted[0]["expected_generation"]==original_generation && submitted[1]["expected_generation"].as_u64().is_some_and(|n|n>original_generation),"Registration replaced original during retry");
+        let actual:PairRecord=serde_json::from_slice(&host.client.pair_bytes(&pair.relationship).await?)?;
+        ensure!(actual==pair && !actual.approved && actual.record.consent.is_none(),"Registration implicitly approved/changed pair");
+        let raw=host.client.pair_bytes(&pair.relationship).await?;
+        host.client.command(json!({"op":"cancel","relationship":pair.relationship,"operation":artifact::id()?,"expected_hash":hash(&raw)})).await?;
+        // Even the SAME words in an untyped transport error cannot authorize a
+        // retry; only the authenticated explicit refusal is the no-commit proof.
+        let mut unknown=pair_record(&host,&f.profile,false,ep)?;unknown.label="Unknown original".into();
+        let calls=Arc::new(std::sync::atomic::AtomicUsize::new(0));let count=calls.clone();
+        let generation=host.catalogue()?["generation"].as_u64().context("Generation")?;
+        let refused=display::register_pair_with(&host,&unknown,generation,move|_|{count.fetch_add(1,Ordering::AcqRel);async{Err(anyhow::anyhow!("stale generation"))}}).await;
+        ensure!(refused.is_err()&&calls.load(Ordering::Acquire)==1 && host.catalogue()?["pairs"].as_array().is_some_and(|p|p.is_empty()),"Unknown outcome was blindly retried");
+        let mut proposed=pair_record(&host,&f.profile,false,ep)?;proposed.label="Expected full pair".into();
+        let mut foreign=proposed.clone();foreign.label="Different full successor".into();
+        let different=foreign.clone();let client=host.client.clone();
+        let generation=host.catalogue()?["generation"].as_u64().context("Generation")?;
+        let changed=display::register_pair_with(&host,&proposed,generation,move|mut command|{let client=client.clone();let foreign=different.clone();async move{command["pair"]=serde_json::to_value(foreign)?;client.command(command).await?;Err(anyhow::anyhow!("Controlled different committed successor"))}}).await;
+        let preserved:PairRecord=serde_json::from_slice(&host.client.pair_bytes(&foreign.relationship).await?)?;
+        ensure!(changed.is_err()&&preserved==foreign,"Different successor adopted/overwritten");
+        // A newly pending unrelated invitation changes the user's precondition.
+        // Known stale does not authorize creating another one beside it.
+        let mut blocked=pair_record(&host,&f.profile,false,ep)?;blocked.label="Must remain absent".into();
+        let generation=host.catalogue()?["generation"].as_u64().context("Generation")?;
+        let pending_calls=Arc::new(std::sync::atomic::AtomicUsize::new(0));let count=pending_calls.clone();let client=host.client.clone();
+        let blocked_result=display::register_pair_with(&host,&blocked,generation.checked_sub(1).context("Earlier generation")?,move|command|{count.fetch_add(1,Ordering::AcqRel);let client=client.clone();async move{client.command(command).await}}).await;
+        ensure!(blocked_result.is_err()&&pending_calls.load(Ordering::Acquire)==1 && host.catalogue()?["pairs"].as_array().is_some_and(|p|p.len()==1&&p[0]["relationship"]==foreign.relationship),"Changed invitation precondition was bypassed");
+        atomic(&evidence.join("actual-registration.json"),&serde_json::to_vec_pretty(&json!({"passed":true,"actual_owner":true,"original_generation":original_generation,"commands":submitted,"same_operation_pair_token_contexts":true,"lost_reply_after_actual_commit_modelled":true,"untyped_error_not_retried":true,"different_successor_preserved":true,"changed_pending_precondition_refused":true,"approval_unchanged_false":true}))?)?;
+        Ok::<_,anyhow::Error>(())
+    }.await;
+    let cleanup = f.close().await;
+    result?;
+    cleanup
+}
+
 fn image(name: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(
         std::env::var_os("KILOGRAM_CS_TEST_IMAGE_ROOT").context("Explicit candidate images")?,
     )
     .join(name))
+}
+
+/// Same actual Register-before-approve gap as the accepted approval recovery
+/// fixture, retained for a subsequent ordinary background GUI reopening.
+/// No control exchange, process crash or implicit human approval is claimed.
+#[tokio::test]
+async fn protected_draft_prepare_dormant_gui_fixture() -> Result<()> {
+    let evidence = PathBuf::from(
+        std::env::var_os("KILOGRAM_DRAFT_TEST_EVIDENCE").context("Explicit evidence")?,
+    )
+    .canonicalize()?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/usable-peer-chat")
+        .canonicalize()?;
+    ensure!(evidence.starts_with(&root), "Own fixture evidence");
+    let label = evidence
+        .parent()
+        .and_then(Path::file_name)
+        .context("Evidence name")?
+        .to_string_lossy();
+    let dir = root.join(format!("gui-public-{label}"));
+    ensure!(!dir.exists(), "Fresh GUI fixture required");
+    std::fs::create_dir(&dir)?;
+    let mut profile = create(&dir.join("A/profile")).await?;
+    let remote = create(&dir.join("B/profile")).await?;
+    let info = profile.ready()?;
+    let network = account_network::HostNetwork::fresh(
+        &info,
+        format!("https://{}/", iroh::defaults::prod::EU_RELAY_HOSTNAME),
+        false,
+    )?;
+    network.save_new(&profile.home)?;
+    let digest = hash(&model::read(
+        &profile.home.join("peer-network.sealed"),
+        16 * 1024,
+    )?);
+    profile.pin_network(digest)?;
+    let mut fixture = Fixture::open(profile, false).await?;
+    let result=async {
+        let host=fixture.host.clone();let ep=SecretKey::generate().public();
+        let record=pair_record(&host,&remote,true,ep)?;
+        let catalogue=host.catalogue()?;let generation=catalogue["generation"].as_u64().context("Generation")?;
+        let id=record.relationship.clone();
+        let pair=display::persist_pair(&host,record,generation).await?;
+        let raw=host.client.pair_bytes(&id).await?;
+        let actual:PairRecord=serde_json::from_slice(&raw)?;
+        ensure!(!actual.approved && actual.record.peer.is_some() && actual.record.consent.is_none(),"Unapproved gap not preserved");
+        ensure!(host.client.command(json!({"op":"begin-install","relationship":id,"record_hash":hash(&serde_json::to_vec(&actual.record)?)})).await.is_err(),"Install before explicit approval");
+        let catalogue=host.catalogue()?;composers::register(&host,&catalogue)?;
+        let prompt=display::initial_prompt(&host)?.context("Fresh exact subject missing")?;
+        ensure!(prompt.2.sender==actual.record.peer.clone().context("Peer")? && prompt.2.contexts==actual.record.contexts,"Restored subject mismatch");
+        drop(prompt);drop(pair);
+        Ok::<_,anyhow::Error>(json!({"v":1,"passed":true,"kind":"actual-durable-unapproved-register-gap","profile":fixture.profile.home,"account":host.doc.public.account_id.to_string(),"relationship":id,"contexts":actual.record.contexts,"approved":actual.approved,"consent":false,"record_hash":hash(&raw),"no_physical_crash":true,"native_outer_required":true}))
+    }.await;
+    let cleanup = fixture.close().await;
+    let proof = result?;
+    cleanup?;
+    drop(fixture);
+    drop(remote);
+    atomic(
+        &evidence.join("dormant-fixture.json"),
+        &serde_json::to_vec_pretty(&proof)?,
+    )?;
+    Ok(())
 }
 
 /// Explicit opt-in post-public-run fixture. The profile was created by the
@@ -146,6 +283,7 @@ struct Fixture {
     host: Arc<Host>,
     session: Option<AccountSession>,
     ingress: decision::Ingress,
+    composer_service: Option<kilogram_first_dialog::composer::Service>,
 }
 impl Fixture {
     async fn open(profile: Profile, legacy_budget: bool) -> Result<Self> {
@@ -183,13 +321,21 @@ impl Fixture {
             policy: RoutePolicy::Auto,
             ui,
             helper_failed: AtomicBool::new(false),
+            composers: Mutex::new(None),
         });
         let mut fixture = Self {
             profile,
             host,
             session: Some(session),
             ingress,
+            composer_service: None,
         };
+        let catalogue = fixture.host.catalogue()?;
+        fixture.composer_service = Some(composers::start(
+            &fixture.host,
+            &mut fixture.profile,
+            &catalogue,
+        )?);
         let work = fixture.host.clone();
         let loaded = tokio::task::spawn_blocking(move || -> Result<()> {
             for entry in work.catalogue()?["pairs"].as_array().context("Catalogue")? {
@@ -213,6 +359,11 @@ impl Fixture {
     }
     async fn close(&mut self) -> Result<()> {
         self.host.ui.stop.store(true, Ordering::Release);
+        let composer = if let Some(service) = &mut self.composer_service {
+            service.finish()
+        } else {
+            Ok(())
+        };
         if let Some(mut session) = self.session.take() {
             let stop = tokio::task::spawn_blocking(move || {
                 let stop = session.finish();
@@ -225,7 +376,7 @@ impl Fixture {
                 "Fixture ordinary closure {stop:?}"
             );
         }
-        Ok(())
+        composer
     }
 }
 impl Drop for Fixture {

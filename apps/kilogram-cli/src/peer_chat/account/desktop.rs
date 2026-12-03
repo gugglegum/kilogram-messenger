@@ -164,7 +164,7 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
                     host.ui.prompts.selection.choices(updated.clone())?;known=updated;
                     catalogue_generation=catalogue["generation"].as_u64();
                     port.catalogue(&host.ui,&catalogue,false);
-                    if !auto_selected && let Some(choice)=host.ui.prompts.selection.listed().into_iter().find(|c|!c.label.ends_with("/2")) {
+                    if !auto_selected && !port.explicit_unbound() && let Some(choice)=host.ui.prompts.selection.listed().into_iter().find(|c|!c.label.ends_with("/2")) {
                         let change=host.ui.prompts.selection.begin_choice(&choice,||host.ui.prompts.clear())?;
                         display::publish(&host,&change,&known)?;auto_selected=true;
                     }

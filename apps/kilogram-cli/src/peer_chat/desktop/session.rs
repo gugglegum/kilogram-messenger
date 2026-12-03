@@ -6,9 +6,9 @@ mod tests;
 
 /// One shell and one joined account worker. A view/token never owns the lease.
 pub struct AppHandle {
-    port: Arc<Port>,
+    pub(super) port: Arc<Port>,
     ingress: decision::Ingress,
-    ui: Ui,
+    pub(super) ui: Ui,
     worker: Option<JoinHandle<Result<()>>>,
     job: ShellJob,
     joined: Option<Result<()>>,
@@ -133,7 +133,7 @@ impl AppHandle {
                 let upgraded=if exists {
                     let record:Value=serde_json::from_slice(&model::read(&setup_path,256*1024)?)?;
                     match record["version"].as_u64() {
-                        Some(2)=>None,
+                        Some(2|3)=>None,
                         Some(1)=>{
                             let selected=Setup::open_terminal(&options.home).map_err(|e|anyhow::anyhow!("Прежний профиль недоступен: {e:?}"))?;
                             let state=PeerNetwork::from_legacy(&NetworkState::load(&options.home)?);
@@ -220,7 +220,7 @@ impl AppHandle {
     pub fn take_recovery_words(&self) -> Option<RecoveryWords> {
         self.port.secret.try_lock().ok()?.take()
     }
-    fn scope(&self, scope: &Arc<()>) -> Result<()> {
+    pub(super) fn scope(&self, scope: &Arc<()>) -> Result<()> {
         ensure!(
             Arc::ptr_eq(scope, &self.port.scope) && !self.ui.stop.load(Ordering::Acquire),
             "Окно или аккаунт изменился"
@@ -303,8 +303,10 @@ impl AppHandle {
     pub fn choose(&self, choice: &ChoiceRef) -> Result<()> {
         self.revoke_views()?;
         self.scope(&choice.scope)?;
-        self.port
-            .try_update(|s| s.preferred_contact = Some(choice.relationship_key()))?;
+        self.port.try_update(|s| {
+            s.preferred_contact = Some(choice.relationship_key());
+            s.explicit_unbound = false;
+        })?;
         // The atomic barrier precedes locks and queue admission, including failure.
         let change = self
             .ui
@@ -354,6 +356,7 @@ impl AppHandle {
             .checked_add(1)
             .context("View generation exhausted")?;
         state.preferred_contact = Some(contact.relationship.clone());
+        state.explicit_unbound = false;
         state.view.revision = revision;
         drop(state);
         (self.port.repaint)();
@@ -413,6 +416,20 @@ impl AppHandle {
             kilogram_first_dialog::send_intent::valid_text(&text),
             "Пустое сообщение или больше4096 байт"
         );
+        // A live account always installs its composer before Ready. The
+        // test-only in-memory Port has no account/IO service and remains a
+        // scoped presenter model, never a production protection fallback.
+        let capture = if self
+            .port
+            .composers
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Draft ownership busy"))?
+            .is_some()
+        {
+            Some(self.capture_draft(&target.offer.target.binding, draft_revision, &text)?)
+        } else {
+            None
+        };
         let mut request = [0; 16];
         getrandom::fill(&mut request).map_err(|e| anyhow::anyhow!("Request ID: {e}"))?;
         let original_text = Arc::new(text);
@@ -424,9 +441,12 @@ impl AppHandle {
             intent: decision::Intent::Message { request },
             action: None,
         };
-        let action = self
-            .port
-            .admit(&self.ingress, input, Some(draft_revision), false)?;
+        let action = self.port.admit(
+            &self.ingress,
+            input,
+            Some((draft_revision, capture.clone())),
+            false,
+        )?;
         Ok(SendRef {
             scope: self.port.scope.clone(),
             target: target.offer.target.clone(),
@@ -434,6 +454,7 @@ impl AppHandle {
             action,
             draft_revision,
             original_text,
+            capture,
         })
     }
     pub fn decide(&self, shown: &PresentedDecision, decision: Decision) -> Result<u64> {
@@ -488,8 +509,12 @@ impl AppHandle {
             },
             action: None,
         };
-        self.port
-            .admit(&self.ingress, input, Some(original.draft_revision), false)
+        self.port.admit(
+            &self.ingress,
+            input,
+            Some((original.draft_revision, original.capture.clone())),
+            false,
+        )
     }
     pub fn history(&self, choice: &ChoiceRef, more: Option<&PageRef>) -> Result<()> {
         self.scope(&choice.scope)?;
@@ -577,6 +602,14 @@ impl AppHandle {
             s.view.selected = None;
             s.view.decision = None;
         });
+    }
+    /// Caller has shown and received the explicit unsaved-close choice. Normal
+    /// close, EOF and qualification Close never select this policy implicitly.
+    pub fn begin_close_without_draft_guarantee(&self) {
+        self.port
+            .abandon_unsaved_drafts
+            .store(true, Ordering::Release);
+        self.begin_close();
     }
     pub fn poll_closed(&mut self) -> Option<CloseReport> {
         if self.finished {

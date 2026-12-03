@@ -270,16 +270,12 @@ pub(super) async fn persist_pair(
     let relationship = pair.relationship.clone();
     let home = pair.home.clone();
     // Reserve in the canonical DB before creating local public ceremony files.
-    let registration=host.client.command(json!({"op":"register","operation":artifact::id()?,"expected_generation":generation,"pair":pair})).await;
-    if let Err(primary) = registration {
-        let actual = host.client.pair_bytes(&relationship).await;
-        ensure!(
-            actual
-                .is_ok_and(|raw| serde_json::from_slice::<PairRecord>(&raw)
-                    .is_ok_and(|actual| actual == pair)),
-            "Registration outcome not reconciled; preserve the original operation: {primary:#}"
-        );
-    }
+    let client = host.client.clone();
+    register_pair_with(host, &pair, generation, move |command| {
+        let client = client.clone();
+        async move { client.command(command).await }
+    })
+    .await?;
     trace("pair-registered");
     std::fs::create_dir_all(&home)?;
     kilogram_first_dialog::account::public_path(&host.doc.home, &host.doc.public, &home)?;
@@ -293,6 +289,79 @@ pub(super) async fn persist_pair(
         .insert(relationship.clone(), pair.clone());
     host.changes.notify_one();
     Ok(pair)
+}
+/// Only an exact authenticated no-commit StaleGeneration refusal permits a
+/// bounded CAS retry. The logical operation, pair, token and contexts stay fixed.
+/// Unknown replies can succeed only by exact full-pair readback, never retry.
+pub(super) async fn register_pair_with<F, Fut>(
+    host: &Arc<Host>,
+    pair: &PairRecord,
+    mut generation: u64,
+    mut send: F,
+) -> Result<()>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let operation = artifact::id()?;
+    let initial = host.client.command(json!({"op":"catalogue"})).await?;
+    let incarnation = initial["incarnation"]
+        .as_str()
+        .context("Registration incarnation")?
+        .to_owned();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    for attempt in 0..3 {
+        host.ui.check_open()?;
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "Registration retry deadline; preserve operation"
+        );
+        let result=send(json!({"op":"register","operation":operation,"expected_generation":generation,"pair":pair})).await;
+        let Err(primary) = result else {
+            return Ok(());
+        };
+        if host
+            .client
+            .pair_bytes(&pair.relationship)
+            .await
+            .is_ok_and(|raw| {
+                serde_json::from_slice::<PairRecord>(&raw).is_ok_and(|actual| actual == *pair)
+            })
+        {
+            return Ok(());
+        }
+        let known_stale = primary
+            .downcast_ref::<kilogram_runtime_ipc::account3::AccountCommandRefusal>()
+            .is_some_and(|r| r.stale_generation());
+        if !known_stale || attempt == 2 || std::time::Instant::now() >= deadline {
+            return Err(primary.context(
+                "Контакт не сохранён или исход не подтверждён; исходная операция не заменена",
+            ));
+        }
+        let fresh = host.client.command(json!({"op":"catalogue"})).await?;
+        let pairs = fresh["pairs"]
+            .as_array()
+            .context("Registration catalogue")?;
+        let next = fresh["generation"]
+            .as_u64()
+            .context("Registration generation")?;
+        ensure!(
+            fresh["account"] == host.doc.public.account_id.to_string()
+                && fresh["device"] == host.doc.public.device_id.to_string()
+                && fresh["incarnation"] == incarnation
+                && next > generation,
+            "Registration owner/generation changed unexpectedly; preserve operation"
+        );
+        ensure!(
+            pairs.len() < 4
+                && !pairs.iter().any(|p| p["relationship"] == pair.relationship
+                    || p["label"] == pair.label
+                    || p["active"] == false && p["irreversible"] == false),
+            "Каталог изменился; сначала проверьте текущее приглашение. Исходная операция не заменена"
+        );
+        generation = next;
+    }
+    anyhow::bail!("Registration attempt bound")
 }
 async fn cancel_add(host: &Arc<Host>, label: &str) -> Result<()> {
     let pairs = host.snapshot()?;
@@ -595,6 +664,11 @@ pub(super) async fn send_message(
             .map_err(|_| anyhow::anyhow!("Request ID"))?
     };
     let new_message = operation.is_none();
+    let captured_draft = if let Some(port) = &host.ui.desktop {
+        port.action_capture(action)?
+    } else {
+        None
+    };
     let operation =
         operation.unwrap_or_else(|| RequestOperation::Send(Zeroizing::new(text.to_owned())));
     let h = host.clone();
@@ -609,11 +683,18 @@ pub(super) async fn send_message(
                     RequestOperation::Status => RequestOperation::Status,
                     RequestOperation::Retry => RequestOperation::Retry,
                 };
-                Ok(if matches!(operation, RequestOperation::Retry) && resume_text.is_some() {
-                    m.resume_original(slot as u8, request, resume_text.clone().context("Captured original")?)
-                } else {
-                    m.request(slot as u8, request, operation)
-                })
+                Ok(
+                    if matches!(operation, RequestOperation::Retry) && resume_text.is_some() {
+                        m.resume_captured(
+                            slot as u8,
+                            request,
+                            resume_text.clone().context("Captured original")?,
+                            captured_draft.clone(),
+                        )
+                    } else {
+                        m.request_captured(slot as u8, request, operation, captured_draft.clone())
+                    },
+                )
             })?;
             if matches!(result, Err("pending_request")) && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));

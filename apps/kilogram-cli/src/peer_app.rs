@@ -1,12 +1,16 @@
 //! Typed product application boundary. Presenters never own an account writer.
 pub use crate::peer_chat::desktop::{
     AccountView, ActionReceipt, AppHandle, CancelOffer, ChoiceRef, CloseReport, ContactRef,
-    ContactView, ConversationView, Decision, DecisionKind, DecisionOffer, DecisionView,
-    HistoryBatch, HistoryRow, Lifecycle, OpenOptions, OwnerView, PageRef, PendingSend,
+    ContactView, ConversationView, Decision, DecisionKind, DecisionOffer, DecisionView, DraftRef,
+    DraftWrite, HistoryBatch, HistoryRow, Lifecycle, OpenOptions, OwnerView, PageRef, PendingSend,
     PresentedCancel, PresentedDecision, PresentedTarget, RecoveryWords, SendPresentation, SendRef,
     SendState, SendUpdate, TargetOffer,
 };
 use anyhow::{Result, ensure};
+pub use kilogram_first_dialog::composer::{
+    ContextBinding as DraftContext, Slot as DraftSlot, Snapshot as DraftSnapshot,
+    Stamp as DraftStamp, Ticket as DraftTicket,
+};
 use std::path::{Path, PathBuf};
 
 /// Fixed helper siblings, validated before the account worker starts.

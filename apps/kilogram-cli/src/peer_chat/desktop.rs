@@ -10,6 +10,8 @@ pub use types::*;
 #[path = "desktop/session.rs"]
 mod session;
 pub use session::AppHandle;
+#[path = "desktop/drafts.rs"]
+mod drafts;
 
 pub(in crate::peer_chat) struct Port {
     pub scope: Arc<()>,
@@ -20,6 +22,8 @@ pub(in crate::peer_chat) struct Port {
     pub confirming: AtomicBool,
     secret: Mutex<Option<RecoveryWords>>,
     reads: Mutex<Option<mpsc::SyncSender<Read>>>,
+    composers: Mutex<Option<kilogram_first_dialog::composer::Handle>>,
+    abandon_unsaved_drafts: AtomicBool,
 }
 struct State {
     view: AccountView,
@@ -33,6 +37,7 @@ struct State {
     sends: BTreeMap<String, SendUpdate>,
     samples: BTreeMap<String, std::time::Instant>,
     preferred_contact: Option<String>,
+    explicit_unbound: bool,
     invitation_contact: Option<String>,
 }
 struct SendAction {
@@ -45,7 +50,10 @@ impl State {
         if self.sends.get(&key).is_some_and(|s| {
             s.reference.same_request(&update.reference)
                 && s.state.is_saved()
-                && matches!(update.state, SendState::Checking | SendState::Unconfirmed | SendState::NotFound)
+                && matches!(
+                    update.state,
+                    SendState::Checking | SendState::Unconfirmed | SendState::NotFound
+                )
         }) {
             return;
         }
@@ -60,6 +68,12 @@ impl State {
     }
 }
 impl Port {
+    pub(in crate::peer_chat) fn abandons_unsaved_drafts(&self) -> bool {
+        self.abandon_unsaved_drafts.load(Ordering::Acquire)
+    }
+    pub(in crate::peer_chat) fn explicit_unbound(&self) -> bool {
+        self.state.lock().map_or(true, |s| s.explicit_unbound)
+    }
     #[cfg(test)]
     pub(in crate::peer_chat) fn fixture() -> Self {
         Self::new(Arc::new(|| {}))
@@ -71,7 +85,7 @@ impl Port {
         input: decision::Input,
         revision: u64,
     ) -> Result<SendRef> {
-        let id = self.admit(ingress, input, Some(revision), false)?;
+        let id = self.admit(ingress, input, Some((revision, None)), false)?;
         Ok(self
             .state
             .lock()
@@ -96,6 +110,7 @@ impl Port {
                 sends: BTreeMap::new(),
                 samples: BTreeMap::new(),
                 preferred_contact: None,
+                explicit_unbound: false,
                 invitation_contact: None,
                 view: AccountView {
                     revision: 0,
@@ -118,6 +133,7 @@ impl Port {
                     pending: Vec::new(),
                     history: Vec::new(),
                     close: None,
+                    composers: None,
                 },
             }),
             repaint,
@@ -126,6 +142,8 @@ impl Port {
             confirming: AtomicBool::new(false),
             secret: Mutex::new(None),
             reads: Mutex::new(None),
+            composers: Mutex::new(None),
+            abandon_unsaved_drafts: AtomicBool::new(false),
         }
     }
     fn update(&self, apply: impl FnOnce(&mut State)) {
@@ -167,7 +185,7 @@ impl Port {
         &self,
         ingress: &decision::Ingress,
         mut input: decision::Input,
-        draft_revision: Option<u64>,
+        draft_revision: Option<(u64, Option<kilogram_first_dialog::composer::Capture>)>,
         confirmation: bool,
     ) -> Result<u64> {
         let mut state = self
@@ -184,7 +202,7 @@ impl Port {
             .revision
             .checked_add(1)
             .context("View generation exhausted")?;
-        if let Some(draft_revision) = draft_revision {
+        if let Some((draft_revision, capture)) = draft_revision {
             let request = match &input.intent {
                 decision::Intent::Message { request }
                 | decision::Intent::Request { request, .. } => *request,
@@ -196,22 +214,60 @@ impl Port {
                 request,
                 action: id,
                 draft_revision,
+                capture,
                 original_text: Arc::new(Zeroizing::new(input.text.clone())),
             };
             let new_message = matches!(input.intent, decision::Intent::Message { .. });
             if new_message {
                 let key = reference.context_key();
-                ensure!(state.view.contacts.iter().flat_map(|c| &c.conversations).any(|c|
-                    c.choice.choice.binding == reference.target.binding
-                    && c.installed && c.queue_ready && c.permission_is_current()),
-                    "Переписка ещё готовится; текст сохранён в черновике");
+                ensure!(
+                    state
+                        .view
+                        .contacts
+                        .iter()
+                        .flat_map(|c| &c.conversations)
+                        .any(|c| c.choice.choice.binding == reference.target.binding
+                            && c.installed
+                            && c.queue_ready
+                            && c.permission_is_current()),
+                    "Переписка ещё готовится; текст сохранён в черновике"
+                );
                 ensure!(
                     state
                         .sends
                         .get(&key)
-                        .is_none_or(|s| !s.state.blocks_new_message()),
+                        .is_none_or(|s| !s.state.blocks_new_message() && !s.draft_clear_pending),
                     "Сначала проверьте исходную отправку; повтор не создан"
                 );
+                if self
+                    .composers
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Draft ownership"))?
+                    .is_some()
+                {
+                    ensure!(
+                        state.view.composers.as_ref().is_some_and(|s| s.available)
+                            && reference.capture.as_ref().is_some_and(
+                                |c| c.binding == reference.target.binding.draft_binding()
+                            ),
+                        "Черновик ещё открывается или недоступен; отправка не создана"
+                    );
+                    let captured = reference.capture.as_ref().context("Captured draft")?;
+                    let slot = state
+                        .view
+                        .composers
+                        .as_ref()
+                        .and_then(|s| s.slot(&key))
+                        .context("Draft slot")?;
+                    ensure!(
+                        captured.stamp.store == slot.stamp.store
+                            && captured.stamp.slot == slot.stamp.slot
+                            && (captured.stamp.revision > slot.stamp.revision
+                                || captured.stamp.revision == slot.stamp.revision
+                                    && slot.text == reference.original_text()),
+                        "Черновик изменился до приёма отправки; новый запрос не создан"
+                    );
+                }
                 ensure!(
                     state.sends.contains_key(&key) || state.sends.len() < 8,
                     "Send context bound"
@@ -257,6 +313,7 @@ impl Port {
                 state: SendState::Checking,
                 protected: None,
                 event_id: None,
+                draft_clear_pending: false,
             };
             state.sends.insert(update.reference.context_key(), update);
         }
@@ -287,6 +344,7 @@ impl Port {
                     },
                     protected: known_refusal.then_some(false),
                     event_id: None,
+                    draft_clear_pending: false,
                 });
                 if let Some(update) = &update {
                     s.observe_send(update.clone(), false);
@@ -302,6 +360,7 @@ impl Port {
     pub fn selected(&self, target: Arc<decision::selection::Target>) {
         self.update(|s| {
             s.preferred_contact = Some(artifact::hex(&target.binding.context.relationship));
+            s.explicit_unbound = false;
             s.view.selected = Some(TargetOffer {
                 scope: self.scope.clone(),
                 target,
@@ -395,7 +454,9 @@ impl Port {
                                     old_context.is_some_and(|v| v.history_ready)
                                 },
                                 queue_ready: if has_sample {
-                                    status["phase"] == 3 && status["active"] == true && status["history_ready"] == true
+                                    status["phase"] == 3
+                                        && status["active"] == true
+                                        && status["history_ready"] == true
                                 } else {
                                     old_context.is_some_and(|v| v.queue_ready)
                                 },
@@ -604,6 +665,9 @@ impl Port {
                                 state,
                                 protected: value["protected"].as_bool(),
                                 event_id: value["event_id"].as_str().map(str::to_owned),
+                                draft_clear_pending: value["draft_clear_pending"]
+                                    .as_bool()
+                                    .unwrap_or(false),
                             };
                             s.observe_send(update.clone(), false);
                             if let Some(receipt) = s
@@ -791,12 +855,16 @@ impl Port {
             }),
             request: item.request,
             action: 0,
-            draft_revision: 0,
+            draft_revision: item.capture.as_ref().map_or(0, |c| c.stamp.revision),
+            capture: item.capture.clone(),
             original_text: Arc::new(item.text.clone()),
         };
         if self.state.lock().is_ok_and(|s| {
             s.view.pending.iter().any(|p| {
-                p.reference.request == item.request && p.state == state && p.event_id == event_id
+                p.reference.request == item.request
+                    && p.state == state
+                    && p.event_id == event_id
+                    && p.draft_clear_pending == projection.draft_clear_pending
             })
         }) {
             return;
@@ -808,6 +876,7 @@ impl Port {
                     state: state.clone(),
                     protected: None,
                     event_id: event_id.clone(),
+                    draft_clear_pending: projection.draft_clear_pending,
                 },
                 true,
             );
@@ -820,6 +889,7 @@ impl Port {
                 text: item.text.clone(),
                 state,
                 event_id,
+                draft_clear_pending: projection.draft_clear_pending,
             });
         });
     }

@@ -17,7 +17,8 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
         if std::time::Instant::now() >= next_status {
             let refresh = (|| -> Result<()> {
                 let mut value = host.catalogue()?;
-                let mut samples=BTreeMap::new();
+                super::composers::register(&host, &value)?;
+                let mut samples = BTreeMap::new();
                 for (id, pair) in host.snapshot()? {
                     let mut statuses = Vec::new();
                     for slot in 0..2 {
@@ -26,7 +27,7 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                             host.client
                                 .blocking(json!({"op":"context-status","target":target}))?,
                         );
-                        samples.insert(pair.contexts[slot].clone(),std::time::Instant::now());
+                        samples.insert(pair.contexts[slot].clone(), std::time::Instant::now());
                     }
                     if let Some(entry) = value["pairs"]
                         .as_array_mut()
@@ -42,7 +43,9 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                         .map_err(|_| anyhow::anyhow!("Endpoint"))?
                         .is_some()
                 );
-                if let Some(port)=&host.ui.desktop{port.observed_catalogue(&host.ui,&value,samples);}
+                if let Some(port) = &host.ui.desktop {
+                    port.observed_catalogue(&host.ui, &value, samples);
+                }
                 *host
                     .ui
                     .account_status
@@ -71,11 +74,14 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                         &id,
                         &host.doc,
                         host.client.clone(),
+                        host.composer()?,
                     )?);
                 }
                 if let Some(messenger) = messenger.as_mut() {
                     messenger.refresh();
-                    if let Some(port)=&host.ui.desktop{port.pending(&host.ui,&id,messenger.projection());}
+                    if let Some(port) = &host.ui.desktop {
+                        port.pending(&host.ui, &id, messenger.projection());
+                    }
                 }
             }
             for context in contexts {
@@ -94,11 +100,23 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                     context: context.clone(),
                 };
                 let step = (|| -> Result<()> {
-                    if let Some((cursor,rows))=&position.pending {
-                        let port=host.ui.desktop.as_ref().context("Pending GUI history port")?;
-                        if !port.observer_page(&context,rows,cursor,position.role.context("History role")?)? {return Ok(())}
-                        atomic(&path,cursor.as_bytes())?;
-                        position.cursor=Some(cursor.clone());position.pending=None;
+                    if let Some((cursor, rows)) = &position.pending {
+                        let port = host
+                            .ui
+                            .desktop
+                            .as_ref()
+                            .context("Pending GUI history port")?;
+                        if !port.observer_page(
+                            &context,
+                            rows,
+                            cursor,
+                            position.role.context("History role")?,
+                        )? {
+                            return Ok(());
+                        }
+                        atomic(&path, cursor.as_bytes())?;
+                        position.cursor = Some(cursor.clone());
+                        position.pending = None;
                         port.observer_checkpointed(&context);
                     }
                     if position.role.is_none() {
@@ -135,22 +153,31 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                     )?;
                     let cursor = page["cursor"].as_str().context("History checkpoint")?;
                     let _checked = HistoryCursor2::from_checkpoint(cursor)?;
-                    ensure!(page["target"] == serde_json::to_value(&target)?,"History checkpoint target");
-                    if let Some(port)=&host.ui.desktop {
-                        let rows=page["items"].as_array().context("History page")?.clone();
-                        if !port.observer_page(&context,&rows,cursor,position.role.context("History role")?)? {
-                            position.pending=Some((cursor.into(),rows));return Ok(())
-                        }
-                    }else{
-                    for row in page["items"].as_array().context("History page")? {
-                        if host.ui.stop.load(Ordering::Acquire) {
+                    ensure!(
+                        page["target"] == serde_json::to_value(&target)?,
+                        "History checkpoint target"
+                    );
+                    if let Some(port) = &host.ui.desktop {
+                        let rows = page["items"].as_array().context("History page")?.clone();
+                        if !port.observer_page(
+                            &context,
+                            &rows,
+                            cursor,
+                            position.role.context("History role")?,
+                        )? {
+                            position.pending = Some((cursor.into(), rows));
                             return Ok(());
                         }
-                        if row["role"].as_u64() != position.role {
-                            ensure!(host.ui.emitted("message",&format!("{}: {}",pair.label,row["text"].as_str().unwrap_or_default()),
+                    } else {
+                        for row in page["items"].as_array().context("History page")? {
+                            if host.ui.stop.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            if row["role"].as_u64() != position.role {
+                                ensure!(host.ui.emitted("message",&format!("{}: {}",pair.label,row["text"].as_str().unwrap_or_default()),
                                 json!({"relationship":id,"label":pair.label,"context":context,"event_id":row["event_id"],"text":row["text"],"role":row["role"]})),"History output unconfirmed");
+                            }
                         }
-                    }
                     }
                     atomic(&path, cursor.as_bytes())?;
                     position.cursor = Some(cursor.into());
@@ -175,12 +202,17 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
     }
     // Drain only GUI-applied batches, using their already verified exact cursor.
     // Enqueued/unapplied batches deliberately replay after a future reopen.
-    if let Some(port)=&host.ui.desktop {
-        for (_,pair) in host.snapshot()? {
+    if let Some(port) = &host.ui.desktop {
+        for (_, pair) in host.snapshot()? {
             for context in &pair.contexts {
-                if let Some(position)=positions.get(context) && let Some((cursor,rows))=&position.pending
-                    && port.observer_applied(context,rows,cursor) {
-                    atomic(&pair.home.join(format!("peer-history-{context}.cursor")),cursor.as_bytes())?;
+                if let Some(position) = positions.get(context)
+                    && let Some((cursor, rows)) = &position.pending
+                    && port.observer_applied(context, rows, cursor)
+                {
+                    atomic(
+                        &pair.home.join(format!("peer-history-{context}.cursor")),
+                        cursor.as_bytes(),
+                    )?;
                     port.observer_checkpointed(context);
                 }
             }

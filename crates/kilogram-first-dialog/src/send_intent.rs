@@ -19,7 +19,7 @@ const TEXT_CAP: usize = kilogram_protocol::ordered_dialog_v2::MAX_TEXT;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Binding {
+pub(crate) struct Binding {
     setup: String,
     invitation: String,
     account: String,
@@ -38,23 +38,25 @@ pub(super) enum Phase {
     Conflict,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 enum Kind {
     #[serde(rename = "kilogram-cs3.3-send")]
     Send,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Intent {
     kind: Kind,
-    version: u8,
+    pub(crate) version: u8,
     binding: Binding,
     pub(super) slot: u8,
     pub(super) context: [u8; 32],
     pub(super) request: [u8; 16],
     pub(super) phase: Phase,
     pub(super) text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capture: Option<crate::composer::Capture>,
 }
 impl Drop for Intent {
     fn drop(&mut self) {
@@ -62,10 +64,39 @@ impl Drop for Intent {
         self.binding.claim.zeroize();
     }
 }
+// V1 remains a closed decoder: an account-only field, even null, must not
+// silently expand the legacy accepted shape.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyIntent {
+    kind: Kind,
+    version: u8,
+    binding: Binding,
+    slot: u8,
+    context: [u8; 32],
+    request: [u8; 16],
+    phase: Phase,
+    text: String,
+}
+fn decode_legacy(raw: &[u8]) -> Result<Intent> {
+    let i: LegacyIntent = serde_json::from_slice(raw)
+        .map_err(|_| anyhow::anyhow!("Invalid legacy pending intent encoding"))?;
+    Ok(Intent {
+        kind: i.kind,
+        version: i.version,
+        binding: i.binding,
+        slot: i.slot,
+        context: i.context,
+        request: i.request,
+        phase: i.phase,
+        text: i.text,
+        capture: None,
+    })
+}
 
 pub(super) struct Store {
     home: PathBuf,
-    binding: Binding,
+    pub(crate) binding: Binding,
     #[cfg(test)]
     fault: std::cell::Cell<Option<Mutation>>,
     #[cfg(test)]
@@ -156,12 +187,12 @@ impl Store {
             let protected = model::read(&final_path, CAP)?;
             let raw = Zeroizing::new(unprotect(&protected)?);
             ensure!(raw.len() <= CAP, "Pending intent plaintext cap");
-            let intent: Intent = serde_json::from_slice(&raw)
-                .map_err(|_| anyhow::anyhow!("Invalid pending intent encoding"))?;
+            let intent = decode_legacy(&raw)?;
             ensure!(
                 intent.version == 1
                     && intent.binding == self.binding
                     && self.context(intent.slot)? == intent.context
+                    && intent.capture.is_none()
                     && valid_text(&intent.text),
                 "Pending intent binding/shape"
             );
@@ -194,6 +225,7 @@ impl Store {
             request,
             phase: Phase::Prepared,
             text: std::mem::take(&mut *text),
+            capture: None,
         };
         self.persist(&intent, Mutation::Publish)?;
         Ok(intent)
@@ -294,6 +326,218 @@ impl Drop for Store {
     }
 }
 
+impl Binding {
+    #[cfg(test)]
+    pub(crate) fn composer_fixture(
+        profile: &crate::composer::ProfileBinding,
+        contexts: [String; 2],
+    ) -> Self {
+        Self {
+            setup: "22".repeat(32),
+            invitation: "23".repeat(32),
+            account: profile.account.clone(),
+            device: profile.device.clone(),
+            claim: profile.claim.clone(),
+            peer_account: "55".repeat(32),
+            peer_device: "66".repeat(32),
+            contexts,
+        }
+    }
+    pub(crate) fn from_record(record: &model::Record) -> Result<Self> {
+        let info = record.public.as_ref().context("Intent account missing")?;
+        let peer = record.peer.as_ref().context("Intent peer missing")?;
+        info.validate()?;
+        peer.validate()?;
+        ensure!(info.contexts == record.contexts, "Intent record contexts");
+        Ok(Self {
+            setup: record.local_id.clone(),
+            invitation: record.invitation.clone(),
+            account: info.account_id.to_string(),
+            device: info.device_id.to_string(),
+            claim: info.claim.clone(),
+            peer_account: peer.account.to_string(),
+            peer_device: peer.device.to_string(),
+            contexts: record.contexts.clone(),
+        })
+    }
+    pub(crate) fn context(&self, slot: u8) -> Result<[u8; 32]> {
+        id(self
+            .contexts
+            .get(usize::from(slot))
+            .context("Intent context slot")?)
+    }
+}
+impl Intent {
+    pub(crate) fn account(
+        binding: Binding,
+        slot: u8,
+        request: [u8; 16],
+        text: String,
+        capture: Option<crate::composer::Capture>,
+    ) -> Result<Self> {
+        ensure!(
+            valid_text(&text) && request != [0; 16],
+            "Original body/request"
+        );
+        Ok(Self {
+            kind: Kind::Send,
+            version: 2,
+            context: binding.context(slot)?,
+            binding,
+            slot,
+            request,
+            phase: Phase::Prepared,
+            text,
+            capture,
+        })
+    }
+    pub(crate) fn validate_account(
+        &self,
+        profile: &crate::composer::ProfileBinding,
+        relationship: &str,
+    ) -> Result<()> {
+        ensure!(
+            self.version == 2
+                && valid_text(&self.text)
+                && self.request != [0; 16]
+                && self.binding.context(self.slot)? == self.context,
+            "Account intent shape"
+        );
+        if let Phase::Accepted { queue_sequence } = self.phase {
+            ensure!(queue_sequence > 0, "Original queue sequence");
+        }
+        for value in [
+            &self.binding.setup,
+            &self.binding.invitation,
+            &self.binding.peer_account,
+            &self.binding.peer_device,
+        ] {
+            crate::artifact::canonical_id(value)?;
+        }
+        ensure!(
+            self.binding.account == profile.account
+                && self.binding.device == profile.device
+                && self.binding.claim == profile.claim
+                && crate::account::relationship(&self.binding.invitation, &self.binding.contexts)?
+                    == relationship,
+            "Account original binding"
+        );
+        if let Some(c) = &self.capture {
+            ensure!(
+                c.binding.account == profile.account
+                    && c.binding.incarnation == profile.incarnation
+                    && c.binding.relationship == relationship
+                    && c.binding.context == crate::artifact::hex(&self.context)
+                    && c.binding.peer_account == self.binding.peer_account
+                    && c.binding.peer_device == self.binding.peer_device,
+                "Captured original context"
+            );
+        }
+        Ok(())
+    }
+}
+/// Import finals only. In particular, never call Store::load's old stage cleanup.
+pub(crate) fn read_for_composer(
+    record: &model::Record,
+    path: &Path,
+) -> Result<(Option<String>, Option<Intent>)> {
+    let dir = path.parent().context("Legacy intent directory")?;
+    if metadata(dir)?.is_none() {
+        return Ok((None, None));
+    }
+    check_directory(dir)?;
+    for entry in fs::read_dir(dir)?.take(2) {
+        ensure!(
+            entry?.file_name() == FILE,
+            "Legacy staging/unknown entry; preserve conversion source"
+        );
+    }
+    if check_file(path)?.is_none() {
+        return Ok((None, None));
+    }
+    let binding = Binding::from_record(record)?;
+    let sealed = model::read(path, CAP)?;
+    let raw = Zeroizing::new(unprotect(&sealed)?);
+    ensure!(raw.len() <= CAP, "Legacy intent bound");
+    let intent = decode_legacy(&raw)?;
+    ensure!(
+        intent.version == 1
+            && intent.binding == binding
+            && intent.capture.is_none()
+            && binding.context(intent.slot)? == intent.context
+            && valid_text(&intent.text),
+        "Legacy intent binding/shape"
+    );
+    Ok((
+        Some(blake3::hash(&sealed).to_hex().to_string()),
+        Some(intent),
+    ))
+}
+
+pub(crate) enum IntentBackend {
+    Legacy(Store),
+    Account(crate::composer::AccountIntentView),
+}
+impl IntentBackend {
+    pub fn clear_confirmed(&self, capture: &crate::composer::Capture, request: [u8; 16]) -> bool {
+        match self {
+            Self::Legacy(_) => false,
+            Self::Account(s) => s.handle.snapshot().is_some_and(|snapshot| {
+                snapshot.available
+                    && snapshot.slot(&capture.binding.context).is_some_and(|slot| {
+                        slot.binding.as_ref() == Some(&capture.binding)
+                            && slot
+                                .clear
+                                .as_ref()
+                                .is_some_and(|c| c.request == request && c.stamp == capture.stamp)
+                    })
+            }),
+        }
+    }
+    pub fn context(&self, slot: u8) -> Result<[u8; 32]> {
+        match self {
+            Self::Legacy(s) => s.context(slot),
+            Self::Account(s) => s.binding.context(slot),
+        }
+    }
+    pub fn load(&self) -> Result<Option<Intent>> {
+        match self {
+            Self::Legacy(s) => s.load(),
+            Self::Account(s) => s.handle.load_intent(&s.relationship),
+        }
+    }
+    pub fn prepare(
+        &self,
+        slot: u8,
+        request: [u8; 16],
+        text: Zeroizing<String>,
+        capture: Option<crate::composer::Capture>,
+    ) -> Result<Intent> {
+        match self {
+            Self::Legacy(s) => {
+                ensure!(
+                    capture.is_none(),
+                    "Legacy backend cannot capture account drafts"
+                );
+                s.prepare(slot, request, text)
+            }
+            Self::Account(s) => s.handle.prepare(s, slot, request, text, capture),
+        }
+    }
+    pub fn transition(&self, intent: &mut Intent, phase: Phase) -> Result<()> {
+        match self {
+            Self::Legacy(s) => s.transition(intent, phase),
+            Self::Account(s) => s.handle.transition(&s.relationship, intent, phase),
+        }
+    }
+    pub fn remove_accepted(&self, intent: &Intent) -> Result<()> {
+        match self {
+            Self::Legacy(s) => s.remove_accepted(intent),
+            Self::Account(s) => s.handle.remove(&s.relationship, intent),
+        }
+    }
+}
+
 pub fn valid_text(text: &str) -> bool {
     !text.is_empty() && text.len() <= TEXT_CAP
 }
@@ -344,21 +588,21 @@ fn check_file(path: &Path) -> Result<Option<Metadata>> {
 }
 
 #[cfg(windows)]
-fn protect(raw: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn protect(raw: &[u8]) -> Result<Vec<u8>> {
     stellar_agent_windows_identity::dpapi_protect(raw)
         .map_err(|_| anyhow::anyhow!("Pending intent Windows protection unavailable"))
 }
 #[cfg(windows)]
-fn unprotect(raw: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn unprotect(raw: &[u8]) -> Result<Vec<u8>> {
     stellar_agent_windows_identity::dpapi_unprotect(raw)
         .map_err(|_| anyhow::anyhow!("Pending intent Windows protection unavailable"))
 }
 #[cfg(not(windows))]
-fn protect(_: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn protect(_: &[u8]) -> Result<Vec<u8>> {
     anyhow::bail!("Pending intent requires Windows protection")
 }
 #[cfg(not(windows))]
-fn unprotect(_: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn unprotect(_: &[u8]) -> Result<Vec<u8>> {
     anyhow::bail!("Pending intent requires Windows protection")
 }
 

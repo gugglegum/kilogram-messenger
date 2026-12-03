@@ -510,9 +510,14 @@ impl Qualification {
             ctx.request_repaint_after(Duration::from_millis(8));
         }
     }
-    pub fn finish(&mut self, report: &CloseReport) -> Result<bool> {
+    pub fn finish(
+        &mut self,
+        report: &CloseReport,
+        draft_flush_confirmed: bool,
+        draft_explicit_unsaved: bool,
+    ) -> Result<bool> {
         if !self.finishing {
-            self.emit(json!({"kind":"closed","clean":report.clean() && !self.failed(),"qualification_failed":self.failed(),"owner_started":report.owner_started,"primary":report.primary,"cleanup":report.cleanup,"graceful":report.graceful,"forced":report.forced,"reaped":report.reaped,"eof":report.eof,"empty_owned_job":report.empty_owned_job,"worker_joined":report.worker_joined,"lease_released":report.lease_released,"helper_cleanup_confirmed":report.helper_cleanup_confirmed}));
+            self.emit(json!({"kind":"closed","clean":report.clean() && !self.failed(),"draft_flush_confirmed":draft_flush_confirmed,"draft_explicit_unsaved":draft_explicit_unsaved,"qualification_failed":self.failed(),"owner_started":report.owner_started,"primary":report.primary,"cleanup":report.cleanup,"graceful":report.graceful,"forced":report.forced,"reaped":report.reaped,"eof":report.eof,"empty_owned_job":report.empty_owned_job,"worker_joined":report.worker_joined,"lease_released":report.lease_released,"helper_cleanup_confirmed":report.helper_cleanup_confirmed}));
             self.output.take();
             self.finishing = true;
         }
@@ -792,11 +797,20 @@ impl AccountDesktopApp {
             ctx.interaction_snapshot(|s| s.contains_pointer.iter().copied().collect::<Vec<_>>());
         let hit_details:Vec<_>=hits.into_iter().filter_map(|id|ctx.read_response(id).map(|r|json!({"id":id.value(),"rect":[r.rect.min.x,r.rect.min.y,r.rect.max.x,r.rect.max.y],"sense":format!("{:?}",r.sense),"enabled":r.enabled(),"down":r.is_pointer_button_down_on()}))).collect();
         let interaction=ctx.interaction_snapshot(|s|json!({"clicked":s.clicked.map(|id|id.value()),"dragged":s.dragged.map(|id|id.value()),"hits":hit_details}));
-        q.snapshot(json!({"frame":self.frame,"lifecycle":format!("{:?}",view.lifecycle),"native_focused":q.native_focused,"egui_focused":ctx.input(|i|i.focused),"background":q.background,"modeled_local_focus":q.background,"qualification_pointer":pointer,"qualification_interaction":interaction,"ime_pending":self.ime.waiting(),"account":view.account,"device":view.device,"owner":view.owner.as_ref().map(|o|json!({"pid":o.pid,"instance":o.instance,"incarnation":o.incarnation})),"selected":self.active,"notice":view.notice,"network_issue":view.network_issue,"problem":self.problem,"network_waiting":view.network_waiting,"control_network_ready":view.control_network_ready,
+        let mut snapshot = json!({"frame":self.frame,"lifecycle":format!("{:?}",view.lifecycle),"native_focused":q.native_focused,"egui_focused":ctx.input(|i|i.focused),"background":q.background,"modeled_local_focus":q.background,"qualification_pointer":pointer,"qualification_interaction":interaction,"ime_pending":self.ime.waiting(),"account":view.account,"device":view.device,"owner":view.owner.as_ref().map(|o|json!({"pid":o.pid,"instance":o.instance,"incarnation":o.incarnation})),"selected":self.active,"notice":view.notice,"network_issue":view.network_issue,"problem":self.problem,"network_waiting":view.network_waiting,"control_network_ready":view.control_network_ready,
             "contacts":view.contacts.iter().map(|c|json!({"label":c.label,"relationship":c.relationship,"peer_account":c.peer_account,"approved":c.approved,"can_cancel":c.cancel.is_some(),"needs_decision":c.needs_decision,"contexts":c.conversations.iter().map(|v|json!({"context":v.choice.key(),"installed":v.installed,"history_ready":v.history_ready,"queue_ready":v.queue_ready,"permission_current":v.permission_is_current(),"permission_id":v.permission_id,"expires":v.permission_expires,"connected":v.connected,"route":v.route_label(),"unread":self.history.get(&v.choice.key()).map_or(0,|h|h.unread)})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "decision":view.decision.as_ref().map(|d|json!({"generation":d.offer.generation(),"renewal":d.renewal,"presented":self.decision.as_ref().is_some_and(|p|p.generation()==d.offer.generation())})),"invitation_available":view.invitation.is_some(),"history":history,
             "history_model":self.history.iter().map(|(context,h)|json!({"context":context,"loaded":h.loaded,"loading":h.loading,"has_more":h.continuation.is_some(),"problem":h.problem,"last_query":h.last_query,"rows":h.rows.len()})).collect::<Vec<_>>(),
             "pending":view.pending.iter().map(|p|json!({"request_id":p.reference.request_id(),"context":p.reference.context_key(),"state":format!("{:?}",p.state),"event_id":p.event_id,"text":p.text.as_str()})).collect::<Vec<_>>(),
-            "send_states":self.pending.values().map(|p|json!({"request_id":p.reference().request_id(),"context":p.reference().context_key(),"state":format!("{:?}",p.state())})).collect::<Vec<_>>(),"draft_bytes":self.drafts.iter().map(|(k,d)|(k.clone(),d.text.len())).collect::<BTreeMap<_,_>>(),"unbound_bytes":self.unbound.text.len()}));
+            "send_states":self.pending.values().map(|p|json!({"request_id":p.reference().request_id(),"context":p.reference().context_key(),"state":format!("{:?}",p.state()),"clear_pending":p.draft_clear_pending(),"blocks_new_message":p.blocks_new_message()})).collect::<Vec<_>>(),"draft_bytes":self.drafts.iter().map(|(k,d)|(k.clone(),d.text.len())).collect::<BTreeMap<_,_>>(),"unbound_bytes":self.unbound.text.len()});
+        let extension = json!({
+            "closing":self.closing,"draft_saving":self.draft_close.is_some()||self.close_after_draft_action,"draft_reconciling":self.draft_close_reconciling,"draft_close_error":self.draft_close_error,"draft_flush_confirmed":self.draft_flush_confirmed,"draft_explicit_unsaved":self.draft_explicit_unsaved,
+            "composer_available":view.composers.as_ref().is_some_and(|s|s.available),"composer_loading":view.composers.as_ref().is_some_and(|s|s.loading),"composer_problem":view.composers.as_ref().and_then(|s|s.problem.clone()),
+            "drafts":self.drafts.iter().map(|(key,d)|json!({"context":key,"revision":d.revision,"saved":view.composers.as_ref().is_some_and(|s|s.available)&&d.save_problem.is_none()&&d.reference.is_some()&&d.acknowledged==Some(d.revision),"bytes":d.text.len(),"text":d.text.as_str()})).collect::<Vec<_>>(),
+            "unbound_draft":{"revision":self.unbound.revision,"saved":view.composers.as_ref().is_some_and(|s|s.available)&&self.unbound.save_problem.is_none()&&self.unbound.reference.is_some()&&self.unbound.acknowledged==Some(self.unbound.revision),"text":self.unbound.text.as_str()}});
+        if let (Some(base), Some(extra)) = (snapshot.as_object_mut(), extension.as_object()) {
+            base.extend(extra.clone());
+        }
+        q.snapshot(snapshot);
     }
 }

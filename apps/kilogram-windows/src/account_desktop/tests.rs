@@ -48,6 +48,9 @@ fn desktop_actual_send_receive_preserves_m2_across_predecessor_and_edited_draft(
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             app.receive(&ctx);
+            app.sync_drafts();
+            app.publish_drafts();
+            app.poll_draft_operations();
             if predicate(app) {
                 return Ok(());
             }
@@ -137,6 +140,7 @@ fn desktop_actual_send_receive_preserves_m2_across_predecessor_and_edited_draft(
             &first_state,
             Some(true),
             false,
+            false,
         );
         AccountDesktopApp::observe_send(
             &mut app.pending,
@@ -144,6 +148,7 @@ fn desktop_actual_send_receive_preserves_m2_across_predecessor_and_edited_draft(
             &first,
             &first_state,
             None,
+            false,
             true,
         );
         ensure!(
@@ -211,6 +216,7 @@ fn desktop_actual_send_receive_preserves_m2_across_predecessor_and_edited_draft(
             &first_state,
             Some(true),
             false,
+            false,
         );
         ensure!(
             app.drafts[&key].text == edited && app.pending[&key].reference().same_request(&second)
@@ -243,6 +249,8 @@ fn desktop_actual_send_receive_preserves_m2_across_predecessor_and_edited_draft(
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while app.close_report.is_none() && std::time::Instant::now() < deadline {
         app.receive(&ctx);
+        app.sync_drafts();
+        app.poll_draft_operations();
         std::thread::sleep(Duration::from_millis(10));
     }
     let cleanup = app.close_report.as_ref().is_some_and(CloseReport::clean);
@@ -803,6 +811,19 @@ fn desktop_raw_frame_not_layout_pass_is_ingress_epoch_and_close_is_idempotent() 
     assert!(app.closing);
     assert!(app.gesture_target.is_none() && app.gesture_decision.is_none());
 }
+#[test]
+fn desktop_dirty_volatile_close_requires_explicit_unsaved_choice() {
+    let mut app = shell();
+    assert!(app.unbound.append("not-yet-protected"));
+    app.initiate_close();
+    assert!(!app.closing && app.close_prompt && app.draft_close_error.is_some());
+    assert_eq!(app.unbound.text.as_str(), "not-yet-protected");
+    app.cancel_draft_close();
+    assert!(!app.close_prompt && !app.closing && !app.draft_flush_confirmed);
+    app.draft_explicit_unsaved = true;
+    app.initiate_close();
+    assert!(app.closing && !app.draft_flush_confirmed && app.draft_explicit_unsaved);
+}
 
 #[test]
 fn desktop_actual_multiline_draft_keeps_send_visible_and_clickable() -> anyhow::Result<()> {
@@ -944,6 +965,119 @@ fn desktop_actual_textedit_ime_preedit_is_not_sendable_and_late_aba_commit_is_un
     edit(&mut app, late);
     assert_eq!(app.drafts["B"].text.as_str(), "plain 日本");
     assert_eq!(app.unbound.text.as_str(), "late");
+}
+
+#[test]
+fn desktop_actual_textedit_equal_replacement_fences_old_send_clear() {
+    let ctx = egui::Context::default();
+    let mut draft = Draft::default();
+    assert!(draft.append("same body"));
+    let old = draft.revision;
+    let id = egui::Id::new("equal-replacement");
+    let _ = ctx.run(raw(vec![]), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            draft.edit(ui, id);
+        });
+    });
+    ctx.memory_mut(|m| m.request_focus(id));
+    let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(draft.text.chars().count()),
+        )));
+    state.store(&ctx, id);
+    let _ = ctx.run(raw(vec![egui::Event::Text("same body".into())]), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            draft.edit(ui, id);
+        });
+    });
+    assert_eq!(draft.text.as_str(), "same body");
+    assert!(
+        draft.revision > old,
+        "Real TextEdit equal replacement is still a new edit"
+    );
+    draft.clear_revision(old);
+    assert_eq!(draft.text.as_str(), "same body");
+}
+
+#[test]
+fn desktop_late_local_edit_stays_above_system_revision_without_body_substitution() {
+    let mut draft = Draft::default();
+    assert!(draft.append("old saved"));
+    draft.acknowledged = Some(1);
+    assert!(draft.append(" + late edit"));
+    draft.queued = Some(2);
+    let newer = draft.text.clone();
+    draft.advance_after_fence(2);
+    assert_eq!(draft.text.as_str(), newer.as_str());
+    assert_eq!(draft.revision, 3);
+    assert_eq!(draft.acknowledged, None);
+    assert_eq!(draft.queued, None);
+    draft.clear_revision(1);
+    draft.clear_revision(2);
+    assert_eq!(draft.text.as_str(), newer.as_str());
+    draft.revision = u64::MAX;
+    draft.advance_after_fence(u64::MAX);
+    assert_eq!(draft.revision, u64::MAX);
+    assert!(draft.save_problem.is_some());
+    assert_eq!(draft.text.as_str(), newer.as_str());
+}
+
+#[test]
+fn desktop_close_ingress_freezes_text_paste_and_late_ime_but_keeps_escape() {
+    for mode in 0..3 {
+        let ctx = egui::Context::default();
+        let mut app = shell();
+        app.active = Some("B".into());
+        app.last_editor = Some("B".into());
+        app.drafts
+            .entry("B".into())
+            .or_default()
+            .append("committed");
+        app.unbound.append("unbound");
+        ctx.memory_mut(|m| m.request_focus(editor_id("B")));
+        app.ime.preedit("late", Some("B"), app.navigation_epoch);
+        app.close_prompt = mode == 0;
+        app.closing = mode == 1;
+        let mut input = raw(vec![
+            egui::Event::Text("new".into()),
+            egui::Event::Paste("paste".into()),
+            egui::Event::Ime(egui::ImeEvent::Commit("ime".into())),
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        if mode == 2 {
+            input
+                .viewports
+                .entry(input.viewport_id)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        app.raw_input_hook(&ctx, &mut input);
+        assert_eq!(app.drafts["B"].text.as_str(), "committed");
+        assert_eq!(app.unbound.text.as_str(), "unbound");
+        assert!(!app.ime.waiting());
+        assert!(!app.send_key);
+        assert!(!input.events.iter().any(|e| matches!(
+            e,
+            egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_)
+        )));
+        assert!(input.events.iter().any(|e| matches!(
+            e,
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                ..
+            }
+        )));
+    }
 }
 
 #[test]

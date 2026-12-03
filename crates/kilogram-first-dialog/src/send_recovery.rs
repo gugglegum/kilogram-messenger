@@ -1,5 +1,5 @@
 //! Reconcile one protected intent with the durable local runtime queue.
-use super::send_intent::{Intent, Phase, Store, valid_text};
+use super::send_intent::{Intent, IntentBackend, Phase, Store, valid_text};
 use crate::operation::OperationControl;
 use kilogram_runtime_ipc::ordered2::{Delivery2, MessageError2, RequestStatus2, SendReceipt2};
 use serde::Serialize;
@@ -69,6 +69,11 @@ pub struct RequestReport {
     pub state: RequestState,
     pub protected: Option<bool>,
     pub event_id: Option<String>,
+    #[serde(skip_serializing_if = "false_flag")]
+    pub draft_clear_pending: bool,
+}
+fn false_flag(value: &bool) -> bool {
+    !*value
 }
 
 impl RequestReport {
@@ -85,6 +90,7 @@ impl RequestReport {
             event_id: status
                 .and_then(|value| value.receipt.event)
                 .map(|event| super::artifact::hex(&event)),
+            draft_clear_pending: false,
         }
     }
 }
@@ -96,6 +102,7 @@ pub struct Submitted {
     pub context: [u8; 32],
     pub request: [u8; 16],
     pub text: Zeroizing<String>,
+    pub capture: Option<crate::composer::Capture>,
 }
 
 #[derive(Clone)]
@@ -104,6 +111,7 @@ pub struct Projection {
     pub progress: Progress,
     pub item: Option<Arc<Submitted>>,
     pub event: Option<[u8; 32]>,
+    pub draft_clear_pending: bool,
 }
 impl Default for Projection {
     fn default() -> Self {
@@ -112,6 +120,7 @@ impl Default for Projection {
             progress: Progress::Empty,
             item: None,
             event: None,
+            draft_clear_pending: false,
         }
     }
 }
@@ -132,7 +141,7 @@ impl Progress {
 }
 
 pub(super) struct Recovery {
-    store: anyhow::Result<Store>,
+    store: anyhow::Result<IntentBackend>,
     conflict: bool,
     known: Option<([u8; 16], SendReceipt2)>,
     pub(super) progress: Progress,
@@ -143,6 +152,12 @@ pub(super) struct Recovery {
 }
 impl Recovery {
     pub(super) fn new(store: anyhow::Result<Store>) -> Self {
+        Self::backend(store.map(IntentBackend::Legacy))
+    }
+    pub(crate) fn account(store: anyhow::Result<crate::composer::AccountIntentView>) -> Self {
+        Self::backend(store.map(IntentBackend::Account))
+    }
+    fn backend(store: anyhow::Result<IntentBackend>) -> Self {
         Self {
             progress: if store.is_ok() {
                 Progress::Empty
@@ -160,11 +175,25 @@ impl Recovery {
     }
 
     pub(super) fn projection(&self) -> Projection {
+        let draft_clear_pending = self.clear_pending();
+        let progress = if draft_clear_pending {
+            if self
+                .known
+                .is_some_and(|(_, receipt)| receipt.event.is_some())
+            {
+                Progress::Materialized
+            } else {
+                Progress::Queued
+            }
+        } else {
+            self.progress
+        };
         Projection {
             busy: self.busy,
-            progress: self.progress,
+            progress,
             item: self.item.clone(),
             event: self.event,
+            draft_clear_pending,
         }
     }
 
@@ -176,6 +205,7 @@ impl Recovery {
                 && item.context == intent.context
                 && item.request == intent.request
                 && item.text.as_str() == intent.text
+                && item.capture == intent.capture
         }) {
             self.event = None;
             self.item = Some(Arc::new(Submitted {
@@ -183,6 +213,7 @@ impl Recovery {
                 context: intent.context,
                 request: intent.request,
                 text: Zeroizing::new(intent.text.clone()),
+                capture: intent.capture.clone(),
             }));
         }
     }
@@ -245,7 +276,7 @@ impl Recovery {
             self.progress = Progress::DraftRejected;
             return Submission::Retained;
         }
-        self.prepare_and_dispatch(runtime, slot, request, text)
+        self.prepare_and_dispatch(runtime, slot, request, text, None)
     }
 
     fn prepare_and_dispatch(
@@ -254,6 +285,7 @@ impl Recovery {
         slot: u8,
         request: [u8; 16],
         text: Zeroizing<String>,
+        capture: Option<crate::composer::Capture>,
     ) -> Submission {
         if runtime.operation().is_some_and(|op| !op.begin_prepare()) {
             return Submission::Retained;
@@ -262,7 +294,7 @@ impl Recovery {
             .store
             .as_ref()
             .ok()
-            .and_then(|store| store.prepare(slot, request, text).ok())
+            .and_then(|store| store.prepare(slot, request, text, capture).ok())
         {
             Some(intent) => {
                 self.remember(&intent);
@@ -287,6 +319,16 @@ impl Recovery {
         request: [u8; 16],
         operation: RequestOperation,
     ) -> RequestResult {
+        self.request_captured(runtime, slot, request, operation, None)
+    }
+    pub(crate) fn request_captured(
+        &mut self,
+        runtime: &mut impl SendRuntime,
+        slot: u8,
+        request: [u8; 16],
+        operation: RequestOperation,
+        capture: Option<crate::composer::Capture>,
+    ) -> RequestResult {
         if slot >= 2 {
             return Err("invalid_context");
         }
@@ -296,7 +338,26 @@ impl Recovery {
         if self.conflict {
             return Err("request_conflict");
         }
-        let pending = self.pending()?;
+        let pending = match self.pending() {
+            Ok(pending) => pending,
+            Err(_)
+                if matches!(operation, RequestOperation::Status)
+                    && matches!(&self.store, Ok(IntentBackend::Account(_))) =>
+            {
+                // A fixed authenticated account context may still answer a
+                // read-only inquiry. Unreadable composer state never proves
+                // absence of an original and cannot authorize Retry or clear.
+                let status = lookup_request(runtime, slot, request)?;
+                if status.is_none() && lookup_request(runtime, 1 - slot, request)?.is_some() {
+                    return Err("context_conflict");
+                }
+                let mut report = RequestReport::from_status(status);
+                report.protected = self.protected.then_some(true);
+                report.draft_clear_pending = true;
+                return Ok(report);
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(intent) = pending {
             self.remember(&intent);
             if intent.request == request {
@@ -334,7 +395,7 @@ impl Recovery {
                     return Err("request_known");
                 }
                 runtime.check_send(slot).map_err(|_| "send_unavailable")?;
-                self.prepare_and_dispatch(runtime, slot, request, text);
+                self.prepare_and_dispatch(runtime, slot, request, text, capture);
                 self.request_report()
             }
             RequestOperation::Retry if status.is_none() => Err("unknown_request"),
@@ -358,6 +419,16 @@ impl Recovery {
         request: [u8; 16],
         text: Zeroizing<String>,
     ) -> RequestResult {
+        self.resume_captured(runtime, slot, request, text, None)
+    }
+    pub(crate) fn resume_captured(
+        &mut self,
+        runtime: &mut impl SendRuntime,
+        slot: u8,
+        request: [u8; 16],
+        text: Zeroizing<String>,
+        capture: Option<crate::composer::Capture>,
+    ) -> RequestResult {
         if !valid_text(&text) {
             return Err("invalid_text");
         }
@@ -367,14 +438,33 @@ impl Recovery {
             }
         }
         match self.request(runtime, slot, request, RequestOperation::Retry) {
-            Err("unknown_request") => {
-                self.request(runtime, slot, request, RequestOperation::Send(text))
-            }
+            Err("unknown_request") => self.request_captured(
+                runtime,
+                slot,
+                request,
+                RequestOperation::Send(text),
+                capture,
+            ),
             result => result,
         }
     }
 
     fn request_report(&self) -> RequestResult {
+        if self.clear_pending()
+            && let Some((_, receipt)) = self.known
+        {
+            let mut report = RequestReport::from_status(Some(RequestStatus2 {
+                receipt,
+                delivery: if receipt.event.is_some() {
+                    Delivery2::Materialized
+                } else {
+                    Delivery2::Queued
+                },
+            }));
+            report.protected = Some(true);
+            report.draft_clear_pending = true;
+            return Ok(report);
+        }
         let state = match self.progress {
             Progress::Unconfirmed => RequestState::Unconfirmed,
             Progress::RetryAvailable => RequestState::RetryAvailable,
@@ -388,7 +478,20 @@ impl Recovery {
             state,
             protected: Some(self.protected),
             event_id: self.event.map(|event| super::artifact::hex(&event)),
+            draft_clear_pending: false,
         })
+    }
+    fn clear_pending(&self) -> bool {
+        matches!(self.progress, Progress::StorageBlocked)
+            && self.known.is_some()
+            && self.item.as_ref().is_some_and(|item| {
+                item.capture.as_ref().is_some_and(|capture| {
+                    !self
+                        .store
+                        .as_ref()
+                        .is_ok_and(|store| store.clear_confirmed(capture, item.request))
+                })
+            })
     }
 
     pub(super) fn refresh(&mut self, runtime: &mut impl SendRuntime) {
@@ -466,6 +569,9 @@ impl Recovery {
                         },
                     }));
                     report.protected = Some(true);
+                    // Queue proof can outlive this call. It does not yet prove
+                    // the matching captured composer tombstone was published.
+                    report.draft_clear_pending = intent.capture.is_some();
                     op.verified(report);
                 }
                 self.known = Some((intent.request, receipt));
@@ -486,6 +592,20 @@ impl Recovery {
                 } else {
                     Progress::StorageBlocked
                 };
+                if self.progress != Progress::StorageBlocked
+                    && let Some(op) = runtime.operation()
+                {
+                    let mut report = RequestReport::from_status(Some(RequestStatus2 {
+                        receipt,
+                        delivery: if receipt.event.is_some() {
+                            Delivery2::Materialized
+                        } else {
+                            Delivery2::Queued
+                        },
+                    }));
+                    report.protected = Some(true);
+                    op.verified(report);
+                }
             }
             Err(MessageError2::RequestIdConflict) => self.block_conflict(&mut intent),
             Err(_) => self.progress = Progress::Unconfirmed,
@@ -513,6 +633,7 @@ impl Recovery {
         if let Some(op) = control {
             let mut report = RequestReport::from_status(Some(status));
             report.protected = Some(true);
+            report.draft_clear_pending = intent.capture.is_some();
             op.verified(report);
         }
         self.known = Some((intent.request, status.receipt));
@@ -523,6 +644,11 @@ impl Recovery {
         if store.transition(&mut intent, phase).is_err() {
             self.progress = Progress::StorageBlocked;
             return;
+        }
+        if let Some(op) = control {
+            let mut report = RequestReport::from_status(Some(status));
+            report.protected = Some(true);
+            op.verified(report);
         }
         self.progress = match status.delivery {
             Delivery2::Queued => Progress::Queued,

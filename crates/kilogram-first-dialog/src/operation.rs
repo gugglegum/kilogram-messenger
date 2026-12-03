@@ -177,6 +177,7 @@ impl OperationControl {
                     state: RequestState::Unconfirmed,
                     protected: (p.phase == Phase::Protected).then_some(true),
                     event_id: None,
+                    draft_clear_pending: false,
                 })
             })
         } else {
@@ -235,6 +236,7 @@ mod tests {
             state: RequestState::Queued,
             protected: Some(true),
             event_id: None,
+            draft_clear_pending: false,
         }
     }
 

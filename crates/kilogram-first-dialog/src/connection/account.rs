@@ -188,6 +188,42 @@ impl AccountSession {
         }
     }
 }
+#[cfg(all(test, windows))]
+impl AccountSession {
+    /// Only THIS retained disposable child can be targeted; no PID lookup or
+    /// installed/replacement actor is admitted by the qualification seam.
+    pub(crate) fn crash_disposable_draft_runtime(&mut self) -> Result<Stop> {
+        let expected = std::path::PathBuf::from(
+            std::env::var_os("KILOGRAM_DRAFT_RUNTIME_PROFILE")
+                .context("Explicit disposable draft profile required")?,
+        )
+        .canonicalize()?;
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/usable-peer-chat")
+            .canonicalize()?;
+        let relative = expected.strip_prefix(root)?;
+        ensure!(
+            expected == self.profile.home
+                && relative
+                    .components()
+                    .next()
+                    .is_some_and(|c| c.as_os_str().to_string_lossy().starts_with("gui-public-")),
+            "Own draft runtime scope"
+        );
+        self.check()?;
+        self.child.kill()?;
+        let stop = self.finish();
+        ensure!(
+            !stop.graceful
+                && !stop.forced
+                && stop.reaped
+                && stop.eof
+                && stop.exit.is_some_and(|code| code != 0),
+            "Expected crash resource receipt {stop:?}"
+        );
+        Ok(stop)
+    }
+}
 impl Drop for AccountSession {
     fn drop(&mut self) {
         if !self.finished {

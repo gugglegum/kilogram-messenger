@@ -5,6 +5,23 @@ use kilogram_identity::{AccountId, DeviceId};
 use kilogram_protocol::ordered_dialog_v2::{self as wire, Value, a, b, u};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+/// A refusal received from the retained authenticated owner, as distinct from
+/// a transport/decode failure whose commit outcome is unknown. Wire unchanged.
+#[derive(Debug)]
+pub struct AccountCommandRefusal {
+    message: String,
+}
+impl AccountCommandRefusal {
+    pub fn stale_generation(&self) -> bool {
+        self.message == "stale generation"
+    }
+}
+impl std::fmt::Display for AccountCommandRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "account IPC operation refused: {}", self.message)
+    }
+}
+impl std::error::Error for AccountCommandRefusal {}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile3Document {
@@ -87,8 +104,12 @@ impl Client3 {
             ),
         )
         .await??;
-        let RuntimeIpcResponse::OrderedDialog { response } = response else {
-            anyhow::bail!("account IPC operation refused: {response:?}");
+        let response = match response {
+            RuntimeIpcResponse::OrderedDialog { response } => response,
+            RuntimeIpcResponse::Error { message } => {
+                return Err(AccountCommandRefusal { message }.into());
+            }
+            other => anyhow::bail!("account IPC unexpected response: {other:?}"),
         };
         let v = wire::decode(&response, 48 * 1024)?;
         let f = v.fields(3)?;

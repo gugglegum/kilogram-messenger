@@ -1,9 +1,10 @@
 //! Local first-dialog Setup and owned runtime operations shared by the frontends.
 #![forbid(unsafe_code)]
 
-pub mod artifact;
 pub mod account;
+pub mod artifact;
 pub mod chat;
+pub mod composer;
 pub mod connection;
 pub mod consent;
 pub mod consent_artifact;
