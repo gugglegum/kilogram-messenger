@@ -65,6 +65,7 @@ pub enum CreditAction {
         id: Id,
         body: HistoryAttachment,
     },
+    QueueRevision { context: u8, sequence: u64, id: Id, body: HistoryRevision },
 }
 impl CreditAction {
     pub(super) fn input_bound(&self) -> Result<usize> {
@@ -81,6 +82,7 @@ impl CreditAction {
                 }
                 body.as_bytes().len()
             }
+            Self::QueueRevision { body, .. } => body.as_bytes().len(),
             Self::Pending { body, .. } => {
                 if body.len() > 16 * 1024 {
                     return Err(Error::Bound("pending input"));
@@ -659,6 +661,16 @@ pub(super) fn apply<
             body.event(w.root.context_id(c)?)?;
             write_queue_ticket(w, c, sequence, id, body.as_bytes().to_vec())?;
         }
+        CreditAction::QueueRevision { context: c, sequence, id, body } => {
+            if !w.root.layout.supports_revisions() {
+                return Err(Error::UnsupportedRuntimeProfile);
+            }
+            let revision = body.revision()?;
+            if revision.original.scope.id() != w.root.context_id(c)? || id[..16] != revision.request {
+                return Err(Error::Conflict);
+            }
+            write_queue_ticket(w, c, sequence, id, body.as_bytes().to_vec())?;
+        }
         CreditAction::Grant {
             context: c,
             id,
@@ -791,7 +803,9 @@ pub(super) fn apply<
             let bytes = w
                 .get(Key::hash(c, Namespace::Projection, event)?)?
                 .ok_or(Error::Integrity("materialized projection missing"))?;
-            if ProjectionValue::decode(&bytes)?.body_bytes() != queued.body {
+            let (projection, revision) = ProjectionValue::decode_fields(&bytes)?;
+            let prepared_body = revision.as_ref().map_or_else(||projection.body_bytes(), HistoryRevision::as_bytes);
+            if prepared_body != queued.body {
                 return Err(Error::Conflict);
             }
             let cost = cost(w, c, event, &records, false)?;

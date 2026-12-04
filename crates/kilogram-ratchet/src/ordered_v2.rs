@@ -341,7 +341,7 @@ impl Guard2 {
             || if event.n == 0 {
                 event.kind != role + 1
             } else {
-                !matches!(event.kind, 3 | 4)
+                !matches!(event.kind, 3..=5)
             }
             || (event.kind == 1) != (event.native_kind == 0)
             || event.native_kind > 1

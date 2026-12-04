@@ -184,7 +184,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
     ) -> Result<()> {
         let record = &operation.record;
         if record.kind()? != channel::Kind::Channel
-            || self.root.layout != RootLayout::RuntimeChannels12
+            || !self.root.layout.supports_channels()
         {
             return Err(Error::UnsupportedRuntimeProfile);
         }
@@ -262,6 +262,9 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                     },
                     Application::File(post),
                 ) => *descriptor_digest == post.data.descriptor,
+                (channel::ContentIntent::Revision { intent }, Application::Revision(post)) => {
+                    post.data.revision.intent().ok() == Some(*intent)
+                }
                 _ => false,
             };
             if !content_matches
@@ -353,6 +356,14 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             self.put(state_key(id)?, &encode(&state)?, 0, true)?;
         }
         for epoch in change.epochs.iter() {
+            if self.root.layout.supports_revisions() && !epoch.skipped.is_empty() {
+                let old = self.channel_epoch(id, epoch.head)?;
+                for sequence in epoch.skipped.iter().filter(|sequence|!old.skipped.contains(sequence)) {
+                    let index = sequence.checked_sub(1).ok_or(Error::Conflict)? as usize;
+                    let position = epoch.positions.get(index).ok_or(Error::Conflict)?;
+                    self.note_channel_skip_revision_dependency(id, position.event, false)?;
+                }
+            }
             self.put(epoch_key(id, epoch.head)?, &encode(epoch)?, 0, true)?;
         }
         if let Some(windows) = change.windows {
@@ -387,7 +398,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         let id = intent.channel;
         let record = self.group_record(id)?.ok_or(Error::Conflict)?;
         let mut state = self.channel_state(id)?.ok_or(Error::Conflict)?;
-        if self.root.layout != RootLayout::RuntimeChannels12
+        if !self.root.layout.supports_channels()
             || record.kind()? != channel::Kind::Channel
             || !record.local.as_ref().is_some_and(|leaf| {
                 leaf.data.peer == record.genesis.data.creator
@@ -423,6 +434,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         }
         match (&intent.content, file) {
             (channel::ContentIntent::Text { .. }, None) => {}
+            (channel::ContentIntent::Revision { .. }, None) if self.root.layout.supports_revisions() => {}
             (
                 channel::ContentIntent::File {
                     object, revision, ..
@@ -448,6 +460,14 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
 
     pub(super) fn remove_channel_epoch(&mut self, id: Id, head: group::Head) -> Result<()> {
         let key = epoch_key(id, head)?;
+        if self.root.layout.supports_revisions() {
+            let epoch = self.channel_epoch(id,head)?;
+            for sequence in epoch.skipped.iter() {
+                let index = sequence.checked_sub(1).ok_or(Error::Conflict)? as usize;
+                let position = epoch.positions.get(index).ok_or(Error::Conflict)?;
+                self.note_channel_skip_revision_dependency(id,position.event,true)?;
+            }
+        }
         if self.get(key)?.is_some() {
             self.remove(key)?;
         }

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Exe,[Parameter(Mandatory)][string]$Evidence,[ValidateRange(1,100)][int]$Samples=62,[switch]$Smoke,[switch]$SendFixture,[switch]$Continuity,[string]$MigrationFixture,[switch]$Background,[switch]$Drafts,[string]$DraftDormantFixture,[switch]$ContactFlow,[switch]$Unicode,[switch]$Attachments,[string]$AttachmentPreviousExe,[switch]$AttachmentLegacySeed,[string]$AttachmentLegacyEvidence,[switch]$Groups,[switch]$GroupLegacySeed,[string]$GroupLegacyEvidence,[switch]$GroupResumePending,[switch]$GroupLegacyRefusal,[switch]$GroupFiles,[switch]$GroupFileSeedV5,[string]$GroupFileV5Evidence,[string]$GroupFileV6Refusal,[switch]$GroupFileMixedV5,[switch]$GroupFileMembership,[switch]$Channels,[switch]$ChannelMixedV6,[switch]$ChannelFileResume)
+param([Parameter(Mandatory)][string]$Exe,[Parameter(Mandatory)][string]$Evidence,[ValidateRange(1,100)][int]$Samples=62,[switch]$Smoke,[switch]$SendFixture,[switch]$Continuity,[string]$MigrationFixture,[switch]$Background,[switch]$Drafts,[string]$DraftDormantFixture,[switch]$ContactFlow,[switch]$Unicode,[switch]$Attachments,[string]$AttachmentPreviousExe,[switch]$AttachmentLegacySeed,[string]$AttachmentLegacyEvidence,[switch]$Groups,[switch]$GroupLegacySeed,[string]$GroupLegacyEvidence,[switch]$GroupResumePending,[switch]$GroupLegacyRefusal,[switch]$GroupFiles,[switch]$GroupFileSeedV5,[string]$GroupFileV5Evidence,[string]$GroupFileV6Refusal,[switch]$GroupFileMixedV5,[switch]$GroupFileMembership,[switch]$Channels,[switch]$ChannelMixedV6,[switch]$ChannelFileResume,[switch]$Revisions,[switch]$RevisionMixedV7,[switch]$RevisionRollover,[switch]$RevisionRoomsOnly)
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 $repo=Split-Path $PSScriptRoot -Parent;$Evidence=[IO.Path]::GetFullPath($Evidence);$Exe=[IO.Path]::GetFullPath($Exe)
 if($SendFixture -and ($Smoke -or $Continuity -or $MigrationFixture)){throw 'Isolated send fixture preparation only'}
@@ -19,6 +19,10 @@ if($GroupFileMembership -and (!$GroupFiles -or $Samples -ne 1 -or $GroupFileSeed
 if($Channels -and (!$Background -or $Smoke -or $SendFixture -or $Continuity -or $MigrationFixture -or $Drafts -or $ContactFlow -or $Unicode -or $Attachments -or $Groups -or $GroupFiles)){throw 'Channels use the isolated background public mode'}
 if($ChannelMixedV6 -and (!$Channels -or $Samples -ne 1)){throw 'Run the disposable channel compatibility case separately'}
 if($ChannelFileResume -and (!$Channels -or $Samples -ne 1 -or $ChannelMixedV6)){throw 'Run the disposable channel file resume case separately'}
+if($Revisions -and (!$Background -or $Smoke -or $SendFixture -or $Continuity -or $MigrationFixture -or $Drafts -or $ContactFlow -or $Unicode -or $Attachments -or $Groups -or $GroupFiles -or $Channels)){throw 'Revisions use the isolated background public mode'}
+if($RevisionMixedV7 -and (!$Revisions -or $Samples -ne 1)){throw 'Run the disposable v7 compatibility case separately'}
+if($RevisionRollover -and (!$Revisions -or $Samples -ne 1 -or $RevisionMixedV7)){throw 'Run the channel revision rollover case separately'}
+if($RevisionRoomsOnly -and (!$Revisions -or $Samples -ne 1 -or $RevisionMixedV7 -or $RevisionRollover)){throw 'Run the diagnostic group and channel case separately'}
 if(($AttachmentLegacySeed -or $AttachmentLegacyEvidence) -and (!$Attachments -or ($AttachmentLegacySeed -and ($AttachmentLegacyEvidence -or $AttachmentPreviousExe -or $Samples -ne 1)))){throw 'The attachment predecessor seed is a separate disposable text-only run'}
 if($AttachmentLegacyEvidence){$AttachmentLegacyEvidence=[IO.Path]::GetFullPath($AttachmentLegacyEvidence)}
 if($AttachmentPreviousExe){
@@ -41,6 +45,21 @@ if($Channels){
         $v6=Join-Path $repo '.tmp/usable-peer-chat/gui-bin-v6-compat'
         foreach($name in @('kilogram-windows.exe','kilogram-cli.exe','kilogram-peer.exe','kilogram-bootstrap.exe')){
             $path=Join-Path $v6 $name
+            $pins[$path]=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+        }
+    }
+    $pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8
+}
+if($Revisions){
+    $revisionDriver=Join-Path $PSScriptRoot 'test-peer-chat-revisions.py'
+    foreach($path in @($revisionDriver,(Join-Path $PSScriptRoot 'test-peer-chat-channels.py'),(Join-Path $PSScriptRoot 'test-peer-chat-group-files.py'),(Join-Path $PSScriptRoot 'test-peer-chat-groups.py'),(Join-Path $PSScriptRoot 'test-peer-chat-attachments.py'))){
+        $pins[$path]=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+        Copy-Item -LiteralPath $path -Destination $Evidence
+    }
+    if($RevisionMixedV7){
+        $revisionV7=Join-Path $repo '.tmp/usable-peer-chat/gui-bin-v7-compat'
+        foreach($name in @('kilogram-windows.exe','kilogram-cli.exe','kilogram-peer.exe','kilogram-bootstrap.exe')){
+            $path=Join-Path $revisionV7 $name
             $pins[$path]=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
         }
     }
@@ -139,6 +158,10 @@ try {
  if($Groups){$si.Arguments='-X utf8 -B "'+$groupDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples}
  if($GroupFiles){$si.Arguments='-X utf8 -B "'+$groupFileDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples}
  if($Channels){$si.Arguments='-X utf8 -B "'+$channelDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples}
+ if($Revisions){$si.Arguments='-X utf8 -B "'+$revisionDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples}
+ if($RevisionMixedV7){$si.Arguments+=' --mixed-v7 "'+(Join-Path $revisionV7 'kilogram-windows.exe')+'"'}
+ if($RevisionRollover){$si.Arguments+=' --rollover'}
+ if($RevisionRoomsOnly){$si.Arguments+=' --rooms-only'}
  if($ChannelMixedV6){$si.Arguments+=' --mixed-v6 "'+(Join-Path $v6 'kilogram-windows.exe')+'"'}
  if($ChannelFileResume){$si.Arguments+=' --file-resume'}
  if($GroupFileSeedV5){$si.Arguments+=' --seed-v5'}

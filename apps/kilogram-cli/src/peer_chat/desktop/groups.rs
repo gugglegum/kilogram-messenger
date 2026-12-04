@@ -35,6 +35,10 @@ pub struct GroupCard {
     pub members: Vec<GroupMember>,
     pub invitation: Option<GroupInvitation>,
     pub waiting: usize,
+    #[serde(default)]
+    pub waiting_revisions: usize,
+    #[serde(default)]
+    pub unavailable_revisions: u64,
     pub can_archive: bool,
     #[serde(default)]
     pub files_ready: bool,
@@ -114,6 +118,10 @@ pub struct GroupRow {
     pub delivery: Vec<GroupDelivery>,
     #[serde(default)]
     pub file: Option<GroupFile>,
+    #[serde(default)]
+    pub version: Option<MessageVersion>,
+    #[serde(default)]
+    pub edit: Option<kilogram_first_dialog::composer::EditTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -230,6 +238,8 @@ fn closed_channel_personal_forward_rejects_stale_displayed_target() -> Result<()
         needs_decision: false,
         setup: ContactSetup::LocalReady,
         conversations: vec![ConversationView {
+            waiting_revisions: 0,
+            unavailable_revisions: 0,
             choice: old.clone(),
             installed: true,
             history_ready: true,

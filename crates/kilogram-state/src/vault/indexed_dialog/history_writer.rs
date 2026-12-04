@@ -64,6 +64,7 @@ fn credit_context(action: &CreditAction) -> u8 {
     match action {
         CreditAction::Queue { context, .. }
         | CreditAction::QueueFile { context, .. }
+        | CreditAction::QueueRevision { context, .. }
         | CreditAction::Grant { context, .. }
         | CreditAction::CancelGrant { context, .. }
         | CreditAction::Refill { context, .. }
@@ -400,6 +401,10 @@ impl<
                 if !self.root.layout.supports_attachments() { return Err(Error::UnsupportedRuntimeProfile); }
                 return self.history_enqueue(c, heads.view, request, HistoryBody::File(attachment));
             }
+            HistoryOperation::QueueRevision { request, revision } => {
+                if !self.root.layout.supports_revisions() { return Err(Error::UnsupportedRuntimeProfile); }
+                return self.history_enqueue(c, heads.view, request, HistoryBody::Revision(revision));
+            }
             HistoryOperation::AcceptPending(pending) => {
                 if pending.scope != identity.init.scope {
                     return Err(Error::Conflict);
@@ -558,6 +563,7 @@ impl<
             HistoryBody::File(body) => CreditAction::QueueFile {
                 context: c, sequence, id, body,
             },
+            HistoryBody::Revision(body) => CreditAction::QueueRevision { context: c, sequence, id, body },
         });
         self.history_execute(plan)
     }
@@ -668,8 +674,9 @@ impl<
                     .history_request_record(c, binding.request, &heads.view)?
                     .ok_or(Error::Conflict)?;
                 let corresponding = match &body {
-                    HistoryBody::Text(text) => row.attachment.is_none() && *text == row.text,
-                    HistoryBody::File(file) => row.text.is_empty() && row.attachment.as_ref() == Some(file),
+                    HistoryBody::Text(text) => row.revision.is_none() && row.attachment.is_none() && *text == row.text,
+                    HistoryBody::File(file) => row.revision.is_none() && row.text.is_empty() && row.attachment.as_ref() == Some(file),
+                    HistoryBody::Revision(revision) => row.revision.as_ref() == Some(revision),
                 };
                 if request.event.is_some() || !corresponding {
                     return Err(Error::Conflict);
@@ -713,15 +720,17 @@ impl<
                 Origin::Peer
             };
             p.put(event_key, row.source)?;
-            p.put(
-                projection_key,
+            let binding_bytes = binding.encode()?;
+            let projection = if let Some(revision) = &row.revision {
+                ProjectionValue::encode_revision(&binding_bytes, revision)?
+            } else {
                 ProjectionValue {
                     text: row.text,
-                    binding: binding.encode()?,
+                    binding: binding_bytes,
                     attachment: row.attachment,
-                }
-                .encode()?,
-            )?;
+                }.encode()?
+            };
+            p.put(projection_key, projection)?;
             p.put(lane_key, id.to_vec())?;
             for auth in &row.extras.auth {
                 records.push(add_auth(&mut p, auth)?);
@@ -912,7 +921,7 @@ impl<
                     return Err(Error::Conflict);
                 }
             }
-            let projection = ProjectionValue::decode(
+            let (projection, revision) = ProjectionValue::decode_fields(
                 p.puts
                     .get(&Key::hash(c, Namespace::Projection, row.event)?)
                     .ok_or(Error::Conflict)?,
@@ -948,15 +957,16 @@ impl<
                             .get(&Key::request(c, binding.request)?)
                             .ok_or(Error::Conflict)?,
                     )?;
-                    let projected = match &projection.attachment {
-                        Some(file) => HistoryBody::File(file.clone()),
-                        None => HistoryBody::Text(projection.text.clone()),
+                    let projected = match (&projection.attachment, &revision) {
+                        (_, Some(revision)) => HistoryBody::Revision(revision.clone()),
+                        (Some(file), None) => HistoryBody::File(file.clone()),
+                        (None, None) => HistoryBody::Text(projection.text.clone()),
                     };
                     if !is_user_event(binding.kind)
                         || row.role != identity.init.own_role
                         || ticket != handle
                         || handle != expected_handle
-                        || body != projection.body_bytes()
+                        || body != projected.as_bytes()
                         || request.queue != queue
                         || request.request != binding.request
                         || request.event != Some(row.event)
@@ -1040,7 +1050,7 @@ impl<
                     action,
                     CreditAction::Materialize { .. } | CreditAction::Readable { .. }
                 ),
-                Purpose::Queue => matches!(action, CreditAction::Queue { .. } | CreditAction::QueueFile { .. }),
+                Purpose::Queue => matches!(action, CreditAction::Queue { .. } | CreditAction::QueueFile { .. } | CreditAction::QueueRevision { .. }),
                 Purpose::Pending => matches!(
                     action,
                     CreditAction::Pending { .. } | CreditAction::CapturePending { .. }

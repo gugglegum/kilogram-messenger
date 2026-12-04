@@ -34,6 +34,7 @@ macro_rules! qualify_widget {
 }
 mod files;
 mod groups;
+mod revisions;
 mod draft_persistence;
 use draft_persistence::DraftAction;
 
@@ -206,7 +207,11 @@ impl History {
         // Validate the entire batch before changing the bounded model.
         for row in &batch.rows {
             if let Some(old) = self.rows.iter().find(|r| r.event_id == row.event_id) {
-                if old.text != row.text
+                let unchanged = match (&old.original_digest, &row.original_digest) {
+                    (Some(old), Some(current)) => old == current,
+                    _ => old.text == row.text,
+                };
+                if !unchanged
                     || old.request_id != row.request_id
                     || old.role != row.role
                     || old.ordinal != row.ordinal
@@ -222,7 +227,13 @@ impl History {
         };
         let mut unread = self.unread;
         for row in &batch.rows {
-            if !rows.iter().any(|r| r.event_id == row.event_id) {
+            if let Some(old) = rows.iter_mut().find(|r| r.event_id == row.event_id) {
+                if row.projection_generation >= old.projection_generation {
+                    old.version.clone_from(&row.version);
+                    old.edit.clone_from(&row.edit);
+                    old.projection_generation = row.projection_generation;
+                }
+            } else if !row.projection_update {
                 if row.incoming && batch.background && !selected {
                     unread = unread.saturating_add(1);
                 }
@@ -265,6 +276,7 @@ pub(crate) struct AccountDesktopApp {
     input_consumed: bool,
     active: Option<String>,
     groups: groups::GroupUi,
+    revisions: revisions::RevisionUi,
     drafts: BTreeMap<String, Draft>,
     unbound: Draft,
     history: BTreeMap<String, History>,
@@ -388,6 +400,7 @@ impl AccountDesktopApp {
             input_consumed: false,
             active: None,
             groups: groups::GroupUi::default(),
+            revisions: revisions::RevisionUi::default(),
             drafts: BTreeMap::new(),
             unbound: Draft::default(),
             history: BTreeMap::new(),
@@ -1003,6 +1016,8 @@ impl AccountDesktopApp {
             qualify_widget!(self,"setup-status",setup);
             if let Some(issue)=&view.network_issue{ui.colored_label(ui.visuals().warn_fg_color,safe(issue));}
             ui.small("История доступна локально. Доставка на устройство не означает прочтение.");
+            if conversation.waiting_revisions > 0 { ui.small(format!("Редакции ожидают исходную версию · {}", conversation.waiting_revisions)); }
+            if conversation.unavailable_revisions > 0 { ui.small(format!("Редакции сохранены отдельно. Исходная версия недоступна · {}", conversation.unavailable_revisions)); }
             if conversation.installed && !conversation.permission_is_current() {
                 ui.horizontal(|ui|{ui.label("Разрешение на отправку сейчас недоступно");let renew=ui.push_id(("renew",&key,self.gesture_target.as_ref().map(PresentedTarget::generation)),|ui|ui.button("Посмотреть новые условия")).inner;qualify_widget!(self,"renew",renew);if renew.clicked(){if let(Some(handle),Some(target))=(&self.handle,&self.gesture_target){match handle.renew(target){Ok(_)=>{self.decision_open=true;self.decision=None;self.gesture_decision=None;},Err(e)=>self.problem=Some(e.to_string())}}}});
             }
@@ -1026,6 +1041,9 @@ impl AccountDesktopApp {
                 if first.clicked() && let Some(handle)=&self.handle{match handle.history(&conversation.choice,None){Ok(())=>{history.loading=true;history.reset_on_page=true;},Err(e)=>history.problem=Some(e.to_string())}}
             }
             if history.continuation.is_some(){let next=history_button(ui,"Следующая страница истории",&key,"next",history.last_query,!history.loading);qualify_widget!(self,"history-next",next);if next.clicked(){if let Some(handle)=&self.handle{match handle.history(&conversation.choice,history.continuation.as_ref()){Ok(())=>history.loading=true,Err(e)=>history.problem=Some(e.to_string())}}}}
+            let revision_target = file_target.clone().map(RevisionSelection::Direct);
+            let mut revision_row = None;
+            let mut revision_offer = None;
             let composer_height=232.0+if self.unbound.is_empty(){0.0}else{32.0};
             history_scroller(&key,ui.available_height()-composer_height).show(ui,|ui|{
                 for row in &history.rows {
@@ -1091,10 +1109,18 @@ impl AccountDesktopApp {
                             });
                             return;
                         }
-                        let response=history_message(ui,row.text.as_str());
+                        let text = revisions::visible_text(row.text.as_str(), row.version.as_ref());
+                        if revision_offer.is_none() {
+                            revision_offer = self.revisions.shown_offer(&row.event_id, row.edit.as_ref(), text);
+                        }
+                        let response=history_message(ui,text);
                         let _=&response;
                         #[cfg(debug_assertions)]
-                        if let Some(q)=&mut self.qualification{q.message(ui,row,&response);}
+                        if let Some(q)=&mut self.qualification{q.message_text(ui,text,&row.event_id,&response);}
+                        if revision_target.is_some() && let Some(action) = revisions::row_actions(
+                            ui, &row.event_id, text, row.version.as_ref(), row.edit.as_ref(),
+                            #[cfg(debug_assertions)] &mut self.qualification,
+                        ) { revision_row = Some(action); }
                     });});
                     ui.add_space(4.0);
                 }
@@ -1111,6 +1137,13 @@ impl AccountDesktopApp {
                     });
                 }
             });
+            if let Some(target) = revision_target {
+                if let Some(action) = revision_row {
+                    self.revision_row(&target, action, &format!("Личная переписка · {}", contact.label),
+                        &format!("Получатель · {}", contact.label));
+                }
+                self.revision_editor(ui.ctx(), view, &target, revision_offer.as_ref());
+            }
             if let Some(current)=self.pending.get(&key).cloned(){
                 let reference=current.reference();let state=current.state().clone();
                 ui.label(match state{SendState::Checking=>"Сохраняю…",SendState::Queued=>"В очереди на этом устройстве",SendState::Materialized=>"В локальной истории; доставка не подтверждена",SendState::Delivered=>"На устройстве собеседника",SendState::Refused=>"Не принято в очередь; текст остаётся в черновике",SendState::NotFound=>"Исходный запрос не найден в локальной очереди",SendState::Blocked=>"Отправка заблокирована; проверьте исходную операцию",_=>"Проверяю исходную отправку"});

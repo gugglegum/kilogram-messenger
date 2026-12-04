@@ -35,6 +35,7 @@ pub mod owner;
 mod policy;
 mod public_import;
 mod resources;
+mod revisions;
 pub mod runtime;
 mod timing;
 pub(super) mod window;

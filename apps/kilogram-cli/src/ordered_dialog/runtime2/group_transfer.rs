@@ -22,7 +22,11 @@ pub(super) fn supports_group_files(connection: &Connection) -> bool {
 }
 
 pub(super) fn supports_channels(connection: &Connection) -> bool {
-    connection.alpn() == kilogram_protocol::channels_v1::ALPN
+    connection.alpn() == kilogram_protocol::channels_v1::ALPN || supports_revisions(connection)
+}
+
+pub(super) fn supports_revisions(connection: &Connection) -> bool {
+    connection.alpn() == kilogram_protocol::revisions_v1::ALPN
 }
 
 fn live(link: &Link2) -> Result<()> {

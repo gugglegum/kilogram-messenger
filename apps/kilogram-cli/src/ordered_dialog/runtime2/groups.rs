@@ -13,6 +13,7 @@ mod receive;
 mod view;
 mod files;
 mod channels;
+mod revisions;
 
 #[cfg_attr(test, derive(Clone))]
 struct PublicationGate {
@@ -540,6 +541,7 @@ impl Owner2 {
         audience.push(target);
         let kind = record.kind()?;
         self.conversation_known(&record, &audience)?;
+        self.require_channel_revision_audience(&record, &audience)?;
         let offer = Signed::new(
             &self.device,
             kind.invitation(),

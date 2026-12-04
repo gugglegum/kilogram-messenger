@@ -60,6 +60,24 @@ struct Fixture {
     legacy: Vec<old::Event>,
     existing: support::Existing,
 }
+
+#[test]
+fn revision_source_requires_an_exact_current_receipt() -> TestResult {
+    let f = Fixture::new()?;
+    let mut core = f.events[2].core().clone();
+    core.kind = crate::revisions_v1::DIRECT_KIND;
+    let raw = signed_raw_event(&core, &f.packets[2], &f.actors.devices[0])?;
+    let event = ParsedEvent2::parse(&raw)?.verify(&f.selection, &f.actors.credentials[0])?;
+    let receiver = &f.actors.credentials[1];
+    let original_receipt = f.receipt()?;
+    let mut fields = original_receipt.fields().clone();
+    fields.event = event.event().id();
+    let receipt = ParsedReceipt2::sign(fields, &f.actors.devices[1])?;
+    receipt.verify(&event, &f.selection, receiver)?;
+    assert!(original_receipt.verify(&event, &f.selection, receiver).is_err());
+    Ok(())
+}
+
 impl Fixture {
     fn new() -> TestResult<Self> {
         let actors = support::Actors::new([0xc1; 32])?;

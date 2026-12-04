@@ -6,9 +6,11 @@ pub use crate::peer_chat::desktop::{
     PresentedCancel, PresentedDecision, PresentedTarget, RecoveryWords, SendPresentation, SendRef,
     SendState, SendUpdate, TargetOffer,
     GroupAction, GroupCard, GroupDelivery, GroupExport, GroupFile, GroupFileAction, GroupIdentity, GroupImport, GroupInvitation, GroupMember, GroupPage, GroupPhase, GroupRoute, GroupRow, GroupsView, PresentedGroup,
+    MessageVersion, RevisionAction, RevisionSelection, VersionPage,
 };
 use anyhow::{Result, ensure};
 pub use kilogram_protocol::groups_v1::Delivery as GroupDeliveryState;
+pub use kilogram_state::indexed_dialog::revisions::HistoryDisposition;
 pub use kilogram_first_dialog::composer::{
     ContextBinding as DraftContext, Slot as DraftSlot, Snapshot as DraftSnapshot,
     Stamp as DraftStamp, Ticket as DraftTicket,

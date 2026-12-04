@@ -245,3 +245,135 @@ fn db_repository(
         db::Config::default(),
     )?)
 }
+
+#[test]
+fn message_revisions_startup_resumes_the_exact_pending_token() -> Result<()> {
+    use crate::{composer::Service, connection::account::AccountSession};
+    use kilogram_runtime_ipc::{
+        account3::{Client3, Profile3Document},
+        ordered2::{ProfileRoute2, ProfileRoutePolicy2},
+    };
+    use serde_json::{Value, json};
+    use std::sync::atomic::AtomicBool;
+
+    let images = PathBuf::from(
+        std::env::var_os("KILOGRAM_CS_TEST_IMAGE_ROOT").context("Explicit product images")?,
+    );
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/usable-peer-chat/native-revisions-startup");
+    std::fs::create_dir_all(&parent)?;
+    let dir = tempfile::Builder::new().prefix("pending-").tempdir_in(parent)?;
+    let home = dir.path().join("profile");
+    let mut profile = Profile::acquire(&home)?;
+    let home = profile.home.clone();
+    let output = crate::helper::run_account(
+        &images.join("kilogram-bootstrap.exe"),
+        &profile.header.workspace,
+        &profile.header.local_id,
+        Arc::new(AtomicBool::new(false)),
+    )?;
+    profile.accept(output)?;
+    profile.acknowledge()?;
+    let doc = Profile3Document {
+        version: 3,
+        profile_mode: ACCOUNT_BOOTSTRAP_MODE.into(),
+        home: profile.home.clone(),
+        public: profile.ready()?,
+        ipc_file: home.join("account-connection/ipc.json"),
+        locator_directory: home.join("account-connection/locators"),
+        route: ProfileRoute2 {
+            policy: ProfileRoutePolicy2::Auto,
+            bind: Some("0.0.0.0:0".parse()?),
+            relay: Some("https://relay.example/".into()),
+            lan_peer_ipv4: None,
+        },
+    };
+    let with_owner = |run: &mut dyn FnMut(&mut Profile, &Client3) -> Result<()>| -> Result<()> {
+        let mut profile = Profile::acquire(&home)?;
+        let mut session = AccountSession::start(
+            doc.clone(), &images.join("kilogram-cli.exe"), Arc::new(AtomicBool::new(false)),
+        )?;
+        let result = session.client.clone().context("IPC").and_then(|client| run(&mut profile, &client));
+        let stop = session.finish();
+        ensure!(stop.graceful && !stop.forced && stop.reaped && stop.eof, "Startup fixture closure {stop:?}");
+        result
+    };
+    drop(profile);
+
+    let source = |layout: &Value| -> Result<(u64, String)> {
+        Ok((layout["generation"].as_u64().context("Layout generation")?,
+            layout["digest"].as_str().context("Layout digest")?.to_owned()))
+    };
+    let mut captured = None;
+    with_owner(&mut |profile, client| {
+        let inc = client.blocking(json!({"op":"catalogue"}))?["incarnation"]
+            .as_str().context("Incarnation")?.to_owned();
+        let input = profile.prepare_composer(inc, &[])?;
+        let mut drafts = Service::start(Ok(input), profile.ownership.clone(), Arc::new(|| {}))?;
+        let result = (|| -> Result<()> {
+            let (g, d) = source(&client.blocking(json!({"op":"attachment-layout"}))?)?;
+            let mark = profile.begin_attachments(g, d)?;
+            client.blocking(json!({"op":"initialize-attachments","token":mark.token}))?;
+            profile.finish_attachments(&mark)?;
+            let (g, d) = source(&client.blocking(json!({"op":"groups-layout"}))?)?;
+            let mark = profile.begin_groups(g, d)?;
+            drafts.handle.initialize_groups(mark.token.clone())?;
+            client.blocking(json!({"op":"initialize-groups","token":mark.token}))?;
+            profile.finish_groups(&mark)?;
+            let (g, d) = source(&client.blocking(json!({"op":"group-files-layout"}))?)?;
+            let mark = profile.begin_group_files(g, d)?;
+            client.blocking(json!({"op":"initialize-group-files","token":mark.token}))?;
+            profile.finish_group_files(&mark)?;
+            let (g, d) = source(&client.blocking(json!({"op":"channels-layout"}))?)?;
+            let mark = profile.begin_channels(g, d)?;
+            client.blocking(json!({"op":"initialize-channels","token":mark.token}))?;
+            profile.finish_channels(&mark)?;
+            let (g, d) = source(&client.blocking(json!({"op":"revisions-layout"}))?)?;
+            let pending = profile.begin_revisions(g, d)?;
+            ensure!(!pending.ready && profile.header.version == 8);
+            ensure!(client.blocking(json!({"op":"network-start"})).is_err());
+            let unchanged = client.blocking(json!({"op":"revisions-layout"}))?;
+            ensure!(source(&unchanged)?.0 == g && unchanged["upgrade"].is_null());
+            captured = Some(pending);
+            Ok(())
+        })();
+        let joined = drafts.finish();
+        result.and(joined)
+    })?;
+    let pending = captured.context("First Pending marker")?;
+    let mut committed = None;
+    with_owner(&mut |profile, client| {
+        ensure!(profile.header.revisions.as_ref() == Some(&pending));
+        let invalid = artifact::id()?;
+        ensure!(client.blocking(json!({"op":"initialize-revisions","token":invalid})).is_err());
+        let layout = client.blocking(json!({"op":"initialize-revisions","token":pending.token}))?;
+        ensure!(layout["upgrade"]["token"] == pending.token);
+        ensure!(client.blocking(json!({"op":"network-start"})).is_err());
+        let catalogue = client.blocking(json!({"op":"catalogue"}))?;
+        ensure!(catalogue["network_requested"] == false && catalogue["network_ready"] == false);
+        committed = Some(layout);
+        Ok(())
+    })?;
+    let committed = committed.context("Vault initialization result")?;
+    with_owner(&mut |profile, client| {
+        ensure!(profile.header.revisions.as_ref() == Some(&pending));
+        let before = client.blocking(json!({"op":"revisions-layout"}))?;
+        ensure!(before["upgrade"] == committed["upgrade"]);
+        let layout = client.blocking(json!({"op":"initialize-revisions","token":pending.token}))?;
+        ensure!(layout == before, "Same token changed Vault generation or layout");
+        let inc = client.blocking(json!({"op":"catalogue"}))?["incarnation"]
+            .as_str().context("Incarnation")?.to_owned();
+        let input = profile.prepare_composer(inc, &[])?;
+        let mut drafts = Service::start(Ok(input), profile.ownership.clone(), Arc::new(|| {}))?;
+        let result = drafts.handle.initialize_revisions(pending.token.clone())
+            .and_then(|()| profile.finish_revisions(&pending));
+        let joined = drafts.finish();
+        result.and(joined)?;
+        let mut ready = pending.clone();
+        ready.ready = true;
+        ensure!(Profile::read_header(&home)?.revisions == Some(ready));
+        Ok(())
+    })?;
+    println!("MESSAGE_REVISIONS_STARTUP before_vault_pending=true after_vault_pending=true network_refused=true exact_token=true unchanged_generation_on_replay=true ready=true ordinary_join=true");
+    Ok(())
+}

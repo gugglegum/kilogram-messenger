@@ -6,6 +6,8 @@ use super::super::desktop::{FileIntent, FileStatus, Port, Read};
 use super::*;
 #[path = "group_presenter.rs"]
 mod group_presenter;
+#[path = "revision_presenter.rs"]
+mod revision_presenter;
 use kilogram_first_dialog::send_recovery::RequestOperation;
 use std::collections::BTreeSet;
 
@@ -116,7 +118,7 @@ fn readers(host: &Arc<Host>, port: &Arc<Port>) -> Result<Vec<std::thread::JoinHa
                             .blocking(json!({"op":"context-status","target":target}))?;
                         let role = status["role"].as_u64().context("History author role")?;
                         let page = host.client.blocking(
-                        json!({"op":"history","target":target,"cursor":request.cursor,"limit":8}),
+                        json!({"op":"history","target":target,"cursor":request.cursor,"limit":8,"projected":true}),
                     )?;
                         ensure!(
                             page["target"] == serde_json::to_value(&target)?,
@@ -139,6 +141,7 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
     let readers = readers(&host, &port)?;
     let files = tokio::spawn(file_presenter(host.clone(), port.clone()));
     let groups = tokio::spawn(group_presenter::run(host.clone(), port.clone()));
+    let revisions = tokio::spawn(revision_presenter::run(host.clone(), port.clone()));
     let mut jobs = tokio::task::JoinSet::<(String, Option<u64>, bool, Result<()>)>::new();
     let mut busy = BTreeSet::<String>::new();
     let mut known = BTreeMap::new();
@@ -262,6 +265,9 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
         Err(error) => cleanup = Some(anyhow::Error::from(error)),
         Ok(Err(error)) => cleanup = Some(error),
         Ok(Ok(())) => (),
+    }
+    if let Err(error) = revisions.await.map_err(anyhow::Error::from).and_then(|result|result) {
+        cleanup = Some(error);
     }
     while let Some(job) = jobs.join_next().await {
         match job {

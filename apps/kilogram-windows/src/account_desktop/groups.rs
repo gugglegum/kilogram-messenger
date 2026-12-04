@@ -270,6 +270,12 @@ impl AccountDesktopApp {
                     "Часть истории осталась неполной"
                 });
             }
+            if card.waiting_revisions > 0 {
+                ui.small(format!("Редакции ожидают исходную версию · {}", card.waiting_revisions));
+            }
+            if card.unavailable_revisions > 0 {
+                ui.small(format!("Редакции сохранены отдельно. Исходная версия недоступна · {}", card.unavailable_revisions));
+            }
             if let Some(notice) = groups.notice {
                 let response = ui.label(safe(&notice));
                 qualify_widget!(self, "group-notice", response);
@@ -279,6 +285,8 @@ impl AccountDesktopApp {
             self.group_roster(ui, view, &shown, enabled);
             self.group_archive_button(ui, view, &shown, enabled);
             self.group_file_controls(ui, view, &shown, enabled);
+            let revision_target = RevisionSelection::Group(shown.clone());
+            let mut revision_offer = None;
             if let Some(page) = groups.page.filter(|page| page.id == id && page.head == card.head) {
                 ui.horizontal(|ui| {
                     if let Some(cursor) = page.older {
@@ -299,11 +307,25 @@ impl AccountDesktopApp {
                                 if let Some(file) = &row.file {
                                     self.group_file_row(ui, view, &shown, &row.id, file, enabled);
                                 } else {
-                                    let response = history_message(ui, &row.text);
+                                    let text = revisions::visible_text(&row.text, row.version.as_ref());
+                                    if revision_offer.is_none() {
+                                        revision_offer = self.revisions.shown_offer(&row.id, row.edit.as_ref(), text);
+                                    }
+                                    let response = history_message(ui, text);
                                     qualify_widget!(self, format!("group-row:{}", row.id), response);
                                     #[cfg(debug_assertions)]
                                     if let Some(q) = &mut self.qualification {
-                                        q.message_text(ui, &row.text, &row.id, &response);
+                                        q.message_text(ui, text, &row.id, &response);
+                                    }
+                                    if enabled && let Some(action) = revisions::row_actions(
+                                        ui, &row.id, text, row.version.as_ref(), row.edit.as_ref(),
+                                        #[cfg(debug_assertions)] &mut self.qualification,
+                                    ) {
+                                        let room = if channel { "Канал" } else { "Группа" };
+                                        let audience = card.members.iter().filter(|member| !member.local)
+                                            .map(|member| member_label(view, &member.peer)).collect::<Vec<_>>().join(", ");
+                                        self.revision_row(&revision_target, action, &format!("{room} · {}", card.title),
+                                            &format!("Получатели текущего состава · {audience}"));
                                     }
                                 }
                                 if row.waiting { ui.small("Ждём предыдущие сообщения"); }
@@ -326,6 +348,7 @@ impl AccountDesktopApp {
                 self.group_editor(ui, view, &shown, enabled);
             }
             self.group_draft_recovery(ui, view, &shown, enabled);
+            self.revision_editor(ui.ctx(), view, &revision_target, revision_offer.as_ref());
         });
     }
 

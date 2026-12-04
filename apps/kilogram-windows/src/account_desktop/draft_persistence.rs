@@ -410,6 +410,10 @@ impl AccountDesktopApp {
         }
         self.close_prompt = true;
         self.draft_explicit_unsaved = false;
+        if self.revisions.has_unqueued_edits(self.view.as_ref()) {
+            self.draft_close_error = Some("Сохранение текста редакции ещё не подтверждено".into());
+            return;
+        }
         if self.groups.has_dirty_drafts(self.view.as_ref()) {
             self.draft_close_error = Some("Последняя правка в группе ещё не подтверждена".into());
             return;
@@ -477,7 +481,7 @@ impl AccountDesktopApp {
         }
     }
     pub(super) fn has_dirty_drafts(&self) -> bool {
-        std::iter::once(&self.unbound)
+        self.revisions.has_unqueued_edits(self.view.as_ref()) || std::iter::once(&self.unbound)
             .chain(self.drafts.values())
             .any(|draft| {
                 if draft.reference.is_some() {

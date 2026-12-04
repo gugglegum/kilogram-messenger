@@ -33,19 +33,34 @@ impl ProjectionValue {
         Ok(out)
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        profiled!(ProjectionDecode, Self::decode_fields(raw))
+        profiled!(ProjectionDecode, Self::decode_fields(raw).map(|(projection, _)| projection))
     }
-    fn decode_fields(raw: &[u8]) -> Result<Self> {
+
+    pub(super) fn encode_revision(binding: &[u8], revision: &super::HistoryRevision) -> Result<Vec<u8>> {
+        if binding.len() > 2304 {
+            return Err(Error::Bound("revision projection binding"));
+        }
+        let body = revision.as_bytes();
+        let mut out = vec![7];
+        out.extend((body.len() as u16).to_be_bytes());
+        out.extend(body);
+        out.extend((binding.len() as u16).to_be_bytes());
+        out.extend(binding);
+        Ok(out)
+    }
+
+    pub(super) fn decode_fields(raw: &[u8]) -> Result<(Self, Option<super::HistoryRevision>)> {
         let mut r = Reader::new(raw);
         let version = r.byte()?;
         let len = usize::from(r.u16()?);
-        if len > 4096 {
+        if len > if version == 7 { kilogram_protocol::revisions_v1::MAX_BODY } else { 4096 } {
             return Err(Error::Integrity("projection text bound"));
         }
         let body = r.take(len)?;
-        let (text, attachment) = match version {
-            5 => (std::str::from_utf8(body).map_err(|_| Error::Integrity("projection UTF8"))?.to_owned(), None),
-            6 => (String::new(), Some(super::HistoryAttachment::from_bytes(body.to_vec())?)),
+        let (text, attachment, revision) = match version {
+            5 => (std::str::from_utf8(body).map_err(|_| Error::Integrity("projection UTF8"))?.to_owned(), None, None),
+            6 => (String::new(), Some(super::HistoryAttachment::from_bytes(body.to_vec())?), None),
+            7 => (String::new(), None, Some(super::HistoryRevision::from_bytes(body.to_vec())?)),
             _ => return Err(Error::Integrity("projection version")),
         };
         let len = usize::from(r.u16()?);
@@ -54,7 +69,7 @@ impl ProjectionValue {
         }
         let binding = r.take(len)?.to_vec();
         r.end()?;
-        Ok(Self { text, binding, attachment })
+        Ok((Self { text, binding, attachment }, revision))
     }
 }
 pub const MAX_VALUE: usize = 512 * 1024;

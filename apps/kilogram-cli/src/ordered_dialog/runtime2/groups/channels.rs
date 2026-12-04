@@ -290,6 +290,38 @@ impl Owner2 {
         Ok(Some(receipt.event))
     }
 
+    pub(super) fn publish_channel_revision(
+        &mut self,
+        record: Record,
+        local: &Signed<group::Leaf>,
+        revision: kilogram_protocol::revisions_v1::Revision,
+        audience: Audience,
+    ) -> Result<Id> {
+        use kilogram_protocol::revisions_v1 as revisions;
+        let publication = PublicationIntent {
+            channel: record.id(),
+            publisher_leaf: local.data.id,
+            audience,
+            request: revision.request,
+            content: ContentIntent::Revision { intent: revision.intent()? },
+        };
+        let digest = publication.digest()?;
+        self.remember_channel_publication(&record, publication, None)?;
+        let (mut change, work, mut epoch, peers) = self.begin_channel_publish(record, audience, local)?;
+        let (sequence, previous) = next_position(&epoch)?;
+        let signed = Signed::new(&self.device, revisions::CHANNEL_EVENT, revisions::Event {
+            group: change.apply.record.id(), head: epoch.head, member: local.data.id,
+            sequence, previous, parents: Default::default(), revision,
+        }, group::MAX_APPLICATION)?;
+        let ciphertext = work.encrypt_revision(local, &signed)?;
+        let event = self.finish_channel_publish(
+            &mut change, &mut epoch, &work, audience, digest,
+            Application::Revision(signed), ciphertext, &peers, PublicationKind::Revision,
+        )?;
+        self.save_group(change)?;
+        Ok(event)
+    }
+
     pub(in crate::ordered_dialog::runtime2) fn cancel_channel_text(
         &mut self,
         id: Id,
@@ -305,6 +337,15 @@ impl Owner2 {
         let intent = text_intent(&record, audience, request, stamp, text)?;
         if self.channel_state(&record)?.intents.contains(&intent) {
             self.change_channel_intent(intent, None, true)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel_channel_revision(&mut self, record: &Record, revision: &kilogram_protocol::revisions_v1::Revision) -> Result<()> {
+        if let Some(saved) = self.channel_state(record)?.intents.iter().find(|intent|intent.request == revision.request).cloned() {
+            ensure!(Some(saved.audience) == revision.audience && saved.content == (ContentIntent::Revision { intent:revision.intent()? }),
+                "Идентификатор редакции уже связан с другим запросом");
+            self.change_channel_intent(saved, None, true)?;
         }
         Ok(())
     }
@@ -1078,6 +1119,9 @@ impl Owner2 {
                     file: FileRecord::new(audience, &descriptor)?,
                 });
                 Application::File(event)
+            }
+            PublicationKind::Revision => {
+                Application::Revision(work.decrypt_revision(publisher, body.head, ciphertext, true)?)
             }
         };
         let opened = event.header();

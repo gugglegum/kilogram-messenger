@@ -439,6 +439,34 @@ impl WorkingMls {
         self.encrypt_application(own, event.data.scope.origin, &data)
     }
 
+    pub fn encrypt_revision(
+        &self,
+        own: &group::Signed<group::Leaf>,
+        event: &group::Signed<kilogram_protocol::revisions_v1::Event>,
+    ) -> Result<Vec<u8>> {
+        let data = Zeroizing::new(group::encode(event, group::MAX_APPLICATION)?);
+        self.encrypt_application(own, event.data.head, &data)
+    }
+
+    pub fn decrypt_revision(
+        &self, sender: &group::Signed<group::Leaf>, expected: group::Head, bytes: &[u8], channel: bool,
+    ) -> Result<group::Signed<kilogram_protocol::revisions_v1::Event>> {
+        use kilogram_protocol::{group_files_v1::LeafIdentity, revisions_v1 as revisions};
+        let data = self.decrypt_application(sender, expected, bytes)?;
+        let event: group::Signed<revisions::Event> = group::decode(&data, group::MAX_APPLICATION)?;
+        event.verify(
+            sender.data.peer.device,
+            if channel { revisions::CHANNEL_EVENT } else { revisions::GROUP_EVENT },
+            group::MAX_APPLICATION,
+        )?;
+        event.data.check(channel)?;
+        ensure!(event.data.group == self.id && event.data.head == expected
+            && event.data.member == sender.data.id
+            && event.data.revision.original.author == revisions::Author::Member(LeafIdentity::from_leaf(sender)?),
+            "Signed revision scope or original author");
+        Ok(event)
+    }
+
     fn encrypt_application(
         &self,
         own: &group::Signed<group::Leaf>,

@@ -23,12 +23,25 @@ impl Owner2 {
         let clock_floor = self.group_clock_floor(account.wall_high_water);
         let deadline_wall = now().ok().filter(|wall| *wall >= clock_floor);
         let mut cards = Vec::new();
+        let mut repaired_revision_dependencies = false;
         let copies = self.repository.group_file_copies()?;
         for mut record in self.repository.group_records()? {
             if let Some(wall) = deadline_wall
                 && let Some(updated) = self.reconcile_group_deadlines(&record, wall)?
             {
                 record = updated;
+            }
+            let location = db::revisions::Location::Group(record.id());
+            let (mut waiting_revisions, mut unavailable_revisions) = self.repository.revision_counts(location)?;
+            if !repaired_revision_dependencies && waiting_revisions > 0
+                && !matches!(record.phase, Phase::Retiring | Phase::Conflict)
+                && self.repository.group_revision_repair_ready(record.id())?
+            {
+                let id = record.id();
+                self.save_group(Change::edit(record)?)?;
+                record = self.repository.group_record(id)?.context("Missing group after revision repair")?;
+                (waiting_revisions, unavailable_revisions) = self.repository.revision_counts(location)?;
+                repaired_revision_dependencies = true;
             }
             let channel = record.kind()? == Kind::Channel;
             let channel_state = if channel { Some(self.channel_state(&record)?) } else { None };
@@ -116,7 +129,8 @@ impl Owner2 {
                     && record.local.as_ref().is_some_and(|leaf| windows.iter().any(|window|
                         window.reader_leaf == leaf.data.id && window.requested == record.head)),
                 "is_creator":own(record.genesis.data.creator),"members":members,"invitation":invitation,
-                "waiting":record.gaps.len(), "can_archive":record.can_archive() && self.repository.can_archive_group_files(record.id())?,
+                "waiting":record.gaps.len(), "waiting_revisions":waiting_revisions, "unavailable_revisions":unavailable_revisions,
+                "can_archive":record.can_archive() && self.repository.can_archive_group_files(record.id())?,
                 "files_ready":files_ready,"imports":imports,"exports":exports,
                 "file_import_notice":self.group_import_notice(record.id()),
             }));
@@ -158,25 +172,40 @@ impl Owner2 {
         let mut first = end;
         for (id, row) in visible.iter().zip(history).rev() {
             let header = row.event.header();
+            if matches!(row.event, Application::Revision(_)) {
+                first = start + visible.iter().position(|event| event == id).context("Missing history position")?;
+                continue;
+            }
             let text = match &row.event {
                 Application::Text(event) => event.data.text.as_str(),
-                Application::File(_) => "",
+                Application::File(_) | Application::Revision(_) => "",
             };
             let file = if matches!(&row.event, Application::File(_)) {
                 Some(self.group_file_card(&record, *id, &copies)?)
             } else {
                 None
             };
-            let json = json!({
+            let (version, edit) = if matches!(row.event, Application::Text(_)) {
+                (self.group_version_projection(&record, *id)?, self.group_version_target(&record, *id)?)
+            } else {
+                (Value::Null, Value::Null)
+            };
+            let mut json = json!({
                 "id":hex(id),"head":header.head,"author":hex(&header.author),
                 "height":row.height,"waiting":row.waiting,"text":text,
                 "request":hex(&header.request),"file":file,
+                "version":version,"edit":edit,
                 "delivery":row.deliveries.iter().map(|(peer,state)| {
                     let wire = record.debts.iter().find(|debt|debt.event == Some(*id) && debt.target == *peer);
                     json!({"peer":identity(*peer),"state":state,"wire":wire.map(|debt|hex(&debt.wire_id))})
                 }).collect::<Vec<_>>()
             });
-            used += serde_json::to_vec(&json)?.len() + 1;
+            let mut bytes = serde_json::to_vec(&json)?.len() + 1;
+            if rows.is_empty() && bytes > 40 * 1024 && (json["version"]["text"].is_string() || json["version"]["retracted"] == true) {
+                json["text"] = json!("");
+                bytes = serde_json::to_vec(&json)?.len() + 1;
+            }
+            used += bytes;
             if used > 40 * 1024 {
                 ensure!(
                     !rows.is_empty(),

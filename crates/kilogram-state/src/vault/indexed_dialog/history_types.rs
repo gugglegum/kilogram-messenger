@@ -69,6 +69,8 @@ pub struct PreparedReadable {
     pub extras: HistoryExtras,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachment: Option<HistoryAttachment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<HistoryRevision>,
 }
 
 /// A checked, canonical private FileEvent payload. Dropping this value clears the
@@ -118,6 +120,45 @@ impl Drop for HistoryAttachment {
 pub enum HistoryBody {
     Text(String),
     File(HistoryAttachment),
+    Revision(HistoryRevision),
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct HistoryRevision(Vec<u8>);
+
+impl Drop for HistoryRevision {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.zeroize();
+    }
+}
+
+impl std::fmt::Debug for HistoryRevision {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("HistoryRevision").finish_non_exhaustive()
+    }
+}
+
+impl HistoryRevision {
+    pub fn from_revision(revision: &kilogram_protocol::revisions_v1::Revision) -> Result<Self> {
+        Ok(Self(revision.encode().map_err(|_| Error::Conflict)?))
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        kilogram_protocol::revisions_v1::Revision::decode(&bytes)
+            .map_err(|_| Error::Integrity("history revision payload"))?;
+        Ok(Self(bytes))
+    }
+
+    pub fn revision(&self) -> Result<kilogram_protocol::revisions_v1::Revision> {
+        kilogram_protocol::revisions_v1::Revision::decode(&self.0)
+            .map_err(|_| Error::Integrity("history revision payload"))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 impl HistoryBody {
@@ -125,6 +166,7 @@ impl HistoryBody {
         match self {
             Self::Text(text) => text.as_bytes(),
             Self::File(attachment) => attachment.as_bytes(),
+            Self::Revision(revision) => revision.as_bytes(),
         }
     }
     pub(super) fn digest(&self, context: Id) -> Result<Id> {
@@ -132,6 +174,7 @@ impl HistoryBody {
             Self::Text(text) => Ok(hash_parts(b"kg:history2:request-body\0", &[text.as_bytes()])),
             Self::File(attachment) => attachment.event(context)?.descriptor.digest()
                 .map_err(|_| Error::Integrity("file history descriptor digest")),
+            Self::Revision(revision) => Ok(hash_parts(b"kg:history2:revision-body\0", &[&context, revision.as_bytes()])),
         }
     }
 
@@ -139,6 +182,7 @@ impl HistoryBody {
         match self {
             Self::Text(_) => 3,
             Self::File(_) => kilogram_protocol::attachments_v1::FILE_KIND,
+            Self::Revision(_) => kilogram_protocol::revisions_v1::DIRECT_KIND,
         }
     }
 
@@ -161,6 +205,11 @@ impl PreparedReadable {
         }
         if (self.kind == 4) != self.attachment.is_some() || self.attachment.is_some() && !self.text.is_empty() {
             return Err(Error::Integrity("history row kind and body"));
+        }
+        if (self.kind == kilogram_protocol::revisions_v1::DIRECT_KIND) != self.revision.is_some()
+            || self.revision.is_some() && !self.text.is_empty()
+        {
+            return Err(Error::Integrity("history revision kind and body"));
         }
         validate_scope(&self.scope)?;
         self.event_id()?;
@@ -261,6 +310,7 @@ pub enum HistoryOperation {
         auth: Vec<HistoryAuth>,
     },
     QueueAttachment { request: [u8; 16], attachment: HistoryAttachment },
+    QueueRevision { request: [u8; 16], revision: HistoryRevision },
 }
 impl HistoryOperation {
     pub(super) fn check_bound(&self) -> Result<()> {
@@ -290,6 +340,7 @@ impl HistoryOperation {
                 }
             }
             Self::QueueAttachment { .. } => () ,
+            Self::QueueRevision { .. } => (),
             Self::AcceptPending(p) => {
                 validate_scope(&p.scope)?;
                 if p.source.len() > 16 * 1024 || p.ordinal == 0 {
@@ -324,6 +375,7 @@ pub struct HistoryRow {
     pub request: [u8; 16],
     pub text: String,
     pub attachment: Option<HistoryAttachmentView>,
+    pub revision: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -516,7 +568,7 @@ impl Binding {
         {
             return Err(Error::Integrity("history binding fields"));
         }
-        if self.kind == 3 || (self.kind == 4 && self.format == 2) {
+        if self.kind == 3 || (self.format == 2 && kilogram_protocol::ordered_dialog_v2::is_user_event(self.kind)) {
             if self.ordinal == 0 || self.previous.is_none() {
                 return Err(Error::Integrity("history Text"));
             }
@@ -646,7 +698,11 @@ pub(super) struct RequestRecord {
 }
 impl RequestRecord {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = if self.kind == 4 { b"HRQ2" } else { b"HRQ1" }.to_vec();
+        let mut out = match self.kind {
+            4 => b"HRQ2",
+            kilogram_protocol::revisions_v1::DIRECT_KIND => b"HRQ3",
+            _ => b"HRQ1",
+        }.to_vec();
         out.push(u8::from(self.event.is_some()));
         out.extend(self.queue.to_be_bytes());
         out.extend(self.request);
@@ -659,6 +715,7 @@ impl RequestRecord {
         let kind = match r.take(4)? {
             b"HRQ1" => 3,
             b"HRQ2" => 4,
+            b"HRQ3" => kilogram_protocol::revisions_v1::DIRECT_KIND,
             _ => return Err(Error::Integrity("history Request codec")),
         };
         let state = r.byte()?;

@@ -18,6 +18,8 @@ enum Command {
     InitializeGroupFiles { token: String },
     ChannelsLayout,
     InitializeChannels { token: String },
+    RevisionsLayout,
+    InitializeRevisions { token: String },
     ChannelCreate { request: String, title: String },
     ChannelPublish {
         group: String, audience: kilogram_protocol::channels_v1::Audience,
@@ -31,6 +33,12 @@ enum Command {
     },
     Groups,
     GroupHistory { group: String, before: Option<String> },
+    GroupRevision { group: String, head: kilogram_protocol::groups_v1::Head, revision: kilogram_protocol::revisions_v1::Revision },
+    GroupRevisionStatus { group: String, revision: kilogram_protocol::revisions_v1::Revision },
+    GroupRevisionCancel { group: String, revision: kilogram_protocol::revisions_v1::Revision },
+    GroupVersionHistory { group: String, event: String, offset: usize, cursor: Option<String> },
+    GroupRevisionTarget { group: String, head: kilogram_protocol::groups_v1::Head, event: String },
+    GroupRevisionAudit { group: String, event: String },
     GroupCreate { request: String, title: String },
     GroupInvite { group: String, head: kilogram_protocol::groups_v1::Head, target: ContextRef3 },
     GroupJoin { group: String, head: kilogram_protocol::groups_v1::Head, invitation: String, accept: bool },
@@ -114,10 +122,16 @@ enum Command {
         target: ContextRef3,
         request: String,
     },
+    DirectRevision { target: ContextRef3, revision: kilogram_protocol::revisions_v1::Revision },
+    DirectRevisionStatus { target: ContextRef3, revision: kilogram_protocol::revisions_v1::Revision },
+    DirectVersionHistory { target: ContextRef3, event: String, offset: usize, cursor: Option<String> },
+    DirectRevisionTarget { target: ContextRef3, event: String },
     History {
         target: ContextRef3,
         cursor: Option<String>,
         limit: usize,
+        #[serde(default)]
+        projected: bool,
     },
     HistoryPosition {
         target: ContextRef3,
@@ -345,10 +359,12 @@ fn status(owner: &mut owner::Owner2, c: u8) -> Result<Json> {
         });
     let permission = wire::ParsedConsent2::parse(&s.spec.consent)?;
     let (not_before, expires) = permission.interval();
+    let (waiting_revisions, unavailable_revisions) = owner.repository.revision_counts(db::revisions::Location::Contact(c))?;
     Ok(
         json!({"installed":true,"history_ready":history_ready,"context":hex(&s.head.context),"role":s.head.role,"active":s.head.active,"phase":s.head.phase,
         "connected":connected,"permission_current":current.is_ok(),"permission_error":current.err().map(|e|format!("{e:#}")),
         "counts":counts,"selected_route":path,"native_generation":s.head.native_generation,
+        "waiting_revisions":waiting_revisions,"unavailable_revisions":unavailable_revisions,
         "consent":hex(&permission.reference()),"not_before":not_before,"expires":expires,"generation":s.head.generation}),
     )
 }
@@ -455,7 +471,7 @@ fn execute(
             match owner.repository.request_body(c, request)? {
                 None => Ok(json!({"state":"absent"})),
                 Some((outcome, db::HistoryBody::File(_))) => Ok(json!({"state":"queued","event":outcome.event.map(|event|hex(&event))})),
-                Some((_, db::HistoryBody::Text(_))) => anyhow::bail!("File request kind conflict"),
+                Some((_, db::HistoryBody::Text(_) | db::HistoryBody::Revision(_))) => anyhow::bail!("File request kind conflict"),
             }
         }
         Command::AttachmentLayout => attachment_layout(&mut owner.repository),
@@ -504,8 +520,42 @@ fn execute(
             }
             group_layout_json(owner.repository.channels_layout()?)
         }
+        Command::RevisionsLayout => group_layout_json(owner.repository.revisions_layout()?),
+        Command::InitializeRevisions { token } => {
+            ensure!(!owner.account_network_requested, "Message revisions conversion at account startup only");
+            let header = Profile::read_header(&doc.home)?.revisions.context("Missing message revisions initialization")?;
+            ensure!(!header.ready && header.token == token, "Message revisions initialization token changed");
+            let upgrade = groups_upgrade(&header)?;
+            if owner.repository.revisions_layout()?.upgrade.as_ref() != Some(&upgrade) {
+                commit_pair(owner, &token, Some(header.source_generation), db::AccountOperation::InitializeRevisions(upgrade))?;
+            }
+            group_layout_json(owner.repository.revisions_layout()?)
+        }
         Command::Groups => owner.group_view(),
         Command::GroupHistory { group, before } => owner.group_page(parse_id(&group)?, before.as_deref().map(parse_id).transpose()?),
+        Command::GroupRevision { group, head, revision } => {
+            let event = owner.send_group_revision(parse_id(&group)?, head, revision)?;
+            Ok(json!({"state":"event","event":hex(&event)}))
+        }
+        Command::GroupRevisionStatus { group, revision } => {
+            let event = owner.group_revision_request(parse_id(&group)?, &revision)?;
+            Ok(match event {
+                Some(event) => json!({"state":"event","event":hex(&event)}),
+                None => json!({"state":"absent"}),
+            })
+        }
+        Command::GroupRevisionCancel { group, revision } => {
+            owner.cancel_group_revision(parse_id(&group)?, &revision)?;
+            Ok(json!({"released":true}))
+        }
+        Command::GroupVersionHistory { group, event, offset, cursor } => {
+            owner.group_version_history(parse_id(&group)?, parse_id(&event)?, offset, cursor.as_deref().map(parse_id).transpose()?)
+        }
+        Command::GroupRevisionTarget { group, head, event } => {
+            let record = owner.group_record_exact(parse_id(&group)?, head)?;
+            owner.group_version_target(&record, parse_id(&event)?)
+        }
+        Command::GroupRevisionAudit { group, event } => owner.group_revision_audit(parse_id(&group)?, parse_id(&event)?),
         Command::GroupCreate { request, title } => {
             let group = owner.create_group(group_request_id(&request)?, title)?;
             Ok(json!({"group":hex(&group)}))
@@ -628,6 +678,11 @@ fn execute(
         }
         Command::NetworkStart => {
             let profile = Profile::read_header(&doc.home)?;
+            match (profile.revisions.as_ref(), owner.repository.revisions_layout().ok().and_then(|layout| layout.upgrade)) {
+                (Some(revisions), Some(marker)) => ensure!(revisions.ready && groups_upgrade(revisions)? == marker, "Message revisions profile has not reached Ready"),
+                (None, None) => (),
+                _ => anyhow::bail!("Message revisions profile/DB fence mismatch"),
+            }
             match (profile.channels.as_ref(), owner.repository.channels_layout().ok().and_then(|layout| layout.upgrade)) {
                 (Some(channels), Some(marker)) => ensure!(channels.ready && groups_upgrade(channels)? == marker, "Channel profile has not reached Ready"),
                 (None, None) => (),
@@ -929,26 +984,49 @@ fn execute(
                 None => json!({"accepted":false}),
             })
         }
+        Command::DirectRevision { target, revision } => {
+            let c = resolve(owner, &target)?;
+            owner.queue_direct_revision(c, revision)
+        }
+        Command::DirectRevisionStatus { target, revision } => {
+            let c = resolve(owner, &target)?;
+            owner.direct_revision_status(c, &revision)
+        }
+        Command::DirectVersionHistory { target, event, offset, cursor } => {
+            let c = resolve(owner, &target)?;
+            owner.direct_version_history(c, parse_id(&event)?, offset, cursor.as_deref().map(parse_id).transpose()?)
+        }
+        Command::DirectRevisionTarget { target, event } => {
+            let c = resolve(owner, &target)?;
+            let snapshot = owner.snapshot(c)?;
+            let Some(row) = owner.repository.history_point(c, parse_id(&event)?)? else { return Ok(Json::Null); };
+            owner.direct_version_target(&snapshot, &row)
+        }
         Command::History {
             target,
             cursor,
             limit,
+            projected,
         } => {
             ensure!((1..=8).contains(&limit), "History page cap");
             let c = resolve(owner, &target)?;
             let cursor = cursor
                 .map(|s| db::HistoryCursor::from_base64(&s))
                 .transpose()?;
-            let page = owner.repository.history(c, cursor.as_ref(), limit)?;
-            let rows:Vec<_>=page.items.into_iter().map(history_row_value).collect();
-            Ok(
-                json!({"items":rows,"cursor":page.cursor.to_base64(),"finished":page.finished,"has_more":!page.finished,"authenticated_local_history":true,"target":target}),
-            )
+            let projected = projected && owner.repository.revisions_layout()?.upgrade.is_some();
+            history_response(owner, c, &target, cursor.as_ref(), limit, projected)
         }
         Command::HistoryPoint { target, event } => {
             let c = resolve(owner, &target)?;
-            let row = owner.repository.history_point(c, parse_id(&event)?)?;
-            Ok(row.map(history_row_value).unwrap_or(Json::Null))
+            let event = parse_id(&event)?;
+            let Some(row) = owner.repository.history_point(c, event)? else { return Ok(Json::Null); };
+            let revision = row.revision;
+            let mut value = history_row_value(row);
+            if revision {
+                value["revision"] = json!(owner.repository.direct_revision_payload(c,event)?);
+                value["dependency_unavailable"] = json!(owner.repository.revision_is_unavailable(db::revisions::Location::Contact(c),event)?);
+            }
+            Ok(value)
         }
         Command::HistoryPosition { target, completed } => {
             let c = resolve(owner, &target)?;
@@ -1096,6 +1174,47 @@ fn execute(
     }
 }
 
+fn history_response(owner: &mut owner::Owner2, c: u8, target: &ContextRef3,
+    cursor: Option<&db::HistoryCursor>, limit: usize, projected: bool) -> Result<Json> {
+    let revisable = projected && owner.repository.revisions_required(db::revisions::Location::Contact(c), [0; 32])?;
+    let snapshot = if projected { owner.snapshot(c).ok() } else { None };
+    let mut limit = if projected { limit.min(4) } else { limit };
+    loop {
+        let page = owner.repository.history(c, cursor, limit)?;
+        let mut rows = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for mut row in page.items {
+            let update = projected && row.revision;
+            if update {
+                let Some(payload) = owner.repository.direct_revision_payload(c, row.id)? else { continue; };
+                let Some(original) = owner.repository.history_point(c, payload.original.event)? else { continue; };
+                row = original;
+            }
+            if !seen.insert(row.id) { continue; }
+            let version = if revisable && row.attachment.is_none() {
+                owner.direct_version_projection(c, row.id)?
+            } else { Json::Null };
+            let edit = snapshot.as_ref().map(|snapshot| owner.direct_version_target(snapshot, &row)).transpose()?;
+            let digest = projected.then(||blake3::hash(row.text.as_bytes()).to_hex().to_string());
+            let mut value = history_row_value(row);
+            if !version.is_null() {
+                if limit == 1 && (version["text"].is_string() || version["retracted"] == true) { value["text"] = json!(""); }
+                value["version"] = version;
+            }
+            if let Some(edit) = edit.filter(|edit| !edit.is_null()) { value["edit"] = edit; }
+            if let Some(digest) = digest { value["original_digest"] = json!(digest); }
+            if let Some(snapshot) = &snapshot { value["projection_generation"] = json!(snapshot.root_generation); }
+            if update { value["projection_update"] = json!(true); }
+            rows.push(value);
+        }
+        let response = json!({"items":rows,"cursor":page.cursor.to_base64(),"finished":page.finished,
+            "has_more":!page.finished,"authenticated_local_history":true,"target":target});
+        if !projected || serde_json::to_vec(&response)?.len() <= 46 * 1024 { return Ok(response); }
+        ensure!(limit > 1, "Граница страницы редакций");
+        limit /= 2;
+    }
+}
+
 fn history_row_value(row: db::HistoryRow) -> Json {
     let mut value = json!({"event_id":hex(&row.id),"role":row.role,"ordinal":row.ordinal,"sequence":row.sequence,
         "request_id":hex(&row.request),"text":row.text});
@@ -1103,6 +1222,7 @@ fn history_row_value(row: db::HistoryRow) -> Json {
         value["kind"] = json!("file");
         value["attachment"] = json!({"id":hex(&file.attachment),"name":file.name,"size":file.size});
     }
+    if row.revision { value["kind"] = json!("revision"); }
     value
 }
 

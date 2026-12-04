@@ -320,6 +320,7 @@ impl Fixture {
     fn readable(&self, s: &Source) -> HistoryReadable2 {
         HistoryReadable2 {
             attachment: None,
+            revision: None,
             source: s.raw(),
             text: if s.n == 0 {
                 String::new()

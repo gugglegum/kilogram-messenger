@@ -127,12 +127,14 @@ pub enum ContentIntent {
         revision: u64,
         descriptor_digest: Id,
     },
+    Revision { intent: Id },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PublicationKind {
     Text,
     File,
+    Revision,
 }
 
 /// This signature can be verified without opening the MLS message. A reader

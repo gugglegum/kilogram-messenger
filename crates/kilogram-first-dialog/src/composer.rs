@@ -7,7 +7,9 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use zeroize::Zeroize;
 
 mod io;
+mod revisions;
 mod service;
+pub use revisions::{EditAddress, EditSlot, EditTarget, OriginalRevision, RevisionResolution};
 pub use service::{Edit, Handle, Service, Ticket};
 #[cfg(all(test, windows))]
 mod tests;
@@ -186,6 +188,8 @@ struct Document {
     sources: Vec<Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     groups: Option<GroupDrafts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revisions: Option<revisions::RevisionDrafts>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
@@ -305,6 +309,9 @@ impl Document {
                 }
             }
         }
+        if let Some(revisions) = &self.revisions {
+            revisions.validate(self.epoch, binding)?;
+        }
         Ok(())
     }
 }
@@ -316,6 +323,7 @@ pub struct Snapshot {
     pub generation: u64,
     pub slots: Vec<Slot>,
     pub groups: Vec<GroupDraft>,
+    pub revisions: Vec<EditSlot>,
     pub problem: Option<String>,
 }
 impl Snapshot {
@@ -376,6 +384,7 @@ pub(crate) fn initialize(
         originals,
         sources: descriptor.sources.clone(),
         groups: None,
+        revisions: None,
     };
     io::initialize(&binding, descriptor, &doc)
 }

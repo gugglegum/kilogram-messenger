@@ -109,6 +109,7 @@ pub enum AccountOperation {
         file: Option<group_attachments::Intent>,
         cancel: bool,
     },
+    InitializeRevisions(groups::GroupsUpgrade),
 }
 #[derive(Clone, Serialize)]
 pub enum RelationshipTransition {
@@ -604,6 +605,16 @@ impl<
                 }
                 Ok(())
             }
+            AccountOperation::InitializeRevisions(upgrade) => {
+                if self.root.layout != RootLayout::RuntimeChannels12
+                    || upgrade.source_generation != self.root.generation
+                    || upgrade.source_digest != *blake3::hash(&self.root.encode()).as_bytes()
+                    || upgrade.token == [0; 32]
+                {
+                    return Err(Error::Conflict);
+                }
+                Ok(())
+            }
             AccountOperation::Groups(operation) => {
                 if operation.record.kind()? == kilogram_protocol::channels_v1::Kind::Channel {
                     return Err(Error::Conflict);
@@ -627,7 +638,7 @@ impl<
                 self.check_channel_apply(group, channel)
             }
             AccountOperation::ChannelIntent { .. } => {
-                if self.root.layout != RootLayout::RuntimeChannels12 {
+                if !self.root.layout.supports_channels() {
                     return Err(Error::UnsupportedRuntimeProfile);
                 }
                 Ok(())
@@ -845,6 +856,12 @@ impl<
                 self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?
                     .channel_upgrade = Some(upgrade);
                 self.root.layout = RootLayout::RuntimeChannels12;
+                Ok(())
+            }
+            AccountOperation::InitializeRevisions(upgrade) => {
+                self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?
+                    .revision_upgrade = Some(upgrade);
+                self.root.layout = RootLayout::RuntimeRevisions13;
                 Ok(())
             }
             AccountOperation::Groups(operation) => self.group_apply(*operation),

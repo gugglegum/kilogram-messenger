@@ -67,6 +67,7 @@ pub mod canonical_v1;
 pub mod decoder_fuzzing;
 pub mod ordered_dialog_v1;
 pub mod ordered_dialog_v2;
+pub mod revisions_v1;
 mod recovery;
 mod rewrap;
 mod wire;

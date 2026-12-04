@@ -20,6 +20,10 @@ pub(super) use files::FileIntent;
 mod groups;
 pub use groups::{GroupAction, GroupCard, GroupDelivery, GroupExport, GroupFile, GroupFileAction, GroupIdentity, GroupImport, GroupInvitation, GroupMember, GroupPage, GroupPhase, GroupRoute, GroupRow, GroupsView, PresentedGroup};
 pub(super) use groups::{GroupCommand, GroupEdit};
+#[path = "desktop/revisions.rs"]
+mod revisions;
+pub use revisions::{RevisionAction, RevisionSelection, VersionPage};
+pub(super) use revisions::RevisionCommand;
 
 pub(in crate::peer_chat) struct Port {
     pub scope: Arc<()>,
@@ -34,6 +38,7 @@ pub(in crate::peer_chat) struct Port {
     abandon_unsaved_drafts: AtomicBool,
     files: Mutex<files::FilePort>,
     groups: Mutex<groups::GroupPort>,
+    revisions: Mutex<revisions::RevisionPort>,
 }
 struct State {
     view: AccountView,
@@ -113,6 +118,7 @@ impl Port {
             scope: Arc::new(()),
             files: Mutex::new(files::FilePort::default()),
             groups: Mutex::new(groups::GroupPort::default()),
+            revisions: Mutex::new(revisions::RevisionPort::default()),
             state: Mutex::new(State {
                 next: 0,
                 presented_frame: 0,
@@ -455,6 +461,8 @@ impl Port {
                             });
                             let has_sample = status.is_object();
                             ConversationView {
+                                waiting_revisions: status["waiting_revisions"].as_u64().unwrap_or_else(||old_context.map_or(0, |view|view.waiting_revisions)),
+                                unavailable_revisions: status["unavailable_revisions"].as_u64().unwrap_or_else(||old_context.map_or(0, |view|view.unavailable_revisions)),
                                 choice: ChoiceRef {
                                     scope: self.scope.clone(),
                                     choice: choice.clone(),
@@ -1014,5 +1022,10 @@ fn history_row(value: &Value, role: u64) -> Result<HistoryRow> {
         text: Zeroizing::new(text.into()),
         incoming: value["role"].as_u64() != Some(role),
         attachment,
+        version: serde_json::from_value(value["version"].clone())?,
+        edit: serde_json::from_value(value["edit"].clone())?,
+        projection_generation: value["projection_generation"].as_u64().unwrap_or(0),
+        projection_update: value["projection_update"].as_bool().unwrap_or(false),
+        original_digest: value["original_digest"].as_str().map(str::to_owned),
     })
 }

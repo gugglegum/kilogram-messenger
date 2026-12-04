@@ -28,6 +28,8 @@ pub struct HistoryReadable2 {
     pub receiver_receipt: Option<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachment: Option<HistoryAttachment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<HistoryRevision>,
 }
 #[derive(Clone, Serialize)]
 pub enum HistoryProtocol2Operation {
@@ -556,7 +558,8 @@ impl<
         if self.proto_binding(c)?.is_some()
             && !matches!(
                 op,
-                HistoryOperation::QueueAccept { .. } | HistoryOperation::QueueAttachment { .. } | HistoryOperation::RepairCredit(_)
+                HistoryOperation::QueueAccept { .. } | HistoryOperation::QueueAttachment { .. }
+                    | HistoryOperation::QueueRevision { .. } | HistoryOperation::RepairCredit(_)
             )
         {
             return Err(Error::Bound("protocol2 managed writer required"));
@@ -653,7 +656,7 @@ impl<
             let e = read_event2(&row.source)?;
             self.proto_source(c, e.id, heads)?;
             let raw = self.hrequired(Key::hash(c, Namespace::Event, e.id)?)?;
-            let projection = ProjectionValue::decode(&self.hrequired(Key::hash(
+            let (projection, revision) = ProjectionValue::decode_fields(&self.hrequired(Key::hash(
                 c,
                 Namespace::Projection,
                 e.id,
@@ -662,6 +665,7 @@ impl<
             if raw != row.source
                 || projection.text != row.text
                 || projection.attachment != row.attachment
+                || revision != row.revision
                 || final_ref != row.readable_author_ref
             {
                 return Err(Error::Integrity("protocol2 retry source/projection/F"));
@@ -853,6 +857,8 @@ impl<
             if genesis != (e.n == 0)
                 || (e.kind == 4) != row.attachment.is_some()
                 || e.kind == 4 && !self.root.layout.supports_attachments()
+                || (e.kind == kilogram_protocol::revisions_v1::DIRECT_KIND) != row.revision.is_some()
+                || row.revision.is_some() && !self.root.layout.supports_revisions()
             {
                 return Err(Error::Conflict);
             }
@@ -1038,6 +1044,7 @@ impl<
                 text: row.text,
                 extras,
                 attachment: row.attachment,
+                revision: row.revision,
             });
             links.push((
                 e.id,

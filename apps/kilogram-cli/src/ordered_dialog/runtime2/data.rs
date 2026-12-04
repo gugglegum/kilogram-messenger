@@ -1,5 +1,6 @@
 use super::*;
 use kilogram_protocol::attachments_v1::{FILE_KIND, FileEvent1, FileScope};
+use kilogram_protocol::revisions_v1 as revisions;
 use kilogram_ratchet::ordered_v2::{self as guard, Seen, SeenObservation};
 use native::Native2;
 use owner::{Owner2, Purpose2};
@@ -14,6 +15,7 @@ pub(super) struct SendInput2<'a> {
 }
 /// At most four authenticated trial results. Discarded on every batch exit;
 /// these observations never become an accepted source/checkpoint before commit.
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct TrialView2 {
     pub context: u8,
     pub seen: BTreeMap<(u8, Id), Seen>,
@@ -29,6 +31,56 @@ impl TrialView2 {
     }
 }
 impl Owner2 {
+    #[cfg(test)]
+    pub(super) fn trial_pagination_retractions(
+        &mut self,
+        context: u8,
+        original: revisions::Original,
+        predecessor: Id,
+    ) -> Result<Vec<wire::ParsedEvent2>> {
+        // Local disposable author produces three authentic sibling originals.
+        // Their wire ordinals are sequential and only the receiver persists them.
+        let (snapshot, current) = self.require(context, false)?;
+        let selected = self.selected(&snapshot)?;
+        let mut native = self.native(context, &snapshot)?;
+        let mut observations = TrialView2::new(context);
+        let mut tail = Vec::new();
+        ensure!(self.trial_view.is_none(), "Nested pagination trial");
+        let result = (|| {
+            for index in 0..3u8 {
+                let mut selected_event = None;
+                for marker in 1..=64 {
+                    let mut request = [197 + index; 16];
+                    request[0] = marker;
+                    let intent = revisions::Revision {
+                        original, predecessor, version: revisions::MAX_EDITS + 1, request,
+                        edit_stamp: [198 + index; 32], audience: None,
+                        operation: revisions::Operation::Retract,
+                    };
+                    let mut candidate = native.fork();
+                    self.trial_view = Some(observations.clone());
+                    let (event, _) = self.trial_send(context, &snapshot, &mut candidate, &selected,
+                        &snapshot.selection, SendInput2 {
+                            credential: &current.peers[usize::from(snapshot.head.role)],
+                            sequence: snapshot.profile.next_author_sequence + u64::from(index),
+                            request, body: db::HistoryBody::Revision(db::HistoryRevision::from_revision(&intent)?),
+                        })?;
+                    let seen = self.trial_view.take().context("Pagination trial observations")?;
+                    if (event.id()[0] >= 128) == (index == 0) {
+                        observations = seen;
+                        native = candidate;
+                        selected_event = Some(event);
+                        break;
+                    }
+                }
+                tail.push(selected_event.context("Bounded sibling ordering fixture")?);
+            }
+            Ok(tail)
+        })();
+        self.trial_view = None;
+        result
+    }
+
     fn trial_parent(&mut self, c: u8, id: Id) -> Result<bool> {
         let _timing = timing::span(timing::Metric::ParentRead);
         if let Some(view) = &self.trial_view {
@@ -78,12 +130,16 @@ impl Owner2 {
         } = input;
         let g = private.guard()?;
         let n = g.own().next;
-        let (text, attachment) = match body {
-            db::HistoryBody::Text(text) => (text, None),
-            db::HistoryBody::File(file) => (String::new(), Some(file)),
+        let (text, attachment, revision) = match body {
+            db::HistoryBody::Text(text) => (text, None, None),
+            db::HistoryBody::File(file) => (String::new(), Some(file), None),
+            db::HistoryBody::Revision(revision) => (String::new(), None, Some(revision)),
         };
-        ensure!(n > 0 || attachment.is_none(), "File requires completed genesis");
-        let kind = if n == 0 { s.head.role + 1 } else if attachment.is_some() { FILE_KIND } else { 3 };
+        ensure!(n > 0 || attachment.is_none() && revision.is_none(), "Application requires completed genesis");
+        let kind = if n == 0 { s.head.role + 1 }
+            else if attachment.is_some() { FILE_KIND }
+            else if revision.is_some() { revisions::DIRECT_KIND }
+            else { 3 };
         if n == 0 {
             let id = if s.head.role == 0 {
                 selected.proof().proof().offer_id()
@@ -145,6 +201,7 @@ impl Owner2 {
                 self.verify_file_event(s, &file)?;
                 (*file.payload()).clone()
             }
+            revisions::DIRECT_KIND => a([b(revision.as_ref().context("missing revision body")?.as_bytes())]),
             _ => a([b(text.as_bytes())]),
         });
         let plain = Zeroizing::new(wire::inner2(&core, (*payload).clone())?);
@@ -214,6 +271,7 @@ impl Owner2 {
                 readable_author_ref: credential.reference(),
                 receiver_receipt: None,
                 attachment,
+                revision,
             },
         ))
     }
@@ -277,6 +335,8 @@ impl Owner2 {
             check_file_scope(s, &file, meta.role)?;
             self.verify_file_event(s, &file)?;
             db::HistoryBody::File(db::HistoryAttachment::from_event(&file)?)
+        } else if meta.kind == revisions::DIRECT_KIND {
+            db::HistoryBody::Revision(db::HistoryRevision::from_bytes(payload.value().fields(1)?[0].bytes()?.to_vec())?)
         } else if meta.kind == 3 {
             db::HistoryBody::Text(payload.value().fields(1)?[0].text()?.to_owned())
         } else {
@@ -366,11 +426,32 @@ impl Owner2 {
         if count == 0 {
             return Ok(false);
         }
+        let mut items = self.repository.queue(c, 0, count)?;
+        ensure!(items.len() == count, "queue batch cardinality");
+        if let Some(position) = items.iter().position(|item| matches!(item.body, db::HistoryBody::Revision(_))) {
+            if position == 0 {
+                let db::HistoryBody::Revision(body) = &items[0].body else { unreachable!() };
+                let revision = body.revision()?;
+                let chain = self.repository.revision_chain(db::revisions::Location::Contact(c), revision.original.event)?
+                    .unwrap_or(db::revisions::Chain::new(revision.original, None)?);
+                let active_scope = s.head.dialog.zip(s.head.epoch).map(|(dialog, epoch)|
+                    revisions::Scope::Direct { context:s.head.context, dialog, epoch });
+                if active_scope != Some(revision.original.scope) || !chain.may_extend(&revision, None) {
+                    self.commit(&s, db::RuntimeOperation::RetireRevision {
+                        context: c, fence: s.fence(now()?), request: items[0].request, sequence: items[0].sequence,
+                    }, Purpose2::Local, (0, 0))?;
+                    return Ok(true);
+                }
+                self.current_revision_support(&s, &current)?;
+                items.truncate(1);
+            } else {
+                items.truncate(position);
+            }
+        }
+        let count = items.len();
         let Ok(_permit) = self.window.reserve(c, count) else {
             return Ok(false);
         };
-        let items = self.repository.queue(c, 0, count)?;
-        ensure!(items.len() == count, "queue batch cardinality");
         let selected = self.selected(&s)?;
         let mut trial = self.native(c, &s)?;
         ensure!(self.trial_view.is_none(), "nested native batch");
@@ -479,6 +560,12 @@ impl Owner2 {
         );
         let selected = self.selected(&s)?;
         let event = wire::ParsedEvent2::parse(&raw)?;
+        if event.core().kind == revisions::DIRECT_KIND {
+            ensure!(self.leases[usize::from(c)].as_ref().is_some_and(|lease| {
+                super::group_transfer::supports_revisions(&lease.connection)
+            }), "Revision requires its negotiated ALPN");
+            self.current_revision_support(&s, &current)?;
+        }
         ensure!(
             event.core().role == 1 - s.head.role && wire::is_user_event(event.core().kind) && event.core().n > 0,
             "peer Text role"
@@ -636,9 +723,10 @@ impl Owner2 {
                     &self.device,
                 )?;
                 receipt.clone().verify(&verified, &selected, own)?;
-                let (text, attachment) = match body {
-                    db::HistoryBody::Text(text) => (text, None),
-                    db::HistoryBody::File(file) => (String::new(), Some(file)),
+                let (text, attachment, revision) = match body {
+                    db::HistoryBody::Text(text) => (text, None, None),
+                    db::HistoryBody::File(file) => (String::new(), Some(file), None),
+                    db::HistoryBody::Revision(revision) => (String::new(), None, Some(revision)),
                 };
                 rows.push(db::HistoryReadable2 {
                     source: pending.body,
@@ -647,6 +735,7 @@ impl Owner2 {
                     readable_author_ref: peer.reference(),
                     receiver_receipt: Some(receipt.raw().to_vec()),
                     attachment,
+                    revision,
                 });
                 events.push((event, private.guard()?.clone()));
             }

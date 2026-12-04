@@ -574,6 +574,8 @@ impl Owner2 {
             db::RuntimeOperation::Ready { .. } => "Ready",
             db::RuntimeOperation::Queue { .. } => "Queue",
             db::RuntimeOperation::QueueFile { .. } => "QueueFile",
+            db::RuntimeOperation::QueueRevision { .. } => "QueueRevision",
+            db::RuntimeOperation::RetireRevision { .. } => "RetireRevision",
             db::RuntimeOperation::Materialize { .. } => "Materialize",
             db::RuntimeOperation::AcceptPending { .. } => "AcceptPending",
             db::RuntimeOperation::Drain { .. } => "Drain",
@@ -595,11 +597,30 @@ impl Owner2 {
             .flatten();
         let mut closed_pair = false;
         let committed_wall = op.captured_wall().unwrap_or(s.profile.wall_high_water);
+        let revision_gate = match &op {
+            db::RuntimeOperation::QueueRevision { .. } | db::RuntimeOperation::RetireRevision { .. } => true,
+            db::RuntimeOperation::Materialize { rows, .. } | db::RuntimeOperation::Drain { rows, .. } => {
+                rows.iter().any(|row| row.revision.is_some())
+            }
+            _ => false,
+        };
         #[cfg(test)]
         let revoke_at_gate = std::mem::take(&mut self.test_revoke_lan_at_commit);
         let mut gate = || -> db::Result<()> {
             hooks::checkpoint(&format!("{name}.staged"),Some(c as u8),serde_json::json!({"root_generation":s.root_generation,"native_hash":s.head.native_hash.map(|id|hex(&id)),"native_generation":s.head.native_generation,"active":s.head.active}))
                 .map_err(|_|db::Error::PolicyRejected("verification gate controller"))?;
+            if revision_gate {
+                if self.stop.load(Ordering::Acquire) {
+                    return Err(db::Error::PolicyRejected("OwnerStopped"));
+                }
+                if hooks::load().map_or(true, |schedule| schedule.authority_read_failure) {
+                    return Err(db::Error::PolicyRejected("AuthorityReadFailure"));
+                }
+                let wall = now().map_err(|_| db::Error::PolicyRejected("ClockBlocked"))?;
+                if wall < self.clock_high_water.load(Ordering::Acquire) {
+                    return Err(db::Error::PolicyRejected("ClockBlocked"));
+                }
+            }
             #[cfg(test)]
             if revoke_at_gate && let Some(token) = &freshness {
                 token.revoke();
@@ -981,6 +1002,9 @@ impl Owner2 {
             .context("NeedAdmission")?;
         let result = (|| {
             let wall = now()?;
+            ensure!(!self.repository.revisions_required(db::revisions::Location::Contact(c), [0; 32])?
+                || super::group_transfer::supports_revisions(&lease.connection),
+                "Нужна новая версия собеседника");
             lease.check(
                 s,
                 wall,

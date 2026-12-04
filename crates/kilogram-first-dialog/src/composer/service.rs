@@ -71,6 +71,13 @@ enum Action {
     PrepareGroup { group: String, intent: GroupIntent },
     FinishGroup { group: String, intent: GroupIntent, receipt: Option<[u8; 32]> },
     RetireGroup { group: String, stamp: Option<Stamp> },
+    InitializeRevisions(String),
+    OpenEdit { address: EditAddress, target: EditTarget, text: Zeroizing<String> },
+    ContinueEdit { expected: EditSlot, address: EditAddress, target: EditTarget },
+    SaveEdit { key: String, stamp: Stamp, text: Zeroizing<String> },
+    PrepareEdit { key: String, original: OriginalRevision },
+    FinishEdit { key: String, original: OriginalRevision, resolution: RevisionResolution },
+    CloseEdit { key: String, stamp: Stamp },
 }
 enum Reply {
     Done,
@@ -135,6 +142,7 @@ impl Service {
                 generation: 0,
                 slots: vec![],
                 groups: vec![],
+                revisions: vec![],
                 problem: Some("Открываю черновики…".into()),
             }),
             changed,
@@ -376,6 +384,33 @@ impl Handle {
         self.call(Action::SaveGroup { group, stamp, text }).map(|_| ())
     }
 
+    pub fn initialize_revisions(&self, migration: String) -> Result<()> {
+        self.call(Action::InitializeRevisions(migration)).map(|_| ())
+    }
+
+    pub fn open_edit(&self, address: EditAddress, target: EditTarget, text: Zeroizing<String>) -> Result<()> {
+        self.call(Action::OpenEdit { address, target, text }).map(|_| ())
+    }
+    pub fn continue_edit(&self, expected: EditSlot, address: EditAddress, target: EditTarget) -> Result<()> {
+        self.call(Action::ContinueEdit { expected, address, target }).map(|_| ())
+    }
+
+    pub fn save_edit(&self, key: String, stamp: Stamp, text: Zeroizing<String>) -> Result<()> {
+        self.call(Action::SaveEdit { key, stamp, text }).map(|_| ())
+    }
+
+    pub fn prepare_edit(&self, key: String, original: OriginalRevision) -> Result<()> {
+        self.call(Action::PrepareEdit { key, original }).map(|_| ())
+    }
+
+    pub fn finish_edit(&self, key: String, original: OriginalRevision, resolution: RevisionResolution) -> Result<()> {
+        self.call(Action::FinishEdit { key, original, resolution }).map(|_| ())
+    }
+
+    pub fn close_edit(&self, key: String, stamp: Stamp) -> Result<()> {
+        self.call(Action::CloseEdit { key, stamp }).map(|_| ())
+    }
+
     pub fn prepare_group(&self, group: String, intent: GroupIntent) -> Result<()> {
         self.call(Action::PrepareGroup { group, intent }).map(|_| ())
     }
@@ -526,6 +561,7 @@ fn publish(
             generation: w.doc.generation,
             slots: w.doc.slots.values().cloned().collect(),
             groups: w.doc.groups.iter().flat_map(|groups| groups.slots.values().cloned()).collect(),
+            revisions: w.doc.revisions.iter().flat_map(|revisions| revisions.slots.values().cloned()).collect(),
             problem,
         },
         Err(e) => Snapshot {
@@ -535,6 +571,7 @@ fn publish(
             generation: 0,
             slots: vec![],
             groups: vec![],
+            revisions: vec![],
             problem: Some(e.clone()),
         },
     };
@@ -699,6 +736,34 @@ fn run(
     let result = (|| -> Result<Reply> {
         match action {
             Action::Reconcile => anyhow::bail!("Reconciliation dispatcher mismatch"),
+            Action::InitializeRevisions(token) => {
+                w.update(|doc| doc.initialize_revisions(token))?;
+                Ok(Reply::Done)
+            }
+            Action::OpenEdit { address, target, text } => {
+                w.update(|doc| doc.open_edit(address, target, text.as_str()))?;
+                Ok(Reply::Done)
+            }
+            Action::ContinueEdit { expected, address, target } => {
+                w.update(|doc| doc.continue_edit(&expected, address, target))?;
+                Ok(Reply::Done)
+            }
+            Action::SaveEdit { key, stamp, text } => {
+                w.update(|doc| doc.save_edit(&key, stamp, text.as_str()))?;
+                Ok(Reply::Done)
+            }
+            Action::PrepareEdit { key, original } => {
+                w.update(|doc| doc.prepare_edit(&key, original))?;
+                Ok(Reply::Done)
+            }
+            Action::FinishEdit { key, original, resolution } => {
+                w.update(|doc| doc.finish_edit(&key, original, resolution))?;
+                Ok(Reply::Done)
+            }
+            Action::CloseEdit { key, stamp } => {
+                w.update(|doc| doc.close_edit(&key, stamp))?;
+                Ok(Reply::Done)
+            }
             Action::InitializeGroups(migration) => {
                 canonical(&migration)?;
                 w.update(|doc| {

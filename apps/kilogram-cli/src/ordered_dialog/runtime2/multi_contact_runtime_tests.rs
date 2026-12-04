@@ -70,6 +70,10 @@ impl Drop for Accounts {
 }
 impl Accounts {
     async fn new() -> Result<Self> {
+        Self::with_revisions(false).await
+    }
+
+    async fn with_revisions(revisions: bool) -> Result<Self> {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.tmp/usable-peer-chat/native-accounts");
         std::fs::create_dir_all(&base)?;
@@ -102,10 +106,18 @@ impl Accounts {
         )?];
         for peer in 1..3 {
             let identity = &identities[peer];
+            let lock = kilogram_state::StateDirectoryLock::acquire(dir.path().join(format!("state-{peer}")))?;
+            if revisions {
+                repositories.push(db::RuntimeRepository::create_account(lock, db::AccountCreationClaim {
+                    account: *identity.root.account_id().as_bytes(),
+                    claim: [61 + peer as u8; 32],
+                    signing_secret: Zeroizing::new(identity.device.secret_bytes()),
+                    encryption_secret: Zeroizing::new(identity.encryption.secret_bytes()),
+                }, identity.enrollment()?, db::Config::default())?);
+                continue;
+            }
             repositories.push(db::RuntimeRepository::create(
-                kilogram_state::StateDirectoryLock::acquire(
-                    dir.path().join(format!("state-{peer}")),
-                )?,
+                lock,
                 db::CreationClaim {
                     account: *identity.root.account_id().as_bytes(),
                     claim: [61 + peer as u8; 32],
@@ -122,7 +134,7 @@ impl Accounts {
             let peer = &identities[pair + 1];
             let ids = contexts[pair];
             let invitation = wire::hash(b"native invitation", &ids.concat());
-            let relation = db::contacts::Relationship {
+            let mut relation = db::contacts::Relationship {
                 id: db::contacts::relationship_id(invitation, ids)?,
                 invitation,
                 contexts: ids,
@@ -136,29 +148,15 @@ impl Accounts {
                 retired: false,
                 renewing: false,
             };
-            let repo = &mut repositories[0];
-            let generation = repo.generation();
-            repo.account_commit(
-                generation,
-                [70 + pair as u8; 32],
-                db::AccountOperation::Register {
-                    relationship: relation.clone(),
-                    metadata: vec![pair as u8],
-                },
-                &mut || Ok(()),
-            )?;
-            let generation = repo.generation();
-            repo.account_commit(
-                generation,
-                [72 + pair as u8; 32],
-                db::AccountOperation::SaveRelationship {
-                    relationship: relation.id,
-                    expected_metadata: *blake3::hash(&[pair as u8]).as_bytes(),
-                    metadata: vec![pair as u8],
-                    transition: db::RelationshipTransition::StartInstall,
-                },
-                &mut || Ok(()),
-            )?;
+            register_test_relationship(&mut repositories[0], &relation, pair as u8)?;
+            if revisions {
+                relation.peer = Some(db::contacts::Peer {
+                    account: *a.root.account_id().as_bytes(),
+                    device: *a.device.device_id().as_bytes(),
+                    certificate: a.credential.cert_ref(),
+                });
+                register_test_relationship(&mut repositories[pair + 1], &relation, pair as u8)?;
+            }
             let mut roles = [a, peer];
             roles.sort_by_key(|i| i.device.device_id());
             for context in ids {
@@ -189,6 +187,11 @@ impl Accounts {
                 admin::install(&mut repositories[pair + 1], &final_artifact)?;
             }
         }
+        if revisions {
+            for repository in &mut repositories {
+                initialize_test_revisions(repository)?;
+            }
+        }
         let route = kilogram_transport_iroh::ordered2::RouteConfig2 {
             policy: kilogram_transport_iroh::RoutePolicy::DirectOnly,
             bind: Some("127.0.0.1:0".parse()?),
@@ -204,8 +207,16 @@ impl Accounts {
                 vec![0, 1]
             };
             let mut owner = Owner2::new(repo, route.clone().into(), enabled.clone())?;
+            if revisions {
+                owner.start_files(&dir.path().join(if node == 0 { "state-a".into() } else { format!("state-{node}") }))?;
+                owner.account_network_requested = true;
+            }
             // Same account lock/verified owner exists before the UDP bind.
-            let endpoint = transport::bind(&route).await?;
+            let endpoint = if revisions {
+                transport::bind_account_revisions(&route.clone().into(), false, false, true, true).await?
+            } else {
+                transport::bind(&route).await?
+            };
             let mut locators = Vec::new();
             for c in enabled {
                 locators.push(owner.rotate_locator(c, [90 + node as u8; 32], &endpoint.addr())?);
@@ -323,6 +334,225 @@ impl Accounts {
         println!("MULTI_CONTACT_NATIVE_CLEAN nodes=3 connections=0 handshakes=0 peers=0");
         Ok(())
     }
+}
+
+fn register_test_relationship(repo: &mut db::RuntimeRepository, relation: &db::contacts::Relationship, pair: u8) -> Result<()> {
+    repo.account_commit(repo.generation(), [70 + pair; 32], db::AccountOperation::Register {
+        relationship: relation.clone(), metadata: vec![pair],
+    }, &mut || Ok(()))?;
+    repo.account_commit(repo.generation(), [72 + pair; 32], db::AccountOperation::SaveRelationship {
+        relationship: relation.id, expected_metadata: *blake3::hash(&[pair]).as_bytes(),
+        metadata: vec![pair], transition: db::RelationshipTransition::StartInstall,
+    }, &mut || Ok(()))?;
+    Ok(())
+}
+
+fn initialize_test_revisions(repo: &mut db::RuntimeRepository) -> Result<()> {
+    let layout = repo.attachment_layout()?;
+    let capability = db::AttachmentUpgrade { source_generation: layout.generation, source_digest: layout.digest, token: [153; 32] };
+    repo.account_commit(layout.generation, capability.token, db::AccountOperation::InitializeAttachments(capability), &mut || Ok(()))?;
+    use db::{AccountOperation as Op, groups::GroupsUpgrade};
+    for (marker, layout, operation) in [
+        (154, db::RuntimeRepository::groups_layout as fn(&db::RuntimeRepository) -> db::Result<db::groups::Layout>, Op::InitializeGroups as fn(GroupsUpgrade) -> Op),
+        (155, db::RuntimeRepository::group_files_layout, Op::InitializeGroupFiles),
+        (156, db::RuntimeRepository::channels_layout, Op::InitializeChannels),
+        (157, db::RuntimeRepository::revisions_layout, Op::InitializeRevisions),
+    ] {
+        let layout = layout(repo)?;
+        let upgrade = GroupsUpgrade { source_generation: layout.generation, source_digest: layout.digest, token: [marker; 32] };
+        repo.account_commit(layout.generation, upgrade.token, operation(upgrade), &mut || Ok(()))?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn revision_history_pagination_direct_maximum_retained_conflict() -> Result<()> {
+    use crate::ordered_dialog::runtime2::revisions::pagination_tests as page;
+    use kilogram_protocol::revisions_v1 as rev;
+    let mut actors = Accounts::with_revisions(true).await?;
+    let result = async {
+        actors.wait(0, 0, 2).await?;
+        actors.wait(1, 0, 2).await?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !actors.handles[0].call(|owner| Ok(owner.repository.revision_feature(0)?.is_some())).await? {
+            ensure!(Instant::now() < deadline, "Revision feature negotiation did not complete");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        for (marker, text) in [(170, "Direct other original"), (171, "Direct original")] {
+            actors.handles[0].call(move |owner| owner.queue(0, [marker; 16], text.into())).await?;
+        }
+        actors.wait(1, 0, 4).await?;
+        let (original, other) = actors.handles[0].call(|owner| {
+            let rows = owner.repository.history(0, None, 2)?.items;
+            let original = rows.iter().find(|row| row.text == "Direct original").context("Original row")?.id;
+            let other = rows.iter().find(|row| row.text == "Direct other original").context("Other original")?.id;
+            Ok((owner.repository.direct_revision_original(0, original)?.context("Typed original")?, other))
+        }).await?;
+        let mut predecessor = original.event;
+        let mut expected = vec![page::row(original.event, 0, Some("Direct original"), false, "applied")];
+        for version in 1..=rev::MAX_EDITS {
+            let text = format!("Direct edit {version}");
+            let intent = rev::Revision { original, predecessor, version, request:[172 + version; 16],
+                edit_stamp:[172 + version; 32], audience:None, operation:rev::Operation::Edit(text.clone()) };
+            let request = intent.request;
+            actors.handles[0].call(move |owner| owner.queue_direct_revision(0, intent)).await?;
+            actors.wait(1, 0, 4 + u64::from(version)).await?;
+            predecessor = actors.handles[0].call(move |owner| {
+                owner.repository.request_body(0, request)?.and_then(|(outcome, _)| outcome.event).context("Applied edit")
+            }).await?;
+            expected.push(page::row(predecessor, version, Some(&text), false, "applied"));
+        }
+        let stale = actors.handles[1].call(move |owner| page::cursor(&owner.direct_version_history(0, original.event, 0, None)?)).await?;
+        let tail = actors.handles[0].call(move |owner| {
+            Ok(owner.trial_pagination_retractions(0, original, predecessor)?.into_iter()
+                .map(|event| (event.id(), event.raw().to_vec())).collect::<Vec<_>>())
+        }).await?;
+        let last = rev::MAX_EDITS + 1;
+        expected.push(page::row(tail[0].0, last, None, true, "withdrawn_by_conflict"));
+        let mut evidence = [tail[1].0, tail[2].0];
+        evidence.sort_unstable();
+        for event in evidence { expected.push(page::row(event, last, None, true, "conflict_evidence")); }
+        actors.handles[1].call(move |owner| {
+            for (event, raw) in tail {
+                assert_eq!(owner.ingest(0, raw, &Default::default(), false, None)?, event);
+                assert!(owner.drain(0)?);
+            }
+            let location = db::revisions::Location::Contact(0);
+            let chain = owner.repository.revision_chain(location, original.event)?.context("Direct conflict")?;
+            assert_eq!(chain.current(), predecessor);
+            assert_eq!(chain.conflict.context("Direct conflict evidence")?.evidence, evidence);
+            assert_eq!(owner.direct_version_projection(0, original.event)?["event"], hex(&predecessor));
+            assert!(owner.direct_version_history(0, original.event, 2, stale).is_err());
+            let first = owner.direct_version_history(0, original.event, 0, None)?;
+            assert!(owner.direct_version_history(0, other, 2, page::cursor(&first)?).is_err());
+            let wrong_scope = owner.repository.revision_cursor(db::revisions::Location::Contact(1), original.event, Some(&chain), 2)?;
+            assert!(owner.direct_version_history(0, original.event, 2, Some(wrong_scope)).is_err());
+            let pages = page::pages(original.event, &expected, |offset, cursor| owner.direct_version_history(0, original.event, offset, cursor))?;
+            let last_offset = expected.len() - 1;
+            let last_cursor = owner.repository.revision_cursor(location, original.event, Some(&chain), last_offset)?;
+            let one_row = owner.direct_version_history(0, original.event, last_offset, Some(last_cursor))?;
+            assert_eq!(one_row["versions"], serde_json::json!([pages[5]["versions"][1]]));
+            assert!(one_row["next"].is_null() && one_row["cursor"].is_null());
+            assert!(owner.repository.revision_cursor(location, other, Some(&chain), 2).is_err());
+            assert!(owner.direct_version_history(0, original.event, expected.len(), page::cursor(&pages[4])?).is_err());
+            owner.recover()?;
+            assert_eq!(page::pages(original.event, &expected, |offset, cursor| owner.direct_version_history(0, original.event, offset, cursor))?, pages);
+            println!("REVISION_HISTORY_PAGINATION direct rows={} pages={} final_event={} reopen=true stale_wrong_scope_wrong_original_end_refused=true flanks=two_proofs",
+                expected.len(), pages.len(), hex(&evidence[1]));
+            Ok(())
+        }).await
+    }.await;
+    let closed = actors.close().await;
+    result.and(closed)
+}
+
+#[cfg(all(feature = "verification-revision-fixture", debug_assertions))]
+#[tokio::test]
+async fn message_revisions_direct_terminal_releases_queue_without_spending_an_ordinal() -> Result<()> {
+    use kilogram_protocol::revisions_v1 as rev;
+    let mut actors = Accounts::with_revisions(true).await?;
+    let result = async {
+        actors.wait(0, 0, 2).await?;
+        actors.wait(1, 0, 2).await?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !actors.handles[0].call(|owner| Ok(owner.repository.revision_feature(0)?.is_some())).await? {
+            ensure!(Instant::now() < deadline, "Revision feature negotiation did not complete");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        actors.handles[0].call(|owner| owner.queue(0, [180; 16], "Direct original".into())).await?;
+        actors.wait(0, 0, 3).await?;
+        actors.wait(1, 0, 3).await?;
+        let (original, normal_ordinal, role) = actors.handles[0].call(|owner| {
+            let c = 0;
+            let snapshot = owner.snapshot(c)?;
+            let role = snapshot.head.role;
+            let epoch = snapshot.head.epoch.context("Active epoch")?;
+            let native = owner.repository.native(c)?.context("Initialized Native")?;
+            let mut original_page = owner.repository.history(c, None, 1)?;
+            let original_row = original_page.items.pop().context("Own original")?;
+            let original = owner.repository.direct_revision_original(c, original_row.id)?.context("Typed original")?;
+            let intent = rev::Revision { original, predecessor: original.event, version: 1, request: [181; 16],
+                edit_stamp: [183; 32], audience: None, operation: rev::Operation::Edit("Queued exact revision".into()) };
+            let frontier = owner.repository.frontiers(c)?;
+            let clean = owner.repository.credits()?.reserved[0];
+            owner.repository.verification_revision_quota(true)?;
+            let at_quota = owner.repository.generation();
+            let refusal = owner.queue_direct_revision(c, intent.clone()).expect_err("Direct admission exceeded shared revision quota");
+            assert!(matches!(refusal.downcast_ref::<db::Error>(), Some(db::Error::Quota)), "{refusal:#}");
+            assert_eq!(owner.repository.generation(), at_quota);
+            assert_eq!(owner.repository.counts(c)?.queued, 0);
+            assert_eq!(owner.repository.credits()?.reserved[0], clean);
+            assert!(owner.repository.verification_revision_reservation(c, original.event)?.is_none());
+            assert_eq!(owner.direct_revision_status(c, &intent)?["state"], "absent");
+            assert!(owner.repository.native(c)?.context("Quota Native")? == native);
+            owner.recover()?;
+            assert_eq!(owner.direct_revision_status(c, &intent)?["state"], "absent");
+            owner.repository.verification_revision_quota(false)?;
+            let queued = owner.queue_direct_revision(c, intent.clone())?;
+            assert_eq!(queued["state"], "queued");
+            assert!(queued["event"].is_null());
+            let tickets = owner.repository.queue(c, 0, 1)?;
+            assert_eq!(tickets[0].request, intent.request);
+            assert_eq!(queued["queue_sequence"], tickets[0].sequence);
+            assert_eq!(owner.repository.verification_revision_reservation(c, original.event)?.as_deref(), Some(intent.request.as_slice()));
+            assert_eq!(owner.repository.credits()?.reserved[0], clean + db::FRAME_CREDIT);
+
+            let before = owner.repository.generation();
+            let watermark = owner.clock_high_water.swap(now()? + 300, Ordering::AcqRel);
+            let transient = owner.materialize(c);
+            owner.clock_high_water.store(watermark, Ordering::Release);
+            assert!(transient.is_err());
+            assert_eq!(owner.repository.generation(), before);
+            assert_eq!(owner.direct_revision_status(c, &intent)?, queued);
+
+            // One controlled change to the selected scope, inside the same
+            // owner turn. No parallel writer can touch the fixture or Native.
+            let stale_epoch = wire::hash(b"revision fixture epoch", &epoch);
+            owner.repository.verification_revision_epoch(c, epoch, stale_epoch)?;
+            let retired = owner.materialize(c);
+            owner.repository.verification_revision_epoch(c, stale_epoch, epoch)?;
+            ensure!(retired?, "RetireRevision did not run");
+            let terminal = owner.direct_revision_status(c, &intent)?;
+            assert_eq!(terminal["state"], "terminal");
+            assert_eq!(terminal["queue_sequence"], queued["queue_sequence"]);
+            assert!(terminal["event"].is_null());
+            assert_eq!(owner.repository.counts(c)?.queued, 0);
+            assert!(owner.repository.verification_revision_reservation(c, original.event)?.is_none());
+            assert_eq!(owner.repository.credits()?.reserved[0], clean);
+            assert_eq!(owner.repository.frontiers(c)?.next, frontier.next);
+            assert_eq!(owner.repository.frontiers(c)?.tails, frontier.tails);
+            assert!(owner.repository.native(c)?.context("Retirement Native")? == native);
+
+            owner.recover()?;
+            assert_eq!(owner.direct_revision_status(c, &intent)?, terminal);
+            assert_eq!(owner.queue_direct_revision(c, intent.clone())?, terminal);
+            let mut other = intent;
+            other.operation = rev::Operation::Edit("Other typed intent".into());
+            assert!(owner.direct_revision_status(c, &other).is_err());
+            assert_eq!(owner.repository.history(c, None, 1)?.items[0].id, original.event);
+            let continuation = owner.repository.history(c, Some(&original_page.cursor), 1)?;
+            assert!(continuation.items.is_empty());
+            assert_eq!(continuation.frontiers, original_page.frontiers);
+            assert!(owner.direct_version_projection(c, original.event)?.is_null());
+
+            owner.queue(c, [182; 16], "Ordinary send after retirement".into())?;
+            Ok((original.event, frontier.next[usize::from(role)], role))
+        }).await?;
+        actors.wait(0, 0, 4).await?;
+        actors.wait(1, 0, 4).await?;
+        actors.handles[1].call(move |owner| {
+            let page = owner.repository.history(0, None, 6)?;
+            assert_eq!(page.items.len(), 2);
+            assert!(page.items.iter().any(|row| row.id == original && row.text == "Direct original"));
+            assert_eq!(owner.repository.source(0, role, normal_ordinal)?.context("Next ordinal")?.id,
+                page.items.iter().find(|row| row.text == "Ordinary send after retirement").context("Later delivery")?.id);
+            Ok(())
+        }).await?;
+        println!("MESSAGE_REVISIONS_DIRECT_RETIRE transient_queued=true terminal_exact_reopen=true frame_credit_restored=true reservation_removed=true no_ordinal_spent=true cursor_valid=true quota_rollback=true later_text_delivered=true");
+        Ok::<(), anyhow::Error>(())
+    }.await;
+    let closed = actors.close().await;
+    result.and(closed)
 }
 
 #[tokio::test]

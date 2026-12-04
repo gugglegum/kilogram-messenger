@@ -103,6 +103,78 @@ fn assert_no_plaintext(dir: &Path, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn message_revisions_dpapi_preserves_newer_equal_edit_across_late_reply_and_reopen() -> Result<()> {
+    use kilogram_protocol::{groups_v1::Peer, revisions_v1 as rev};
+    let fixture = Fixture::new()?;
+    let mut service = fixture.service()?;
+    let handle = service.handle.clone();
+    handle.initialize_revisions("a1".repeat(32))?;
+    let address = EditAddress::Direct(fixture.context.clone());
+    let target = EditTarget {
+        original: rev::Original {
+            scope: rev::Scope::Direct { context:[0x33;32], dialog:[0x45;32], epoch:[0x46;32] },
+            event: [0x47;32], author: rev::Author::Direct { role:0, peer:Peer {
+                account:[0x12;32], device:[0x13;32], certificate:[0x48;32],
+            }}, audience:None,
+        }, predecessor:[0x47;32], version:1, audience:None,
+    };
+    let x = "Защищённая редакция X 日本 👩‍💻";
+    handle.open_edit(address.clone(), target.clone(), Zeroizing::new(x.into()))?;
+    let initial = handle.snapshot().context("opened edit")?.revisions[0].clone();
+    let key = initial.key();
+    let original = OriginalRevision { stamp:initial.stamp,
+        intent:target.bind(initial.stamp, [0x49;16], rev::Operation::Edit(x.into())), state:RevisionResolution::Unknown };
+    handle.prepare_edit(key.clone(), original.clone())?;
+    assert!(handle.close_edit(key.clone(), initial.stamp).is_err());
+    let mut newer = initial.stamp;
+    newer.revision += 1;
+    handle.save_edit(key.clone(), newer, Zeroizing::new("Y".into()))?;
+    newer.revision += 1;
+    handle.save_edit(key.clone(), newer, Zeroizing::new(x.into()))?;
+    service.finish()?;
+    let mut service = fixture.service()?;
+    let handle = service.handle.clone();
+    handle.initialize_revisions("a1".repeat(32))?;
+    let reopened = handle.snapshot().context("reopened edit")?.revisions[0].clone();
+    assert_eq!(reopened.stamp, newer);
+    assert_eq!(reopened.text, x);
+    assert!(reopened.pending.as_ref() == Some(&original));
+    let successor = EditTarget { predecessor: [0x50;32], version: 2, ..target.clone() };
+    assert!(handle.continue_edit(reopened.clone(), address.clone(), successor.clone()).is_err());
+    handle.finish_edit(key.clone(), original.clone(), RevisionResolution::Event([0x50;32]))?;
+    handle.finish_edit(key.clone(), original.clone(), RevisionResolution::Absent)?;
+    let latest = handle.snapshot().context("confirmed edit")?.revisions[0].clone();
+    assert_eq!(latest.stamp, newer);
+    assert_eq!(latest.text, x);
+    assert_eq!(latest.pending.as_ref().context("original receipt")?.state, RevisionResolution::Event([0x50;32]));
+    assert!(handle.close_edit(key.clone(), initial.stamp).is_err());
+    assert!(handle.continue_edit(reopened, address.clone(), successor.clone()).is_err());
+    handle.continue_edit(latest, address, successor.clone())?;
+    let continued = handle.snapshot().context("new target")?.revisions[0].clone();
+    assert_eq!(continued.stamp, newer);
+    assert_eq!(continued.text, x);
+    assert_eq!(continued.target, successor);
+    assert!(continued.pending.is_none());
+    let next = OriginalRevision { stamp:newer,
+        intent:successor.bind(newer, [0x51;16], rev::Operation::Edit(x.into())), state:RevisionResolution::Unknown };
+    handle.prepare_edit(key.clone(), next.clone())?;
+    assert!(handle.finish_edit(key, original, RevisionResolution::Event([0x50;32])).is_err());
+    service.finish()?;
+    let mut service = fixture.service()?;
+    service.handle.initialize_revisions("a1".repeat(32))?;
+    let restored = service.handle.snapshot().context("continued after reopen")?.revisions
+        .into_iter().next().context("protected successor after reopen")?;
+    assert_eq!(restored.stamp, newer);
+    assert_eq!(restored.text, x);
+    assert_eq!(restored.target, successor);
+    assert!(restored.pending.as_ref() == Some(&next));
+    service.finish()?;
+    assert_no_plaintext(&fixture.binding.home.join("composer"), x.as_bytes())?;
+    println!("MESSAGE_REVISIONS_DPAPI same_bytes=true newer_stamp_retained=true unknown_reopen=true continued_same_stamp=true stale_refused=true late_original_refused=true ordinary_join=true");
+    Ok(())
+}
+
 // Models the presenter's required retention/retry of the LATEST immutable edit
 // after render-safe mailbox backpressure. No new send/request is allocated.
 fn save_latest(

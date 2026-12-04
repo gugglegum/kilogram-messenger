@@ -891,13 +891,20 @@ impl AccountDesktopApp {
             "group":draft.group,"stamp":draft.stamp,"text":draft.text,
             "pending":draft.pending.as_ref().map(|intent|json!({"head":intent.head,"request":intent.request,"stamp":intent.stamp}))
         })).collect::<Vec<_>>());
+        snapshot["revision_retraction"] = json!(self.revisions.retraction_preview());
+        snapshot["revision_slots"] = json!(view.composers.iter().flat_map(|snapshot| &snapshot.revisions).map(|slot| json!({
+            "address":slot.address,"event":slot.key(),"stamp":slot.stamp,"text":slot.text,
+            "pending":slot.pending.as_ref().map(|original|json!({"request":original.intent.request,"stamp":original.stamp,"state":original.state}))
+        })).collect::<Vec<_>>());
+        snapshot["revision_notice"] = json!(self.revisions.notice());
+        snapshot["revision_buffer"] = json!(self.revisions.buffer());
         q.snapshot(snapshot);
     }
 }
 
 fn attachment_history_row(row: &HistoryRow) -> Value {
     let mut value = json!({"event_id":row.event_id,"request_id":row.request_id,"role":row.role,
-        "ordinal":row.ordinal,"incoming":row.incoming,"text":row.text.as_str()});
+        "ordinal":row.ordinal,"incoming":row.incoming,"text":row.text.as_str(),"version":row.version});
     if let Some(file) = &row.attachment {
         value["attachment"] = json!({"id":file.id,"name":file.name,"size":file.size});
     }

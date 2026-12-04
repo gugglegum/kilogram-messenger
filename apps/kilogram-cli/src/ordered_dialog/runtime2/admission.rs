@@ -106,6 +106,8 @@ impl Owner2 {
         expected: Option<&Arc<LocatorPair2>>,
     ) -> Result<(u64, wire::ParsedFrame2, Option<AdmissionPermit2>)> {
         let (s, current) = self.require(c, false)?;
+        ensure!(!self.repository.revisions_required(db::revisions::Location::Contact(c), [0; 32])?
+            || super::group_transfer::supports_revisions(&connection), "Нужна новая версия собеседника");
         self.check_lan_admission(&s, &connection, expected)?;
         ensure!(
             Instant::now() < deadline && connection.close_reason().is_none(),

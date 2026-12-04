@@ -1306,6 +1306,50 @@ impl Owner2 {
         Ok(())
     }
 
+    pub(super) fn current_revision_support(&self, snapshot: &db::RuntimeSnapshot, current: &policy::Current2) -> Result<()> {
+        let raw = self.repository.revision_feature(snapshot.context_ordinal)?
+            .context("Собеседник ещё не подтвердил поддержку редакций")?;
+        let proof = FileFeatureProof1::decode_kind(&raw, FeatureKind::Revision)?;
+        let claims = proof.claims();
+        ensure!(claims == group_feature_claims(snapshot, current, claims.negotiation_binding)?
+            && claims.valid_at(now()?), "Разрешение для редакций изменилось или истекло");
+        proof.verify(current.peers.each_ref().map(|peer| peer.certificate().device_id()))?;
+        Ok(())
+    }
+
+    fn revision_link_claims(&mut self, link: &Link2) -> Result<(db::RuntimeSnapshot, policy::Current2, FeatureClaims)> {
+        ensure!(self.repository.revisions_layout()?.upgrade.is_some()
+            && self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+                super::group_transfer::supports_revisions(&lease.connection)
+            }), "Message revisions require Ready and the negotiated ALPN");
+        let (snapshot, current) = self.file_link(link)?;
+        let claims = group_feature_claims(&snapshot, &current, link.binding)?;
+        ensure!(claims.valid_at(now()?), "Message revisions lease expired");
+        Ok((snapshot, current, claims))
+    }
+
+    pub(super) fn offer_revision_support(&mut self, link: &Link2) -> Result<FileFeatureProof1> {
+        let (snapshot, _, claims) = self.revision_link_claims(link)?;
+        let mut proof = FileFeatureProof1::offer_kind(claims, FeatureKind::Revision);
+        proof.sign(usize::from(snapshot.head.role), &self.device)?;
+        Ok(proof)
+    }
+
+    pub(super) fn finish_revision_support(&mut self, link: &Link2, mut proof: FileFeatureProof1) -> Result<FileFeatureProof1> {
+        let (snapshot, current, expected) = self.revision_link_claims(link)?;
+        ensure!(proof.claims() == expected, "Message revisions proof claims changed");
+        let signers = current.peers.each_ref().map(|peer| peer.certificate().device_id());
+        let remote = usize::from(1 - snapshot.head.role);
+        proof.verify_signer(remote, signers[remote])?;
+        proof.sign(usize::from(snapshot.head.role), &self.device)?;
+        proof.verify(signers)?;
+        let bytes = proof.encode()?;
+        if self.repository.revision_feature(link.c)?.as_deref() != Some(bytes.as_slice()) {
+            self.change_file(Change::SaveRevisionFeature { context: link.c, proof: bytes })?;
+        }
+        Ok(proof)
+    }
+
     pub(super) fn offer_files(&mut self, link: &Link2, group: bool) -> Result<FileFeatureProof1> {
         self.file_io()?;
         let (snapshot, current) = self.file_link(link)?;

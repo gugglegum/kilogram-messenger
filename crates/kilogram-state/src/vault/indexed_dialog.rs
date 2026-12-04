@@ -28,6 +28,7 @@ mod contacts_root;
 #[path = "indexed_dialog/contacts_runtime.rs"]
 mod contacts_runtime;
 pub mod groups;
+pub mod revisions;
 pub mod group_attachments;
 pub use contacts_runtime::*;
 #[path = "indexed_dialog/credits.rs"]
@@ -73,6 +74,7 @@ pub use history::protocol2::{
 };
 pub use history::{HistoryPage, HistoryPosition};
 pub use history_cursor::HistoryCursor;
+pub use history_types::HistoryRevision;
 pub use history_types::{
     HistoryAttachment, HistoryAttachmentView, HistoryAuth, HistoryBody, HistoryCapture, HistoryExtras, HistoryInit, HistoryNativeTransition,
     HistoryOperation, HistoryParent, HistoryPending, HistoryReadStats, HistoryRepair,
@@ -301,6 +303,7 @@ enum RootLayout {
     RuntimeGroups10,
     RuntimeGroupFiles11,
     RuntimeChannels12,
+    RuntimeRevisions13,
 }
 impl RootLayout {
     fn is_contacts(self) -> bool {
@@ -316,7 +319,15 @@ impl RootLayout {
     }
 
     fn supports_group_files(self) -> bool {
-        matches!(self, Self::RuntimeGroupFiles11 | Self::RuntimeChannels12)
+        matches!(self, Self::RuntimeGroupFiles11) || self.supports_channels()
+    }
+
+    fn supports_channels(self) -> bool {
+        matches!(self, Self::RuntimeChannels12 | Self::RuntimeRevisions13)
+    }
+
+    fn supports_revisions(self) -> bool {
+        self == Self::RuntimeRevisions13
     }
 }
 
@@ -346,7 +357,7 @@ impl Root {
             RootLayout::Component5 => out.push(5),
             RootLayout::Runtime6 => out.extend_from_slice(b"\x06KGOD2RT\0\x00\x01"),
             RootLayout::Migrated7 => out.extend_from_slice(b"\x07KGOD2MG\0\x00\x01"),
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 => return self.encode_contacts(),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 => return self.encode_contacts(),
         }
         for id in [
             self.incarnation,
@@ -374,7 +385,7 @@ impl Root {
         if raw.len() > 32 * 1024 {
             return Err(Error::Integrity("anchor cap"));
         }
-        if matches!(raw.first(), Some(8..=12)) {
+        if matches!(raw.first(), Some(8..=13)) {
             return Self::decode_contacts(raw);
         }
         let mut r = Reader::new(raw);
@@ -495,7 +506,7 @@ impl Root {
                     return Err(Error::Integrity("migrated root layout"));
                 }
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 => return Err(Error::UnsupportedRuntimeProfile),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 => return Err(Error::UnsupportedRuntimeProfile),
         }
         let (used, reserved) = self.totals()?;
         for c in 0..2 {
@@ -617,6 +628,12 @@ enum CommitInput {
         context: u8,
         rows: Vec<PreparedReadable>,
     },
+    #[cfg(all(feature = "verification-revision-fixture", debug_assertions))]
+    RevisionEpochFixture { context: u8, expected: Id, replacement: Id },
+    #[cfg(all(feature = "verification-revision-fixture", debug_assertions))]
+    RevisionQuotaFixture(bool),
+    #[cfg(test)]
+    RevisionWaitingFixture(Vec<(revisions::Location, Id, revisions::Outcome)>),
 }
 impl IndexedDialogVault {
     pub fn create(lease: StateDirectoryLock, claim: CreationClaim, config: Config) -> Result<Self> {
@@ -1043,7 +1060,7 @@ impl IndexedDialogVault {
             RootLayout::Runtime6 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 => {
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
             RootLayout::Migrated7 => {
@@ -1055,6 +1072,13 @@ impl IndexedDialogVault {
                 )
             }
         };
+        #[cfg(all(feature = "verification-revision-fixture", debug_assertions))]
+        let purpose_matches = purpose_matches
+            || (self.root.layout.supports_revisions()
+                && matches!(&input, CommitInput::RevisionEpochFixture { .. } | CommitInput::RevisionQuotaFixture(_)));
+        #[cfg(test)]
+        let purpose_matches = purpose_matches
+            || (self.root.layout.supports_revisions() && matches!(&input, CommitInput::RevisionWaitingFixture(_)));
         if !purpose_matches {
             return Err(Error::RuntimeWriterRequired);
         }
@@ -1103,6 +1127,12 @@ impl IndexedDialogVault {
             }
             #[cfg(test)]
             CommitInput::HistoryFixture { context, .. } => w.history_fixture_check(*context)?,
+            #[cfg(all(feature = "verification-revision-fixture", debug_assertions))]
+            CommitInput::RevisionEpochFixture { .. } => {}
+            #[cfg(all(feature = "verification-revision-fixture", debug_assertions))]
+            CommitInput::RevisionQuotaFixture(_) => {}
+            #[cfg(test)]
+            CommitInput::RevisionWaitingFixture(_) => {}
         }
         if id == self.root.commit_id {
             if digest != self.root.request_digest {
@@ -1168,6 +1198,18 @@ impl IndexedDialogVault {
             CommitInput::HistoryFixture { context, rows } => {
                 w.history_fixture_apply(context, rows)?
             }
+            #[cfg(all(feature = "verification-revision-fixture", debug_assertions))]
+            CommitInput::RevisionEpochFixture { context, expected, replacement } => {
+                w.verification_revision_epoch(context, expected, replacement)?;
+            }
+            #[cfg(all(feature = "verification-revision-fixture", debug_assertions))]
+            CommitInput::RevisionQuotaFixture(fill) => w.verification_revision_quota(fill)?,
+            #[cfg(test)]
+            CommitInput::RevisionWaitingFixture(outcomes) => {
+                for (location, event, outcome) in outcomes {
+                    w.remember_revision_outcome(location, event, outcome)?;
+                }
+            }
         }
         for (key, charge) in &w.new_charge {
             if *charge > 0
@@ -1191,7 +1233,7 @@ impl IndexedDialogVault {
         // retain a separate 32 MiB arena while this single writer is in flight.
         let runtime_buffers = if matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12
+            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13
         ) {
             32 * 1024 * 1024
         } else {

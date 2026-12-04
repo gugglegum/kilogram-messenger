@@ -205,7 +205,11 @@ impl Record {
 pub enum Application {
     Text(group::Signed<group::Event>),
     File(group::Signed<files::FileEvent>),
+    Revision(group::Signed<kilogram_protocol::revisions_v1::Event>),
 }
+
+#[derive(Clone, Copy)]
+enum HistoryKind { Text, File, Revision }
 
 #[derive(Clone, Copy)]
 pub struct EventHeader<'a> {
@@ -242,6 +246,16 @@ impl Application {
                 previous: event.data.previous,
                 parents: &event.data.parents,
             },
+            Self::Revision(event) => EventHeader {
+                group: event.data.group,
+                head: event.data.head,
+                member: event.data.member,
+                request: event.data.revision.request,
+                author: event.author,
+                sequence: event.data.sequence,
+                previous: event.data.previous,
+                parents: &event.data.parents,
+            },
         }
     }
 
@@ -249,6 +263,15 @@ impl Application {
         match self {
             Self::Text(event) => group::event_id(event),
             Self::File(event) => files::event_id(event),
+            Self::Revision(event) => kilogram_protocol::revisions_v1::Event::id(event),
+        }
+    }
+
+    fn kind(&self) -> HistoryKind {
+        match self {
+            Self::Text(_) => HistoryKind::Text,
+            Self::File(_) => HistoryKind::File,
+            Self::Revision(_) => HistoryKind::Revision,
         }
     }
 }
@@ -275,13 +298,20 @@ pub struct History {
     pub deliveries: group::Limited<(group::Peer, group::Delivery), { group::MEMBERS }>,
 }
 impl History {
-    fn decode(raw: &[u8], file: bool) -> Result<Self> {
-        let (event, height, waiting, deliveries) = if file {
-            let row: LegacyHistory<files::FileEvent> = decode(raw)?;
-            (Application::File(row.event), row.height, row.waiting, row.deliveries)
-        } else {
-            let row: LegacyHistory<group::Event> = decode(raw)?;
-            (Application::Text(row.event), row.height, row.waiting, row.deliveries)
+    fn decode(raw: &[u8], kind: HistoryKind) -> Result<Self> {
+        let (event, height, waiting, deliveries) = match kind {
+            HistoryKind::File => {
+                let row: LegacyHistory<files::FileEvent> = decode(raw)?;
+                (Application::File(row.event), row.height, row.waiting, row.deliveries)
+            }
+            HistoryKind::Text => {
+                let row: LegacyHistory<group::Event> = decode(raw)?;
+                (Application::Text(row.event), row.height, row.waiting, row.deliveries)
+            }
+            HistoryKind::Revision => {
+                let row: LegacyHistory<kilogram_protocol::revisions_v1::Event> = decode(raw)?;
+                (Application::Revision(row.event), row.height, row.waiting, row.deliveries)
+            }
         };
         Ok(Self { event, height, waiting, deliveries })
     }
@@ -409,8 +439,12 @@ struct LegacyOriginals {
     originals: group::Limited<Id, { HISTORY_LIMIT + GAP_LIMIT }>,
 }
 
-fn history_key(id: Id, event: Id, file: bool) -> Result<Key> {
-    let event = if file { group::digest(b"vault-file-history-v1", &event) } else { event };
+fn history_key(id: Id, event: Id, kind: HistoryKind) -> Result<Key> {
+    let event = match kind {
+        HistoryKind::Text => event,
+        HistoryKind::File => group::digest(b"vault-file-history-v1", &event),
+        HistoryKind::Revision => group::digest(b"vault-revision-history-v1", &event),
+    };
     scoped(Namespace::GroupHistory, id, event)
 }
 
@@ -467,6 +501,12 @@ impl RuntimeRepository {
     pub fn channels_layout(&self) -> Result<Layout> {
         let mut layout = self.group_files_layout()?;
         layout.upgrade = self.store.root.contacts.as_ref().and_then(|r| r.channel_upgrade.clone());
+        Ok(layout)
+    }
+
+    pub fn revisions_layout(&self) -> Result<Layout> {
+        let mut layout = self.channels_layout()?;
+        layout.upgrade = self.store.root.contacts.as_ref().and_then(|r| r.revision_upgrade.clone());
         Ok(layout)
     }
 
@@ -583,22 +623,23 @@ impl RuntimeRepository {
     }
 
     pub fn group_transition(&self, id: Id, digest: Id) -> Result<group::Signed<group::Transition>> {
-        self.read_groups(|work| {
-            work.get(transition_key(id, digest)?)?
-                .ok_or(Error::Integrity("missing group transition"))
-                .and_then(|bytes| decode(&bytes))
-        })
+        self.read_groups(|work| work.group_transition_exact(id, digest))
     }
 }
 
 impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [u8], &'static [u8]>>
     Work<'_, N, V>
 {
+    pub(super) fn group_transition_exact(&mut self, id: Id, digest: Id) -> Result<group::Signed<group::Transition>> {
+        self.get(transition_key(id, digest)?)?
+            .ok_or(Error::Integrity("missing group transition"))
+            .and_then(|bytes| decode(&bytes))
+    }
     pub(super) fn application_history(&mut self, group: Id, event: Id) -> Result<Option<(Key, History)>> {
-        for file in [false, true] {
-            let key = history_key(group, event, file)?;
+        for kind in [HistoryKind::Text, HistoryKind::File, HistoryKind::Revision] {
+            let key = history_key(group, event, kind)?;
             if let Some(raw) = self.get(key)? {
-                let row = History::decode(&raw, file)?;
+                let row = History::decode(&raw, kind)?;
                 if row.event.header().group != group || row.event.id().ok() != Some(event) {
                     return Err(Error::Integrity("group history binding"));
                 }
@@ -677,6 +718,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 .chain(record.gaps.iter().copied())
                 .take(ARCHIVE_BATCH)
                 .collect();
+            let mut revision_heads = BTreeSet::new();
             for event in &events {
                 let (destination, row) = self.application_history(id, *event)?.ok_or(Error::Conflict)?;
                 if row.unconfirmed() != 0 {
@@ -692,10 +734,17 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 }
                 self.remove(sequence_key(id, header.head, header.member, header.sequence)?)?;
                 self.forget_application_original(header, *event)?;
+                if self.root.layout.supports_revisions() {
+                    self.clear_archived_revision(id, *event)?;
+                    revision_heads.insert((header.head.epoch, header.head.id));
+                }
                 if matches!(&row.event, Application::File(_)) {
                     self.remove_group_file_history(id, *event)?;
                 }
                 self.remove(destination)?;
+            }
+            for (epoch, id_at_epoch) in revision_heads {
+                self.clear_archived_revision_head(id, group::Head { epoch, id: id_at_epoch }, false)?;
             }
             record
                 .events
@@ -710,6 +759,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             let channel = record.kind()? == kilogram_protocol::channels_v1::Kind::Channel;
             for (head, _, digest) in record.transitions.iter().filter(|row| transitions.contains(&row.2)) {
                 self.remove(transition_key(id, *digest)?)?;
+                if self.root.layout.supports_revisions() { self.clear_archived_revision_head(id, *head, false)?; }
                 if channel {
                     self.remove_channel_epoch(id, *head)?;
                 }
@@ -718,6 +768,10 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 .transitions
                 .retain(|(_, _, digest)| !transitions.contains(digest));
             if record.events.is_empty() && record.gaps.is_empty() && record.transitions.is_empty() {
+                if self.root.layout.supports_revisions() {
+                    self.clear_archived_revision_head(id, record.head, false)?;
+                    self.clear_archived_revision_head(id, record.head, true)?;
+                }
                 self.remove_group_file_epoch(id)?;
                 if channel {
                     self.remove_channel_epoch(id, record.head)?;
@@ -881,7 +935,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         }
         use kilogram_protocol::channels_v1::Kind;
         let kind = record.kind()?;
-        if kind == Kind::Channel && self.root.layout != RootLayout::RuntimeChannels12 {
+        if kind == Kind::Channel && !self.root.layout.supports_channels() {
             return Err(Error::UnsupportedRuntimeProfile);
         }
         let mut active = usize::from(matches!(record.phase, Phase::Active | Phase::Joining));
@@ -906,6 +960,10 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                         kilogram_protocol::channels_v1::PUBLICATION, group::MAX_APPLICATION),
                     Application::File(event) => files::FileEvent::verify_channel_author(
                         event, record.genesis.data.creator),
+                    Application::Revision(event) => event.verify(
+                        record.genesis.data.creator.device, kilogram_protocol::revisions_v1::CHANNEL_EVENT,
+                        group::MAX_APPLICATION,
+                    ),
                 };
                 let already_stored = self.application_history(record.id(), row.event.id()
                     .map_err(|_| Error::Integrity("channel event ID"))?)?.is_some();
@@ -957,8 +1015,32 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             } {
                 return Err(Error::Conflict);
             }
-            let destination = history_key(id, event_id, matches!(event.event, Application::File(_)))?;
-            if let Some((existing, previous)) = self.application_history(id, event_id)? {
+            let destination = history_key(id, event_id, event.event.kind())?;
+            let previous = self.application_history(id, event_id)?;
+            if self.root.layout.supports_revisions() && previous.is_none()
+                && header.head == operation.record.head
+                && matches!(event.event, Application::Text(_) | Application::Revision(_))
+            {
+                let tag = self.group_revision_tag(&operation.record)?;
+                self.keep_revision_roster(id, header.head, &tag)?;
+            }
+            if let Application::Revision(revision) = &event.event
+                && previous.as_ref().is_none_or(|(_, row)| row.waiting)
+            {
+                let location = super::revisions::Location::Group(id);
+                let stream = if operation.record.kind()? == kilogram_protocol::channels_v1::Kind::Channel {
+                    [0; 32]
+                } else {
+                    header.head.id
+                };
+                self.require_revisions(location, stream)?;
+                if !event.waiting {
+                    let local = operation.request.as_ref().is_some_and(|request| request.event == event_id);
+                    let outcome = self.apply_group_revision(&operation.record, revision, event_id, local)?;
+                    self.remember_revision_outcome(location, event_id, outcome)?;
+                }
+            }
+            if let Some((existing, previous)) = previous {
                 if existing != destination || previous.event != event.event {
                     return Err(Error::Conflict);
                 }
@@ -984,13 +1066,26 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             self.put(destination, &encode(event)?, 0, true)?;
         }
         for event in operation.abandoned {
-            let (destination, previous) = self.application_history(id, event)?.ok_or(Error::Conflict)?;
+            let (destination, mut previous) = self.application_history(id, event)?.ok_or(Error::Conflict)?;
             let header = previous.event.header();
             if !previous.waiting
                 || operation.record.gaps.contains(&event)
                 || header.head == operation.record.head
             {
                 return Err(Error::Conflict);
+            }
+            if matches!(previous.event, Application::Revision(_)) {
+                self.remember_revision_outcome(super::revisions::Location::Group(id), event,
+                    super::revisions::Outcome::Inapplicable)?;
+                // The old OpenMLS epoch cannot unlock this dependency. Keep
+                // its already authenticated source in the reserved history
+                // position, with a terminal outcome instead of a visible row.
+                let audit = Position { epoch: header.head.epoch, height: 0, event };
+                let position = operation.record.events.binary_search(&audit).err().ok_or(Error::Conflict)?;
+                operation.record.events.insert(position, audit).map_err(|_| Error::Quota)?;
+                previous.waiting = false;
+                self.put(destination, &encode(&previous)?, 0, true)?;
+                continue;
             }
             self.remove(sequence_key(id, header.head, header.member, header.sequence)?)?;
             self.forget_application_original(header, event)?;
@@ -1003,6 +1098,9 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 .unconfirmed
                 .checked_sub(previous.unconfirmed())
                 .ok_or(Error::Integrity("group delivery count underflow"))?;
+        }
+        if self.root.layout.supports_revisions() {
+            self.reconcile_group_revision_dependencies(&operation.record)?;
         }
         if let Some(request) = operation.request {
             let row = operation.history.iter().find(|row| {
@@ -1102,6 +1200,12 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 .any(|entry| entry.2 == digest)
             {
                 return Err(Error::Conflict);
+            }
+            if self.root.layout.supports_revisions() {
+                let parent = self.group_transition_exact(id, digest)?.data.parent;
+                if !operation.record.events.iter().any(|entry| entry.epoch == parent.epoch) {
+                    self.clear_archived_revision_head(id, parent, false)?;
+                }
             }
             self.remove(transition_key(id, digest)?)?;
         }

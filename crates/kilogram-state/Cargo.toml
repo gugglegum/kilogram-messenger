@@ -10,6 +10,8 @@ publish = false
 [features]
 # Explicit opt-in for offline Windows verification; not part of default builds.
 verification-state-lock-adoption = ["dep:winapi-util"]
+# Used by the opt-in disposable Direct revision retirement test.
+verification-revision-fixture = []
 
 [dependencies]
 argon2.workspace = true

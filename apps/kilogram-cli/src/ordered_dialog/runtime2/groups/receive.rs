@@ -79,6 +79,9 @@ impl Owner2 {
         let channel_protocol = self.leases[usize::from(context)].as_ref().is_some_and(|lease| {
             super::super::group_transfer::supports_channels(&lease.connection)
         });
+        let revisions_protocol = self.leases[usize::from(context)].as_ref().is_some_and(|lease| {
+            super::super::group_transfer::supports_revisions(&lease.connection)
+        });
         let offset = (if hint_turn { *starting / 8 } else { *starting }) % records.len();
         records.rotate_left(offset);
         for record in records {
@@ -92,12 +95,16 @@ impl Owner2 {
                 return Ok(None);
             }
             if record.kind()? == Kind::Channel {
+                if !revisions_protocol && self.repository.revisions_required(db::revisions::Location::Group(record.id()), [0; 32])? {
+                    continue;
+                }
                 if let Some(packet) = self.channel_outgoing_for(&record, target, wall)? {
                     return Ok(Some(packet));
                 }
                 continue;
             }
-            let application_allowed = file_protocol || !self.repository.group_has_file_epoch(record.id(), record.head)?;
+            let application_allowed = (file_protocol || !self.repository.group_has_file_epoch(record.id(), record.head)?)
+                && (revisions_protocol || !self.repository.revisions_required(db::revisions::Location::Group(record.id()), record.head.id)?);
             let selected = record
                 .debts
                 .iter()
@@ -168,6 +175,21 @@ impl Owner2 {
         packet: Packet,
     ) -> Result<Option<Packet>> {
         let from = self.group_link(link)?;
+        let revision_protocol = self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+            super::super::group_transfer::supports_revisions(&lease.connection)
+        });
+        let location = db::revisions::Location::Group(packet.data.group);
+        if !revision_protocol {
+            ensure!(!matches!(&packet.data.payload, Payload::Revision { .. }) &&
+                !matches!(&packet.data.payload, Payload::ChannelPublication { header, .. }
+                    if header.data.kind == channel::PublicationKind::Revision),
+                "Revision requires its negotiated ALPN");
+            if self.packet_kind(&packet)? == Kind::Channel {
+                ensure!(!self.repository.revisions_required(location, [0; 32])?, "Для канала нужна версия с редакциями");
+            } else if matches!(&packet.data.payload, Payload::Text { .. } | Payload::File { .. }) {
+                ensure!(!self.repository.revisions_required(location, packet.data.head.id)?, "Для этой эпохи нужна версия с редакциями");
+            }
+        }
         if self.packet_kind(&packet)? == Kind::Channel {
             ensure!(
                 self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
@@ -223,7 +245,7 @@ impl Owner2 {
         ensure!(
             target == own.device
                 || target == [0; 32]
-                    && matches!(payload, Payload::Text { .. } | Payload::File { .. } | Payload::Advance(_)
+                    && matches!(payload, Payload::Text { .. } | Payload::File { .. } | Payload::Revision { .. } | Payload::Advance(_)
                         | Payload::ChannelPublication { .. }),
             "Group frame recipient"
         );
@@ -244,7 +266,7 @@ impl Owner2 {
                 | Payload::ChannelWindowExhausted(_)
             );
             ensure!(!publisher_only || from == publisher, "Only the publisher may issue this channel frame");
-            ensure!(!matches!(payload, Payload::Readiness { .. } | Payload::Text { .. } | Payload::File { .. }),
+            ensure!(!matches!(payload, Payload::Readiness { .. } | Payload::Text { .. } | Payload::File { .. } | Payload::Revision { .. }),
                 "Group-only frame in a channel");
             if let Payload::ChannelCursor(cursor) = &payload {
                 ensure!(cursor.head == head, "Channel cursor and frame head differ");
@@ -693,6 +715,10 @@ impl Owner2 {
                         delivery = self.receive_group_file(&mut next, from, head, id, &ciphertext)?;
                         event = Some(id);
                     }
+                    Payload::Revision { event: revision_id, ciphertext } => {
+                        delivery = self.receive_group_revision(&mut next, from, head, revision_id, &ciphertext)?;
+                        event = Some(revision_id);
+                    }
                     Payload::ChannelPublication { header, ciphertext } => {
                         ensure!(header.data.head == head, "Channel publication route");
                         event = Some(self.receive_channel_publication(&mut next, header, wire_id, &ciphertext)?);
@@ -1135,6 +1161,7 @@ impl Owner2 {
             return Ok(());
         }
         self.conversation_known(current, &offer.audience)?;
+        self.require_channel_revision_audience(current, &offer.audience)?;
         ensure!(
             offer.head == current.head && offer.expires > now()?,
             "Group invitation expired"

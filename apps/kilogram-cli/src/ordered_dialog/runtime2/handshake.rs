@@ -437,6 +437,7 @@ impl Owner2 {
         let mut steps = vec![db::RuntimeGenesisStep {
             row: db::HistoryReadable2 {
                 attachment: None,
+                revision: None,
                 source: raw,
                 text: String::new(),
                 auth: auth(&[&originals[peer]]),

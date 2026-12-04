@@ -227,7 +227,7 @@ pub(in crate::vault::indexed_dialog) fn read_event2(raw: &[u8]) -> Result<EventF
     yes(
         c[0].uint()? == 2
             && c[5].uint()? <= 1
-            && (1..=4).contains(&c[9].uint()?)
+            && (1..=u64::from(kilogram_protocol::revisions_v1::DIRECT_KIND)).contains(&c[9].uint()?)
             && h[0].uint()? <= 1,
         "Core/header fields",
     )?;

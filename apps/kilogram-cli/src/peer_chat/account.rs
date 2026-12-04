@@ -510,6 +510,7 @@ pub(super) async fn run(
         if profile.header.groups.as_ref().is_some_and(|group| group.ready) {
             prepare_group_files(&host.client, &mut profile).await?;
             prepare_channels(&host.client, &mut profile).await?;
+            prepare_revisions(&host.client, &mut profile, host.composer()?).await?;
         }
         let loading = host.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
@@ -689,4 +690,31 @@ async fn prepare_channels(client: &Client3, profile: &mut Profile) -> Result<()>
     let completed = client.command(json!({"op":"initialize-channels","token":pending.token})).await?;
     ensure!(completed["upgrade"] == expected, "Channel initialization readback mismatch");
     profile.finish_channels(&pending)
+}
+
+async fn prepare_revisions(client: &Client3, profile: &mut Profile,
+    composer: kilogram_first_dialog::composer::Handle) -> Result<()> {
+    let layout = client.command(json!({"op":"revisions-layout"})).await?;
+    let pending = match profile.header.revisions.clone() {
+        Some(header) => header,
+        None => {
+            ensure!(layout["upgrade"].is_null(), "Missing message revisions profile fence");
+            profile.begin_revisions(
+                layout["generation"].as_u64().context("Message revisions predecessor generation")?,
+                layout["digest"].as_str().context("Message revisions predecessor digest")?.to_owned(),
+            )?
+        }
+    };
+    let expected = json!({"source_generation":pending.source_generation,"source_digest":pending.source_digest,"token":pending.token});
+    if pending.ready {
+        ensure!(layout["upgrade"] == expected, "Message revisions profile/DB fence mismatch");
+        let token = pending.token.clone();
+        tokio::task::spawn_blocking(move || composer.initialize_revisions(token)).await??;
+        return Ok(());
+    }
+    let completed = client.command(json!({"op":"initialize-revisions","token":pending.token})).await?;
+    ensure!(completed["upgrade"] == expected, "Message revisions initialization readback mismatch");
+    let token = pending.token.clone();
+    tokio::task::spawn_blocking(move || composer.initialize_revisions(token)).await??;
+    profile.finish_revisions(&pending)
 }

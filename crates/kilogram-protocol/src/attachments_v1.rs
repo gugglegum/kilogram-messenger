@@ -97,6 +97,7 @@ pub enum FileFrameHeader {
     GroupVerified(group::Signed<group_file::Verified>),
     GroupAckStored(group_file::PartRequest),
     ChannelFeature(Vec<u8>),
+    RevisionFeature(Vec<u8>),
 }
 
 const VERIFIED_SIGN: &[u8] = b"kg:od2:file-verified/v1\0";
@@ -199,6 +200,8 @@ impl FileFrameHeader {
             Self::GroupAckStored(request) => (11, group_request(*request)?),
             Self::ChannelFeature(raw) if raw.len() <= PROOF_CAP => (12, b(raw)),
             Self::ChannelFeature(_) => return Err(Error::Invalid("channel feature frame length")),
+            Self::RevisionFeature(raw) if raw.len() <= PROOF_CAP => (13, b(raw)),
+            Self::RevisionFeature(_) => return Err(Error::Invalid("revision feature frame length")),
         };
         Ok(a([u(VERSION), u(tag), body]))
     }
@@ -241,6 +244,7 @@ impl FileFrameHeader {
                 .map_err(|_| Error::Invalid("group file verification"))?),
             11 => Self::GroupAckStored(parse_group_request(&fields[2])?),
             12 => Self::ChannelFeature(fields[2].bytes()?.to_vec()),
+            13 => Self::RevisionFeature(fields[2].bytes()?.to_vec()),
             _ => return Err(Error::Invalid("file frame kind")),
         };
         frame.value()?;
@@ -353,6 +357,7 @@ pub enum FeatureKind {
     Direct,
     Group,
     Channel,
+    Revision,
 }
 
 impl FileFeatureProof1 {
@@ -418,6 +423,7 @@ impl FileFeatureProof1 {
                 FeatureKind::Direct => PROOF_SIGN,
                 FeatureKind::Group => b"kg:group:file-support/v1\0",
                 FeatureKind::Channel => b"kg:channel:support/v1\0",
+                FeatureKind::Revision => b"kg:revision:support/v1\0",
             },
             &a([u(role as u64), self.claims.value()]),
             PROOF_CAP,
@@ -447,6 +453,7 @@ impl FileFeatureProof1 {
             FeatureKind::Direct => PROOF_ID,
             FeatureKind::Group => b"kg:group:file-support-id/v1\0",
             FeatureKind::Channel => b"kg:channel:support-id/v1\0",
+            FeatureKind::Revision => b"kg:revision:support-id/v1\0",
         };
         Ok(hash(label, &self.encode()?))
     }

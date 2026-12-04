@@ -340,6 +340,11 @@ async fn archive(host: &Host, port: &Port, shown: &PresentedGroup) -> Result<Str
         port.group_authorized(shown) && card.can_archive,
         "Показанный архив изменился"
     );
+    let composer = host.composer()?;
+    let edits = composer.snapshot().filter(|snapshot|snapshot.available).context("Редакции недоступны")?;
+    ensure!(edits.revisions.iter().all(|edit| !matches!(&edit.address,
+        kilogram_first_dialog::composer::EditAddress::Group { id, .. } if id == &card.id)),
+        "Проверьте исходные редакции и закройте редактор перед удалением архива");
     let slot = draft(host, &card.id)?;
     ensure!(
         slot.as_ref().is_none_or(|slot| slot.pending.is_none()),
@@ -353,7 +358,6 @@ async fn archive(host: &Host, port: &Port, shown: &PresentedGroup) -> Result<Str
     if state["done"] == true {
         return Ok("Архив уже удалён".into());
     }
-    let composer = host.composer()?;
     let id = card.id.clone();
     tokio::task::spawn_blocking(move || composer.retire_group(id, slot.map(|slot| slot.stamp)))
         .await??;

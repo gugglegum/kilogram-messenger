@@ -366,17 +366,27 @@ async fn admit_a(
         handle.call(move |owner| dial_peer(owner, c)).await?;
     let deadline = hint_deadline.map_or(deadline, |end| deadline.min(end));
     handle.diagnostics.stage(c, DialStage::Connect);
-    let (enable_files, fenced, enable_groups, enable_group_files, enable_channels) = handle.call(move |owner| {
+    let (enable_files, fenced, enable_groups, enable_group_files, enable_channels, enable_revisions, revision_required) = handle.call(move |owner| {
         let groups = owner.repository.groups_layout().is_ok_and(|layout| layout.upgrade.is_some());
         let files = owner.files.is_some();
         let group_files = files && groups && c % 2 == 0
             && owner.repository.group_files_layout().is_ok_and(|layout| layout.upgrade.is_some());
         let channels = c % 2 == 0 && owner.repository.channels_layout().is_ok_and(|layout| layout.upgrade.is_some());
-        Ok((files, owner.repository.file_feature_id(c)?.is_some(), groups && c % 2 == 0, group_files, channels))
+        let revisions = owner.repository.revisions_layout().is_ok_and(|layout| layout.upgrade.is_some());
+        let revision_required = owner.repository.revisions_required(db::revisions::Location::Contact(c), [0; 32])?;
+        ensure!(!revision_required || revisions, "Message revisions profile is not Ready");
+        Ok((files, owner.repository.file_feature_id(c)?.is_some(), groups && c % 2 == 0, group_files, channels, revisions, revision_required))
     }).await?;
     let connection = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline.min(Instant::now() + Duration::from_secs(15))),
         async {
+            if enable_revisions {
+                match endpoint.connect(remote.clone(), kilogram_protocol::revisions_v1::ALPN).await {
+                    Ok(connection) => return Ok(connection),
+                    Err(error) if !revision_required && unsupported_files_alpn(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
             if enable_channels {
                 match endpoint.connect(remote.clone(), kilogram_protocol::channels_v1::ALPN).await {
                     Ok(connection) => return Ok(connection),
@@ -508,12 +518,16 @@ async fn admit_b(
         .call(move |owner| {
             let c = owner.slot(id)?;
             ensure!(group_transfer::supports_files(&conn) || owner.repository.file_feature_id(c)?.is_none(), "File-enabled context requires its negotiated ALPN");
+            let revisions = group_transfer::supports_revisions(&conn);
+            if revisions {
+                ensure!(owner.repository.revisions_layout()?.upgrade.is_some(), "Message revisions profile is not Ready");
+            }
             if group_transfer::supports_channels(&conn) {
                 ensure!(owner.repository.channels_layout()?.upgrade.is_some(), "Channel profile is not Ready");
             } else if group_transfer::supports_group_files(&conn) {
                 ensure!(owner.files.is_some() && owner.repository.group_files_layout()?.upgrade.is_some(), "Group files profile is not Ready");
             }
-            if group_transfer::supports_groups(&conn) {
+            if group_transfer::supports_groups(&conn) && (!revisions || c % 2 == 0) {
                 ensure!(owner.repository.groups_layout()?.upgrade.is_some() && c % 2 == 0, "Group ALPN has no active primary context");
             }
             ensure!(owner.snapshot(c)?.head.role == 1, "B listener role");

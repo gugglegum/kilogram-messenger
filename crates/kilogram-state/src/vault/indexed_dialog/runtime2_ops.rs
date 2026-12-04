@@ -177,6 +177,8 @@ impl RuntimeOperation {
             | Self::Ready { context, fence, .. }
             | Self::Queue { context, fence, .. }
             | Self::QueueFile { context, fence, .. }
+            | Self::QueueRevision { context, fence, .. }
+            | Self::RetireRevision { context, fence, .. }
             | Self::Materialize { context, fence, .. }
             | Self::AcceptPending { context, fence, .. }
             | Self::Drain { context, fence, .. }
@@ -215,6 +217,17 @@ impl<
         Ok(())
     }
 
+    #[cfg(all(feature = "verification-revision-fixture", debug_assertions))]
+    pub(in crate::vault::indexed_dialog) fn verification_revision_epoch(&mut self, c: u8, expected: Id, replacement: Id) -> Result<()> {
+        let mut head = self.rt_head(c)?;
+        Self::rt_active(&head)?;
+        if head.epoch != Some(expected) || replacement == expected || replacement == [0; 32] {
+            return Err(Error::Conflict);
+        }
+        head.epoch = Some(replacement);
+        self.runtime_put(c, b"head", &head, HEAD_BYTES)
+    }
+
     fn runtime_queue_body(&mut self, c: u8, request: [u8; 16], body: HistoryBody) -> Result<()> {
         let context = self.root.context_id(c)?;
         let digest = body.digest(context)?;
@@ -241,7 +254,7 @@ impl<
         }
         if let Some(key) = global {
             let mut value = match &body {
-                HistoryBody::File(_) => vec![1, body.kind()],
+                HistoryBody::File(_) | HistoryBody::Revision(_) => vec![1, body.kind()],
                 HistoryBody::Text(_) => Vec::new(),
             };
             value.extend(context);
@@ -251,6 +264,7 @@ impl<
         let operation = match body {
             HistoryBody::Text(text) => HistoryOperation::QueueAccept { request, text },
             HistoryBody::File(attachment) => HistoryOperation::QueueAttachment { request, attachment },
+            HistoryBody::Revision(revision) => HistoryOperation::QueueRevision { request, revision },
         };
         self.history_apply(c, operation)
     }
@@ -443,6 +457,18 @@ impl<
             RuntimeOperation::QueueFile { context, request, attachment, .. } => {
                 if self.runtime_request(*context, *request)?.is_none_or(|(_, old)| old != HistoryBody::File(attachment.clone())) {
                     return Err(Error::Integrity("file queue retry"));
+                }
+            }
+            RuntimeOperation::QueueRevision { context, revision, .. } => {
+                if self.runtime_request(*context, revision.revision()?.request)?
+                    .is_none_or(|(_, old)| old != HistoryBody::Revision(revision.clone()))
+                {
+                    return Err(Error::Integrity("revision queue retry"));
+                }
+            }
+            RuntimeOperation::RetireRevision { context, request, .. } => {
+                if self.terminal_revision(*context, *request)?.is_none() {
+                    return Err(Error::Integrity("terminal revision retry"));
                 }
             }
             RuntimeOperation::PrepareOffer {
@@ -916,6 +942,20 @@ impl<
                 self.consume_file_draft(c, request, &attachment)?;
                 self.runtime_queue_body(c, request, HistoryBody::File(attachment))?;
             }
+            RuntimeOperation::QueueRevision { revision, .. } => {
+                Self::rt_active(&h)?;
+                let intent = revision.revision()?;
+                if self.runtime_request(c, intent.request)?.is_none() {
+                    if !self.check_direct_revision(c, &spec, &h, &intent, h.role)? { return Err(Error::Conflict); }
+                    self.reserve_direct_revision(c, &intent)?;
+                    self.require_revisions(super::revisions::Location::Contact(c), [0; 32])?;
+                }
+                self.runtime_queue_body(c, intent.request, HistoryBody::Revision(revision))?;
+            }
+            RuntimeOperation::RetireRevision { request, sequence, .. } => {
+                Self::rt_active(&h)?;
+                self.retire_direct_revision(c, &h, request, sequence)?;
+            }
             RuntimeOperation::Materialize { rows, native, .. }
             | RuntimeOperation::Drain { rows, native, .. } => {
                 Self::rt_active(&h)?;
@@ -937,6 +977,23 @@ impl<
                             .checked_add(1)
                             .ok_or(Error::Bound("author sequence"))?;
                     }
+                    if let Some(revision) = &row.revision {
+                        let intent = revision.revision()?;
+                        if intent.request != e.request || e.kind != kilogram_protocol::revisions_v1::DIRECT_KIND {
+                            return Err(Error::Conflict);
+                        }
+                        let available = self.check_direct_revision(c, &spec, &h, &intent, role)?;
+                        self.require_revisions(super::revisions::Location::Contact(c), [0; 32])?;
+                        let location = super::revisions::Location::Contact(c);
+                        let outcome = if available {
+                            self.apply_revision_version(location, e.id, &intent, None, None, sending)?
+                        } else if sending { return Err(Error::Conflict); }
+                        else { super::revisions::Outcome::Waiting };
+                        self.remember_revision_outcome(location, e.id, outcome)?;
+                        if sending {
+                            self.release_direct_revision(c, &intent)?;
+                        }
+                    }
                 }
                 self.history2_apply(
                     c,
@@ -945,6 +1002,9 @@ impl<
                         native: native.clone(),
                     },
                 )?;
+                if self.root.layout.supports_revisions() {
+                    self.reconcile_direct_revision_dependencies(c, &spec, &h)?;
+                }
                 h.native_hash = Some(*blake3::hash(&native.after_blob).as_bytes());
                 h.native_generation = h
                     .native_generation

@@ -365,6 +365,10 @@ pub enum Payload {
     ChannelSkip(Signed<crate::channels_v1::Skip>),
     ChannelCursor(crate::channels_v1::Cursor),
     ChannelWindowExhausted(crate::channels_v1::WindowExhausted),
+    Revision {
+        event: Id,
+        ciphertext: Limited<u8, MAX_APPLICATION>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

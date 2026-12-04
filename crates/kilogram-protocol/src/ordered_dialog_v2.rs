@@ -8,6 +8,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::attachments_v1::{self, FILE_KIND, FileEvent1};
+use crate::revisions_v1 as revisions;
 
 mod authority;
 mod existing;
@@ -133,7 +134,7 @@ pub fn parse_expected(value: &Value) -> Result<Expected> {
     })
 }
 pub fn is_user_event(kind: u8) -> bool {
-    matches!(kind, 3 | FILE_KIND)
+    matches!(kind, 3 | FILE_KIND | revisions::DIRECT_KIND)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -178,7 +179,7 @@ impl Core2 {
         require(
             f[0].uint()? == 2
                 && f[5].uint()? <= 1
-                && (1..=u64::from(FILE_KIND)).contains(&f[9].uint()?),
+                && (1..=u64::from(revisions::DIRECT_KIND)).contains(&f[9].uint()?),
             "Core version/role/kind",
         )?;
         let sid = f[4].bytes()?;
@@ -456,6 +457,18 @@ fn validate_payload(core: &Core2, payload: &Value) -> Result<()> {
         }
         FILE_KIND => {
             FileEvent1::parse_payload(payload, core.c)?;
+        }
+        revisions::DIRECT_KIND => {
+            let revision = revisions::Revision::decode(payload.fields(1)?[0].bytes()?)
+                .map_err(|_| Error::Invalid("revision payload"))?;
+            require(
+                revision.original.scope == revisions::Scope::Direct {
+                    context: core.c,
+                    dialog: core.d,
+                    epoch: core.e,
+                } && revision.request == core.request,
+                "revision context and request",
+            )?;
         }
         _ => return Err(Error::Invalid("payload kind")),
     }

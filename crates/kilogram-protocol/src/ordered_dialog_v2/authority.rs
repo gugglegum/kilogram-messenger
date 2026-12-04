@@ -387,7 +387,7 @@ fn receipt_source<'a>(
         }
     };
     require(
-        (kind == 3 || (format == 2 && kind == FILE_KIND))
+        (kind == 3 || (format == 2 && is_user_event(kind)))
             && n > 0
             && c == selection.c
             && d == selection.d

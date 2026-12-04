@@ -114,6 +114,8 @@ pub enum Lifecycle {
 }
 #[derive(Clone)]
 pub struct ConversationView {
+    pub waiting_revisions: u64,
+    pub unavailable_revisions: u64,
     pub choice: ChoiceRef,
     pub installed: bool,
     pub history_ready: bool,
@@ -434,6 +436,31 @@ pub struct HistoryRow {
     pub text: Zeroizing<String>,
     pub incoming: bool,
     pub attachment: Option<HistoryAttachment>,
+    pub version: Option<MessageVersion>,
+    pub edit: Option<kilogram_first_dialog::composer::EditTarget>,
+    pub projection_generation: u64,
+    pub projection_update: bool,
+    pub original_digest: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct MessageVersion {
+    pub event: String,
+    pub version: u8,
+    pub text: Option<String>,
+    pub retracted: bool,
+    #[serde(default)]
+    pub conflict: bool,
+    #[serde(default)]
+    pub history_disposition: kilogram_state::indexed_dialog::revisions::HistoryDisposition,
+    pub delivery: Option<RevisionDelivery>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct RevisionDelivery {
+    pub stored: u8,
+    pub recipients: u8,
+    pub ended: u8,
 }
 
 #[derive(Clone)]

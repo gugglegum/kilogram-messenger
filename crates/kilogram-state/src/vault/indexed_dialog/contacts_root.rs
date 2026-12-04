@@ -9,6 +9,7 @@ const HEADER_ATTACHMENTS: &[u8; 11] = b"\x09KGOD2AF\0\x00\x01";
 const HEADER_GROUPS: &[u8; 11] = b"\x0aKGOD2AG\0\x00\x01";
 const HEADER_GROUP_FILES: &[u8; 11] = b"\x0bKGOD2GF\0\x00\x01";
 const HEADER_CHANNELS: &[u8; 11] = b"\x0cKGOD2CH\0\x00\x01";
+const HEADER_REVISIONS: &[u8; 11] = b"\x0dKGOD2RV\0\x00\x01";
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct ContactsRoot {
@@ -24,6 +25,7 @@ pub(super) struct ContactsRoot {
     pub group_upgrade: Option<groups::GroupsUpgrade>,
     pub group_file_upgrade: Option<groups::GroupsUpgrade>,
     pub channel_upgrade: Option<groups::GroupsUpgrade>,
+    pub revision_upgrade: Option<groups::GroupsUpgrade>,
 }
 impl ContactsRoot {
     pub fn empty(context_quotas: [u64; 2]) -> Self {
@@ -38,6 +40,7 @@ impl ContactsRoot {
             group_upgrade: None,
             group_file_upgrade: None,
             channel_upgrade: None,
+            revision_upgrade: None,
         }
     }
 }
@@ -150,6 +153,7 @@ impl Root {
     pub(super) fn encode_contacts(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(16 * 1024));
         out.extend(match self.layout {
+            RootLayout::RuntimeRevisions13 => HEADER_REVISIONS,
             RootLayout::RuntimeChannels12 => HEADER_CHANNELS,
             RootLayout::RuntimeGroupFiles11 => HEADER_GROUP_FILES,
             RootLayout::RuntimeGroups10 => HEADER_GROUPS,
@@ -236,6 +240,11 @@ impl Root {
             out.extend(upgrade.source_digest);
             out.extend(upgrade.token);
         }
+        if let Some(upgrade) = &contacts.revision_upgrade {
+            out.extend(upgrade.source_generation.to_be_bytes());
+            out.extend(upgrade.source_digest);
+            out.extend(upgrade.token);
+        }
         out
     }
     pub(super) fn decode_contacts(raw: &[u8]) -> Result<Self> {
@@ -246,6 +255,7 @@ impl Root {
             raw if raw == HEADER_GROUPS => RootLayout::RuntimeGroups10,
             raw if raw == HEADER_GROUP_FILES => RootLayout::RuntimeGroupFiles11,
             raw if raw == HEADER_CHANNELS => RootLayout::RuntimeChannels12,
+            raw if raw == HEADER_REVISIONS => RootLayout::RuntimeRevisions13,
             _ => return Err(Error::Integrity("contacts anchor version")),
         };
         let incarnation = r.id()?;
@@ -359,10 +369,23 @@ impl Root {
         } else {
             None
         };
-        let channel_upgrade = if layout == RootLayout::RuntimeChannels12 {
+        let channel_upgrade = if layout.supports_channels() {
             let source_generation = r.u64()?;
             if source_generation >= generation {
                 return Err(Error::Integrity("channel anchor predecessor"));
+            }
+            Some(groups::GroupsUpgrade {
+                source_generation,
+                source_digest: r.id()?,
+                token: r.id()?,
+            })
+        } else {
+            None
+        };
+        let revision_upgrade = if layout.supports_revisions() {
+            let source_generation = r.u64()?;
+            if source_generation >= generation {
+                return Err(Error::Integrity("revision anchor predecessor"));
             }
             Some(groups::GroupsUpgrade {
                 source_generation,
@@ -397,6 +420,7 @@ impl Root {
                 group_upgrade,
                 group_file_upgrade,
                 channel_upgrade,
+                revision_upgrade,
             })),
         };
         result.check_contacts()?;
@@ -426,7 +450,7 @@ impl Root {
         {
             return Err(Error::Integrity("group file anchor predecessor"));
         }
-        if (self.layout == RootLayout::RuntimeChannels12) != extension.channel_upgrade.is_some()
+        if self.layout.supports_channels() != extension.channel_upgrade.is_some()
             || extension.channel_upgrade.as_ref().is_some_and(|upgrade| {
                 upgrade.source_generation == 0 || upgrade.source_generation > self.generation
                     || upgrade.source_digest == [0; 32] || upgrade.token == [0; 32]
@@ -436,6 +460,17 @@ impl Root {
             })
         {
             return Err(Error::Integrity("channel anchor predecessor"));
+        }
+        if self.layout.supports_revisions() != extension.revision_upgrade.is_some()
+            || extension.revision_upgrade.as_ref().is_some_and(|upgrade| {
+                upgrade.source_generation == 0 || upgrade.source_generation > self.generation
+                    || upgrade.source_digest == [0; 32] || upgrade.token == [0; 32]
+                    || extension.channel_upgrade.as_ref().is_none_or(|old| {
+                        old.source_generation >= upgrade.source_generation
+                    })
+            })
+        {
+            return Err(Error::Integrity("revision anchor predecessor"));
         }
         if self.layout.supports_attachments() != extension.attachment_upgrade.is_some()
             || extension.attachment_upgrade.as_ref().is_some_and(|upgrade| {

@@ -149,7 +149,7 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                     // A fixed page per context per turn; C cannot consume all
                     // display work ahead of B's newly arrived messages.
                     let page = host.client.blocking(
-                        json!({"op":"history","target":target,"cursor":position.cursor,"limit":8}),
+                        json!({"op":"history","target":target,"cursor":position.cursor,"limit":8,"projected":host.ui.desktop.is_some()}),
                     )?;
                     let cursor = page["cursor"].as_str().context("History checkpoint")?;
                     let _checked = HistoryCursor2::from_checkpoint(cursor)?;
@@ -173,7 +173,7 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                             if host.ui.stop.load(Ordering::Acquire) {
                                 return Ok(());
                             }
-                            if row["role"].as_u64() != position.role {
+                            if row["role"].as_u64() != position.role && row["kind"] != "revision" {
                                 let mut projection = row.clone();
                                 projection["relationship"] = json!(id);
                                 projection["label"] = json!(pair.label);

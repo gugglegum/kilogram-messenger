@@ -384,6 +384,8 @@ pub enum RuntimeOperation {
         request: [u8; 16],
         attachment: HistoryAttachment,
     },
+    QueueRevision { context: u8, fence: RuntimeFence, revision: HistoryRevision },
+    RetireRevision { context: u8, fence: RuntimeFence, request: [u8; 16], sequence: u64 },
 }
 
 /// Owns the exclusive profile lock; never exposes a writable component vault.
@@ -609,6 +611,19 @@ impl RuntimeRepository {
             Some(gate),
         )
     }
+
+    /// Opt-in harness control. The caller must own a disposable profile and
+    /// restore the selected epoch before normal Native or transport work.
+    #[cfg(all(feature = "verification-revision-fixture", debug_assertions))]
+    pub fn verification_revision_epoch(&mut self, context: u8, expected: Id, replacement: Id) -> Result<()> {
+        let digest = history_types::hash_parts(b"revision retirement fixture", &[&[context], &expected, &replacement]);
+        self.store.commit_with_gate(
+            self.generation(), digest, digest,
+            CommitInput::RevisionEpochFixture { context, expected, replacement },
+            1024, None,
+        )?;
+        Ok(())
+    }
 }
 impl IndexedDialogVault {
     pub(super) fn bootstrap_runtime(
@@ -692,7 +707,7 @@ impl<
             Namespace::Runtime | Namespace::RuntimeProfile
         ) || !matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12
+            RootLayout::Runtime6 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13
         ) {
             return Err(Error::Bound("runtime metadata purpose"));
         }

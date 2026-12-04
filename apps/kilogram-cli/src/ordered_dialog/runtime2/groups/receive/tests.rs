@@ -1515,6 +1515,172 @@ fn channel_layout(owner: &mut Owner2) -> Result<()> {
     Ok(())
 }
 
+fn revision_layout(owner: &mut Owner2) -> Result<()> {
+    channel_layout(owner)?;
+    let layout = owner.repository.revisions_layout()?;
+    owner.repository.account_commit(
+        layout.generation, [156; 32],
+        db::AccountOperation::InitializeRevisions(store::GroupsUpgrade {
+            source_generation: layout.generation, source_digest: layout.digest, token: [156; 32],
+        }), &mut || Ok(()),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn message_revisions_openmls_vault_reopens_gap_and_converges_edit_retract_siblings() -> Result<()> {
+    use kilogram_protocol::{group_files_v1::LeafIdentity, revisions_v1 as rev};
+    for (retract_first, close_gap) in [(false, false), (true, false), (false, true)] {
+        let Base { dir, a, b, mut creator, mut continuing, id, head, d_leaf, .. } = Base::new()?;
+        let own = peer(&a.credential()?);
+        revision_layout(&mut creator)?;
+        revision_layout(&mut continuing)?;
+        let signer = record(&creator, id)?.local.context("author")?;
+        let work = creator.group_protect(id)?;
+        let text = Signed::new(&a.device, group::EVENT, group::Event {
+            group:id, head, member:signer.data.id, request:[1; 16], sequence:1,
+            previous:None, parents:Default::default(), text:"Оригинал 日本".into(),
+        }, group::MAX_APPLICATION)?;
+        let original_id = group::event_id(&text)?;
+        let initial = creator.group_packet(id, head, [0;32], Payload::Text {
+            event:original_id, ciphertext:group::Limited::new(work.encrypt(&signer, &text)?)?,
+        })?;
+        let tag = continuing.repository.revision_roster(id, head)?.context("signed roster")?;
+        let subject = rev::Original { scope:rev::Scope::Group { id, head }, event:original_id,
+            author:rev::Author::Member(LeafIdentity::from_leaf(&signer)?), audience:Some(tag.audience) };
+        let mut previous = original_id;
+        let mut authored = Vec::new();
+        for (index, operation) in if retract_first {
+            [rev::Operation::Retract, rev::Operation::Edit("Новая версия 👩‍💻".into())]
+        } else {
+            [rev::Operation::Edit("Новая версия 👩‍💻".into()), rev::Operation::Retract]
+        }.into_iter().enumerate() {
+            let signed = Signed::new(&a.device, rev::GROUP_EVENT, rev::Event {
+                group:id, head, member:signer.data.id, sequence:index as u32 + 2, previous:Some(previous),
+                parents:Default::default(), revision:rev::Revision {
+                    original:subject, predecessor:original_id, version:1, request:[index as u8 + 2; 16],
+                    edit_stamp:[index as u8 + 2; 32],
+                    audience:Some(tag.audience), operation,
+                },
+            }, group::MAX_APPLICATION)?;
+            previous = rev::Event::id(&signed)?;
+            let packet = creator.group_packet(id, head, [0; 32], Payload::Revision {
+                event:previous, ciphertext:group::Limited::new(work.encrypt_revision(&signer, &signed)?)?,
+            })?;
+            authored.push((previous, packet));
+        }
+        let (first, packet) = &authored[0];
+        let stored = continuing.group_ingest_from(own, packet.clone())?.context("pending receipt")?;
+        assert!(matches!(stored.data.payload, Payload::Receipt { delivery:Delivery::AwaitingParent, .. }));
+        assert!(continuing.repository.group_event(id, *first)?.context("gap source")?.waiting);
+        drop(continuing);
+        let mut continuing = b.owner(&dir.path().join("b"), false)?;
+        assert!(continuing.repository.group_event(id, *first)?.context("reopened gap source")?.waiting);
+        if close_gap {
+            let original_audit = continuing.group_revision_audit(id, *first)?;
+            creator.exclude_group_member(id, head, d_leaf)?;
+            deliver_control(&mut creator, &mut continuing, own, peer(&b.credential()?))?;
+            let advanced = record(&creator, id)?.head;
+            assert_ne!(advanced, head);
+            assert_eq!(record(&continuing, id)?.head, advanced);
+            drop(continuing);
+            let mut continuing = b.owner(&dir.path().join("b"), false)?;
+            let location = db::revisions::Location::Group(id);
+            let audit = continuing.group_revision_audit(id, *first)?;
+            assert_eq!(audit["event"], hex(first));
+            assert_eq!(audit["source"], original_audit["source"]);
+            assert_eq!(audit["dependency_unavailable"], true);
+            assert_eq!(audit["waiting_for_history"], false);
+            assert!(continuing.repository.revision_chain(location, original_id)?.is_none());
+            let late = continuing.group_ingest_from(own, initial)?.context("Old epoch receipt")?;
+            assert!(matches!(late.data.payload, Payload::Receipt { delivery: Delivery::EpochChanged, .. }));
+            assert_eq!(continuing.group_revision_audit(id, *first)?, audit);
+            assert!(continuing.repository.group_event(id, original_id)?.is_none());
+
+            // Leave a second batch of ordinary history so the record is
+            // accessible while we check the old roster key after reclamation.
+            let current_signer = record(&creator, id)?.local.context("Current author leaf")?;
+            let current_mls = creator.group_protect(id)?;
+            let mut previous = None;
+            for sequence in 1..=16 {
+                let message = Signed::new(&a.device, group::EVENT, group::Event {
+                    group: id, head: advanced, member: current_signer.data.id,
+                    request: [0x50 + sequence as u8; 16], sequence, previous,
+                    parents: Default::default(), text: format!("Следующая эпоха {sequence}"),
+                }, group::MAX_APPLICATION)?;
+                let event = group::event_id(&message)?;
+                let ciphertext = group::Limited::new(current_mls.encrypt(&current_signer, &message)?)?;
+                let packet = creator.group_packet(id, advanced, [0; 32], Payload::Text { event, ciphertext })?;
+                let receipt = continuing.group_ingest_from(own, packet)?.context("Current epoch text receipt")?;
+                assert!(matches!(receipt.data.payload, Payload::Receipt { delivery: Delivery::Stored, .. }));
+                previous = Some(event);
+            }
+            let bob = peer(&b.credential()?);
+            creator.leave_group(id, advanced)?;
+            let close = next(&mut creator, bob)?;
+            assert!(matches!(close.data.payload, Payload::Closed(_)));
+            continuing.group_ingest_from(own, close)?;
+            let closed = record(&continuing, id)?;
+            assert_eq!(closed.phase, Phase::Closed);
+            let transition = closed.transitions.iter().find(|row| row.0 == head)
+                .context("Retained old transition")?.2;
+            // Model a transition leaving the window while its signed audit
+            // row still occupies a reserved history position.
+            let mut trim = Change::edit(closed)?;
+            trim.apply.record.transitions.retain(|row| row.2 != transition);
+            trim.apply.retire_transition = Some(transition);
+            continuing.save_group(trim)?;
+            assert!(continuing.repository.revision_roster(id, head)?.is_some());
+            let ready = record(&continuing, id)?;
+            assert!(!continuing.archive_group(id, ready.head, Some(ready.revision))?);
+            assert!(!continuing.archive_group(id, ready.head, None)?);
+            assert_eq!(record(&continuing, id)?.phase, Phase::Retiring);
+            assert!(continuing.repository.revision_roster(id, head)?.is_none());
+            assert!(continuing.archive_group(id, ready.head, None)?);
+            assert!(continuing.repository.group_retired(id)?);
+            println!("MESSAGE_REVISIONS_EPOCH_TERMINAL signed_pending=true old_epoch_closed=true source_survives_reopen=true no_projection=true old_roster_reclaimed_by_archive=true");
+            continue;
+        }
+        continuing.group_ingest_from(own, initial)?;
+        let location = db::revisions::Location::Group(id);
+        let first_view = continuing.repository.revision_chain(location, original_id)?.context("first version")?;
+        assert_eq!(first_view.current(), *first);
+        assert_eq!(first_view.tip().context("first tip")?.retracted, retract_first);
+        let before_conflict = continuing.group_version_history(id, original_id, 0, None)?;
+        assert_eq!(before_conflict["versions"][1]["event"], hex(first));
+        let (second, packet) = &authored[1];
+        continuing.group_ingest_from(own, packet.clone())?;
+        let mut evidence = [*first, *second];
+        evidence.sort_unstable();
+        let conflict = continuing.repository.revision_chain(location, original_id)?.context("fork")?;
+        assert_eq!(conflict.current(), original_id);
+        assert_eq!(conflict.conflict.context("authentic siblings")?.evidence, evidence);
+        let before = continuing.repository.generation();
+        continuing.group_ingest_from(own, packet.clone())?;
+        assert_eq!(before, continuing.repository.generation());
+        drop(continuing);
+        let continuing = b.owner(&dir.path().join("b"), false)?;
+        assert_eq!(continuing.repository.revision_chain(location, original_id)?, Some(conflict));
+        let page = continuing.group_version_history(id, original_id, 0, None)?;
+        assert_eq!(page["versions"][0]["text"], "Оригинал 日本");
+        assert_eq!(page["versions"][1]["event"], hex(first));
+        let cursor = kilogram_runtime_ipc::ordered2::id(page["cursor"].as_str().context("Conflict page cursor")?)?;
+        let more = continuing.group_version_history(id, original_id, 2, Some(cursor))?;
+        assert_eq!(more["versions"][0]["event"], hex(second));
+        assert!(more["next"].is_null());
+        for (row, retracted) in [(&page["versions"][1], retract_first), (&more["versions"][0], !retract_first)] {
+            assert_eq!(row["history_disposition"], "conflict_evidence");
+            assert_eq!(row["version"], 1);
+            assert_eq!(row["retracted"], retracted);
+            if retracted { assert!(row["text"].is_null()); }
+            else { assert_eq!(row["text"], "Новая версия 👩‍💻"); }
+        }
+        assert_eq!(continuing.group_version_projection(&record(&continuing, id)?, original_id)?["event"], hex(&original_id));
+        println!("MESSAGE_REVISIONS_OPENMLS retract_first={retract_first} causal_gap_reopen=true authenticated_siblings=true duplicate_no_commit=true");
+    }
+    Ok(())
+}
+
 fn install_channel(
     owner: &mut Owner2,
     genesis: &Signed<group::Genesis>,
@@ -1531,6 +1697,266 @@ fn install_channel(
     change.channel.state = Some(channels::initial_channel(&change.apply.record)?);
     change.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
     owner.save_group(change)
+}
+
+#[test]
+fn revision_history_pagination_mls_maximum_retained_conflict() -> Result<()> {
+    use crate::ordered_dialog::runtime2::revisions::pagination_tests as page;
+    use kilogram_protocol::{group_files_v1::LeafIdentity, revisions_v1 as rev};
+    for kind in [Kind::Group, Kind::Channel] {
+        let is_channel = kind == Kind::Channel;
+        let dir = disposable()?;
+        let a = Member::new(dir.path(), "paging-a", 53)?;
+        let b = Member::new(dir.path(), "paging-b", 54)?;
+        let id = [229; 32];
+        let home = dir.path().join("reader");
+        let mut sender = a.owner(&dir.path().join("author"), true)?;
+        let mut reader = b.owner(&home, true)?;
+        revision_layout(&mut sender)?;
+        revision_layout(&mut reader)?;
+        let (alice, bob) = (peer(&a.credential()?), peer(&b.credential()?));
+        let genesis = Signed::new(&a.device, if is_channel { channel::GENESIS } else { group::GENESIS },
+            group::Genesis { group:id, title:"Version history boundary".into(), creator:alice }, 1024)?;
+        let (author, member) = (WorkingMls::empty(id), WorkingMls::empty(id));
+        let own = author.create_leaf_in(&a.device, alice, [1; 32], [0; 32], kind.leaf(true))?;
+        let remote = member.create_leaf_in(&b.device, bob, [2; 32], [5; 32], kind.leaf(false))?;
+        author.create(&own)?;
+        let (head, _, welcome) = author.add(&own, &remote, &member.key_package(&remote)?)?;
+        let roster = group::Roster::new(vec![own.clone(), remote.clone()])?;
+        member.welcome(&welcome, alice, &remote, head, &roster)?;
+        if is_channel {
+            install_channel(&mut sender, &genesis, head, &roster, own.clone(), &author)?;
+            install_channel(&mut reader, &genesis, head, &roster, remote, &member)?;
+        } else {
+            install(&mut sender, &genesis, head, own.clone(), roster.clone(), &author)?;
+            install(&mut reader, &genesis, head, remote, roster, &member)?;
+        }
+        let audience = reader.repository.revision_roster(id, head)?.context("Authenticated roster")?.audience;
+        let issued = now()?;
+        let send = |reader: &mut Owner2, event: Application| -> Result<Id> {
+            let event_id = event.id()?;
+            let header = event.header();
+            let (ciphertext, publication) = match &event {
+                Application::Text(text) => (author.encrypt(&own, text)?, channel::PublicationKind::Text),
+                Application::Revision(revision) => (author.encrypt_revision(&own, revision)?, channel::PublicationKind::Revision),
+                Application::File(_) => anyhow::bail!("Text history fixture"),
+            };
+            let ciphertext = group::Limited::new(ciphertext)?;
+            let payload = if is_channel {
+                Payload::ChannelPublication { header: Signed::new(&a.device, channel::HEADER, channel::PublicationHeader {
+                    channel:id, head, publisher_leaf:own.data.id, audience, request:header.request,
+                    kind:publication, sequence:header.sequence, previous:header.previous, event:event_id,
+                    issued, expires:issued + group::DELIVERY_TTL,
+                }, group::MAX_APPLICATION)?, ciphertext }
+            } else if publication == channel::PublicationKind::Text {
+                Payload::Text { event:event_id, ciphertext }
+            } else {
+                Payload::Revision { event:event_id, ciphertext }
+            };
+            let packet = sender.group_packet(id, head, [0; 32], payload)?;
+            assert!(reader.group_ingest_from(alice, packet)?.is_some());
+            Ok(event_id)
+        };
+        let text = |sequence, previous, body: &str| Signed::new(&a.device,
+            if is_channel { channel::PUBLICATION } else { group::EVENT }, group::Event {
+                group:id, head, member:own.data.id, request:[sequence as u8; 16], sequence, previous,
+                parents:Default::default(), text:body.into(),
+            }, group::MAX_APPLICATION);
+        let original_id = send(&mut reader, Application::Text(text(1, None, "MLS original")?))?;
+        let other = send(&mut reader, Application::Text(text(2, Some(original_id), "MLS other original")?))?;
+        let original = rev::Original {
+            scope: if is_channel { rev::Scope::Channel { id, head } } else { rev::Scope::Group { id, head } },
+            event:original_id, author:rev::Author::Member(LeafIdentity::from_leaf(&own)?), audience:Some(audience),
+        };
+        let bind = |sequence, previous, predecessor, version, request, operation| Signed::new(&a.device,
+            if is_channel { rev::CHANNEL_EVENT } else { rev::GROUP_EVENT }, rev::Event {
+                group:id, head, member:own.data.id, sequence, previous:Some(previous), parents:Default::default(),
+                revision:rev::Revision { original, predecessor, version, request,
+                    edit_stamp:[sequence as u8; 32], audience:Some(audience), operation },
+            }, group::MAX_APPLICATION);
+        let mut expected = vec![page::row(original_id, 0, Some("MLS original"), false, "applied")];
+        let mut previous = other;
+        let mut predecessor = original_id;
+        for version in 1..=rev::MAX_EDITS {
+            let text = format!("MLS edit {version}");
+            let edit = bind(u32::from(version) + 2, previous, predecessor, version, [20 + version; 16], rev::Operation::Edit(text.clone()))?;
+            predecessor = send(&mut reader, Application::Revision(edit))?;
+            previous = predecessor;
+            expected.push(page::row(predecessor, version, Some(&text), false, "applied"));
+        }
+        let stale = page::cursor(&reader.group_version_history(id, original_id, 0, None)?)?;
+        let last = rev::MAX_EDITS + 1;
+        let mut siblings = Vec::new();
+        for index in 0..3u8 {
+            let sequence = u32::from(last + index) + 2;
+            let mut selected = None;
+            // Both selected proofs must be extra rows beyond the retained branch.
+            for marker in 1..=64 {
+                let mut request = [197 + index; 16];
+                request[0] = marker;
+                let retract = bind(sequence, previous, predecessor, last, request, rev::Operation::Retract)?;
+                if (rev::Event::id(&retract)?[0] >= 128) == (index == 0) {
+                    selected = Some(retract);
+                    break;
+                }
+            }
+            previous = send(&mut reader, Application::Revision(selected.context("Bounded sibling ordering fixture")?))?;
+            siblings.push(previous);
+        }
+        expected.push(page::row(siblings[0], last, None, true, "withdrawn_by_conflict"));
+        siblings[1..].sort_unstable();
+        for &event in &siblings[1..] { expected.push(page::row(event, last, None, true, "conflict_evidence")); }
+        let chain = reader.repository.revision_chain(db::revisions::Location::Group(id), original_id)?.context("MLS conflict")?;
+        assert_eq!(chain.conflict.context("MLS conflict evidence")?.evidence, siblings[1..]);
+        assert_eq!(reader.group_version_projection(&record(&reader, id)?, original_id)?["event"], hex(&predecessor));
+        assert!(reader.group_version_history(id, original_id, 2, stale).is_err());
+        let first = reader.group_version_history(id, original_id, 0, None)?;
+        assert!(reader.group_version_history(id, other, 2, page::cursor(&first)?).is_err());
+        let wrong_scope = reader.repository.revision_cursor(db::revisions::Location::Group([99; 32]), original_id, Some(&chain), 2)?;
+        assert!(reader.group_version_history(id, original_id, 2, Some(wrong_scope)).is_err());
+        let pages = page::pages(original_id, &expected, |offset, cursor| reader.group_version_history(id, original_id, offset, cursor))?;
+        let location = db::revisions::Location::Group(id);
+        let last_offset = expected.len() - 1;
+        let last_cursor = reader.repository.revision_cursor(location, original_id, Some(&chain), last_offset)?;
+        let one_row = reader.group_version_history(id, original_id, last_offset, Some(last_cursor))?;
+        assert_eq!(one_row["versions"], serde_json::json!([pages[5]["versions"][1]]));
+        assert!(one_row["next"].is_null() && one_row["cursor"].is_null());
+        assert!(reader.repository.revision_cursor(location, other, Some(&chain), 2).is_err());
+        assert!(reader.group_version_history(id, original_id, expected.len(), page::cursor(&pages[4])?).is_err());
+        drop(reader);
+        let reader = b.owner(&home, false)?;
+        let again = page::pages(original_id, &expected, |offset, cursor| reader.group_version_history(id, original_id, offset, cursor))?;
+        assert_eq!(again, pages);
+        if is_channel && let Some(path) = std::env::var_os("KILOGRAM_REVISION_PAGE_FIXTURE_OUT") {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            serde_json::to_writer(&mut file, &again)?;
+            file.sync_all()?;
+        }
+        println!("REVISION_HISTORY_PAGINATION {kind:?} rows={} pages={} final_event={} reopen=true stale_wrong_scope_wrong_original_end_refused=true flanks=two_proofs",
+            expected.len(), pages.len(), hex(&siblings[2]));
+    }
+    Ok(())
+}
+
+#[test]
+fn message_revisions_channel_signed_skip_preserves_dependent_source() -> Result<()> {
+    use kilogram_protocol::{group_files_v1::LeafIdentity, revisions_v1 as rev};
+    let dir = disposable()?;
+    let a = Member::new(dir.path(), "skip-a-root", 51)?;
+    let b = Member::new(dir.path(), "skip-b-root", 52)?;
+    let id = [229; 32];
+    let mut publisher = a.owner(&dir.path().join("a"), true)?;
+    let home = dir.path().join("b");
+    let mut reader = b.owner(&home, true)?;
+    revision_layout(&mut publisher)?;
+    revision_layout(&mut reader)?;
+    let (alice, bob) = (peer(&a.credential()?), peer(&b.credential()?));
+    let genesis = Signed::new(&a.device, channel::GENESIS,
+        group::Genesis { group: id, title: "Skip and exact dependency".into(), creator: alice }, 1024)?;
+    let (aw, bw) = (WorkingMls::empty(id), WorkingMls::empty(id));
+    let al = aw.create_leaf_in(&a.device, alice, [1; 32], [0; 32], channel::PUBLISHER)?;
+    let bl = bw.create_leaf_in(&b.device, bob, [2; 32], [5; 32], channel::READER)?;
+    aw.create(&al)?;
+    let (head, _, welcome) = aw.add(&al, &bl, &bw.key_package(&bl)?)?;
+    let roster = group::Roster::new(vec![al.clone(), bl.clone()])?;
+    bw.welcome(&welcome, alice, &bl, head, &roster)?;
+    install_channel(&mut publisher, &genesis, head, &roster, al.clone(), &aw)?;
+    install_channel(&mut reader, &genesis, head, &roster, bl, &bw)?;
+    let audience = publisher.channel_audience(&record(&publisher, id)?)?;
+    let wall = now()?;
+    let make = |application: Application, ciphertext: Vec<u8>, kind: channel::PublicationKind,
+                expires: u64| -> Result<_> {
+        let body = application.header();
+        let event = application.id()?;
+        let header = Signed::new(&a.device, channel::HEADER, channel::PublicationHeader {
+            channel:id, head, publisher_leaf:al.data.id, audience, request:body.request, kind,
+            sequence:body.sequence, previous:body.previous, event,
+            issued:expires - group::DELIVERY_TTL, expires,
+        }, group::MAX_APPLICATION)?;
+        let packet = publisher.group_packet(id, head, [0; 32], Payload::ChannelPublication {
+            header:header.clone(), ciphertext:group::Limited::new(ciphertext)?,
+        })?;
+        let position = channel::PublicationHeader::position(&header, group::frame_id(&packet)?)?;
+        Ok((position, packet))
+    };
+    let text = |sequence, previous, body: &str| Signed::new(&a.device, channel::PUBLICATION, group::Event {
+        group:id, head, member:al.data.id, request:[sequence as u8; 16], sequence, previous,
+        parents:Default::default(), text:body.into(),
+    }, group::MAX_APPLICATION);
+    let original = text(1, None, "Expired original")?;
+    let (skipped, original_packet) = make(Application::Text(original.clone()), aw.encrypt(&al, &original)?,
+        channel::PublicationKind::Text, wall - 1)?;
+    let skip = Signed::new(&a.device, channel::POSITION, channel::Skip {
+        channel:id, parent:head, position:skipped
+    }, channel::PREFIX_LIMIT)?;
+    let skip = publisher.group_packet(id, head, bob.device, Payload::ChannelSkip(skip))?;
+    let before_skip = reader.repository.group_secrets(id)?.context("Reader before Skip")?;
+    reader.group_ingest_from(alice, skip)?;
+    assert!(reader.repository.group_secrets(id)?.context("Reader skipped without decrypt")?.as_slice() == before_skip.as_slice());
+    assert_eq!(&reader.repository.channel_epoch(id, head)?.positions[..], &[skipped]);
+    assert!(reader.repository.group_event(id, skipped.event)?.is_none());
+
+    let revision = Signed::new(&a.device, rev::CHANNEL_EVENT, rev::Event {
+        group:id, head, member:al.data.id, sequence:2, previous:Some(skipped.event),
+        parents:Default::default(), revision:rev::Revision {
+            original:rev::Original { scope:rev::Scope::Channel { id, head }, event:skipped.event,
+                author:rev::Author::Member(LeafIdentity::from_leaf(&al)?), audience:Some(audience) },
+            predecessor:skipped.event, version:1, request:[7; 16], edit_stamp:[8; 32],
+            audience:Some(audience), operation:rev::Operation::Edit("Never projected after Skip".into()),
+        },
+    }, group::MAX_APPLICATION)?;
+    let (dependent, packet) = make(Application::Revision(revision.clone()), aw.encrypt_revision(&al, &revision)?,
+        channel::PublicationKind::Revision, wall + group::DELIVERY_TTL)?;
+    #[cfg(all(feature = "verification-revision-fixture", debug_assertions))]
+    {
+        reader.repository.verification_revision_quota(true)?;
+        let generation = reader.repository.generation();
+        let refusal = reader.group_ingest_from(alice, packet.clone()).expect_err("Dependent revision exceeded shared quota");
+        assert!(matches!(refusal.downcast_ref::<db::Error>(), Some(db::Error::Quota)), "{refusal:#}");
+        assert_eq!(reader.repository.generation(), generation);
+        assert_eq!(&reader.repository.channel_epoch(id, head)?.positions[..], &[skipped]);
+        assert!(reader.repository.group_event(id, dependent.event)?.is_none());
+        assert!(reader.group_revision_request(id, &revision.data.revision)?.is_none());
+        assert!(reader.repository.group_secrets(id)?.context("Quota did not change Native")?.as_slice() == before_skip.as_slice());
+        drop(reader);
+        reader = b.owner(&home, false)?;
+        assert_eq!(reader.repository.generation(), generation);
+        assert!(reader.group_revision_request(id, &revision.data.revision)?.is_none());
+        reader.repository.verification_revision_quota(false)?;
+        println!("MESSAGE_REVISIONS_MLS_QUOTA rollback=true no_source_prefix_or_receipt=true unchanged_mls=true reopen_retry_same_packet=true");
+    }
+    assert!(reader.group_ingest_from(alice, packet.clone())?.is_some());
+    drop(reader);
+    let mut reader = b.owner(&home, false)?;
+    let epoch = reader.repository.channel_epoch(id, head)?;
+    assert_eq!(&epoch.positions[..], &[skipped, dependent]);
+    assert_eq!(&epoch.skipped[..], &[1]);
+    let audit = reader.group_revision_audit(id, dependent.event)?;
+    assert_eq!(audit["dependency_unavailable"], true);
+    assert_eq!(audit["source"], serde_json::to_value(revision)?);
+    assert!(reader.repository.revision_chain(db::revisions::Location::Group(id), skipped.event)?.is_none());
+    assert!(reader.repository.group_event(id, skipped.event)?.is_none());
+    let generation = reader.repository.generation();
+    let native = reader.repository.group_secrets(id)?.context("Reader after revision")?;
+    assert!(reader.group_ingest_from(alice, packet)?.is_some());
+    assert_eq!(reader.repository.generation(), generation);
+    assert!(reader.repository.group_secrets(id)?.context("Reader exact duplicate")?.as_slice() == native.as_slice());
+    let old = reader.group_ingest_from(alice, original_packet)?.context("Skip receipt")?;
+    assert!(matches!(old.data.payload, Payload::Receipt { delivery: Delivery::Expired, .. }));
+
+    let later = text(3, Some(dependent.event), "Later publication")?;
+    let (next, packet) = make(Application::Text(later.clone()), aw.encrypt(&al, &later)?,
+        channel::PublicationKind::Text, wall + group::DELIVERY_TTL)?;
+    assert!(reader.group_ingest_from(alice, packet)?.is_some());
+    assert_eq!(&reader.repository.channel_epoch(id, head)?.positions[..], &[skipped, dependent, next]);
+    assert!(reader.repository.group_event(id, next.event)?.is_some());
+    let page = reader.group_page(id, None)?;
+    assert!(page["rows"].as_array().context("Publication history")?.iter()
+        .any(|row| row["id"] == hex(&next.event)));
+    assert!(!page["rows"].as_array().context("Publication history")?.iter()
+        .any(|row| row["id"] == hex(&skipped.event) || row["id"] == hex(&dependent.event)));
+    println!("MESSAGE_REVISIONS_SIGNED_SKIP exact_position=true unavailable_audit=true duplicate_no_commit=true reopen_prefix=true later_publication=true");
+    Ok(())
 }
 
 #[test]
