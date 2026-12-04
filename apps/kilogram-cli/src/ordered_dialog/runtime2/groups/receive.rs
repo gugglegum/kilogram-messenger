@@ -55,6 +55,11 @@ impl Owner2 {
         link: &Link2,
     ) -> Result<Option<Packet>> {
         let target = self.group_link(link)?;
+        if self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+            super::super::group_transfer::supports_channels(&lease.connection)
+        }) {
+            self.check_channel_link(link)?;
+        }
         self.group_outgoing_for(link.c, target)
     }
 
@@ -71,14 +76,26 @@ impl Owner2 {
         let file_protocol = self.leases[usize::from(context)].as_ref().is_some_and(|lease| {
             super::super::group_transfer::supports_group_files(&lease.connection)
         });
+        let channel_protocol = self.leases[usize::from(context)].as_ref().is_some_and(|lease| {
+            super::super::group_transfer::supports_channels(&lease.connection)
+        });
         let offset = (if hint_turn { *starting / 8 } else { *starting }) % records.len();
         records.rotate_left(offset);
         for record in records {
+            if record.kind()? == Kind::Channel && !channel_protocol {
+                continue;
+            }
             if matches!(record.phase, Phase::Conflict | Phase::Retiring) {
                 continue;
             }
             if self.reconcile_group_deadlines(&record, wall)?.is_some() {
                 return Ok(None);
+            }
+            if record.kind()? == Kind::Channel {
+                if let Some(packet) = self.channel_outgoing_for(&record, target, wall)? {
+                    return Ok(Some(packet));
+                }
+                continue;
             }
             let application_allowed = file_protocol || !self.repository.group_has_file_epoch(record.id(), record.head)?;
             let selected = record
@@ -151,6 +168,21 @@ impl Owner2 {
         packet: Packet,
     ) -> Result<Option<Packet>> {
         let from = self.group_link(link)?;
+        if self.packet_kind(&packet)? == Kind::Channel {
+            ensure!(
+                self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+                    super::super::group_transfer::supports_channels(&lease.connection)
+                }),
+                "Channel frame requires a channel link"
+            );
+            self.check_channel_link(link)?;
+            if matches!(&packet.data.payload, Payload::ChannelPublication { header, .. }
+                if header.data.kind == channel::PublicationKind::File)
+            {
+                let (snapshot, policy) = self.file_link(link)?;
+                self.check_group_file_policy(link, &snapshot, &policy)?;
+            }
+        }
         if matches!(&packet.data.payload, Payload::File { .. } | Payload::Text { .. }) {
             let file_protocol = self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
                 super::super::group_transfer::supports_group_files(&lease.connection)
@@ -167,9 +199,20 @@ impl Owner2 {
         self.group_ingest_from(from, packet)
     }
 
+    fn packet_kind(&self, packet: &Packet) -> Result<Kind> {
+        if let Some(record) = self.repository.group_record(packet.data.group)? {
+            return Ok(record.kind()?);
+        }
+        match &packet.data.payload {
+            Payload::Invite(offer) => Ok(Kind::from_genesis(&offer.data.genesis)?),
+            _ => Ok(Kind::Group),
+        }
+    }
+
     fn group_ingest_from(&mut self, from: Peer, packet: Packet) -> Result<Option<Packet>> {
         let own = self.group_self()?;
-        packet.verify(from.device, group::FRAME, group::MAX_CONTROL)?;
+        let kind = self.packet_kind(&packet)?;
+        packet.verify(from.device, kind.frame(), group::MAX_CONTROL)?;
         let wire_id = group::frame_id(&packet)?;
         let Message {
             group: id,
@@ -180,10 +223,49 @@ impl Owner2 {
         ensure!(
             target == own.device
                 || target == [0; 32]
-                    && matches!(payload, Payload::Text { .. } | Payload::File { .. } | Payload::Advance(_)),
+                    && matches!(payload, Payload::Text { .. } | Payload::File { .. } | Payload::Advance(_)
+                        | Payload::ChannelPublication { .. }),
             "Group frame recipient"
         );
         let record = self.repository.group_record(id)?;
+        if kind == Kind::Channel {
+            let publisher = match &record {
+                Some(record) => record.genesis.data.creator,
+                None => match &payload {
+                    Payload::Invite(offer) => offer.data.genesis.data.creator,
+                    _ => anyhow::bail!("Unknown channel"),
+                },
+            };
+            ensure!(from == publisher || own == publisher, "Channel carrier is not the publisher");
+            let publisher_only = matches!(payload,
+                Payload::Invite(_) | Payload::Welcome { .. } | Payload::Advance(_)
+                | Payload::RelayAdvance(_) | Payload::Removed { .. } | Payload::Closed(_)
+                | Payload::ChannelPublication { .. } | Payload::ChannelPrefix(_) | Payload::ChannelSkip(_)
+                | Payload::ChannelWindowExhausted(_)
+            );
+            ensure!(!publisher_only || from == publisher, "Only the publisher may issue this channel frame");
+            ensure!(!matches!(payload, Payload::Readiness { .. } | Payload::Text { .. } | Payload::File { .. }),
+                "Group-only frame in a channel");
+            if let Payload::ChannelCursor(cursor) = &payload {
+                ensure!(cursor.head == head, "Channel cursor and frame head differ");
+                self.receive_channel_cursor(record.context("Unknown channel cursor")?, from, *cursor)?;
+                return Ok(None);
+            }
+            if let Payload::ChannelWindowExhausted(window) = &payload {
+                ensure!(window.requested == head, "Channel window and frame head differ");
+                self.receive_channel_window(record.context("Unknown channel window")?, *window)?;
+                return Ok(None);
+            }
+            if let (Some(record), Payload::ChannelPublication { header, .. }) = (&record, &payload)
+                && let Some(delivery) = self.channel_publication_receipt(record, header, wire_id)?
+            {
+                return self.receipt(id, head, from, wire_id, delivery);
+            }
+        } else {
+            ensure!(!matches!(payload, Payload::ChannelPublication { .. } | Payload::ChannelPrefix(_)
+                | Payload::ChannelSkip(_) | Payload::ChannelCursor(_) | Payload::ChannelWindowExhausted(_)),
+                "Channel frame outside a channel");
+        }
         if record
             .as_ref()
             .is_some_and(|record| record.phase == Phase::Retiring)
@@ -192,6 +274,9 @@ impl Owner2 {
             return Ok(None);
         }
         if let Payload::HeadHint { ancestors } = payload {
+            if kind == Kind::Channel {
+                return Ok(None);
+            }
             return self.group_catch_up(record, own, from, head, &ancestors);
         }
         if record
@@ -319,7 +404,11 @@ impl Owner2 {
                             self.repository.group_records()?.len() < db::groups::RECORD_LIMIT,
                             "Места для группы нет. Удалите завершённый архив"
                         );
-                        Change::new(fresh(offer.data.genesis.clone(), head))
+                        let mut next = Change::new(fresh(offer.data.genesis.clone(), head));
+                        if kind == Kind::Channel {
+                            next.channel.state = Some(channels::initial_channel(&next.apply.record)?);
+                        }
+                        next
                     }
                 };
                 let wall = now()?;
@@ -338,6 +427,9 @@ impl Owner2 {
                 next.apply.record.local = None;
                 next.apply.record.phase = Phase::Invited;
                 next.apply.secrets = SecretChange::Remove;
+                if kind == Kind::Channel {
+                    next.channel.windows = Some(Default::default());
+                }
                 (next, None, Delivery::Stored)
             }
             other => {
@@ -407,7 +499,7 @@ impl Owner2 {
                                 && leaf.data.invitation == invitation,
                             "Group Join binding"
                         );
-                        leaf.verify(from.device, group::LEAF, 1024)?;
+                        kind.check_leaf(id, record.genesis.data.creator, &leaf)?;
                         if let Some((old_leaf, old_package)) = &pending.join {
                             ensure!(
                                 old_leaf == &leaf && old_package == &package,
@@ -461,14 +553,14 @@ impl Owner2 {
                                     }),
                             "Welcome invitation binding"
                         );
-                        self.check_transition(id, from, &transition)?;
+                        self.check_transition(kind, id, from, &transition)?;
                         let actual: BTreeSet<_> =
                             body.roster.iter().map(|member| member.data.peer).collect();
                         ensure!(
                             actual == pending.offer.data.audience.iter().copied().collect(),
                             "Welcome audience changed"
                         );
-                        self.group_known(&pending.offer.data.audience)?;
+                        self.conversation_known(record, &pending.offer.data.audience)?;
                         let work = self.group_protect(id)?;
                         work.welcome(&welcome, from, leaf, body.head, &body.roster)?;
                         self.install_group_epoch(&mut next, body)?;
@@ -479,7 +571,7 @@ impl Owner2 {
                     Payload::Advance(transition) | Payload::RelayAdvance(transition) => {
                         let creator = next.apply.record.genesis.data.creator;
                         ensure!(transition.data.parent == head, "Group Commit route");
-                        self.check_transition(id, creator, &transition)?;
+                        self.check_transition(kind, id, creator, &transition)?;
                         let body = &transition.data;
                         let record = &next.apply.record;
                         if from != creator {
@@ -497,14 +589,21 @@ impl Owner2 {
                                 "Group Commit has a missing parent"
                             );
                             self.verify_group_roster_change(record, body)?;
-                            if record.phase == Phase::Active {
+                            let active = record.phase == Phase::Active;
+                            if !self.channel_can_install(&mut next, &group::Decision::Commit(transition.clone()))? {
+                                if !next.channel.epochs.is_empty() || next.apply.record.phase == Phase::Conflict {
+                                    self.save_group(next)?;
+                                }
+                                return Ok(None);
+                            }
+                            if active {
                                 let work = self.group_protect(id)?;
                                 work.advance(creator, body)?;
                                 next.apply.secrets =
                                     SecretChange::Replace(work.snapshot()?.to_vec());
                             } else {
                                 ensure!(
-                                    record
+                                    next.apply.record
                                         .local
                                         .as_ref()
                                         .is_some_and(|local| body.roster.contains(local)),
@@ -549,7 +648,8 @@ impl Owner2 {
                             };
                         } else {
                             let work = self.group_protect(id)?;
-                            let opened = work.decrypt(sender, head, &ciphertext)?;
+                            let domain = if kind == Kind::Channel { channel::PUBLICATION } else { group::EVENT };
+                            let opened = work.decrypt_in(sender, head, &ciphertext, domain)?;
                             ensure!(group::event_id(&opened)? == event_id, "Group event digest");
                             ensure!(
                                 !opened.data.text.trim().is_empty()
@@ -593,6 +693,22 @@ impl Owner2 {
                         delivery = self.receive_group_file(&mut next, from, head, id, &ciphertext)?;
                         event = Some(id);
                     }
+                    Payload::ChannelPublication { header, ciphertext } => {
+                        ensure!(header.data.head == head, "Channel publication route");
+                        event = Some(self.receive_channel_publication(&mut next, header, wire_id, &ciphertext)?);
+                    }
+                    Payload::ChannelPrefix(prefix) => {
+                        ensure!(prefix.data.parent == head, "Channel prefix route");
+                        self.receive_channel_prefix(&mut next, prefix)?;
+                        self.save_group(next)?;
+                        return Ok(None);
+                    }
+                    Payload::ChannelSkip(skip) => {
+                        ensure!(skip.data.parent == head, "Channel skip route");
+                        self.receive_channel_skip(&mut next, skip)?;
+                        self.save_group(next)?;
+                        return Ok(None);
+                    }
                     Payload::Leave { member } => {
                         self.check_group_leave(&next.apply.record, own, from, head, member)?;
                         if next.apply.record.phase == Phase::Active {
@@ -621,6 +737,9 @@ impl Owner2 {
                         );
                         self.end_group(&mut next, Phase::Removed)?;
                         Self::finish_group_epoch(&mut next, head);
+                        if kind == Kind::Channel {
+                            next.channel.windows = Some(Default::default());
+                        }
                     }
                     Payload::Closed(close) => {
                         if self
@@ -634,6 +753,12 @@ impl Owner2 {
                                     && close.data.roster == record.roster,
                                 "Group Close needs the preceding Commit"
                             );
+                            if !self.channel_can_install(&mut next, &group::Decision::Close(close.clone()))? {
+                                if !next.channel.epochs.is_empty() || next.apply.record.phase == Phase::Conflict {
+                                    self.save_group(next)?;
+                                }
+                                return Ok(None);
+                            }
                             self.end_group(&mut next, Phase::Closed)?;
                             Self::finish_group_epoch(&mut next, group::closed_head(&close)?);
                             next.apply.record.closure = Some(close);
@@ -642,7 +767,9 @@ impl Owner2 {
                     Payload::Invite(_)
                     | Payload::Receipt { .. }
                     | Payload::HeadHint { .. }
-                    | Payload::DecisionEvidence(_) => {
+                    | Payload::DecisionEvidence(_)
+                    | Payload::ChannelWindowExhausted(_)
+                    | Payload::ChannelCursor(_) => {
                         anyhow::bail!("Unexpected group frame")
                     }
                 }
@@ -774,7 +901,7 @@ impl Owner2 {
         )?))
     }
 
-    fn group_child(&self, record: &Record, parent: Head) -> Result<Option<group::Decision>> {
+    pub(super) fn group_child(&self, record: &Record, parent: Head) -> Result<Option<group::Decision>> {
         if let Some(close) = record
             .closure
             .as_ref()
@@ -803,15 +930,16 @@ impl Owner2 {
         decision: group::Decision,
     ) -> Result<Option<Packet>> {
         let creator = record.genesis.data.creator;
+        let kind = record.kind()?;
         ensure!(decision.parent() == parent, "Group decision parent");
         match &decision {
             group::Decision::Commit(transition) => {
-                self.check_transition(record.id(), creator, transition)?;
+                self.check_transition(kind, record.id(), creator, transition)?;
             }
             group::Decision::Close(close) => {
-                close.verify(creator.device, group::TERMINAL, group::MAX_CONTROL)?;
+                close.verify(creator.device, kind.terminal(), group::MAX_CONTROL)?;
                 ensure!(close.data.group == record.id(), "Group Close identity");
-                self.check_group_roster(record.id(), creator, &close.data.roster)?;
+                self.check_group_roster(kind, record.id(), creator, &close.data.roster)?;
                 group::closed_head(close)?;
             }
         }
@@ -870,6 +998,12 @@ impl Owner2 {
         if head == record.head {
             return Ok(());
         }
+        if record.kind()? == Kind::Channel
+            && self.repository.channel_windows(record.id())?.iter()
+                .any(|window| window.reader_leaf == member && window.requested == head)
+        {
+            return Ok(());
+        }
         let first = self
             .group_child(record, head)?
             .context("Group Leave outside retained heads")?;
@@ -886,8 +1020,8 @@ impl Owner2 {
     fn check_offer(&self, id: Id, head: Head, offer: &Signed<group::Invitation>) -> Result<()> {
         let value = &offer.data;
         let creator = value.genesis.data.creator;
-        value.genesis.verify(creator.device, group::GENESIS, 1024)?;
-        offer.verify(creator.device, group::INVITE, group::MAX_CONTROL)?;
+        let kind = Kind::from_genesis(&value.genesis)?;
+        offer.verify(creator.device, kind.invitation(), group::MAX_CONTROL)?;
         let wall = now()?;
         ensure!(
             value.genesis.data.group == id
@@ -912,25 +1046,27 @@ impl Owner2 {
 
     fn check_transition(
         &self,
+        kind: Kind,
         id: Id,
         creator: Peer,
         transition: &Signed<group::Transition>,
     ) -> Result<()> {
-        transition.verify(creator.device, group::TRANSITION, group::MAX_CONTROL)?;
+        transition.verify(creator.device, kind.transition(), group::MAX_CONTROL)?;
         let value = &transition.data;
         ensure!(
             id == value.group
                 && value.parent.epoch.checked_add(1) == Some(value.head.epoch)
+                && (kind == Kind::Channel || value.change != group::Change::ChannelRotate)
                 && value.roster.iter().any(|leaf| leaf.data.peer == creator),
             "Group transition scope"
         );
-        self.check_group_roster(id, creator, &value.previous_roster)?;
-        self.check_group_roster(id, creator, &value.roster)?;
+        self.check_group_roster(kind, id, creator, &value.previous_roster)?;
+        self.check_group_roster(kind, id, creator, &value.roster)?;
         check_roster_delta(&value.previous_roster, value)?;
         WorkingMls::check_commit_frame(value)
     }
 
-    fn check_group_roster(&self, id: Id, creator: Peer, roster: &group::Roster) -> Result<()> {
+    fn check_group_roster(&self, kind: Kind, id: Id, creator: Peer, roster: &group::Roster) -> Result<()> {
         ensure!(
             roster.iter().any(|leaf| leaf.data.peer == creator)
                 && roster
@@ -954,8 +1090,7 @@ impl Owner2 {
             "Group decision roster"
         );
         for leaf in roster.iter() {
-            ensure!(leaf.data.group == id, "Group transition leaf scope");
-            leaf.verify(leaf.data.peer.device, group::LEAF, 1024)?;
+            kind.check_leaf(id, creator, leaf)?;
         }
         Ok(())
     }
@@ -971,7 +1106,7 @@ impl Owner2 {
         );
         check_roster_delta(&record.roster, transition)?;
         if matches!(transition.change, group::Change::Add { .. }) {
-            self.group_known(
+            self.conversation_known(record,
                 &transition
                     .roster
                     .iter()
@@ -991,14 +1126,15 @@ impl Owner2 {
             return Ok(());
         };
         let offer = &pending.offer.data;
-        if !offer
+        let kind = current.kind()?;
+        if kind == Kind::Group && !offer
             .audience
             .iter()
             .all(|peer| pending.ready.contains(&peer.device))
         {
             return Ok(());
         }
-        self.group_known(&offer.audience)?;
+        self.conversation_known(current, &offer.audience)?;
         ensure!(
             offer.head == current.head && offer.expires > now()?,
             "Group invitation expired"
@@ -1021,7 +1157,7 @@ impl Owner2 {
         roster.push(leaf.clone())?;
         let transition = Signed::new(
             &self.device,
-            group::TRANSITION,
+            kind.transition(),
             group::Transition {
                 group: id,
                 parent: current.head,
@@ -1037,6 +1173,7 @@ impl Owner2 {
             group::MAX_CONTROL,
         )?;
         let invited = leaf.data.peer;
+        self.seal_channel_epoch(change, &group::Decision::Commit(transition.clone()))?;
         if !targets.is_empty() {
             let advance = self.group_packet(
                 id,
@@ -1063,8 +1200,9 @@ impl Owner2 {
         Ok(())
     }
 
-    fn install_group_epoch(&self, change: &mut Change, next: &group::Transition) -> Result<()> {
+    pub(super) fn install_group_epoch(&self, change: &mut Change, next: &group::Transition) -> Result<()> {
         let mut expired = Vec::new();
+        let channel = change.apply.record.kind()? == Kind::Channel;
         for debt in change
             .apply
             .record
@@ -1073,7 +1211,12 @@ impl Owner2 {
             .filter(|debt| debt.head.epoch < next.head.epoch)
         {
             if !debt.membership {
-                expired.push(*debt);
+                let continuing = next.previous_roster.iter().any(|leaf| {
+                    leaf.data.peer == debt.target && next.roster.contains(leaf)
+                });
+                if !channel || !continuing {
+                    expired.push(*debt);
+                }
             } else {
                 let mut queued = None;
                 for packet in &change.apply.enqueue {
@@ -1120,30 +1263,38 @@ impl Owner2 {
         record.frontier = Default::default();
     }
 
-    fn retain_group_transition(
+    pub(super) fn retain_group_transition(
         &self,
         change: &mut Change,
         transition: Signed<group::Transition>,
     ) -> Result<()> {
-        let transitions = &mut change.apply.record.transitions;
-        if transitions.len() == 64 {
-            let oldest = transitions
+        self.set_channel_membership(change, &transition)?;
+        if change.apply.record.transitions.len() == 64 {
+            let oldest = change.apply.record.transitions
                 .first()
                 .copied()
                 .context("Group transition window")?;
-            transitions.retain(|row| *row != oldest);
+            change.apply.record.transitions.retain(|row| *row != oldest);
             change.apply.retire_transition = Some(oldest.2);
+            if change.apply.record.kind()? == Kind::Channel {
+                self.note_channel_retirement(change, oldest.1)?;
+                let expired: Vec<_> = change.apply.record.debts.iter()
+                    .filter(|debt| debt.head == oldest.0).copied().collect();
+                for debt in expired {
+                    self.finish_group_delivery(change, debt, Delivery::EpochChanged)?;
+                }
+            }
         }
         let fingerprint = group::digest(
             b"commit-object",
             &group::encode(&transition, group::MAX_CONTROL)?,
         );
-        transitions.push((transition.data.parent, transition.data.head, fingerprint))?;
+        change.apply.record.transitions.push((transition.data.parent, transition.data.head, fingerprint))?;
         change.apply.retain_transition = Some(transition);
         Ok(())
     }
 
-    fn finish_group_delivery(&self, next: &mut Change, debt: Debt, result: Delivery) -> Result<()> {
+    pub(super) fn finish_group_delivery(&self, next: &mut Change, debt: Debt, result: Delivery) -> Result<()> {
         if let Some(event) = debt.event {
             next.apply.delivery.push(store::HistoryDelivery {
                 event,
@@ -1168,7 +1319,7 @@ impl Owner2 {
         if creator == self.group_self()? {
             let closure = Signed::new(
                 &self.device,
-                group::TERMINAL,
+                change.apply.record.kind()?.terminal(),
                 group::Closure {
                     group: id,
                     parent: head,
@@ -1176,6 +1327,7 @@ impl Owner2 {
                 },
                 group::MAX_CONTROL,
             )?;
+            self.seal_channel_epoch(&mut change, &group::Decision::Close(closure.clone()))?;
             let targets: Vec<_> = change
                 .apply
                 .record
@@ -1192,8 +1344,13 @@ impl Owner2 {
                 .record
                 .debts
                 .iter()
-                .filter(|debt| debt.membership)
             {
+                if !debt.membership {
+                    if change.apply.record.kind()? == Kind::Channel {
+                        retained.push(*debt);
+                    }
+                    continue;
+                }
                 let packet = self.repository.group_packet(id, debt.wire_id)?;
                 if matches!(
                     packet.data.payload,
@@ -1281,7 +1438,7 @@ impl Owner2 {
         let digest = group::digest(b"commit-bytes", &commit);
         let transition = Signed::new(
             &self.device,
-            group::TRANSITION,
+            current.kind()?.transition(),
             group::Transition {
                 group: id,
                 parent: current.head,
@@ -1294,6 +1451,7 @@ impl Owner2 {
             group::MAX_CONTROL,
         )?;
         let previous = current.head;
+        self.seal_channel_epoch(change, &group::Decision::Commit(transition.clone()))?;
         self.install_group_epoch(change, &transition.data)?;
         if !targets.is_empty() {
             change.queue(
@@ -1471,6 +1629,9 @@ fn check_roster_delta(before: &group::Roster, transition: &group::Transition) ->
                         .all(|leaf| leaf.data.id != member && before.contains(leaf)),
                 "Group Remove roster"
             );
+        }
+        group::Change::ChannelRotate => {
+            ensure!(*before == transition.roster, "Channel rollover roster");
         }
     }
     Ok(())

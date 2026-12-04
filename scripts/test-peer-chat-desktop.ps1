@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Exe,[Parameter(Mandatory)][string]$Evidence,[ValidateRange(1,100)][int]$Samples=62,[switch]$Smoke,[switch]$SendFixture,[switch]$Continuity,[string]$MigrationFixture,[switch]$Background,[switch]$Drafts,[string]$DraftDormantFixture,[switch]$ContactFlow,[switch]$Unicode,[switch]$Attachments,[string]$AttachmentPreviousExe,[switch]$AttachmentLegacySeed,[string]$AttachmentLegacyEvidence,[switch]$Groups,[switch]$GroupLegacySeed,[string]$GroupLegacyEvidence,[switch]$GroupResumePending,[switch]$GroupLegacyRefusal,[switch]$GroupFiles,[switch]$GroupFileSeedV5,[string]$GroupFileV5Evidence,[string]$GroupFileV6Refusal,[switch]$GroupFileMixedV5,[switch]$GroupFileMembership)
+param([Parameter(Mandatory)][string]$Exe,[Parameter(Mandatory)][string]$Evidence,[ValidateRange(1,100)][int]$Samples=62,[switch]$Smoke,[switch]$SendFixture,[switch]$Continuity,[string]$MigrationFixture,[switch]$Background,[switch]$Drafts,[string]$DraftDormantFixture,[switch]$ContactFlow,[switch]$Unicode,[switch]$Attachments,[string]$AttachmentPreviousExe,[switch]$AttachmentLegacySeed,[string]$AttachmentLegacyEvidence,[switch]$Groups,[switch]$GroupLegacySeed,[string]$GroupLegacyEvidence,[switch]$GroupResumePending,[switch]$GroupLegacyRefusal,[switch]$GroupFiles,[switch]$GroupFileSeedV5,[string]$GroupFileV5Evidence,[string]$GroupFileV6Refusal,[switch]$GroupFileMixedV5,[switch]$GroupFileMembership,[switch]$Channels,[switch]$ChannelMixedV6,[switch]$ChannelFileResume)
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 $repo=Split-Path $PSScriptRoot -Parent;$Evidence=[IO.Path]::GetFullPath($Evidence);$Exe=[IO.Path]::GetFullPath($Exe)
 if($SendFixture -and ($Smoke -or $Continuity -or $MigrationFixture)){throw 'Isolated send fixture preparation only'}
@@ -16,6 +16,9 @@ if(($GroupFileSeedV5 -or $GroupFileV5Evidence) -and (!$GroupFiles -or $Samples -
 if($GroupFileV6Refusal -and (!$GroupFileV5Evidence -or $GroupFileSeedV5)){throw 'Old-image refusal requires a converted disposable v5 seed'}
 if($GroupFileMixedV5 -and (!$GroupFiles -or $Samples -ne 1 -or $GroupFileSeedV5 -or $GroupFileV5Evidence -or $GroupFileV6Refusal)){throw 'Use one disposable mixed-version group-file mode'}
 if($GroupFileMembership -and (!$GroupFiles -or $Samples -ne 1 -or $GroupFileSeedV5 -or $GroupFileV5Evidence -or $GroupFileV6Refusal -or $GroupFileMixedV5)){throw 'Use one disposable group-file membership mode'}
+if($Channels -and (!$Background -or $Smoke -or $SendFixture -or $Continuity -or $MigrationFixture -or $Drafts -or $ContactFlow -or $Unicode -or $Attachments -or $Groups -or $GroupFiles)){throw 'Channels use the isolated background public mode'}
+if($ChannelMixedV6 -and (!$Channels -or $Samples -ne 1)){throw 'Run the disposable channel compatibility case separately'}
+if($ChannelFileResume -and (!$Channels -or $Samples -ne 1 -or $ChannelMixedV6)){throw 'Run the disposable channel file resume case separately'}
 if(($AttachmentLegacySeed -or $AttachmentLegacyEvidence) -and (!$Attachments -or ($AttachmentLegacySeed -and ($AttachmentLegacyEvidence -or $AttachmentPreviousExe -or $Samples -ne 1)))){throw 'The attachment predecessor seed is a separate disposable text-only run'}
 if($AttachmentLegacyEvidence){$AttachmentLegacyEvidence=[IO.Path]::GetFullPath($AttachmentLegacyEvidence)}
 if($AttachmentPreviousExe){
@@ -28,6 +31,21 @@ if($Exe -ine [IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat/gui-
 [void][IO.Directory]::CreateDirectory($Evidence)
 $pins=[ordered]@{};foreach($p in @($PSCommandPath,(Join-Path $PSScriptRoot 'test-peer-chat-desktop.py'),(Join-Path $PSScriptRoot 'peer_chat_gui_background.py'),(Join-Path $PSScriptRoot 'migration-s5-l1-deadline.ps1'),$Exe,(Join-Path (Split-Path $Exe) 'kilogram-cli.exe'),(Join-Path (Split-Path $Exe) 'kilogram-peer.exe'),(Join-Path (Split-Path $Exe) 'kilogram-bootstrap.exe'))){$pins[$p]=(Get-FileHash -LiteralPath $p).Hash.ToLowerInvariant()}
 $pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8
+if($Channels){
+    $channelDriver=Join-Path $PSScriptRoot 'test-peer-chat-channels.py'
+    foreach($path in @($channelDriver,(Join-Path $PSScriptRoot 'test-peer-chat-group-files.py'),(Join-Path $PSScriptRoot 'test-peer-chat-groups.py'),(Join-Path $PSScriptRoot 'test-peer-chat-attachments.py'))){
+        $pins[$path]=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+        Copy-Item -LiteralPath $path -Destination $Evidence
+    }
+    if($ChannelMixedV6){
+        $v6=Join-Path $repo '.tmp/usable-peer-chat/gui-bin-v6-compat'
+        foreach($name in @('kilogram-windows.exe','kilogram-cli.exe','kilogram-peer.exe','kilogram-bootstrap.exe')){
+            $path=Join-Path $v6 $name
+            $pins[$path]=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+        }
+    }
+    $pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8
+}
 if($Drafts){$draftDriver=Join-Path $PSScriptRoot 'test-peer-chat-drafts.py';$pins[$draftDriver]=(Get-FileHash -LiteralPath $draftDriver).Hash.ToLowerInvariant();$pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8;Copy-Item -LiteralPath $draftDriver -Destination (Join-Path $Evidence 'draft-driver.py')}
 if($ContactFlow){$contactDriver=Join-Path $PSScriptRoot 'test-peer-chat-contact-flow.py';$pins[$contactDriver]=(Get-FileHash -LiteralPath $contactDriver).Hash.ToLowerInvariant();$draftIoFixture=Join-Path $PSScriptRoot 'test-peer-chat-drafts.py';$pins[$draftIoFixture]=(Get-FileHash -LiteralPath $draftIoFixture).Hash.ToLowerInvariant();$pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8;Copy-Item -LiteralPath $contactDriver -Destination (Join-Path $Evidence 'contact-flow-driver.py');Copy-Item -LiteralPath $draftIoFixture -Destination (Join-Path $Evidence 'draft-io-fixture.py')}
 if($Unicode){$unicodeDriver=Join-Path $PSScriptRoot 'test-peer-chat-unicode.py';$pins[$unicodeDriver]=(Get-FileHash -LiteralPath $unicodeDriver).Hash.ToLowerInvariant();$pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8;Copy-Item -LiteralPath $unicodeDriver -Destination (Join-Path $Evidence 'unicode-driver.py')}
@@ -120,6 +138,9 @@ try {
  if($Attachments){$si.Arguments='-X utf8 -B "'+$attachmentDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples}
  if($Groups){$si.Arguments='-X utf8 -B "'+$groupDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples}
  if($GroupFiles){$si.Arguments='-X utf8 -B "'+$groupFileDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples}
+ if($Channels){$si.Arguments='-X utf8 -B "'+$channelDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples}
+ if($ChannelMixedV6){$si.Arguments+=' --mixed-v6 "'+(Join-Path $v6 'kilogram-windows.exe')+'"'}
+ if($ChannelFileResume){$si.Arguments+=' --file-resume'}
  if($GroupFileSeedV5){$si.Arguments+=' --seed-v5'}
  if($GroupFileV5Evidence){$si.Arguments+=' --v5-evidence "'+$GroupFileV5Evidence+'"'}
  if($GroupFileV6Refusal){$si.Arguments+=' --v6-refusal "'+$GroupFileV6Refusal+'"'}

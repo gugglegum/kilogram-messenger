@@ -60,7 +60,13 @@ impl Owner2 {
             .as_ref()
             .filter(|leaf| leaf.data.peer == identity && record.roster.contains(leaf))
             .context("Устройство не состоит в группе")?;
-        let (scope, audience) = GroupFileScope::from_roster(head, own, &record.roster)?;
+        let (scope, audience) = match record.kind()? {
+            Kind::Group => GroupFileScope::from_roster(head, own, &record.roster)?,
+            Kind::Channel => {
+                ensure!(record.genesis.data.creator == identity, "Публиковать может только издатель");
+                GroupFileScope::from_channel(self.channel_audience(&record)?.revision, own, &record.roster)?
+            }
+        };
         for recipient in audience.iter() {
             self.group_file_context(recipient.peer)?;
         }
@@ -105,19 +111,29 @@ impl Owner2 {
             .repository
             .group_request(intent.group, intent.request)?
         {
-            ensure!(
-                receipt.intent == intent.digest()?,
-                "Идентификатор отправки уже связан с другим сообщением"
-            );
             let row = self
                 .repository
                 .group_event(intent.group, receipt.event)?
                 .context("Сохранённое файловое сообщение недоступно")?;
-            ensure!(
-                matches!(row.event, Application::File(_)),
-                "Ожидалось файловое сообщение"
-            );
+            let Application::File(event) = row.event else {
+                anyhow::bail!("Идентификатор отправки уже связан с другим сообщением");
+            };
+            if let Some(original) = self.repository.channel_original_intent(intent.group, intent.request)? {
+                ensure!(channels::channel_file_intent_matches(&original, intent)
+                    && original.digest()? == receipt.intent
+                    && matches!(original.content, channel::ContentIntent::File { descriptor_digest, .. }
+                        if descriptor_digest == event.data.descriptor),
+                    "Идентификатор публикации уже связан с другим файлом");
+            } else {
+                ensure!(receipt.intent == intent.digest()?, "Идентификатор отправки уже связан с другим сообщением");
+            }
             return Ok(Some(receipt.event));
+        }
+        if let Some(state) = self.repository.channel_state(intent.group)?
+            && let Some(original) = state.intents.iter().find(|original| original.request == intent.request)
+        {
+            ensure!(channels::channel_file_intent_matches(original, intent),
+                "Идентификатор публикации уже используется");
         }
         if let Some(pending) = self.repository.group_file_intent(intent.object)? {
             ensure!(
@@ -135,8 +151,12 @@ impl Owner2 {
         if let Some(event) = self.group_file_request(intent)? {
             return Ok(event);
         }
+        let record = self.repository.group_record(intent.group)?.context("Группа недоступна")?;
+        if record.kind()? == Kind::Channel {
+            return self.publish_channel_file(record, intent);
+        }
         let (scope, audience) = self.group_file_scope(intent.group, intent.head)?;
-        let record = self.group_record_exact(intent.group, intent.head)?;
+        ensure!(record.head == intent.head, "Состав группы изменился");
         let copy = self.group_copy(intent.group, intent.object)?;
         ensure!(
             copy.scope == scope && copy.state == State::Ready && copy.revision == intent.revision,
@@ -235,6 +255,11 @@ impl Owner2 {
             self.group_file_request(intent)?.is_none(),
             "Исходный файл уже поставлен в очередь"
         );
+        if let Some(record) = self.repository.group_record(intent.group)?
+            && record.kind()? == Kind::Channel
+        {
+            return self.cancel_channel_file(&record, intent);
+        }
         self.change_group_file(FileChange::CancelIntent(intent))
     }
 

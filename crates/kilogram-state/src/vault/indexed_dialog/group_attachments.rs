@@ -259,7 +259,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
     Work<'_, N, V>
 {
     fn group_file_catalogue(&mut self) -> Result<Catalogue> {
-        if self.root.layout != RootLayout::RuntimeGroupFiles11 {
+        if !self.root.layout.supports_group_files() {
             return Ok(Catalogue::default());
         }
         self.get(catalogue_key()?)?
@@ -325,7 +325,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
     }
 
     pub(super) fn apply_group_file(&mut self, change: Change) -> Result<()> {
-        if self.root.layout != RootLayout::RuntimeGroupFiles11 {
+        if !self.root.layout.supports_group_files() {
             return Err(Error::UnsupportedRuntimeProfile);
         }
         match change {
@@ -580,7 +580,24 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             return Err(Error::Conflict);
         };
         let descriptor = file.descriptor()?;
-        file::FileEvent::verify(&signed, scope, &descriptor).map_err(|_| Error::Conflict)?;
+        let record = self.group_record(group)?.ok_or(Error::Conflict)?;
+        match record.kind()? {
+            kilogram_protocol::channels_v1::Kind::Group => {
+                file::FileEvent::verify(&signed, scope, &descriptor).map_err(|_| Error::Conflict)?;
+            }
+            kilogram_protocol::channels_v1::Kind::Channel => {
+                let publisher = record.roster.iter().find(|leaf| leaf.data.peer == record.genesis.data.creator)
+                    .ok_or(Error::Conflict)?;
+                let state = self.channel_state(group)?.ok_or(Error::Conflict)?;
+                let (expected, audience) = GroupFileScope::from_channel(state.membership, publisher, &record.roster)
+                    .map_err(|_| Error::Conflict)?;
+                if expected != scope || audience != file.audience || record.head != signed.data.scope.origin {
+                    return Err(Error::Conflict);
+                }
+                file::FileEvent::verify_channel(&signed, record.head, scope, &descriptor)
+                    .map_err(|_| Error::Conflict)?;
+            }
+        }
         if file::audience_digest(&file.audience).ok() != Some(scope.audience) {
             return Err(Error::Conflict);
         }
@@ -589,7 +606,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             return Err(Error::Conflict);
         }
         self.put(destination, &encode(file)?, 0, true)?;
-        self.put(epoch_key(group)?, &encode(&scope.origin)?, 0, true)?;
+        self.put(epoch_key(group)?, &encode(&signed.data.scope.origin)?, 0, true)?;
         Ok(())
     }
 }

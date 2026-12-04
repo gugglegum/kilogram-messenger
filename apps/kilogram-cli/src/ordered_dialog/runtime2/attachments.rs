@@ -9,7 +9,7 @@ use db::{
     ExportResult as Export,
 };
 use kilogram_protocol::attachments_v1::{
-    FeatureClaims, FileBinding, FileEvent1, FileFeatureProof1, FileScope,
+    FeatureClaims, FeatureKind, FileBinding, FileEvent1, FileFeatureProof1, FileScope,
 };
 use kilogram_protocol::group_files_v1::{Audience, GroupFileBinding, GroupFileDescriptor, GroupFileScope};
 use db::group_attachments::{Change as GroupChange, Copy as GroupCopy, FileRecord, State as GroupState};
@@ -27,6 +27,12 @@ use std::{
 use tokio::sync::oneshot;
 
 type Job = Box<dyn FnOnce(anyhow::Result<&AttachmentStore>, &AtomicBool) + Send>;
+
+#[derive(Clone, Copy)]
+struct ImportPermission {
+    consent: Id,
+    scope: FileScope,
+}
 
 #[derive(Clone)]
 pub(super) struct FileIo(mpsc::SyncSender<Job>);
@@ -66,8 +72,8 @@ enum Pending {
     Import {
         context: u8,
         id: Id,
-        object: Id,
         proof: Id,
+        permission: Option<ImportPermission>,
         result: oneshot::Receiver<Result<kilogram_protocol::attachments_v1::FileDescriptor1>>,
     },
     Export {
@@ -157,7 +163,7 @@ enum Completion {
         u8,
         Id,
         Id,
-        Id,
+        Option<ImportPermission>,
         Result<kilogram_protocol::attachments_v1::FileDescriptor1>,
     ),
     Export(Id, Result<()>),
@@ -360,11 +366,11 @@ impl Owner2 {
                     Pending::Import {
                         context,
                         id,
-                        object,
                         proof,
+                        permission,
                         result,
                     } => take_result(result)
-                        .map(|result| Completion::Import(*context, *id, *object, *proof, result)),
+                        .map(|result| Completion::Import(*context, *id, *proof, *permission, result)),
                     Pending::Export { id, result, .. } => {
                         take_result(result).map(|result| Completion::Export(*id, result))
                     }
@@ -396,15 +402,25 @@ impl Owner2 {
                     .and_then(|source| self.reserve_import(context, id, source))
                     .map(|()| "preparing"),
             ),
-            Completion::Import(context, id, object, proof, result) => (
+            Completion::Import(context, id, proof, permission, result) => (
                 id,
                 result.and_then(|descriptor| {
+                    if let Some(permission) = permission {
+                        ensure!(!stopping, "Подготовка отменена");
+                        let (snapshot, current) = self.require(context, false)?;
+                        ensure!(
+                            current.consent.reference() == permission.consent
+                                && file_scope(&snapshot, &current, snapshot.head.role) == permission.scope,
+                            "Разрешение выбранного личного чата изменилось"
+                        );
+                        self.current_file_feature(&snapshot, &current)?;
+                    }
                     let file = db::HistoryAttachment::from_event(&FileEvent1 {
                         descriptor,
                         feature_proof: proof,
                     })?;
                     self.change_file(Change::FinishImport {
-                        object,
+                        object: id,
                         revision: 1,
                         file,
                     })?;
@@ -467,7 +483,12 @@ impl Owner2 {
     }
 
     fn reserve_group_import(&mut self, id: Id, scope: GroupFileScope, source: ImportSource) -> Result<()> {
-        let (current, audience) = self.group_file_scope(scope.group, scope.origin)?;
+        let head = if scope.is_channel() {
+            self.repository.group_record(scope.group)?.context("Канал недоступен")?.head
+        } else {
+            scope.origin
+        };
+        let (current, audience) = self.group_file_scope(scope.group, head)?;
         ensure!(scope == current, "Состав группы изменился");
         let attachment = shared_admin::random()?;
         let binding = GroupFileBinding::new(attachment, scope, source.metadata().size())?;
@@ -532,6 +553,45 @@ impl Owner2 {
         Ok(id)
     }
 
+    pub(super) fn forward_channel_file_to_contact(
+        &mut self,
+        from: Id,
+        head: kilogram_protocol::groups_v1::Head,
+        source: Id,
+        revision: u64,
+        context: u8,
+        consent: Id,
+    ) -> Result<Id> {
+        let record = self.group_record_exact(from, head)?;
+        ensure!(record.kind()? == kilogram_protocol::channels_v1::Kind::Channel
+            && record.genesis.data.creator.device != *self.device.device_id().as_bytes(),
+            "Выберите проверенный файл подписчика канала");
+        let copy = self.group_copy(from, source)?;
+        ensure!(copy.revision == revision, "Исходная копия изменилась");
+        let GroupState::Verified { event, .. } = copy.state else {
+            anyhow::bail!("Проверенная копия недоступна");
+        };
+        let (_, descriptor) = self.group_file_descriptor(from, event)?;
+        let (snapshot, current) = self.require(context, false)?;
+        ensure!(current.consent.reference() == consent, "Разрешение выбранного личного чата изменилось");
+        let proof = self.current_file_feature(&snapshot, &current)?;
+        let scope = file_scope(&snapshot, &current, snapshot.head.role);
+        ensure!(self.files.as_ref().is_some_and(|files| files.pending.len() < 4), "Очередь файлов занята");
+        let id = shared_admin::random()?;
+        let binding = FileBinding::new(shared_admin::random()?, scope, copy.size)?;
+        let origin = self.copy_cancellation(source)?;
+        self.start_file_import(context, id, binding, proof, Some(ImportPermission { consent, scope }),
+            move |store, stop, cancelled| {
+                ensure!(!origin.load(Ordering::Acquire), "Подготовка отменена");
+                Ok(store.reimport(source, &descriptor, id, binding, || {
+                    stop.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire)
+                        || origin.load(Ordering::Acquire)
+                })?)
+            })?;
+        self.files.as_mut().context("File worker")?.record(id, "preparing");
+        Ok(id)
+    }
+
     pub(super) fn retire_group_file(&mut self, group: Id, object: Id, revision: u64) -> Result<()> {
         let copy = self.group_copy(group, object)?;
         ensure!(copy.revision == revision, "Локальная копия изменилась");
@@ -587,21 +647,36 @@ impl Owner2 {
         let (snapshot, current) = self.require(c, false)?;
         let proof = self.current_file_feature(&snapshot, &current)?;
         let scope = file_scope(&snapshot, &current, snapshot.head.role);
-        let attachment = shared_admin::random()?;
-        let binding = FileBinding::new(attachment, scope, source.metadata().size())?;
-        self.change_file(Change::ReserveImport {
-            context: c,
-            object: id,
-            attachment,
-            size: binding.size(),
-        })?;
-        let cancelled = self.copy_cancellation(id)?;
-        let result = self.file_io()?.submit(move |store, stop| {
-            ensure!(!cancelled.load(Ordering::Acquire), "File import cancelled");
-            store.reserve_object(id)?;
+        let binding = FileBinding::new(shared_admin::random()?, scope, source.metadata().size())?;
+        self.start_file_import(c, id, binding, proof, None, move |store, stop, cancelled| {
             Ok(store.import(id, binding, source, || {
                 stop.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire)
             })?)
+        })
+    }
+
+    fn start_file_import(
+        &mut self,
+        c: u8,
+        id: Id,
+        binding: FileBinding,
+        proof: Id,
+        permission: Option<ImportPermission>,
+        import: impl FnOnce(&AttachmentStore, &AtomicBool, &AtomicBool)
+            -> Result<kilogram_protocol::attachments_v1::FileDescriptor1> + Send + 'static,
+    ) -> Result<()> {
+        let io = self.file_io()?;
+        self.change_file(Change::ReserveImport {
+            context: c,
+            object: id,
+            attachment: binding.attachment_id,
+            size: binding.size(),
+        })?;
+        let cancelled = self.copy_cancellation(id)?;
+        let result = io.submit(move |store, stop| {
+            ensure!(!cancelled.load(Ordering::Acquire), "File import cancelled");
+            store.reserve_object(id)?;
+            import(store, stop, &cancelled)
         })?;
         self.files
             .as_mut()
@@ -610,8 +685,8 @@ impl Owner2 {
             .push(Pending::Import {
                 context: c,
                 id,
-                object: id,
                 proof,
+                permission,
                 result,
             });
         Ok(())
@@ -1170,6 +1245,64 @@ impl Owner2 {
         // still need to agree with the live policy on each admission and commit.
         let claims = self.group_file_lease_claims(link)?;
         ensure!(claims == group_feature_claims(snapshot, current, link.binding)?, "Group file policy changed");
+        Ok(())
+    }
+
+    pub(super) fn current_channel_support(
+        &self, snapshot: &db::RuntimeSnapshot, current: &policy::Current2,
+    ) -> Result<()> {
+        let raw = self.repository.channel_feature(snapshot.context_ordinal)?
+            .context("Собеседник ещё не подтвердил поддержку каналов")?;
+        let proof = FileFeatureProof1::decode_kind(&raw, FeatureKind::Channel)?;
+        let claims = proof.claims();
+        ensure!(claims == group_feature_claims(snapshot, current, claims.negotiation_binding)?
+            && claims.valid_at(now()?), "Разрешение для канала изменилось или истекло");
+        proof.verify(current.peers.each_ref().map(|peer| peer.certificate().device_id()))?;
+        Ok(())
+    }
+
+    pub(super) fn check_channel_link(&mut self, link: &Link2) -> Result<()> {
+        let (snapshot, current) = self.file_link(link)?;
+        let claims = self.channel_claims[usize::from(link.c)].context("No channel proof on this lease")?;
+        ensure!(claims == group_feature_claims(&snapshot, &current, link.binding)?
+            && claims.valid_at(now()?), "Channel lease claims changed");
+        Ok(())
+    }
+
+    pub(super) fn offer_channel(&mut self, link: &Link2) -> Result<FileFeatureProof1> {
+        let (snapshot, current) = self.file_link(link)?;
+        self.require_channel_protocol(link)?;
+        let claims = group_feature_claims(&snapshot, &current, link.binding)?;
+        let mut proof = FileFeatureProof1::offer_kind(claims, FeatureKind::Channel);
+        proof.sign(usize::from(snapshot.head.role), &self.device)?;
+        Ok(proof)
+    }
+
+    pub(super) fn finish_channel_offer(
+        &mut self, link: &Link2, mut proof: FileFeatureProof1,
+    ) -> Result<FileFeatureProof1> {
+        let (snapshot, current) = self.file_link(link)?;
+        self.require_channel_protocol(link)?;
+        let expected = group_feature_claims(&snapshot, &current, link.binding)?;
+        ensure!(proof.claims() == expected && expected.valid_at(now()?), "Channel proof claims changed");
+        let signers = current.peers.each_ref().map(|peer| peer.certificate().device_id());
+        let remote = usize::from(1 - snapshot.head.role);
+        proof.verify_signer(remote, signers[remote])?;
+        proof.sign(usize::from(snapshot.head.role), &self.device)?;
+        proof.verify(signers)?;
+        let bytes = proof.encode()?;
+        if self.repository.channel_feature(link.c)?.as_deref() != Some(bytes.as_slice()) {
+            self.change_file(Change::SaveChannelFeature { context: link.c, proof: bytes })?;
+        }
+        self.channel_claims[usize::from(link.c)] = Some(expected);
+        Ok(proof)
+    }
+
+    fn require_channel_protocol(&self, link: &Link2) -> Result<()> {
+        ensure!(link.c % 2 == 0 && self.repository.channels_layout()?.upgrade.is_some()
+            && self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+                super::group_transfer::supports_channels(&lease.connection)
+            }), "Channels require a Ready primary context and negotiated ALPN");
         Ok(())
     }
 

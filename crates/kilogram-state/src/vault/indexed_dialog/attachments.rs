@@ -208,6 +208,7 @@ pub enum AttachmentChange {
         conflict: Id,
         destination: String,
     },
+    SaveChannelFeature { context: u8, proof: Vec<u8> },
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -385,10 +386,18 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         match change {
             AttachmentChange::BeginGroupReplace { .. } => unreachable!(),
             AttachmentChange::SaveGroupFeature { context, proof } => {
-                if self.root.layout != RootLayout::RuntimeGroupFiles11 || context % 2 != 0 || proof.len() > 1024 {
+                if !self.root.layout.supports_group_files() || context % 2 != 0 || proof.len() > 1024 {
                     return Err(Error::Conflict);
                 }
                 return self.put(key(context, b"group-attachment-proof/v1")?, &proof, 0, false);
+            }
+            AttachmentChange::SaveChannelFeature { context, proof } => {
+                if self.root.layout != RootLayout::RuntimeChannels12 || context % 2 != 0
+                    || proof.is_empty() || proof.len() > 1024
+                {
+                    return Err(Error::Conflict);
+                }
+                return self.put(key(context, b"channel-proof/v1")?, &proof, 0, false);
             }
             AttachmentChange::SaveFeature { context, id, proof } => {
                 if proof.len() > 1024 || id == [0; 32] {
@@ -904,9 +913,16 @@ impl RuntimeRepository {
     }
 
     pub fn group_file_feature(&self, context: u8) -> Result<Option<Vec<u8>>> {
-        if self.store.root.layout != RootLayout::RuntimeGroupFiles11 {
+        if !self.store.root.layout.supports_group_files() {
             return Ok(None);
         }
         self.read_attachment(|work| work.get(key(context, b"group-attachment-proof/v1")?))
+    }
+
+    pub fn channel_feature(&self, context: u8) -> Result<Option<Vec<u8>>> {
+        if self.store.root.layout != RootLayout::RuntimeChannels12 {
+            return Ok(None);
+        }
+        self.read_attachment(|work| work.get(key(context, b"channel-proof/v1")?))
     }
 }

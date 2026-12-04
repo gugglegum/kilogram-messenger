@@ -33,13 +33,14 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
                 }
             };
             let result = match action {
-                GroupCommand::Create { title, request, .. } => host
+                GroupCommand::Create { title, request, channel, .. } => host
                     .client
                     .command(json!({
-                        "op":"group-create","title":title,"request":artifact::hex(&request),
+                        "op":if channel { "channel-create" } else { "group-create" },
+                        "title":title,"request":artifact::hex(&request),
                     }))
                     .await
-                    .map(|_| "Группа создана".to_owned()),
+                    .map(|_| if channel { "Канал создан" } else { "Группа создана" }.to_owned()),
                 GroupCommand::Selected(shown, GroupAction::Older(cursor)) => {
                     if let Some((generation, id, _)) = port
                         .group_selection()
@@ -216,7 +217,7 @@ async fn apply(
             );
             return Ok("Вложения в группах пока недоступны".into());
         }
-        GroupAction::File(action) => return file_action(host, raw, action).await,
+        GroupAction::File(action) => return file_action(host, port, raw, action).await,
         GroupAction::Send(_) => anyhow::bail!("Исходный черновик не был закреплён"),
         GroupAction::Archive => anyhow::bail!("Архив не выбран"),
         GroupAction::CheckSend | GroupAction::ResumeSend | GroupAction::KeepDraft => {
@@ -226,7 +227,10 @@ async fn apply(
             let mode = match action {
                 GroupAction::ResumeSend => {
                     ensure!(
-                        original.head == card.head,
+                        original.channel_audience.map_or(
+                            card.channel_audience.is_none() && original.head == card.head,
+                            |audience| Some(audience) == card.channel_audience,
+                        ),
                         "Состав изменился. Проверьте прежнюю отправку и подтвердите новое сообщение"
                     );
                     SendMode::Submit
@@ -245,7 +249,7 @@ async fn apply(
     Ok(success.into())
 }
 
-async fn file_action(host: &Host, mut raw: Value, action: GroupFileAction) -> Result<String> {
+async fn file_action(host: &Host, port: &Port, mut raw: Value, action: GroupFileAction) -> Result<String> {
     let (op, notice) = match action {
         GroupFileAction::Import(path) => {
             raw["path"] = json!(path);
@@ -258,10 +262,19 @@ async fn file_action(host: &Host, mut raw: Value, action: GroupFileAction) -> Re
             raw["target_head"] = json!(head);
             ("group-file-forward", "Подготавливаю новую копию для выбранной группы…")
         }
-        GroupFileAction::Send { object, revision, request } => {
+        GroupFileAction::ForwardPersonal { object, revision, target, consent } => {
+            port.check_personal_forward(&target, &consent)?;
+            raw["object"] = json!(object);
+            raw["revision"] = json!(revision);
+            raw["target"] = json!({"relationship":target.relationship_key(),"context":target.key()});
+            raw["consent"] = json!(consent);
+            ("channel-file-forward-personal", "Подготавливаю новую копию для выбранного личного чата…")
+        }
+        GroupFileAction::Send { object, revision, request, origin } => {
             raw["object"] = json!(object);
             raw["revision"] = json!(revision);
             raw["request"] = json!(artifact::hex(&request));
+            raw["head"] = json!(origin);
             raw["op"] = json!("group-file-send");
             let submitted = host.client.command(raw.clone()).await;
             raw["op"] = json!("group-file-status");
@@ -365,16 +378,25 @@ enum SendMode {
 }
 
 async fn submit(host: &Host, group: &str, intent: GroupIntent, mode: SendMode) -> Result<String> {
-    let mut command = json!({
-        "group":group,"head":intent.head,"request":artifact::hex(&intent.request),"text":intent.text,
-    });
+    let (mut command, submit_op, request_op) = if let Some(audience) = intent.channel_audience {
+        use kilogram_protocol::groups_v1 as group_wire;
+        let stamp = group_wire::digest(b"channels/1/draft-stamp", &group_wire::encode(&intent.stamp, 128)?);
+        (json!({"group":group,"audience":audience,"stamp":artifact::hex(&stamp),
+            "request":artifact::hex(&intent.request),"text":intent.text}), "channel-publish", "channel-request")
+    } else {
+        (json!({"group":group,"head":intent.head,"request":artifact::hex(&intent.request),
+            "text":intent.text}), "group-send", "group-request")
+    };
     let submitted = if matches!(mode, SendMode::Submit) {
-        command["op"] = json!("group-send");
+        command["op"] = json!(submit_op);
         Some(host.client.command(command.clone()).await)
     } else {
         None
     };
-    command["op"] = json!("group-request");
+    command["op"] = json!(request_op);
+    if intent.channel_audience.is_some() && matches!(mode, SendMode::Keep) {
+        command["cancel"] = json!(true);
+    }
     let outcome = host
         .client
         .command(command)

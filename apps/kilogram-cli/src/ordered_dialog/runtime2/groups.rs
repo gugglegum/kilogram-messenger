@@ -4,6 +4,7 @@ use db::groups::{
     self as store, Application, Apply, Debt, EventHeader, Frontier, History, Pending, Phase, Position, Record,
     RequestReceipt, SecretChange, Seen,
 };
+use kilogram_protocol::channels_v1::{self as channel, Kind};
 use kilogram_protocol::groups_v1::{
     self as group, Delivery, Head, Message, Packet, Payload, Peer, Signed,
 };
@@ -11,16 +12,29 @@ use kilogram_protocol::groups_v1::{
 mod receive;
 mod view;
 mod files;
+mod channels;
 
+#[cfg_attr(test, derive(Clone))]
+struct PublicationGate {
+    generation: u64,
+    not_before: u64,
+    expires: u64,
+}
+
+#[cfg_attr(test, derive(Clone))]
 struct Change {
     apply: Apply,
     file: Option<db::group_attachments::Change>,
+    channel: store::ChannelApply,
+    publication_gate: Option<PublicationGate>,
 }
 
 impl Change {
     fn new(record: Record) -> Self {
         Self {
             file: None,
+            channel: Default::default(),
+            publication_gate: None,
             apply: Apply {
                 before: None,
                 record,
@@ -67,6 +81,7 @@ impl Change {
                     .data
                     .expires
             }
+            Payload::ChannelPublication { header, .. } => header.data.expires,
             _ => now()?
                 .checked_add(group::DELIVERY_TTL)
                 .context("Group delivery expiry")?,
@@ -211,10 +226,20 @@ impl Owner2 {
     }
 
     fn group_known(&mut self, expected: &[Peer]) -> Result<()> {
+        self.known_audience(expected, None).map(|_| ())
+    }
+
+    fn known_audience(&mut self, expected: &[Peer], publisher: Option<Peer>) -> Result<PublicationGate> {
         let own = self.group_self()?;
-        ensure!(expected.contains(&own), "Group roster excludes this device");
-        let directory = self.repository.account_profile()?.directory;
-        for wanted in expected.iter().filter(|candidate| **candidate != own) {
+        ensure!(expected.contains(&own) && publisher.is_none_or(|peer| expected.contains(&peer)),
+            "Group roster excludes this device or publisher");
+        let account = self.repository.account_profile()?;
+        let mut not_before = account.wall_high_water;
+        let mut expires = u64::MAX;
+        let directory = account.directory;
+        for wanted in expected.iter().filter(|candidate| {
+            **candidate != own && publisher.is_none_or(|p| p == own || p == **candidate)
+        }) {
             let (index, _) = directory
                 .relationships
                 .iter()
@@ -226,12 +251,26 @@ impl Owner2 {
                         .is_some_and(|p| p.account == wanted.account)
                 })
                 .context("Сначала подтвердите личный контакт с каждым участником")?;
-            ensure!(
-                *wanted == self.group_contact((index * 2) as u8, false)?,
-                "Участник изменил устройство или разрешение"
-            );
+            let (snapshot, current) = self.require((index * 2) as u8, false)?;
+            ensure!(*wanted == peer(&current.peers[usize::from(1 - snapshot.head.role)]),
+                "Участник изменил устройство или разрешение");
+            if publisher.is_some() {
+                self.current_channel_support(&snapshot, &current)?;
+            }
+            let (start, end) = current.consent.interval();
+            not_before = not_before.max(start).max(snapshot.profile.wall_high_water);
+            expires = expires.min(end);
         }
-        Ok(())
+        Ok(PublicationGate {
+            generation: self.repository.generation(),
+            not_before,
+            expires,
+        })
+    }
+
+    fn conversation_known(&mut self, record: &Record, expected: &[Peer]) -> Result<()> {
+        let publisher = (record.kind()? == Kind::Channel).then_some(record.genesis.data.creator);
+        self.known_audience(expected, publisher).map(|_| ())
     }
 
     pub(super) fn group_record_exact(&self, id: Id, head: Head) -> Result<Record> {
@@ -244,21 +283,64 @@ impl Owner2 {
     }
 
     fn save_group(&mut self, change: Change) -> Result<()> {
-        let generation = self.repository.generation();
+        use std::sync::atomic::Ordering;
+
+        let permission = change.publication_gate;
+        #[cfg(debug_assertions)]
+        let publication_event = change.apply.request.as_ref().map(|request| request.event);
+        let generation = permission
+            .as_ref()
+            .map_or_else(|| self.repository.generation(), |gate| gate.generation);
         let id = change.apply.record.id();
         let revoke = self.repository.group_record(id)?.is_some_and(|record| {
             record.head != change.apply.record.head || record.phase != change.apply.record.phase
         });
         let group = Box::new(change.apply);
-        let operation = match change.file {
-            Some(file) => db::AccountOperation::GroupFileEvent { group, file },
-            None => db::AccountOperation::Groups(group),
+        let kind = group.record.kind()?;
+        ensure!(kind != Kind::Channel || group.request.is_none() || permission.is_some(),
+            "Channel publication requires a captured commit gate");
+        let operation = match (kind, change.file) {
+            (Kind::Channel, file) => db::AccountOperation::Channel {
+                group,
+                file,
+                channel: Box::new(change.channel),
+            },
+            (Kind::Group, Some(file)) => db::AccountOperation::GroupFileEvent { group, file },
+            (Kind::Group, None) => db::AccountOperation::Groups(group),
+        };
+        // Owner serializes durable authority, relationship and roster changes.
+        // The captured generation fences those facts. The wall and stop signal
+        // can still change while the encrypted transaction is prepared.
+        let mut gate = || {
+            if let Some(permission) = &permission {
+                #[cfg(debug_assertions)]
+                hooks::checkpoint(
+                    "channel-publication-commit",
+                    None,
+                    serde_json::json!({"event":publication_event.map(|event| hex(&event)),
+                        "generation":generation, "expires":permission.expires}),
+                ).map_err(|_| db::Error::PolicyRejected("Publication checkpoint unavailable"))?;
+                if self.stop.load(Ordering::Acquire) {
+                    return Err(db::Error::PolicyRejected("OwnerStopped"));
+                }
+                if hooks::load().map_or(true, |schedule| schedule.authority_read_failure) {
+                    return Err(db::Error::PolicyRejected("AuthorityReadFailure"));
+                }
+                let wall = now().map_err(|_| db::Error::PolicyRejected("ClockBlocked"))?;
+                if wall < self.clock_high_water.load(Ordering::Acquire) {
+                    return Err(db::Error::PolicyRejected("ClockBlocked"));
+                }
+                if !(permission.not_before..permission.expires).contains(&wall) {
+                    return Err(db::Error::PolicyRejected("ConsentExpired/NotYetValid"));
+                }
+            }
+            Ok(())
         };
         let result = self.repository.account_commit(
             generation,
             shared_admin::random()?,
             operation,
-            &mut || Ok(()),
+            &mut gate,
         );
         if self.repository.requires_reopen() {
             self.needs_reopen = true;
@@ -353,9 +435,10 @@ impl Owner2 {
     }
 
     fn group_packet(&self, id: Id, head: Head, target: Id, payload: Payload) -> Result<Packet> {
+        let kind = self.repository.group_record(id)?.map_or(Ok(Kind::Group), |record| record.kind())?;
         Ok(Signed::new(
             &self.device,
-            group::FRAME,
+            kind.frame(),
             Message {
                 group: id,
                 head,
@@ -367,9 +450,22 @@ impl Owner2 {
     }
 
     pub(super) fn create_group(&mut self, request: group::RequestId, title: String) -> Result<Id> {
+        self.create_conversation(request, title, Kind::Group)
+    }
+
+    pub(super) fn create_channel(&mut self, request: group::RequestId, title: String) -> Result<Id> {
+        ensure!(self.repository.channels_layout()?.upgrade.is_some(), "Каналы недоступны");
+        self.create_conversation(request, title, Kind::Channel)
+    }
+
+    fn create_conversation(&mut self, request: group::RequestId, title: String, kind: Kind) -> Result<Id> {
         let own = self.group_self()?;
+        let (id_domain, genesis_domain) = match kind {
+            Kind::Group => (b"create-id".as_slice(), group::GENESIS),
+            Kind::Channel => (b"channels/1/create-id".as_slice(), channel::GENESIS),
+        };
         let id = group::digest(
-            b"create-id",
+            id_domain,
             &[own.device.as_slice(), request.as_slice()].concat(),
         );
         if let Some(record) = self.repository.group_record(id)? {
@@ -390,7 +486,7 @@ impl Owner2 {
         );
         let genesis = Signed::new(
             &self.device,
-            group::GENESIS,
+            genesis_domain,
             group::Genesis {
                 group: id,
                 title,
@@ -399,13 +495,16 @@ impl Owner2 {
             1024,
         )?;
         let work = WorkingMls::empty(id);
-        let local = work.create_leaf(&self.device, own, shared_admin::random()?, [0; 32])?;
+        let local = work.create_leaf_in(&self.device, own, shared_admin::random()?, [0; 32], kind.leaf(true))?;
         let head = work.create(&local)?;
         let mut record = fresh(genesis, head);
         record.roster.push(local.clone())?;
         record.local = Some(local);
         record.phase = Phase::Active;
         let mut change = Change::new(record);
+        if kind == Kind::Channel {
+            change.channel.state = Some(channels::initial_channel(&change.apply.record)?);
+        }
         change.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
         self.save_group(change)?;
         Ok(id)
@@ -439,10 +538,11 @@ impl Owner2 {
         let members: Vec<_> = record.roster.iter().map(|leaf| leaf.data.peer).collect();
         let mut audience = members.clone();
         audience.push(target);
-        self.group_known(&audience)?;
+        let kind = record.kind()?;
+        self.conversation_known(&record, &audience)?;
         let offer = Signed::new(
             &self.device,
-            group::INVITE,
+            kind.invitation(),
             group::Invitation {
                 id: shared_admin::random()?,
                 genesis: record.genesis.clone(),
@@ -467,7 +567,7 @@ impl Owner2 {
             None,
             true,
         )?;
-        for member in members.into_iter().filter(|peer| *peer != own) {
+        for member in members.into_iter().filter(|peer| kind == Kind::Group && *peer != own) {
             let packet = self.group_packet(
                 id,
                 head,
@@ -524,10 +624,11 @@ impl Owner2 {
             now()? < pending.offer.data.expires,
             "Срок приглашения истёк"
         );
-        self.group_known(&pending.offer.data.audience)?;
+        self.conversation_known(&change.apply.record, &pending.offer.data.audience)?;
+        let kind = change.apply.record.kind()?;
         let work = WorkingMls::empty(id);
         let own = self.group_self()?;
-        let leaf = work.create_leaf(&self.device, own, shared_admin::random()?, invitation)?;
+        let leaf = work.create_leaf_in(&self.device, own, shared_admin::random()?, invitation, kind.leaf(false))?;
         let package = group::Limited::new(work.key_package(&leaf)?)?;
         let packet = self.group_packet(
             id,
@@ -557,6 +658,7 @@ impl Owner2 {
             .repository
             .group_record(id)?
             .context("Группа недоступна")?;
+        ensure!(record.kind()? == Kind::Group, "Публикации канала требуют намерение канала");
         ensure!(record.phase != Phase::Retiring, "Идёт удаление архива");
         let intent = send_intent_digest(head, &text);
         if let Some(receipt) = self.repository.group_request(id, request)? {

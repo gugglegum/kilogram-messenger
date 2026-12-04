@@ -16,6 +16,19 @@ enum Command {
     InitializeGroups { token: String },
     GroupFilesLayout,
     InitializeGroupFiles { token: String },
+    ChannelsLayout,
+    InitializeChannels { token: String },
+    ChannelCreate { request: String, title: String },
+    ChannelPublish {
+        group: String, audience: kilogram_protocol::channels_v1::Audience,
+        request: String, stamp: String, text: String,
+    },
+    ChannelRequest {
+        group: String, audience: kilogram_protocol::channels_v1::Audience,
+        request: String, stamp: String, text: String,
+        #[serde(default)]
+        cancel: bool,
+    },
     Groups,
     GroupHistory { group: String, before: Option<String> },
     GroupCreate { request: String, title: String },
@@ -28,6 +41,14 @@ enum Command {
     GroupAttachment { group: String, head: kilogram_protocol::groups_v1::Head },
     GroupFileImport { group: String, head: kilogram_protocol::groups_v1::Head, path: std::path::PathBuf },
     GroupFileForward { group: String, head: kilogram_protocol::groups_v1::Head, object: String, revision: u64, target: String, target_head: kilogram_protocol::groups_v1::Head },
+    ChannelFileForwardPersonal {
+        group: String,
+        head: kilogram_protocol::groups_v1::Head,
+        object: String,
+        revision: u64,
+        target: ContextRef3,
+        consent: String,
+    },
     GroupFileSend { group: String, head: kilogram_protocol::groups_v1::Head, request: String, object: String, revision: u64 },
     GroupFileStatus { group: String, head: kilogram_protocol::groups_v1::Head, request: String, object: String, revision: u64, expected: Option<String> },
     GroupFileCancelIntent { group: String, head: kilogram_protocol::groups_v1::Head, request: String, object: String, revision: u64 },
@@ -472,11 +493,38 @@ fn execute(
             }
             group_layout_json(owner.repository.group_files_layout()?)
         }
+        Command::ChannelsLayout => group_layout_json(owner.repository.channels_layout()?),
+        Command::InitializeChannels { token } => {
+            ensure!(!owner.account_network_requested, "Channel conversion at account startup only");
+            let header = Profile::read_header(&doc.home)?.channels.context("Missing channel initialization")?;
+            ensure!(!header.ready && header.token == token, "Exact channel initialization token");
+            let upgrade = groups_upgrade(&header)?;
+            if owner.repository.channels_layout()?.upgrade.as_ref() != Some(&upgrade) {
+                commit_pair(owner, &token, Some(header.source_generation), db::AccountOperation::InitializeChannels(upgrade))?;
+            }
+            group_layout_json(owner.repository.channels_layout()?)
+        }
         Command::Groups => owner.group_view(),
         Command::GroupHistory { group, before } => owner.group_page(parse_id(&group)?, before.as_deref().map(parse_id).transpose()?),
         Command::GroupCreate { request, title } => {
             let group = owner.create_group(group_request_id(&request)?, title)?;
             Ok(json!({"group":hex(&group)}))
+        }
+        Command::ChannelCreate { request, title } => {
+            let id = owner.create_channel(group_request_id(&request)?, title)?;
+            Ok(json!({"group":hex(&id)}))
+        }
+        Command::ChannelPublish { group, audience, request, stamp, text } => {
+            let event = owner.publish_channel_text(parse_id(&group)?, audience, group_request_id(&request)?, parse_id(&stamp)?, text)?;
+            Ok(json!({"event":hex(&event)}))
+        }
+        Command::ChannelRequest { group, audience, request, stamp, text, cancel } => {
+            let (id, request, stamp) = (parse_id(&group)?, group_request_id(&request)?, parse_id(&stamp)?);
+            let event = owner.channel_text_request(id, audience, request, stamp, &text)?;
+            if cancel && event.is_none() {
+                owner.cancel_channel_text(id, audience, request, stamp, &text)?;
+            }
+            Ok(json!({"event":event.map(|value|hex(&value))}))
         }
         Command::GroupInvite { group, head, target } => {
             let selected = resolve(owner, &target)?;
@@ -512,6 +560,13 @@ fn execute(
             let group = parse_id(&group)?;
             owner.group_record_exact(group, head)?;
             let id = owner.forward_group_file(group, parse_id(&object)?, revision, parse_id(&target)?, target_head)?;
+            Ok(json!({"object":hex(&id)}))
+        }
+        Command::ChannelFileForwardPersonal { group, head, object, revision, target, consent } => {
+            let context = resolve(owner, &target)?;
+            let id = owner.forward_channel_file_to_contact(
+                parse_id(&group)?, head, parse_id(&object)?, revision, context, parse_id(&consent)?,
+            )?;
             Ok(json!({"object":hex(&id)}))
         }
         Command::GroupFileSend { group, head, request, object, revision } => {
@@ -573,6 +628,11 @@ fn execute(
         }
         Command::NetworkStart => {
             let profile = Profile::read_header(&doc.home)?;
+            match (profile.channels.as_ref(), owner.repository.channels_layout().ok().and_then(|layout| layout.upgrade)) {
+                (Some(channels), Some(marker)) => ensure!(channels.ready && groups_upgrade(channels)? == marker, "Channel profile has not reached Ready"),
+                (None, None) => (),
+                _ => anyhow::bail!("Channel profile/DB fence mismatch"),
+            }
             if owner.repository.attachment_layout()?.upgrade.is_some() {
                 match (profile.group_files.as_ref(), owner.repository.group_files_layout()?.upgrade) {
                     (Some(files), Some(marker)) => ensure!(files.ready && groups_upgrade(files)? == marker, "Group files profile has not reached Ready"),

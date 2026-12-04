@@ -166,12 +166,24 @@ impl WorkingMls {
             .context("MLS signing key absent")
     }
 
+    #[cfg(test)]
     pub fn create_leaf(
         &self,
         identity: &DeviceIdentity,
         peer: group::Peer,
         member: group::Id,
         invitation: group::Id,
+    ) -> Result<group::Signed<group::Leaf>> {
+        self.create_leaf_in(identity, peer, member, invitation, group::LEAF)
+    }
+
+    pub fn create_leaf_in(
+        &self,
+        identity: &DeviceIdentity,
+        peer: group::Peer,
+        member: group::Id,
+        invitation: group::Id,
+        domain: &[u8],
     ) -> Result<group::Signed<group::Leaf>> {
         ensure!(
             peer.device == *identity.device_id().as_bytes(),
@@ -183,7 +195,7 @@ impl WorkingMls {
             .map_err(|_| anyhow!("MLS key storage"))?;
         Ok(group::Signed::new(
             identity,
-            group::LEAF,
+            domain,
             group::Leaf {
                 group: self.id,
                 id: member,
@@ -285,6 +297,29 @@ impl WorkingMls {
         ))
     }
 
+    pub fn rotate(
+        &self,
+        own: &group::Signed<group::Leaf>,
+        parent: group::Head,
+        roster: &group::Roster,
+    ) -> Result<(group::Head, Vec<u8>)> {
+        let mut mls = self.group()?;
+        ensure!(self.current_head(&mls)? == parent && mls.pending_proposals().next().is_none(),
+            "Channel rollover must start from the current MLS epoch without proposals");
+        let parameters = LeafNodeParameters::builder()
+            .with_credential_with_key(credential(own)?)
+            .build();
+        let (commit, welcome, _) = mls
+            .self_update(&self.provider, &self.signer(&own.data)?, parameters)
+            .map_err(|_| anyhow!("MLS channel rollover rejected"))?
+            .into_contents();
+        ensure!(welcome.is_none(), "Channel rollover produced an unexpected Welcome");
+        mls.merge_pending_commit(&self.provider)
+            .map_err(|_| anyhow!("MLS channel rollover merge"))?;
+        verify_roster(mls.members(), roster)?;
+        Ok((self.current_head(&mls)?, tls_encode(&commit, group::MAX_CONTROL)?))
+    }
+
     pub fn welcome(
         &self,
         bytes: &[u8],
@@ -347,28 +382,38 @@ impl WorkingMls {
                 input(&transition.commit, group::MAX_CONTROL)?,
             )
             .map_err(|_| anyhow!("MLS Commit rejected"))?;
+        let committer = decode_leaf(message.credential())?;
         ensure!(
             matches!(message.sender(), Sender::Member(_))
-                && decode_leaf(message.credential())?.data.peer == creator,
+                && committer.data.peer == creator
+                && transition.previous_roster.contains(&committer),
             "MLS Commit author"
         );
         let ProcessedMessageContent::StagedCommitMessage(staged) = message.into_content() else {
             anyhow::bail!("Expected MLS Commit");
         };
         ensure!(
-            head(staged.group_context()) == transition.head
-                && !staged.self_removed()
-                && staged.queued_proposals().count() == 1,
+            head(staged.group_context()) == transition.head && !staged.self_removed(),
             "MLS Commit scope"
         );
         match transition.change {
             group::Change::Add { .. } => {
-                ensure!(staged.add_proposals().count() == 1, "Expected MLS Add")
+                ensure!(staged.queued_proposals().count() == 1 && staged.add_proposals().count() == 1, "Expected MLS Add")
             }
             group::Change::Remove { .. } => ensure!(
-                staged.remove_proposals().count() == 1,
+                staged.queued_proposals().count() == 1 && staged.remove_proposals().count() == 1,
                 "Expected MLS Remove"
             ),
+            group::Change::ChannelRotate => {
+                let path = staged.update_path_leaf_node().context("Missing channel update path")?;
+                ensure!(
+                    transition.previous_roster == transition.roster
+                        && staged.queued_proposals().next().is_none()
+                        && decode_leaf(path.credential())? == committer
+                        && path.signature_key().as_slice() == committer.data.signature_key,
+                    "Channel update path changed the publisher or roster"
+                );
+            }
         }
         mls.merge_staged_commit(&self.provider, *staged)
             .map_err(|_| anyhow!("MLS Commit merge"))?;
@@ -408,17 +453,28 @@ impl WorkingMls {
         tls_encode(&message, group::MAX_APPLICATION)
     }
 
+    #[cfg(test)]
     pub fn decrypt(
         &self,
         sender: &group::Signed<group::Leaf>,
         expected: group::Head,
         bytes: &[u8],
     ) -> Result<group::Signed<group::Event>> {
+        self.decrypt_in(sender, expected, bytes, group::EVENT)
+    }
+
+    pub fn decrypt_in(
+        &self,
+        sender: &group::Signed<group::Leaf>,
+        expected: group::Head,
+        bytes: &[u8],
+        domain: &[u8],
+    ) -> Result<group::Signed<group::Event>> {
         let data = self.decrypt_application(sender, expected, bytes)?;
         let event: group::Signed<group::Event> = group::decode(&data, group::MAX_APPLICATION)?;
         event.verify(
             sender.data.peer.device,
-            group::EVENT,
+            domain,
             group::MAX_APPLICATION,
         )?;
         ensure!(
@@ -448,6 +504,23 @@ impl WorkingMls {
         ensure!(scope.group == self.id, "MLS file group");
         FileEvent::verify(&event, scope, &descriptor)?;
         Ok((event, descriptor, audience))
+    }
+
+    pub fn decrypt_channel_file(
+        &self,
+        sender: &group::Signed<group::Leaf>,
+        head: group::Head,
+        scope: kilogram_protocol::group_files_v1::GroupFileScope,
+        bytes: &[u8],
+    ) -> Result<(
+        group::Signed<kilogram_protocol::group_files_v1::FileEvent>,
+        kilogram_protocol::group_files_v1::GroupFileDescriptor,
+    )> {
+        use kilogram_protocol::group_files_v1 as file;
+        let data = self.decrypt_application(sender, head, bytes)?;
+        let (event, descriptor) = file::decode_application(&data)?;
+        file::FileEvent::verify_channel(&event, head, scope, &descriptor)?;
+        Ok((event, descriptor))
     }
 
     fn decrypt_application(
@@ -510,7 +583,10 @@ fn decode_leaf(credential: &Credential) -> Result<group::Signed<group::Leaf>> {
     let basic = BasicCredential::try_from(credential.clone())
         .map_err(|_| anyhow!("MLS leaf credential type"))?;
     let leaf: group::Signed<group::Leaf> = group::decode(basic.identity(), CREDENTIAL_LIMIT)?;
-    leaf.verify(leaf.data.peer.device, group::LEAF, CREDENTIAL_LIMIT)?;
+    if leaf.verify(leaf.data.peer.device, group::LEAF, CREDENTIAL_LIMIT).is_err() {
+        let domain = kilogram_protocol::channels_v1::Kind::Channel.leaf(leaf.data.invitation == [0; 32]);
+        leaf.verify(leaf.data.peer.device, domain, CREDENTIAL_LIMIT)?;
+    }
     Ok(leaf)
 }
 

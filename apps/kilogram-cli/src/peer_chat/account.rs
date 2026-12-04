@@ -509,6 +509,7 @@ pub(super) async fn run(
         prepare_groups(&host.client, &mut profile, host.composer()?, composer_available).await?;
         if profile.header.groups.as_ref().is_some_and(|group| group.ready) {
             prepare_group_files(&host.client, &mut profile).await?;
+            prepare_channels(&host.client, &mut profile).await?;
         }
         let loading = host.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
@@ -665,4 +666,27 @@ async fn prepare_group_files(client: &Client3, profile: &mut Profile) -> Result<
     let completed = client.command(json!({"op":"initialize-group-files","token":pending.token})).await?;
     ensure!(completed["upgrade"] == expected, "Group files initialization readback mismatch");
     profile.finish_group_files(&pending)
+}
+
+async fn prepare_channels(client: &Client3, profile: &mut Profile) -> Result<()> {
+    let layout = client.command(json!({"op":"channels-layout"})).await?;
+    let pending = match profile.header.channels.clone() {
+        Some(header) => header,
+        None => {
+            ensure!(layout["upgrade"].is_null(), "Missing channel profile fence");
+            profile.begin_channels(
+                layout["generation"].as_u64().context("Channel predecessor generation")?,
+                layout["digest"].as_str().context("Channel predecessor digest")?.to_owned(),
+            )?
+        }
+    };
+    let expected = json!({"source_generation":pending.source_generation,
+        "source_digest":pending.source_digest,"token":pending.token});
+    if pending.ready {
+        ensure!(layout["upgrade"] == expected, "Channel profile/DB fence mismatch");
+        return Ok(());
+    }
+    let completed = client.command(json!({"op":"initialize-channels","token":pending.token})).await?;
+    ensure!(completed["upgrade"] == expected, "Channel initialization readback mismatch");
+    profile.finish_channels(&pending)
 }

@@ -129,6 +129,8 @@ pub struct Header {
     pub groups: Option<GroupHeader>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_files: Option<GroupHeader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<GroupHeader>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -155,7 +157,7 @@ pub struct Profile {
 }
 impl Profile {
     pub fn supports_header_version(version: u64) -> bool {
-        (2..=6).contains(&version)
+        (2..=7).contains(&version)
     }
 
     pub fn acquire(home: &Path) -> Result<Self> {
@@ -195,6 +197,7 @@ impl Profile {
                 attachments: None,
                 groups: None,
                 group_files: None,
+                channels: None,
             };
             model::write(&file, &serde_json::to_vec_pretty(&header)?, false)?;
             header
@@ -237,6 +240,7 @@ impl Profile {
             attachments: None,
             groups: None,
             group_files: None,
+            channels: None,
         };
         Self::validate(&setup.home, &header)?;
         // Same retained file object; the v2 fence PRECEDES the DB conversion.
@@ -279,13 +283,24 @@ impl Profile {
             artifact::canonical_id(&groups.token)?;
             ensure!(groups.source_generation > 0 && h.attachments.as_ref().is_some_and(|a| a.ready), "Groups predecessor");
         }
-        ensure!((h.version == 6) == h.group_files.is_some(), "Account group files version fence");
+        ensure!((h.version >= 6) == h.group_files.is_some(), "Account group files version fence");
         if let Some(files) = &h.group_files {
             artifact::canonical_id(&files.source_digest)?;
             artifact::canonical_id(&files.token)?;
             ensure!(
                 h.groups.as_ref().is_some_and(|group| group.ready && group.source_generation < files.source_generation),
                 "Group files predecessor"
+            );
+        }
+        ensure!((h.version == 7) == h.channels.is_some(), "Account channels version fence");
+        if let Some(channels) = &h.channels {
+            artifact::canonical_id(&channels.source_digest)?;
+            artifact::canonical_id(&channels.token)?;
+            ensure!(
+                h.group_files.as_ref().is_some_and(|files| {
+                    files.ready && files.source_generation < channels.source_generation
+                }),
+                "Channels predecessor"
             );
         }
         artifact::canonical_id(&h.local_id)?;
@@ -376,6 +391,36 @@ impl Profile {
         let mut ready = pending.clone();
         ready.ready = true;
         next.group_files = Some(ready);
+        self.persist(next)
+    }
+
+    pub fn begin_channels(&mut self, source_generation: u64, source_digest: String) -> Result<GroupHeader> {
+        ensure!(
+            self.header.version == 6 && self.header.group_files.as_ref().is_some_and(|files| files.ready),
+            "Channel initialization predecessor"
+        );
+        let pending = GroupHeader {
+            source_generation,
+            source_digest,
+            token: artifact::id()?,
+            ready: false,
+        };
+        let mut next = self.header.clone();
+        next.version = 7;
+        next.channels = Some(pending.clone());
+        self.persist(next)?;
+        Ok(pending)
+    }
+
+    pub fn finish_channels(&mut self, pending: &GroupHeader) -> Result<()> {
+        ensure!(
+            !pending.ready && self.header.channels.as_ref() == Some(pending),
+            "Channel initialization changed"
+        );
+        let mut next = self.header.clone();
+        let mut ready = pending.clone();
+        ready.ready = true;
+        next.channels = Some(ready);
         self.persist(next)
     }
     pub fn persist(&mut self, next: Header) -> Result<()> {

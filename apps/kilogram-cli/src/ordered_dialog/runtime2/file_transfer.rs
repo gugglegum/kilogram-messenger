@@ -2,7 +2,7 @@ use super::{admission::Link2, owner::Owner2, runtime::Handle2, *};
 use db::{AttachmentChange as Change, AttachmentCopy, AttachmentState as State};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use kilogram_protocol::attachments_v1::{
-    CHUNK_SIZE, FileDescriptor1, FileFeatureProof1, FileFrameHeader as Header, MAX_FRAME,
+    CHUNK_SIZE, FeatureKind, FileDescriptor1, FileFeatureProof1, FileFrameHeader as Header, MAX_FRAME,
     MAX_FRAME_HEADER, Part, PartRequest, PeerVerifiedAck1,
 };
 use std::{
@@ -101,36 +101,69 @@ pub(super) async fn negotiate(
     connection: &Connection,
     link: &Link2,
 ) -> Result<()> {
-    negotiate_feature(handle, connection, link, false).await?;
+    let channels = super::group_transfer::supports_channels(connection);
+    if channels {
+        negotiate_feature(handle, connection, link, FeatureKind::Channel).await?;
+    }
+    let direct = negotiate_feature(handle, connection, link, FeatureKind::Direct).await;
+    if channels && direct.is_err() {
+        // Channel and direct text use the admitted carrier even when a file
+        // worker is unavailable. File turns still require their own proofs.
+        return Ok(());
+    }
+    direct?;
     if super::group_transfer::supports_group_files(connection) {
-        negotiate_feature(handle, connection, link, true).await?;
+        let files = negotiate_feature(handle, connection, link, FeatureKind::Group).await;
+        if !channels {
+            files?;
+        }
     }
     Ok(())
 }
 
 async fn negotiate_feature(
-    handle: &Handle2, connection: &Connection, link: &Link2, group: bool,
+    handle: &Handle2, connection: &Connection, link: &Link2, kind: FeatureKind,
 ) -> Result<()> {
     let owned = link.clone();
-    let offer = handle.call(move |owner| owner.offer_files(&owned, group)).await?;
+    let offer = handle.call(move |owner| match kind {
+        FeatureKind::Channel => owner.offer_channel(&owned),
+        _ => owner.offer_files(&owned, kind == FeatureKind::Group),
+    }).await?;
     let response = tokio::time::timeout_at(deadline(link), async {
         let (mut send, mut receive) = connection.open_bi().await?;
         let raw = offer.encode()?;
-        let header = if group { Header::GroupFeature(raw) } else { Header::Feature(raw) };
+        let header = feature_header(raw, kind);
         write_frame(&mut send, link, header, &[]).await?;
         read_frame(&mut receive, false).await
     })
     .await??;
     let raw = match response {
-        (Header::Feature(raw), _) if !group => raw,
-        (Header::GroupFeature(raw), _) if group => raw,
+        (Header::Feature(raw), _) if kind == FeatureKind::Direct => raw,
+        (Header::GroupFeature(raw), _) if kind == FeatureKind::Group => raw,
+        (Header::ChannelFeature(raw), _) if kind == FeatureKind::Channel => raw,
         _ => anyhow::bail!("File support reply"),
     };
     let owned = link.clone();
     handle
-        .call(move |owner| owner.finish_file_offer(&owned, FileFeatureProof1::decode_for(&raw, group)?, group))
+        .call(move |owner| accept_feature(owner, &owned, &raw, kind))
         .await?;
     Ok(())
+}
+
+fn feature_header(raw: Vec<u8>, kind: FeatureKind) -> Header {
+    match kind {
+        FeatureKind::Direct => Header::Feature(raw),
+        FeatureKind::Group => Header::GroupFeature(raw),
+        FeatureKind::Channel => Header::ChannelFeature(raw),
+    }
+}
+
+fn accept_feature(owner: &mut Owner2, link: &Link2, raw: &[u8], kind: FeatureKind) -> Result<FileFeatureProof1> {
+    let proof = FileFeatureProof1::decode_kind(raw, kind)?;
+    match kind {
+        FeatureKind::Channel => owner.finish_channel_offer(link, proof),
+        _ => owner.finish_file_offer(link, proof, kind == FeatureKind::Group),
+    }
 }
 
 pub(super) async fn route(
@@ -188,20 +221,19 @@ async fn serve(
 ) -> Result<()> {
     let (header, _) = read_frame(&mut receive, true).await?;
     match header {
-        feature @ (Header::Feature(_) | Header::GroupFeature(_)) => {
-            let (raw, group) = match feature {
-                Header::Feature(raw) => (raw, false),
-                Header::GroupFeature(raw) => (raw, true),
+        feature @ (Header::Feature(_) | Header::GroupFeature(_) | Header::ChannelFeature(_)) => {
+            let (raw, kind) = match feature {
+                Header::Feature(raw) => (raw, FeatureKind::Direct),
+                Header::GroupFeature(raw) => (raw, FeatureKind::Group),
+                Header::ChannelFeature(raw) => (raw, FeatureKind::Channel),
                 _ => unreachable!(),
             };
             let owned = link.clone();
             let proof = handle
-                .call(move |owner| {
-                    owner.finish_file_offer(&owned, FileFeatureProof1::decode_for(&raw, group)?, group)
-                })
+                .call(move |owner| accept_feature(owner, &owned, &raw, kind))
                 .await?;
             let raw = proof.encode()?;
-            let header = if group { Header::GroupFeature(raw) } else { Header::Feature(raw) };
+            let header = feature_header(raw, kind);
             write_frame(&mut send, link, header, &[]).await
         }
         Header::Pull(request) => {

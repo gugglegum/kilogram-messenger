@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct GroupsView {
     pub supported: bool,
+    #[serde(default)]
+    pub channels: bool,
     pub groups: Vec<GroupCard>,
     #[serde(default)]
     pub resources: serde_json::Value,
@@ -24,6 +26,12 @@ pub struct GroupCard {
     pub revision: u64,
     pub creator: GroupIdentity,
     pub is_creator: bool,
+    #[serde(default)]
+    pub channel_audience: Option<kilogram_protocol::channels_v1::Audience>,
+    #[serde(default)]
+    pub channel_expired: u32,
+    #[serde(default)]
+    pub channel_window_exhausted: bool,
     pub members: Vec<GroupMember>,
     pub invitation: Option<GroupInvitation>,
     pub waiting: usize,
@@ -67,6 +75,7 @@ pub struct GroupMember {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum GroupRoute {
+    ChannelRoster,
     Local,
     Ready,
     Waiting,
@@ -175,7 +184,8 @@ pub enum GroupAction {
 pub enum GroupFileAction {
     Import(std::path::PathBuf),
     Forward { object: String, revision: u64, target: String, head: Head },
-    Send { object: String, revision: u64, request: [u8; 16] },
+    ForwardPersonal { object: String, revision: u64, target: ChoiceRef, consent: String },
+    Send { object: String, revision: u64, request: [u8; 16], origin: Head },
     Reconcile { object: String, revision: u64, request: [u8; 16], origin: Head, cancel: bool },
     Download { event: String, revision: Option<u64>, paused: bool },
     Retire { object: String, revision: u64 },
@@ -183,11 +193,76 @@ pub enum GroupFileAction {
     ExportAcknowledge { id: String, manual: bool },
 }
 
+#[cfg(test)]
+#[test]
+fn closed_channel_personal_forward_rejects_stale_displayed_target() -> Result<()> {
+    let port = Port::fixture();
+    let selections = decision::selection::Selection::default();
+    let binding = decision::selection::Binding {
+        account: [1; 32],
+        incarnation: [2; 32],
+        context: kilogram_state::indexed_dialog::contacts::ContextRef {
+            relationship: [3; 32],
+            context: [4; 32],
+        },
+        peer_account: [5; 32],
+        peer_device: [6; 32],
+        peer_certificate: [7; 32],
+    };
+    let choices = std::collections::BTreeMap::from([("Личный чат".to_owned(), binding)]);
+    let listed = || -> Result<ChoiceRef> {
+        Ok(ChoiceRef {
+            scope: port.scope.clone(),
+            choice: selections.listed().pop().context("Display choice")?,
+        })
+    };
+    selections.choices(choices.clone())?;
+    let old = listed()?;
+    let old_consent = "old";
+    port.update(|state| state.view.contacts.push(ContactView {
+        reference: ContactRef { scope: port.scope.clone(), relationship: old.relationship_key() },
+        cancel: None,
+        relationship: old.relationship_key(),
+        label: "Подписчик".into(),
+        peer_account: None,
+        active: true,
+        approved: true,
+        needs_decision: false,
+        setup: ContactSetup::LocalReady,
+        conversations: vec![ConversationView {
+            choice: old.clone(),
+            installed: true,
+            history_ready: true,
+            queue_ready: true,
+            has_history: false,
+            permission_current: true,
+            permission_expires: None,
+            permission_id: Some(old_consent.into()),
+            connected: false,
+            route: None,
+            observed_at: None,
+        }],
+    }));
+    port.check_personal_forward(&old, old_consent)?;
+    selections.choices(Default::default())?;
+    selections.choices(choices)?;
+    let current = listed()?;
+    assert_eq!(current.key(), old.key());
+    assert_ne!(current.generation(), old.generation());
+    port.update(|state| state.view.contacts[0].conversations[0].choice = current.clone());
+    assert!(port.check_personal_forward(&old, old_consent).is_err());
+    port.check_personal_forward(&current, old_consent)?;
+    port.update(|state| state.view.contacts[0].conversations[0].permission_id = Some("new".into()));
+    assert!(port.check_personal_forward(&current, old_consent).is_err());
+    port.check_personal_forward(&current, "new")
+}
+
 pub(in crate::peer_chat) enum GroupCommand {
     Create {
         generation: u64,
         title: String,
         request: [u8; 16],
+        channel: bool,
     },
     Selected(PresentedGroup, GroupAction),
     Send(PresentedGroup, GroupIntent),
@@ -293,6 +368,14 @@ impl AppHandle {
     }
 
     pub fn create_group(&self, title: String) -> Result<()> {
+        self.create_group_or_channel(title, false)
+    }
+
+    pub fn create_channel(&self, title: String) -> Result<()> {
+        self.create_group_or_channel(title, true)
+    }
+
+    fn create_group_or_channel(&self, title: String, channel: bool) -> Result<()> {
         let mut request = [0; 16];
         getrandom::fill(&mut request)
             .map_err(|_| anyhow::anyhow!("Идентификатор группы недоступен"))?;
@@ -301,12 +384,13 @@ impl AppHandle {
             .groups
             .try_lock()
             .map_err(|_| anyhow::anyhow!("Группы обновляются"))?;
-        ensure!(state.view.supported, "Группы недоступны");
+        ensure!(state.view.supported && (!channel || state.view.channels), "Группа или канал недоступны");
         let generation = state.generation;
         state.enqueue(GroupCommand::Create {
             generation,
             title,
             request,
+            channel,
         })
     }
 
@@ -336,6 +420,9 @@ impl AppHandle {
                 "Собеседник изменился"
             );
         }
+        if let GroupAction::File(GroupFileAction::ForwardPersonal { target, consent, .. }) = &action {
+            self.port.check_personal_forward(target, consent)?;
+        }
         let mut state = self
             .port
             .groups
@@ -346,6 +433,8 @@ impl AppHandle {
             "Группа изменилась. Проверьте текущий состав"
         );
         if let GroupAction::Send(stamp) = action {
+            ensure!(shown.card.channel_audience.is_none() || shown.card.is_creator,
+                "Публиковать может только издатель");
             let local = state.latest.get(&shown.card.id).filter(|edit| {
                 draft.as_ref().is_none_or(|slot| {
                     slot.stamp.slot == edit.stamp.slot && slot.stamp.revision < edit.stamp.revision
@@ -368,6 +457,7 @@ impl AppHandle {
             let intent = GroupIntent {
                 stamp,
                 head: shown.card.head,
+                channel_audience: shown.card.channel_audience,
                 request,
                 text: text.to_owned(),
             };
@@ -492,6 +582,18 @@ impl Port {
             && self.groups.lock().is_ok_and(|state| state.current(shown))
     }
 
+    pub(in crate::peer_chat) fn check_personal_forward(&self, target: &ChoiceRef, consent: &str) -> Result<()> {
+        ensure!(Arc::ptr_eq(&self.scope, &target.scope), "Личный чат другого профиля");
+        let state = self.state.try_lock().map_err(|_| anyhow::anyhow!("Собеседники обновляются"))?;
+        ensure!(state.view.contacts.iter().flat_map(|contact| &contact.conversations).any(|current| {
+            current.choice.choice.binding == target.choice.binding
+                && current.choice.generation() == target.generation()
+                && current.queue_ready && current.permission_is_current()
+                && current.permission_id.as_deref() == Some(consent)
+        }), "Выбранный личный чат или его разрешение изменились");
+        Ok(())
+    }
+
     pub(in crate::peer_chat) fn group_report(&self, generation: u64, notice: Option<String>) {
         if let Ok(mut state) = self.groups.lock() {
             state.busy = false;
@@ -520,8 +622,10 @@ impl Port {
         if let Ok(mut state) = self.groups.lock() {
             if let Some(catalog) = catalog {
                 changed = state.view.supported != catalog.supported
+                    || state.view.channels != catalog.channels
                     || state.view.groups != catalog.groups;
                 state.view.supported = catalog.supported;
+                state.view.channels = catalog.channels;
                 state.view.groups = catalog.groups;
                 state.view.resources = catalog.resources;
                 let active: Vec<_> = state

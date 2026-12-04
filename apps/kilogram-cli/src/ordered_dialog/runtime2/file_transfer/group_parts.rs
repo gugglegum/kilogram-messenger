@@ -318,6 +318,21 @@ impl Owner2 {
         } else {
             (remote, owner)
         };
+        let is_channel = record.kind()? == kilogram_protocol::channels_v1::Kind::Channel;
+        ensure!(
+            if is_channel {
+                request.scope.is_channel() && author == record.genesis.data.creator
+                    && self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+                        super::super::group_transfer::supports_channels(&lease.connection)
+                    })
+            } else {
+                !request.scope.is_channel()
+            },
+            "File conversation mode or publisher"
+        );
+        if is_channel {
+            self.check_channel_link(link)?;
+        }
         let current_leaf = |wanted| -> Result<LeafIdentity> {
             let leaf = record
                 .roster
@@ -341,7 +356,15 @@ impl Owner2 {
         let (file, descriptor) = self.group_file_descriptor(record.id(), request.event)?;
         ensure!(
             !row.waiting
-                && event.data.scope == request.scope
+                && descriptor.scope == request.scope
+                && if is_channel {
+                    event.data.scope.origin.epoch <= request.current.epoch
+                        && file::FileEvent::verify_channel(
+                            &event, event.data.scope.origin, request.scope, &descriptor,
+                        ).is_ok()
+                } else {
+                    event.data.scope == request.scope
+                }
                 && event.data.request == request.original
                 && event.data.descriptor == request.descriptor
                 && descriptor.digest()? == request.descriptor

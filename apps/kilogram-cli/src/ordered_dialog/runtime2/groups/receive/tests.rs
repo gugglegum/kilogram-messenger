@@ -1488,3 +1488,675 @@ fn groups_correction_causal_gap_releases_or_closes_atomically() -> Result<()> {
     }
     Ok(())
 }
+
+fn channel_layout(owner: &mut Owner2) -> Result<()> {
+    let layout = owner.repository.group_files_layout()?;
+    owner.repository.account_commit(
+        layout.generation,
+        [153; 32],
+        db::AccountOperation::InitializeGroupFiles(store::GroupsUpgrade {
+            source_generation: layout.generation,
+            source_digest: layout.digest,
+            token: [153; 32],
+        }),
+        &mut || Ok(()),
+    )?;
+    let layout = owner.repository.channels_layout()?;
+    owner.repository.account_commit(
+        layout.generation,
+        [154; 32],
+        db::AccountOperation::InitializeChannels(store::GroupsUpgrade {
+            source_generation: layout.generation,
+            source_digest: layout.digest,
+            token: [154; 32],
+        }),
+        &mut || Ok(()),
+    )?;
+    Ok(())
+}
+
+fn install_channel(
+    owner: &mut Owner2,
+    genesis: &Signed<group::Genesis>,
+    head: Head,
+    roster: &group::Roster,
+    leaf: Signed<group::Leaf>,
+    work: &WorkingMls,
+) -> Result<()> {
+    let mut record = fresh(genesis.clone(), head);
+    record.roster = roster.clone();
+    record.local = Some(leaf);
+    record.phase = Phase::Active;
+    let mut change = Change::new(record);
+    change.channel.state = Some(channels::initial_channel(&change.apply.record)?);
+    change.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
+    owner.save_group(change)
+}
+
+#[test]
+fn closed_channel_large_account_commit_keeps_512_kib_boundary_and_can_close() -> Result<()> {
+    let dir = disposable()?;
+    let a = Member::new(dir.path(), "large-a-root", 56)?;
+    let b = Member::new(dir.path(), "large-b-root", 57)?;
+    let home = dir.path().join("large-a");
+    let mut publisher = a.owner(&home, true)?;
+    channel_layout(&mut publisher)?;
+    let (alice, bob) = (peer(&a.credential()?), peer(&b.credential()?));
+    let id = [212; 32];
+    let genesis = Signed::new(
+        &a.device, channel::GENESIS, group::Genesis { group: id, title: "Заполненный канал".into(), creator: alice }, 1024,
+    )?;
+    let (work, reader) = (WorkingMls::empty(id), WorkingMls::empty(id));
+    let leaf = work.create_leaf_in(&a.device, alice, [1; 32], [0; 32], channel::PUBLISHER)?;
+    let remote = reader.create_leaf_in(&b.device, bob, [2; 32], [5; 32], channel::READER)?;
+    work.create(&leaf)?;
+    let (first, _, _) = work.add(&leaf, &remote, &reader.key_package(&remote)?)?;
+    let roster = group::Roster::new(vec![leaf.clone(), remote])?;
+    install_channel(&mut publisher, &genesis, first, &roster, leaf.clone(), &work)?;
+    let issued = now()?;
+    // Controlled retained-history fixture. Every signed position goes through
+    // Vault's one-position append rule; the old deliveries are already settled.
+    for epoch_index in 0..64u64 {
+        let parent = record(&publisher, id)?.head;
+        let mut epoch = store::ChannelEpoch::new(parent);
+        for sequence in 1..=channel::EPOCH_PUBLICATIONS as u32 {
+            let mut change = Change::edit(record(&publisher, id)?)?;
+            let audience = publisher.channel_audience(&change.apply.record)?;
+            let previous = epoch.positions.last().map(|position| position.event);
+            let count = epoch_index * 64 + u64::from(sequence);
+            let mut request = [0; 16];
+            request[..8].copy_from_slice(&count.to_le_bytes());
+            let post = Signed::new(&a.device, channel::PUBLICATION, group::Event {
+                group: id, head: parent, member: leaf.data.id, request, sequence,
+                previous, parents: Default::default(), text: format!("Публикация {count}"),
+            }, group::MAX_APPLICATION)?;
+            let event = group::event_id(&post)?;
+            let header = Signed::new(&a.device, channel::HEADER, channel::PublicationHeader {
+                channel: id, head: parent, publisher_leaf: leaf.data.id, audience, request,
+                kind: channel::PublicationKind::Text, sequence, previous, event, issued,
+                expires: issued + group::DELIVERY_TTL,
+            }, group::MAX_APPLICATION)?;
+            let packet = publisher.group_packet(id, parent, [0; 32], Payload::ChannelPublication {
+                header: header.clone(),
+                ciphertext: group::Limited::new(work.encrypt(&leaf, &post)?)?,
+            })?;
+            let wire_id = group::frame_id(&packet)?;
+            epoch.positions.push(channel::PublicationHeader::position(&header, wire_id)?)?;
+            store_event(&mut change, event, Application::Text(post), Some(sequence),
+                group::Limited::new(vec![(bob, Delivery::Stored)])?)?;
+            if count <= store::RECEIPT_LIMIT as u64 {
+                change.apply.record.seen.push(Seen { wire_id, event: Some(event), delivery: Delivery::Stored })?;
+            }
+            change.channel.epochs.push(epoch.clone())?;
+            publisher.save_group(change).with_context(|| format!("Fixture position {count}"))?;
+        }
+        if epoch_index == 63 {
+            break;
+        }
+        let (head, control) = work.rotate(&leaf, parent, &roster)?;
+        let advance = Signed::new(&a.device, channel::ADVANCE, group::Transition {
+            group: id, parent, head, commit: group::Limited::new(control)?,
+            previous_roster: roster.clone(), roster: roster.clone(), change: group::Change::ChannelRotate,
+        }, group::MAX_CONTROL)?;
+        let mut change = Change::edit(record(&publisher, id)?)?;
+        publisher.seal_channel_epoch(&mut change, &group::Decision::Commit(advance.clone()))?;
+        publisher.install_group_epoch(&mut change, &advance.data)?;
+        publisher.retain_group_transition(&mut change, advance)?;
+        change.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
+        publisher.save_group(change).with_context(|| format!("Fixture epoch {epoch_index}"))?;
+    }
+
+    let before = record(&publisher, id)?;
+    assert_eq!(before.events.len(), store::HISTORY_LIMIT);
+    assert_eq!(before.seen.len(), store::RECEIPT_LIMIT);
+    let current_epoch = publisher.repository.channel_epoch(id, before.head)?;
+    assert_eq!(current_epoch.positions.len(), channel::EPOCH_PUBLICATIONS);
+    let old_secrets = publisher.repository.group_secrets(id)?.context("Retained MLS state")?;
+    let generation = publisher.repository.generation();
+    let (next, control) = work.rotate(&leaf, before.head, &roster)?;
+    let advance = Signed::new(&a.device, channel::ADVANCE, group::Transition {
+        group: id, parent: before.head, head: next, commit: group::Limited::new(control)?,
+        previous_roster: roster.clone(), roster, change: group::Change::ChannelRotate,
+    }, group::MAX_CONTROL)?;
+    let mut change = Change::edit(before.clone())?;
+    publisher.seal_channel_epoch(&mut change, &group::Decision::Commit(advance.clone()))?;
+    publisher.install_group_epoch(&mut change, &advance.data)?;
+    publisher.retain_group_transition(&mut change, advance)?;
+    change.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
+    let operation = db::AccountOperation::Channel {
+        group: Box::new(change.apply),
+        channel: Box::new(change.channel),
+        file: None,
+    };
+    let mut invalid = operation.clone();
+    if let db::AccountOperation::Channel { group, .. } = &mut invalid {
+        group.secrets = SecretChange::Replace(vec![1; store::OPERATION_LIMIT]);
+    }
+    let operation_bytes = postcard::to_allocvec(&(generation, &operation))?.len();
+    let refused_bytes = postcard::to_allocvec(&(generation, &invalid))?.len();
+    assert!((192 * 1024 + 1..=512 * 1024).contains(&operation_bytes), "{operation_bytes}");
+    assert!(refused_bytes > 512 * 1024);
+    assert!(matches!(publisher.repository.account_commit(generation, [79; 32], invalid,
+        &mut || panic!("oversized operation reached the durable-write gate")),
+        Err(db::Error::Bound("account operation"))));
+    assert_eq!(publisher.repository.generation(), generation);
+    assert_eq!(record(&publisher, id)?.revision, before.revision);
+    assert_eq!(publisher.repository.channel_epoch(id, before.head)?, current_epoch);
+    assert_eq!(publisher.repository.group_secrets(id)?.context("MLS state after bound")?.as_slice(), old_secrets.as_slice());
+    publisher.repository.account_commit(generation, [80; 32], operation, &mut || Ok(()))?;
+    assert_eq!(record(&publisher, id)?.revision, before.revision + 1);
+    assert_eq!(record(&publisher, id)?.head, next);
+    publisher.leave_group(id, next)?;
+    drop(publisher);
+    let publisher = a.owner(&home, false)?;
+    let closed = record(&publisher, id)?;
+    assert_eq!(closed.phase, Phase::Closed);
+    assert_eq!(closed.events.len(), before.events.len());
+    assert_eq!(closed.seen.len(), before.seen.len());
+    assert!(publisher.repository.group_secrets(id)?.is_none());
+    assert!(publisher.repository.channel_epoch(id, before.head)?.prefix.is_some());
+    println!("CHANNEL_CAP accepted={operation_bytes} refused={refused_bytes} history={} receipts={}",
+        closed.events.len(), closed.seen.len());
+    Ok(())
+}
+
+#[test]
+fn closed_channel_exhausted_reader_reopens_and_leaves_through_dispatch() -> Result<()> {
+    let dir = disposable()?;
+    let a = Member::new(dir.path(), "window-a-root", 53)?;
+    let b = Member::new(dir.path(), "window-b-root", 54)?;
+    let c = Member::new(dir.path(), "window-c-root", 55)?;
+    let a_home = dir.path().join("window-a");
+    let b_home = dir.path().join("window-b");
+    let mut publisher = a.owner(&a_home, true)?;
+    let mut reader = b.owner(&b_home, true)?;
+    let mut sibling = c.owner(&dir.path().join("window-c"), true)?;
+    for owner in [&mut publisher, &mut reader, &mut sibling] {
+        channel_layout(owner)?;
+    }
+    let (alice, bob, carol) = (peer(&a.credential()?), peer(&b.credential()?), peer(&c.credential()?));
+    let id = [211; 32];
+    let genesis = Signed::new(
+        &a.device, channel::GENESIS, group::Genesis { group: id, title: "Задержка канала".into(), creator: alice }, 1024,
+    )?;
+    let (aw, bw, cw) = (WorkingMls::empty(id), WorkingMls::empty(id), WorkingMls::empty(id));
+    let al = aw.create_leaf_in(&a.device, alice, [1; 32], [0; 32], channel::PUBLISHER)?;
+    let bl = bw.create_leaf_in(&b.device, bob, [2; 32], [5; 32], channel::READER)?;
+    let cl = cw.create_leaf_in(&c.device, carol, [3; 32], [6; 32], channel::READER)?;
+    aw.create(&al)?;
+    let (parent, _, welcome) = aw.add(&al, &bl, &bw.key_package(&bl)?)?;
+    let pair = group::Roster::new(vec![al.clone(), bl.clone()])?;
+    bw.welcome(&welcome, alice, &bl, parent, &pair)?;
+    let (origin, commit, welcome) = aw.add(&al, &cl, &cw.key_package(&cl)?)?;
+    let roster = group::Roster::new(vec![al.clone(), bl.clone(), cl.clone()])?;
+    bw.advance(alice, &group::Transition {
+        group: id, parent, head: origin, commit: group::Limited::new(commit)?,
+        previous_roster: pair, roster: roster.clone(),
+        change: group::Change::Add { invitation: [6; 32], member: cl.data.id },
+    })?;
+    cw.welcome(&welcome, alice, &cl, origin, &roster)?;
+    install_channel(&mut publisher, &genesis, origin, &roster, al.clone(), &aw)?;
+    install_channel(&mut reader, &genesis, origin, &roster, bl.clone(), &bw)?;
+    install_channel(&mut sibling, &genesis, origin, &roster, cl.clone(), &cw)?;
+    let old_cursor = reader.channel_outgoing_for(&record(&reader, id)?, alice, now()?)?
+        .context("Reader cursor")?;
+    publisher.group_ingest_from(bob, old_cursor.clone())?;
+    drop(reader);
+    for step in 1..=65 {
+        let prior = record(&publisher, id)?;
+        let parent = prior.head;
+        let cursor = sibling.channel_outgoing_for(&record(&sibling, id)?, alice, now()?)?
+            .context("Continuing reader cursor")?;
+        publisher.group_ingest_from(carol, cursor)?;
+        let (head, commit) = aw.rotate(&al, parent, &roster)?;
+        let advance = Signed::new(&a.device, channel::ADVANCE, group::Transition {
+            group: id, parent, head, commit: group::Limited::new(commit)?,
+            previous_roster: roster.clone(), roster: roster.clone(), change: group::Change::ChannelRotate,
+        }, group::MAX_CONTROL)?;
+        let mut change = Change::edit(record(&publisher, id)?)?;
+        publisher.seal_channel_epoch(&mut change, &group::Decision::Commit(advance.clone()))?;
+        publisher.install_group_epoch(&mut change, &advance.data)?;
+        publisher.retain_group_transition(&mut change, advance)?;
+        change.apply.secrets = SecretChange::Replace(aw.snapshot()?.to_vec());
+        publisher.save_group(change)?;
+        for expected_prefix in [true, false] {
+            let frame = publisher.channel_outgoing_for(&record(&publisher, id)?, carol, now()?)?
+                .context("Continuing reader turn")?;
+            assert_eq!(matches!(frame.data.payload, Payload::ChannelPrefix(_)), expected_prefix);
+            sibling.group_ingest_from(alice, frame)?;
+            let cursor = sibling.channel_outgoing_for(&record(&sibling, id)?, alice, now()?)?
+                .context("Continuing reader progress")?;
+            publisher.group_ingest_from(carol, cursor)?;
+        }
+        assert_eq!(record(&sibling, id)?.head, head);
+        if step == 64 {
+            assert!(publisher.repository.channel_windows(id)?.is_empty());
+            assert!(matches!(publisher.channel_outgoing_for(&record(&publisher, id)?, bob, now()?)?
+                .context("Boundary still recoverable")?.data.payload, Payload::ChannelPrefix(_)));
+        }
+    }
+    let exhausted = publisher.repository.channel_windows(id)?;
+    assert_eq!(exhausted.len(), 1);
+    let window = exhausted[0];
+    assert_eq!(window.reader_leaf, bl.data.id);
+    assert_eq!(window.requested, origin);
+    assert_eq!(window.earliest.epoch, origin.epoch + 1);
+    assert_eq!(record(&publisher, id)?.transitions.len(), 64);
+    drop(publisher);
+    let mut publisher = a.owner(&a_home, false)?;
+    let mut reader = b.owner(&b_home, false)?;
+    let publisher_before = publisher.repository.generation();
+    assert!(publisher.group_ingest_from(bob, old_cursor)?.is_none());
+    assert_eq!(publisher.repository.generation(), publisher_before);
+    let notice = publisher.channel_outgoing_for(&record(&publisher, id)?, bob, now()?)?
+        .context("Publisher reopened window notice")?;
+    assert_eq!(notice.data.payload, Payload::ChannelWindowExhausted(window));
+    let forged = reader.group_packet(id, origin, bob.device, Payload::ChannelWindowExhausted(window))?;
+    assert!(reader.group_ingest_from(bob, forged).is_err());
+    assert!(reader.repository.channel_windows(id)?.is_empty());
+    assert!(reader.group_ingest_from(alice, notice.clone())?.is_none());
+    let reader_generation = reader.repository.generation();
+    assert!(reader.group_ingest_from(alice, notice.clone())?.is_none());
+    assert_eq!(reader.repository.generation(), reader_generation);
+    drop(reader);
+    let mut reader = b.owner(&b_home, false)?;
+    let card = reader.group_view()?;
+    assert_eq!(card["groups"][0]["channel_window_exhausted"], true);
+    assert_eq!(record(&reader, id)?.phase, Phase::Active);
+    assert!(reader.channel_outgoing_for(&record(&reader, id)?, alice, now()?)?.is_none());
+    let same_head = record(&publisher, id)?.head;
+    assert_eq!(record(&sibling, id)?.head, same_head);
+    assert!(sibling.repository.channel_windows(id)?.is_empty());
+    reader.leave_group(id, origin)?;
+    let leave = reader.channel_outgoing_for(&record(&reader, id)?, alice, now()?)?.context("Explicit leave")?;
+    let receipt = publisher.group_ingest_from(bob, leave)?.context("Leave receipt")?;
+    reader.group_ingest_from(alice, receipt)?;
+    let removed = publisher.channel_outgoing_for(&record(&publisher, id)?, bob, now()?)?
+        .context("Removal after explicit leave")?;
+    reader.group_ingest_from(alice, removed)?;
+    assert_eq!(record(&reader, id)?.phase, Phase::Removed);
+    assert!(publisher.repository.channel_windows(id)?.is_empty());
+    let current = record(&publisher, id)?;
+    let offer = Signed::new(&a.device, channel::INVITE, group::Invitation {
+        genesis, id: [17; 32], head: current.head, target: bob,
+        audience: group::Limited::new(vec![alice, bob, carol])?, expires: now()? + 60,
+    }, group::MAX_CONTROL)?;
+    let offer = publisher.group_packet(id, current.head, bob.device, Payload::Invite(offer))?;
+    reader.group_ingest_from(alice, offer)?;
+    assert!(reader.group_ingest_from(alice, notice)?.is_none());
+    assert!(reader.repository.channel_windows(id)?.is_empty());
+    assert_eq!(record(&reader, id)?.phase, Phase::Invited);
+    println!("CHANNEL_WINDOW origin={} earliest={} sibling={} transitions=64", origin.epoch, window.earliest.epoch, same_head.epoch);
+    Ok(())
+}
+
+#[test]
+fn closed_channel_prefix_early_decision_and_lost_reply_survive_reopen() -> Result<()> {
+    use channel::{Audience, ContentIntent, PublicationHeader, PublicationIntent, PublicationKind};
+    let dir = disposable()?;
+    let a = Member::new(dir.path(), "channel-a-root", 51)?;
+    let b = Member::new(dir.path(), "channel-b-root", 52)?;
+    let a_home = dir.path().join("channel-a");
+    let b_home = dir.path().join("channel-b");
+    let mut publisher = a.owner(&a_home, true)?;
+    let mut reader = b.owner(&b_home, true)?;
+    channel_layout(&mut publisher)?;
+    channel_layout(&mut reader)?;
+    let id = [210; 32];
+    let alice = peer(&a.credential()?);
+    let bob = peer(&b.credential()?);
+    let genesis = Signed::new(
+        &a.device,
+        channel::GENESIS,
+        group::Genesis {
+            group: id,
+            title: "Disposable replay".into(),
+            creator: alice,
+        },
+        1024,
+    )?;
+    let aw = WorkingMls::empty(id);
+    let bw = WorkingMls::empty(id);
+    let al = aw.create_leaf_in(&a.device, alice, [1; 32], [0; 32], channel::PUBLISHER)?;
+    let bl = bw.create_leaf_in(&b.device, bob, [2; 32], [5; 32], channel::READER)?;
+    aw.create(&al)?;
+    let (parent, _, welcome) = aw.add(&al, &bl, &bw.key_package(&bl)?)?;
+    let roster = group::Roster::new(vec![al.clone(), bl.clone()])?;
+    bw.welcome(&welcome, alice, &bl, parent, &roster)?;
+    // Carrier membership and turn order are fixtures. The application receive,
+    // prefix, durable commits, receipts, and reopen use the production path.
+    for (owner, leaf, work) in [
+        (&mut publisher, al.clone(), &aw),
+        (&mut reader, bl.clone(), &bw),
+    ] {
+        install_channel(owner, &genesis, parent, &roster, leaf, work)?;
+    }
+    let prior = record(&publisher, id)?;
+    let state = publisher.channel_state(&prior)?;
+    let audience = Audience::new(state.membership, &roster)?;
+    let request = [6; 16];
+    let text = "Exact offline publication";
+    let intent = PublicationIntent {
+        channel: id,
+        publisher_leaf: al.data.id,
+        audience,
+        request,
+        content: ContentIntent::Text {
+            draft_stamp: [7; 32],
+            body_digest: group::digest(channel::PUBLICATION, text.as_bytes()),
+        },
+    };
+    let generation = publisher.repository.generation();
+    publisher.repository.account_commit(
+        generation,
+        [155; 32],
+        db::AccountOperation::ChannelIntent {
+            intent: intent.clone(),
+            file: None,
+            cancel: false,
+        },
+        &mut || Ok(()),
+    )?;
+    let signed = Signed::new(
+        &a.device,
+        channel::PUBLICATION,
+        group::Event {
+            group: id,
+            head: parent,
+            member: al.data.id,
+            request,
+            sequence: 1,
+            previous: None,
+            parents: Default::default(),
+            text: text.into(),
+        },
+        group::MAX_APPLICATION,
+    )?;
+    let event = group::event_id(&signed)?;
+    let ciphertext = group::Limited::new(aw.encrypt(&al, &signed)?)?;
+    let denied = Signed::new(
+        &b.device,
+        channel::PUBLICATION,
+        group::Event {
+            group: id,
+            head: parent,
+            member: bl.data.id,
+            request: [98; 16],
+            sequence: 1,
+            previous: None,
+            parents: Default::default(),
+            text: "Subscriber attempted publication".into(),
+        },
+        group::MAX_APPLICATION,
+    )?;
+    let issued = now()?;
+    let denied_header = Signed::new(
+        &b.device,
+        channel::HEADER,
+        PublicationHeader {
+            channel: id,
+            head: parent,
+            publisher_leaf: bl.data.id,
+            audience,
+            request: denied.data.request,
+            kind: PublicationKind::Text,
+            sequence: 1,
+            previous: None,
+            event: group::event_id(&denied)?,
+            issued,
+            expires: issued + group::DELIVERY_TTL,
+        },
+        group::MAX_APPLICATION,
+    )?;
+    let denied = reader.group_packet(
+        id,
+        parent,
+        alice.device,
+        Payload::ChannelPublication {
+            header: denied_header,
+            ciphertext: group::Limited::new(bw.encrypt(&bl, &denied)?)?,
+        },
+    )?;
+    let before_denial = publisher
+        .repository
+        .group_secrets(id)?
+        .context("Publisher before denied frame")?;
+    let generation = publisher.repository.generation();
+    assert!(publisher.group_ingest_from(bob, denied).is_err());
+    assert_eq!(publisher.repository.generation(), generation);
+    assert_eq!(
+        publisher
+            .repository
+            .group_secrets(id)?
+            .context("Publisher after denied frame")?
+            .as_slice(),
+        before_denial.as_slice()
+    );
+    let header = Signed::new(
+        &a.device,
+        channel::HEADER,
+        PublicationHeader {
+            channel: id,
+            head: parent,
+            publisher_leaf: al.data.id,
+            audience,
+            request,
+            kind: PublicationKind::Text,
+            sequence: 1,
+            previous: None,
+            event,
+            issued,
+            expires: issued + group::DELIVERY_TTL,
+        },
+        group::MAX_APPLICATION,
+    )?;
+    let packet = publisher.group_packet(
+        id,
+        parent,
+        [0; 32],
+        Payload::ChannelPublication {
+            header: header.clone(),
+            ciphertext,
+        },
+    )?;
+    let wire = group::frame_id(&packet)?;
+    let mut change = Change::edit(prior)?;
+    let mut epoch = store::ChannelEpoch::new(parent);
+    epoch
+        .positions
+        .push(PublicationHeader::position(&header, wire)?)?;
+    change.channel.epochs.push(epoch)?;
+    store_event(
+        &mut change,
+        event,
+        Application::Text(signed),
+        Some(1),
+        group::Limited::new(vec![(bob, Delivery::Queued)])?,
+    )?;
+    change.apply.request = Some(RequestReceipt {
+        id: request,
+        intent: intent.digest()?,
+        event,
+    });
+    change.apply.secrets = SecretChange::Replace(aw.snapshot()?.to_vec());
+    change.queue(packet.clone(), &[bob], Some(event), false)?;
+    change.publication_gate = Some(PublicationGate {
+        generation,
+        not_before: issued,
+        expires: issued + 60,
+    });
+    publisher.stop.store(true, std::sync::atomic::Ordering::Release);
+    let refusal = publisher.save_group(change.clone()).expect_err("Stopped Owner published");
+    publisher.stop.store(false, std::sync::atomic::Ordering::Release);
+    assert!(matches!(refusal.downcast_ref::<db::Error>(), Some(db::Error::PolicyRejected("OwnerStopped"))));
+    assert_eq!(publisher.repository.generation(), generation);
+    assert_eq!(record(&publisher, id)?.head, parent);
+    assert!(record(&publisher, id)?.debts.is_empty());
+    assert!(publisher.repository.channel_epoch(id, parent)?.positions.is_empty());
+    assert!(publisher.repository.group_request(id, request)?.is_none());
+    assert!(publisher.repository.channel_original_intent(id, request)?.is_none());
+    assert!(publisher.repository.group_event(id, event)?.is_none());
+    assert!(publisher.repository.group_packet(id, wire).is_err());
+    assert_eq!(publisher.repository.group_secrets(id)?.context("MLS state after stopped gate")?.as_slice(),
+        before_denial.as_slice());
+    publisher.save_group(change)?;
+
+    let (head, commit) = aw.rotate(&al, parent, &roster)?;
+    let rollover = Signed::new(
+        &a.device,
+        channel::ADVANCE,
+        group::Transition {
+            group: id,
+            parent,
+            head,
+            commit: group::Limited::new(commit)?,
+            previous_roster: roster.clone(),
+            roster: roster.clone(),
+            change: group::Change::ChannelRotate,
+        },
+        group::MAX_CONTROL,
+    )?;
+    let mut change = Change::edit(record(&publisher, id)?)?;
+    publisher.seal_channel_epoch(&mut change, &group::Decision::Commit(rollover.clone()))?;
+    publisher.install_group_epoch(&mut change, &rollover.data)?;
+    publisher.retain_group_transition(&mut change, rollover.clone())?;
+    change.apply.secrets = SecretChange::Replace(aw.snapshot()?.to_vec());
+    publisher.save_group(change)?;
+    let advance = publisher.group_packet(id, parent, [0; 32], Payload::Advance(rollover))?;
+    assert!(reader.group_ingest_from(alice, advance.clone())?.is_none());
+    assert_eq!(record(&reader, id)?.head, parent);
+    assert!(
+        reader
+            .repository
+            .channel_epoch(id, parent)?
+            .waiting_decision
+            .is_some()
+    );
+    drop(publisher);
+    drop(reader);
+    let mut publisher = a.owner(&a_home, false)?;
+    let mut reader = b.owner(&b_home, false)?;
+    assert_eq!(publisher.repository.group_packet(id, wire)?, packet);
+    assert_eq!(
+        publisher.repository.channel_original_intent(id, request)?,
+        Some(intent)
+    );
+    assert_eq!(
+        publisher.channel_text_request(id, audience, request, [7; 32], text)?,
+        Some(event)
+    );
+    assert!(
+        publisher
+            .channel_text_request(id, audience, request, [8; 32], text)
+            .is_err()
+    );
+    let cursor = reader
+        .channel_outgoing_for(&record(&reader, id)?, alice, now()?)?
+        .context("No cursor")?;
+    publisher.group_ingest_from(bob, cursor)?;
+    let prefix = publisher
+        .channel_outgoing_for(&record(&publisher, id)?, bob, now()?)?
+        .context("No prefix")?;
+    assert!(matches!(prefix.data.payload, Payload::ChannelPrefix(_)));
+    reader.group_ingest_from(alice, prefix)?;
+    assert!(reader.group_ingest_from(alice, advance.clone())?.is_none());
+    assert_eq!(record(&reader, id)?.head, parent);
+    assert!(reader.group_ingest_from(alice, packet.clone())?.is_some());
+    let snapshot = reader
+        .repository
+        .group_secrets(id)?
+        .context("Reader snapshot after publication")?;
+    drop(reader);
+    let mut reader = b.owner(&b_home, false)?;
+    let reply = reader
+        .group_ingest_from(alice, packet.clone())?
+        .context("Lost receipt readback")?;
+    assert_eq!(
+        reader
+            .repository
+            .group_secrets(id)?
+            .context("Reader snapshot")?
+            .as_slice(),
+        snapshot.as_slice()
+    );
+    publisher.group_ingest_from(bob, reply)?;
+    assert!(reader.group_ingest_from(alice, advance.clone())?.is_some());
+    assert_eq!(record(&reader, id)?.head, head);
+    assert_eq!(record(&reader, id)?.events.len(), 1);
+    let stored = reader
+        .group_ingest_from(alice, packet)?
+        .context("Durable old receipt after merge")?;
+    assert!(
+        matches!(stored.data.payload, Payload::Receipt { wire_id, delivery: Delivery::Stored } if wire_id == wire)
+    );
+    let before_skip = reader
+        .repository
+        .group_secrets(id)?
+        .context("Reader snapshot before deadline skip")?;
+    let future = channel::Skip {
+        channel: id,
+        parent: head,
+        position: channel::Position {
+            sequence: 1,
+            previous: None,
+            event: [211; 32],
+            wire: [212; 32],
+            expires: now()? + 60,
+            header: [213; 32],
+        },
+    };
+    let frame = publisher.group_packet(
+        id,
+        head,
+        bob.device,
+        Payload::ChannelSkip(Signed::new(
+            &a.device,
+            channel::POSITION,
+            future,
+            channel::PREFIX_LIMIT,
+        )?),
+    )?;
+    assert!(reader.group_ingest_from(alice, frame).is_err());
+    let expired = channel::Skip {
+        position: channel::Position {
+            expires: now()?.saturating_sub(1),
+            ..future.position
+        },
+        ..future
+    };
+    let frame = publisher.group_packet(
+        id,
+        head,
+        bob.device,
+        Payload::ChannelSkip(Signed::new(
+            &a.device,
+            channel::POSITION,
+            expired,
+            channel::PREFIX_LIMIT,
+        )?),
+    )?;
+    assert!(reader.group_ingest_from(alice, frame)?.is_none());
+    assert_eq!(reader.channel_state(&record(&reader, id)?)?.skipped, 1);
+    assert_eq!(
+        reader
+            .repository
+            .group_secrets(id)?
+            .context("Reader snapshot after deadline skip")?
+            .as_slice(),
+        before_skip.as_slice()
+    );
+    assert!(
+        reader
+            .repository
+            .group_event(id, expired.position.event)?
+            .is_none()
+    );
+    println!(
+        "CHANNEL_PREFIX_REPLAY event={} wire={} old_epoch={} current_epoch={}",
+        hex(&event),
+        hex(&wire),
+        parent.epoch,
+        head.epoch
+    );
+    Ok(())
+}

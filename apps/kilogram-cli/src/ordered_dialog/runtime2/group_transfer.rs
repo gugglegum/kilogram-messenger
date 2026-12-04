@@ -18,7 +18,11 @@ pub(super) fn supports_groups(connection: &Connection) -> bool {
 }
 
 pub(super) fn supports_group_files(connection: &Connection) -> bool {
-    connection.alpn() == kilogram_protocol::group_files_v1::ALPN
+    connection.alpn() == kilogram_protocol::group_files_v1::ALPN || supports_channels(connection)
+}
+
+pub(super) fn supports_channels(connection: &Connection) -> bool {
+    connection.alpn() == kilogram_protocol::channels_v1::ALPN
 }
 
 fn live(link: &Link2) -> Result<()> {

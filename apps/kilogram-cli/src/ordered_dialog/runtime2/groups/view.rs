@@ -30,6 +30,11 @@ impl Owner2 {
             {
                 record = updated;
             }
+            let channel = record.kind()? == Kind::Channel;
+            let channel_state = if channel { Some(self.channel_state(&record)?) } else { None };
+            let windows = if channel { self.repository.channel_windows(record.id())? } else { Default::default() };
+            let channel_audience = channel_state.as_ref()
+                .map(|state| channel::Audience::new(state.membership, &record.roster)).transpose()?;
             let invitation = record.pending.as_ref().map(|pending| json!({
                 "id":hex(&pending.offer.data.id),
                 "target":identity(pending.offer.data.target),
@@ -43,10 +48,13 @@ impl Owner2 {
                 .map(|member| {
                     let route = if own(member.data.peer) {
                         "Local"
-                    } else if record.phase == Phase::Active
-                        && self
-                            .group_chain_unavailable
-                            .contains(&(record.id(), member.data.id))
+                    } else if channel && !own(record.genesis.data.creator)
+                        && member.data.peer != record.genesis.data.creator
+                    {
+                        "ChannelRoster"
+                    } else if windows.iter().any(|window| window.reader_leaf == member.data.id)
+                        || (!channel && record.phase == Phase::Active
+                            && self.group_chain_unavailable.contains(&(record.id(), member.data.id)))
                     {
                         "ChainUnavailable"
                     } else if let Some((index, _)) = directory
@@ -64,7 +72,8 @@ impl Owner2 {
                             lease.valid.load(std::sync::atomic::Ordering::Acquire)
                                 && std::time::Instant::now() < lease.deadline
                         }) {
-                            Some(lease) if super::super::group_transfer::supports_groups(&lease.connection) => "Ready",
+                            Some(lease) if channel && super::super::group_transfer::supports_channels(&lease.connection) => "Ready",
+                            Some(lease) if !channel && super::super::group_transfer::supports_groups(&lease.connection) => "Ready",
                             Some(_) => "Unsupported",
                             None => "Waiting",
                         }
@@ -82,7 +91,9 @@ impl Owner2 {
                 let info = self.repository.group_file_draft(copy.object)?.map(|file| file.descriptor()).transpose()?;
                 let original = self.repository.group_file_intent(copy.object)?;
                 let status = match copy.state {
-                    State::Ready if copy.scope.origin == record.head => "ready",
+                    State::Ready if channel_audience.map_or(copy.scope.origin == record.head, |audience| {
+                        copy.scope.is_channel() && copy.scope.origin.id == audience.revision
+                    }) => "ready",
                     State::Ready => "stale",
                     State::Importing if self.file_outcome(copy.object) == Some("preparing") => "preparing",
                     State::Importing => "interrupted",
@@ -99,13 +110,19 @@ impl Owner2 {
             cards.push(json!({
                 "id":hex(&record.id()),"title":record.genesis.data.title,"head":record.head,
                 "phase":record.phase,"revision":record.revision,"creator":identity(record.genesis.data.creator),
+                "channel_audience":channel_audience,
+                "channel_expired":channel_state.as_ref().map_or(0, |state| state.skipped),
+                "channel_window_exhausted":record.phase == Phase::Active
+                    && record.local.as_ref().is_some_and(|leaf| windows.iter().any(|window|
+                        window.reader_leaf == leaf.data.id && window.requested == record.head)),
                 "is_creator":own(record.genesis.data.creator),"members":members,"invitation":invitation,
                 "waiting":record.gaps.len(), "can_archive":record.can_archive() && self.repository.can_archive_group_files(record.id())?,
                 "files_ready":files_ready,"imports":imports,"exports":exports,
                 "file_import_notice":self.group_import_notice(record.id()),
             }));
         }
-        Ok(json!({"supported":true,"groups":cards,"resources":self.resources.snapshot()}))
+        Ok(json!({"supported":true,"channels":self.repository.channels_layout()?.upgrade.is_some(),
+            "groups":cards,"resources":self.resources.snapshot()}))
     }
 
     pub(in crate::ordered_dialog::runtime2) fn group_page(

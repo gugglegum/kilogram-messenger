@@ -212,6 +212,8 @@ pub struct GroupDraft {
 pub struct GroupIntent {
     pub stamp: Stamp,
     pub head: kilogram_protocol::groups_v1::Head,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_audience: Option<kilogram_protocol::channels_v1::Audience>,
     pub request: [u8; 16],
     pub text: String,
 }

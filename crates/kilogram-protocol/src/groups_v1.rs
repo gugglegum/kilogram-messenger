@@ -230,6 +230,7 @@ pub struct Invitation {
 pub enum Change {
     Add { invitation: Id, member: Id },
     Remove { member: Id },
+    ChannelRotate,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -356,6 +357,14 @@ pub enum Payload {
         event: Id,
         ciphertext: Limited<u8, MAX_APPLICATION>,
     },
+    ChannelPublication {
+        header: Signed<crate::channels_v1::PublicationHeader>,
+        ciphertext: Limited<u8, MAX_APPLICATION>,
+    },
+    ChannelPrefix(Signed<crate::channels_v1::EpochPrefix>),
+    ChannelSkip(Signed<crate::channels_v1::Skip>),
+    ChannelCursor(crate::channels_v1::Cursor),
+    ChannelWindowExhausted(crate::channels_v1::WindowExhausted),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

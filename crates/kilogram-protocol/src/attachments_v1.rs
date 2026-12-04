@@ -96,6 +96,7 @@ pub enum FileFrameHeader {
     GroupUnavailable(group_file::PartRequest),
     GroupVerified(group::Signed<group_file::Verified>),
     GroupAckStored(group_file::PartRequest),
+    ChannelFeature(Vec<u8>),
 }
 
 const VERIFIED_SIGN: &[u8] = b"kg:od2:file-verified/v1\0";
@@ -196,6 +197,8 @@ impl FileFrameHeader {
                 (10, b(group::encode(ack, MAX_FRAME_HEADER).map_err(|_| Error::Invalid("group file verification"))?))
             }
             Self::GroupAckStored(request) => (11, group_request(*request)?),
+            Self::ChannelFeature(raw) if raw.len() <= PROOF_CAP => (12, b(raw)),
+            Self::ChannelFeature(_) => return Err(Error::Invalid("channel feature frame length")),
         };
         Ok(a([u(VERSION), u(tag), body]))
     }
@@ -237,6 +240,7 @@ impl FileFrameHeader {
             10 => Self::GroupVerified(group::decode(fields[2].bytes()?, MAX_FRAME_HEADER)
                 .map_err(|_| Error::Invalid("group file verification"))?),
             11 => Self::GroupAckStored(parse_group_request(&fields[2])?),
+            12 => Self::ChannelFeature(fields[2].bytes()?.to_vec()),
             _ => return Err(Error::Invalid("file frame kind")),
         };
         frame.value()?;
@@ -341,7 +345,14 @@ impl FeatureClaims {
 pub struct FileFeatureProof1 {
     claims: FeatureClaims,
     signatures: [Option<[u8; 64]>; 2],
-    group: bool,
+    kind: FeatureKind,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum FeatureKind {
+    Direct,
+    Group,
+    Channel,
 }
 
 impl FileFeatureProof1 {
@@ -350,10 +361,14 @@ impl FileFeatureProof1 {
     }
 
     pub fn offer_for(claims: FeatureClaims, group: bool) -> Self {
+        Self::offer_kind(claims, if group { FeatureKind::Group } else { FeatureKind::Direct })
+    }
+
+    pub fn offer_kind(claims: FeatureClaims, kind: FeatureKind) -> Self {
         Self {
             claims,
             signatures: [None, None],
-            group,
+            kind,
         }
     }
 
@@ -379,6 +394,10 @@ impl FileFeatureProof1 {
     }
 
     pub fn decode_for(raw: &[u8], group: bool) -> Result<Self> {
+        Self::decode_kind(raw, if group { FeatureKind::Group } else { FeatureKind::Direct })
+    }
+
+    pub fn decode_kind(raw: &[u8], kind: FeatureKind) -> Result<Self> {
         let value = decode(raw, PROOF_CAP)?;
         let fields = value.fields(2)?;
         let signatures = fields[1].fields(2)?;
@@ -386,7 +405,7 @@ impl FileFeatureProof1 {
         Ok(Self {
             claims: FeatureClaims::parse(&fields[0])?,
             signatures: [signature(0)?, signature(1)?],
-            group,
+            kind,
         })
     }
 
@@ -395,7 +414,11 @@ impl FileFeatureProof1 {
             return Err(Error::Invalid("feature signer role"));
         }
         Ok(wire::signing_bytes(
-            if self.group { b"kg:group:file-support/v1\0" } else { PROOF_SIGN },
+            match self.kind {
+                FeatureKind::Direct => PROOF_SIGN,
+                FeatureKind::Group => b"kg:group:file-support/v1\0",
+                FeatureKind::Channel => b"kg:channel:support/v1\0",
+            },
             &a([u(role as u64), self.claims.value()]),
             PROOF_CAP,
         )?)
@@ -420,7 +443,11 @@ impl FileFeatureProof1 {
         for (role, signer) in signers.into_iter().enumerate() {
             self.verify_signer(role, signer)?;
         }
-        let label = if self.group { b"kg:group:file-support-id/v1\0".as_slice() } else { PROOF_ID };
+        let label: &[u8] = match self.kind {
+            FeatureKind::Direct => PROOF_ID,
+            FeatureKind::Group => b"kg:group:file-support-id/v1\0",
+            FeatureKind::Channel => b"kg:channel:support-id/v1\0",
+        };
         Ok(hash(label, &self.encode()?))
     }
 }
@@ -435,6 +462,10 @@ pub trait BlobScope: scope::Sealed + Copy + Eq {
     const DESCRIPTOR_DOMAIN: &'static [u8];
     const CHUNK_DOMAIN: &'static [u8];
     const MANIFEST_DOMAIN: &'static [u8];
+
+    fn descriptor_domain(self) -> &'static [u8] { Self::DESCRIPTOR_DOMAIN }
+    fn chunk_domain(self) -> &'static [u8] { Self::CHUNK_DOMAIN }
+    fn manifest_domain(self) -> &'static [u8] { Self::MANIFEST_DOMAIN }
 
     fn value(self) -> Value;
     fn parse(value: &Value) -> Result<Self>;
@@ -606,7 +637,7 @@ impl<S: BlobScope> BlobDescriptor<S> {
     }
 
     pub fn digest(&self) -> Result<Id> {
-        Ok(hash(S::DESCRIPTOR_DOMAIN, &self.encode()?))
+        Ok(hash(self.scope.descriptor_domain(), &self.encode()?))
     }
 }
 
@@ -694,7 +725,7 @@ impl<S: BlobScope> BlobBinding<S> {
             .into_iter()
             .chain([u(index as u64), u(len as u64)]);
         Ok(wire::signing_bytes(
-            S::CHUNK_DOMAIN,
+            self.scope.chunk_domain(),
             &a(fields),
             MAX_FRAME_HEADER,
         )?)
@@ -706,7 +737,7 @@ impl<S: BlobScope> BlobBinding<S> {
             .into_iter()
             .chain([u(self.chunk_count() as u64)]);
         Ok(wire::signing_bytes(
-            S::MANIFEST_DOMAIN,
+            self.scope.manifest_domain(),
             &a(fields),
             MAX_FRAME_HEADER,
         )?)

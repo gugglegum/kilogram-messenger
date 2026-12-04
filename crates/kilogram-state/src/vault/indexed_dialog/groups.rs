@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use zeroize::Zeroize;
 
+mod channels;
+pub use channels::{ChannelApply, ChannelEpoch, ChannelState, ChannelWindows};
+
 pub const GROUP_QUOTA: u64 = 160 * 1024 * 1024;
 pub const RECORD_LIMIT: usize = 4;
 pub const ACTIVE_LIMIT: usize = 2;
@@ -118,8 +121,14 @@ impl Record {
         self.genesis.data.group
     }
 
+    pub fn kind(&self) -> Result<kilogram_protocol::channels_v1::Kind> {
+        kilogram_protocol::channels_v1::Kind::from_genesis(&self.genesis)
+            .map_err(|_| Error::Integrity("group genesis"))
+    }
+
     pub fn can_archive(&self) -> bool {
-        matches!(self.phase, Phase::Removed | Phase::Closed | Phase::Retiring)
+        (matches!(self.phase, Phase::Removed | Phase::Closed | Phase::Retiring)
+            || self.phase == Phase::Left && self.kind().ok() == Some(kilogram_protocol::channels_v1::Kind::Channel))
             && self.pending.is_none()
             && self.debts.is_empty()
             && self.unconfirmed == 0
@@ -180,9 +189,13 @@ impl Record {
         {
             return Err(Error::Integrity("active group roster"));
         }
-        self.genesis
-            .verify(self.genesis.data.creator.device, group::GENESIS, 1024)
-            .map_err(|_| Error::Integrity("group genesis"))?;
+        let kind = self.kind()?;
+        if kind == kilogram_protocol::channels_v1::Kind::Channel {
+            for leaf in self.roster.iter().chain(self.local.iter()) {
+                kind.check_leaf(group, self.genesis.data.creator, leaf)
+                    .map_err(|_| Error::Integrity("channel roster signature"))?;
+            }
+        }
         Ok(())
     }
 }
@@ -448,7 +461,13 @@ impl RuntimeRepository {
     }
 
     pub fn group_files_ready(&self) -> bool {
-        !self.store.poisoned && self.store.root.layout == RootLayout::RuntimeGroupFiles11
+        !self.store.poisoned && self.store.root.layout.supports_group_files()
+    }
+
+    pub fn channels_layout(&self) -> Result<Layout> {
+        let mut layout = self.group_files_layout()?;
+        layout.upgrade = self.store.root.contacts.as_ref().and_then(|r| r.channel_upgrade.clone());
+        Ok(layout)
     }
 
     pub(super) fn read_groups<T>(
@@ -597,7 +616,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         )
     }
 
-    fn group_record(&mut self, id: Id) -> Result<Option<Record>> {
+    pub(super) fn group_record(&mut self, id: Id) -> Result<Option<Record>> {
         self.get(key(Namespace::GroupCatalogue, id)?)?
             .map(|bytes| {
                 let record: Record = decode(&bytes)?;
@@ -630,6 +649,11 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 .is_some()
         {
             return Err(Error::PolicyRejected("Group archive has unresolved state"));
+        }
+        if record.kind()? == kilogram_protocol::channels_v1::Kind::Channel
+            && self.channel_state(record.id())?.is_some_and(|state| !state.intents.is_empty())
+        {
+            return Err(Error::PolicyRejected("Channel publication requires reconciliation"));
         }
         if !operation.reclaim && self.retired_count()? >= RETIRED_LIMIT {
             return Err(Error::Bound("Group retirement replay capacity"));
@@ -664,6 +688,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                     && decode::<RequestReceipt>(&raw)?.event == *event
                 {
                     self.remove(request)?;
+                    self.remove_channel_original(id, header.request)?;
                 }
                 self.remove(sequence_key(id, header.head, header.member, header.sequence)?)?;
                 self.forget_application_original(header, *event)?;
@@ -682,14 +707,25 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 .take(ARCHIVE_BATCH)
                 .map(|(_, _, digest)| *digest)
                 .collect();
-            for digest in &transitions {
+            let channel = record.kind()? == kilogram_protocol::channels_v1::Kind::Channel;
+            for (head, _, digest) in record.transitions.iter().filter(|row| transitions.contains(&row.2)) {
                 self.remove(transition_key(id, *digest)?)?;
+                if channel {
+                    self.remove_channel_epoch(id, *head)?;
+                }
             }
             record
                 .transitions
                 .retain(|(_, _, digest)| !transitions.contains(digest));
             if record.events.is_empty() && record.gaps.is_empty() && record.transitions.is_empty() {
                 self.remove_group_file_epoch(id)?;
+                if channel {
+                    self.remove_channel_epoch(id, record.head)?;
+                    if let Some(close) = &record.closure {
+                        self.remove_channel_epoch(id, close.data.parent)?;
+                    }
+                    self.remove_channel_state(id)?;
+                }
                 let originals = legacy_originals_key(id)?;
                 if self.get(originals)?.is_some() {
                     self.remove(originals)?;
@@ -746,7 +782,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
     }
 
     fn track_application_original(&mut self, row: &History, event: Id) -> Result<()> {
-        if self.root.layout != RootLayout::RuntimeGroupFiles11 {
+        if !self.root.layout.supports_group_files() {
             return Ok(());
         }
         let header = row.event.header();
@@ -770,7 +806,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
 
     fn forget_application_original(&mut self, header: EventHeader<'_>, event: Id) -> Result<()> {
         let key = application_original_key(header)?;
-        if self.root.layout == RootLayout::RuntimeGroupFiles11
+        if self.root.layout.supports_group_files()
             && let Some(raw) = self.get(key)?
             && decode::<Id>(&raw)? == event
         {
@@ -784,7 +820,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             return Err(Error::UnsupportedRuntimeProfile);
         }
         let record = &operation.record;
-        if self.root.layout != RootLayout::RuntimeGroupFiles11 && operation.history.iter()
+        if !self.root.layout.supports_group_files() && operation.history.iter()
             .any(|row| matches!(&row.event, Application::File(_)))
         {
             return Err(Error::UnsupportedRuntimeProfile);
@@ -843,17 +879,42 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         if prior.is_none() && index.len() >= RECORD_LIMIT {
             return Err(Error::Quota);
         }
+        use kilogram_protocol::channels_v1::Kind;
+        let kind = record.kind()?;
+        if kind == Kind::Channel && self.root.layout != RootLayout::RuntimeChannels12 {
+            return Err(Error::UnsupportedRuntimeProfile);
+        }
         let mut active = usize::from(matches!(record.phase, Phase::Active | Phase::Joining));
+        let mut active_channels = active * usize::from(kind == Kind::Channel);
         for id in index.iter().filter(|id| **id != record.id()) {
-            if self
-                .group_record(*id)?
-                .is_some_and(|old| matches!(old.phase, Phase::Active | Phase::Joining))
+            if let Some(old) = self.group_record(*id)?
+                && matches!(old.phase, Phase::Active | Phase::Joining)
             {
                 active += 1;
+                active_channels += usize::from(old.kind()? == Kind::Channel);
             }
         }
-        if active > ACTIVE_LIMIT {
+        if active > ACTIVE_LIMIT || active_channels > 1 {
             return Err(Error::Quota);
+        }
+        if kind == Kind::Channel {
+            let publisher = record.roster.iter()
+                .find(|leaf| leaf.data.peer == record.genesis.data.creator);
+            for row in &operation.history {
+                let signature = match &row.event {
+                    Application::Text(event) => event.verify(record.genesis.data.creator.device,
+                        kilogram_protocol::channels_v1::PUBLICATION, group::MAX_APPLICATION),
+                    Application::File(event) => files::FileEvent::verify_channel_author(
+                        event, record.genesis.data.creator),
+                };
+                let already_stored = self.application_history(record.id(), row.event.id()
+                    .map_err(|_| Error::Integrity("channel event ID"))?)?.is_some();
+                if signature.is_err() || !already_stored
+                    && !publisher.is_some_and(|leaf| leaf.data.id == row.event.header().member)
+                {
+                    return Err(Error::Conflict);
+                }
+            }
         }
         Ok(())
     }
@@ -969,7 +1030,8 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 .iter_mut()
                 .find(|(peer, _)| *peer == update.target)
                 .ok_or(Error::Conflict)?;
-            if !(*state == group::Delivery::Unknown
+            if operation.record.kind()? == kilogram_protocol::channels_v1::Kind::Channel
+                || !(*state == group::Delivery::Unknown
                 && matches!(
                     update.result,
                     group::Delivery::EpochChanged | group::Delivery::Expired

@@ -223,6 +223,7 @@ pub struct Owner2 {
     pub(super) encryption: DeviceEncryptionIdentity,
     pub(super) leases: [Option<Lease2>; MAX_CONTEXTS],
     pub(super) group_file_claims: [Option<kilogram_protocol::attachments_v1::FeatureClaims>; MAX_CONTEXTS],
+    pub(super) channel_claims: [Option<kilogram_protocol::attachments_v1::FeatureClaims>; MAX_CONTEXTS],
     pub(super) route: FreshRoute2,
     pub(super) lan_endpoint: Option<Endpoint>,
     #[cfg(test)]
@@ -257,6 +258,7 @@ pub struct Owner2 {
     pub(super) public_import: Option<public_import::PublicImport2>,
     pub(super) trial_view: Option<data::TrialView2>,
     pub(super) clock_high_water: Arc<AtomicU64>,
+    pub(super) stop: Arc<AtomicBool>,
 }
 impl Owner2 {
     pub fn new(
@@ -338,6 +340,7 @@ impl Owner2 {
             encryption,
             leases: std::array::from_fn(|_| None),
             group_file_claims: [None; MAX_CONTEXTS],
+            channel_claims: [None; MAX_CONTEXTS],
             route,
             lan_endpoint: None,
             enabled,
@@ -381,6 +384,7 @@ impl Owner2 {
             public_import: None,
             trial_view: None,
             clock_high_water,
+            stop: Arc::new(AtomicBool::new(false)),
         };
         for c in owner.enabled.clone() {
             if !owner.repository.installed(c)? {

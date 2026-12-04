@@ -7,7 +7,7 @@ mod attachments;
 pub(super) struct GroupUi {
     pub selected: Option<String>,
     projection: Option<GroupsView>,
-    title: Option<String>,
+    title: Option<(String, bool)>,
     buffers: BTreeMap<String, Zeroizing<String>>,
     dirty: BTreeMap<String, Option<DraftStamp>>,
     shown_draft: Option<DraftStamp>,
@@ -133,8 +133,19 @@ impl AccountDesktopApp {
         );
         qualify_widget!(self, "group-new", add);
         if add.clicked() {
-            self.groups.title = Some(String::new());
+            self.groups.title = Some((String::new(), false));
             self.add_open = false;
+        }
+        if groups.channels {
+            let add = ui.add_enabled(
+                !self.closing && !self.close_prompt,
+                egui::Button::new("Новый закрытый канал"),
+            );
+            qualify_widget!(self, "channel-new", add);
+            if add.clicked() {
+                self.groups.title = Some((String::new(), true));
+                self.add_open = false;
+            }
         }
         for card in groups.groups {
             let open = ui.add_enabled(
@@ -169,16 +180,17 @@ impl AccountDesktopApp {
     }
 
     pub(super) fn group_create_window(&mut self, ctx: &egui::Context) {
-        let Some(mut title) = self.groups.title.take() else {
+        let Some((mut title, channel)) = self.groups.title.take() else {
             return;
         };
         let mut keep = true;
-        egui::Window::new("Новая группа")
+        egui::Window::new(if channel { "Новый закрытый канал" } else { "Новая группа" })
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
                 let input =
-                    ui.add(egui::TextEdit::singleline(&mut title).hint_text("Название группы"));
+                    ui.add(egui::TextEdit::singleline(&mut title)
+                        .hint_text(if channel { "Название канала" } else { "Название группы" }));
                 qualify_widget!(self, "group-title", input);
                 let create = ui.add_enabled(
                     !title.trim().is_empty() && !self.closing,
@@ -188,7 +200,9 @@ impl AccountDesktopApp {
                 if create.clicked()
                     && let Some(handle) = &self.handle
                 {
-                    match handle.create_group(title.trim().to_owned()) {
+                    let name = title.trim().to_owned();
+                    let result = if channel { handle.create_channel(name) } else { handle.create_group(name) };
+                    match result {
                         Ok(()) => keep = false,
                         Err(error) => self.problem = Some(error.to_string()),
                     }
@@ -198,7 +212,7 @@ impl AccountDesktopApp {
                 }
             });
         if keep {
-            self.groups.title = Some(title);
+            self.groups.title = Some((title, channel));
         }
     }
 
@@ -226,10 +240,29 @@ impl AccountDesktopApp {
                 return;
             };
             let card = &shown.card;
+            let channel = card.channel_audience.is_some();
             ui.heading(safe(&card.title));
-            let phase = ui.label(phase_label(card.phase));
+            let phase = ui.label(if channel {
+                match card.phase {
+                    GroupPhase::Active if card.is_creator => "Закрытый канал · Издатель",
+                    GroupPhase::Active => "Закрытый канал · Только чтение",
+                    GroupPhase::Joining => "Подписка ожидает подтверждения",
+                    GroupPhase::Left => "Вы отписались",
+                    GroupPhase::Closed => "Канал закрыт",
+                    _ => phase_label(card.phase),
+                }
+            } else {
+                phase_label(card.phase)
+            });
             qualify_widget!(self, "group-phase", phase);
-            ui.small(format!("Создатель {}", member_label(view, &card.creator)));
+            let role = if channel { "Издатель" } else { "Создатель" };
+            ui.small(format!("{role} {}", member_label(view, &card.creator)));
+            if card.channel_expired > 0 {
+                ui.label(format!("Пропущено публикаций по сроку доставки · {}", card.channel_expired));
+            }
+            if card.channel_window_exhausted {
+                ui.label("Часть публикаций больше недоступна. Чтобы получать новые, отпишитесь и попросите новое приглашение.");
+            }
             if card.waiting > 0 {
                 ui.label(if card.phase == GroupPhase::Active {
                     "Часть истории ждёт предыдущие сообщения"
@@ -289,7 +322,7 @@ impl AccountDesktopApp {
                         }
                     });
             }
-            if card.phase == GroupPhase::Active {
+            if card.phase == GroupPhase::Active && (!channel || card.is_creator) {
                 self.group_editor(ui, view, &shown, enabled);
             }
             self.group_draft_recovery(ui, view, &shown, enabled);
@@ -360,14 +393,15 @@ impl AccountDesktopApp {
         enabled: bool,
     ) {
         let card = &shown.card;
+        let channel = card.channel_audience.is_some();
         if let Some(invitation) = &card.invitation {
             if card.phase == GroupPhase::Invited {
-                ui.label("Состав при вступлении");
+                ui.label(if channel { "Издатель и состав при подписке" } else { "Состав при вступлении" });
                 for peer in &invitation.audience {
                     ui.small(member_label(view, peer));
                 }
                 ui.horizontal(|ui| {
-                    let join = ui.add_enabled(enabled, egui::Button::new("Вступить"));
+                    let join = ui.add_enabled(enabled, egui::Button::new(if channel { "Подписаться" } else { "Вступить" }));
                     qualify_widget!(self, "group-accept", join);
                     if join.clicked() {
                         self.submit_group(shown, GroupAction::Join { accept: true });
@@ -397,7 +431,8 @@ impl AccountDesktopApp {
                             ui.small("Ждём разрешённого соединения");
                         }
                         GroupRoute::Unsupported => {
-                            ui.small("Версия собеседника не поддерживает группы");
+                            ui.small(if channel { "Версия собеседника не поддерживает каналы" }
+                                else { "Версия собеседника не поддерживает группы" });
                         }
                         GroupRoute::MissingContact => {
                             ui.small("Нужен подтверждённый контакт");
@@ -405,7 +440,7 @@ impl AccountDesktopApp {
                         GroupRoute::ChainUnavailable => {
                             ui.small("Цепочка составов недоступна. Может потребоваться новое вступление.");
                         }
-                        GroupRoute::Local | GroupRoute::Ready => (),
+                        GroupRoute::Local | GroupRoute::Ready | GroupRoute::ChannelRoster => (),
                     }
                     if card.is_creator && card.phase == GroupPhase::Active && !member.local {
                         let remove = ui.add_enabled(enabled, egui::Button::new("Удалить"));
@@ -427,7 +462,13 @@ impl AccountDesktopApp {
         }
         if card.is_creator && card.invitation.is_none() && card.members.len() < 4 {
             let invites = ui.collapsing("Пригласить собеседника", |ui| {
-                ui.small("Каждый участник должен иметь подтверждённый контакт с остальными.");
+                ui.small(if channel { "Публикации получат действующие подписчики и выбранный собеседник." }
+                    else { "Каждый участник должен иметь подтверждённый контакт с остальными." });
+                if channel {
+                    for member in &card.members {
+                        ui.small(member_label(view, &member.peer));
+                    }
+                }
                 for contact in &view.contacts {
                     if !contact.active
                         || !contact.approved
@@ -455,10 +496,11 @@ impl AccountDesktopApp {
         }
         let leave = ui.add_enabled(
             enabled,
-            egui::Button::new(if card.is_creator {
-                "Закрыть группу"
-            } else {
-                "Покинуть группу"
+            egui::Button::new(match (channel, card.is_creator) {
+                (true, true) => "Закрыть канал",
+                (true, false) => "Отписаться",
+                (false, true) => "Закрыть группу",
+                (false, false) => "Покинуть группу",
             }),
         );
         qualify_widget!(self, "group-leave", leave);
@@ -506,6 +548,7 @@ impl AccountDesktopApp {
         enabled: bool,
     ) {
         let id = &shown.card.id;
+        let channel = shown.card.channel_audience.is_some();
         let snapshot = view
             .composers
             .as_ref()
@@ -524,7 +567,7 @@ impl AccountDesktopApp {
             egui::TextEdit::multiline(&mut **buffer)
                 .id_salt(("group-editor", id))
                 .desired_rows(3)
-                .hint_text("Сообщение группе"),
+                .hint_text(if channel { "Публикация канала" } else { "Сообщение группе" }),
         );
         qualify_widget!(self, "group-editor", editor);
         if editor.changed() {
@@ -565,7 +608,7 @@ impl AccountDesktopApp {
                 && stamp.is_some()
                 && !buffer.trim().is_empty()
                 && shown.card.members.len() > 1,
-            egui::Button::new("Отправить"),
+            egui::Button::new(if channel { "Опубликовать" } else { "Отправить" }),
         );
         qualify_widget!(self, "group-send", message);
         if message.clicked()

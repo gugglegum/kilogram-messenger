@@ -98,6 +98,17 @@ pub enum AccountOperation {
         group: Box<groups::Apply>,
         file: group_attachments::Change,
     },
+    InitializeChannels(groups::GroupsUpgrade),
+    Channel {
+        group: Box<groups::Apply>,
+        channel: Box<groups::ChannelApply>,
+        file: Option<group_attachments::Change>,
+    },
+    ChannelIntent {
+        intent: kilogram_protocol::channels_v1::PublicationIntent,
+        file: Option<group_attachments::Intent>,
+        cancel: bool,
+    },
 }
 #[derive(Clone, Serialize)]
 pub enum RelationshipTransition {
@@ -323,7 +334,7 @@ impl RuntimeRepository {
             postcard::to_allocvec(&(expected, &operation))
                 .map_err(|_| Error::Bound("account operation"))?,
         );
-        let cap = if matches!(operation, AccountOperation::Groups(_)) {
+        let cap = if matches!(operation, AccountOperation::Groups(_) | AccountOperation::Channel { .. }) {
             groups::OPERATION_LIMIT
         } else {
             2 * PAIR_BYTES
@@ -583,14 +594,52 @@ impl<
                 }
                 Ok(())
             }
-            AccountOperation::Groups(operation) => self.group_check(operation),
+            AccountOperation::InitializeChannels(upgrade) => {
+                if self.root.layout != RootLayout::RuntimeGroupFiles11
+                    || upgrade.source_generation != self.root.generation
+                    || upgrade.source_digest != *blake3::hash(&self.root.encode()).as_bytes()
+                    || upgrade.token == [0; 32]
+                {
+                    return Err(Error::Conflict);
+                }
+                Ok(())
+            }
+            AccountOperation::Groups(operation) => {
+                if operation.record.kind()? == kilogram_protocol::channels_v1::Kind::Channel {
+                    return Err(Error::Conflict);
+                }
+                self.group_check(operation)
+            }
+            AccountOperation::Channel { group, channel, file } => {
+                if let Some(file) = file {
+                    let event = match file {
+                        group_attachments::Change::Publish { event, .. }
+                        | group_attachments::Change::Receive { event, .. } => event,
+                        _ => return Err(Error::Conflict),
+                    };
+                    if !group.history.iter().any(|row| matches!(&row.event, groups::Application::File(_))
+                        && row.event.id().ok().as_ref() == Some(event))
+                    {
+                        return Err(Error::Conflict);
+                    }
+                }
+                self.group_check(group)?;
+                self.check_channel_apply(group, channel)
+            }
+            AccountOperation::ChannelIntent { .. } => {
+                if self.root.layout != RootLayout::RuntimeChannels12 {
+                    return Err(Error::UnsupportedRuntimeProfile);
+                }
+                Ok(())
+            }
             AccountOperation::GroupFileEvent { group, file } => {
                 let event = match file {
                     group_attachments::Change::Publish { event, .. }
                     | group_attachments::Change::Receive { event, .. } => event,
                     _ => return Err(Error::Conflict),
                 };
-                if self.root.layout != RootLayout::RuntimeGroupFiles11
+                if !self.root.layout.supports_group_files()
+                    || group.record.kind()? == kilogram_protocol::channels_v1::Kind::Channel
                     || !group.history.iter().any(|row| matches!(&row.event, groups::Application::File(_))
                         && row.event.id().ok().as_ref() == Some(event))
                 {
@@ -792,7 +841,23 @@ impl<
                 self.root.layout = RootLayout::RuntimeGroupFiles11;
                 Ok(())
             }
+            AccountOperation::InitializeChannels(upgrade) => {
+                self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?
+                    .channel_upgrade = Some(upgrade);
+                self.root.layout = RootLayout::RuntimeChannels12;
+                Ok(())
+            }
             AccountOperation::Groups(operation) => self.group_apply(*operation),
+            AccountOperation::Channel { group, channel, file } => {
+                self.apply_channel(*group, *channel)?;
+                if let Some(file) = file {
+                    self.apply_group_file(file)?;
+                }
+                Ok(())
+            }
+            AccountOperation::ChannelIntent { intent, file, cancel } => {
+                self.change_channel_intent(intent, file, cancel)
+            }
             AccountOperation::GroupFile(change) => self.apply_group_file(change),
             AccountOperation::GroupFileEvent { group, file } => {
                 self.group_apply(*group)?;

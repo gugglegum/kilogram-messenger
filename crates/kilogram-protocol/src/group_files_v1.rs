@@ -15,6 +15,7 @@ const EVENT_ID: &[u8] = b"group-file-event-id-v1";
 const AUTHOR_LEAF: &[u8] = b"group-file-leaf-v1";
 const AUDIENCE: &[u8] = b"group-file-audience-v1";
 const MAX_EVENT_HEADER: usize = 1024;
+const CHANNEL_EVENT_SIGNATURE: &[u8] = b"channels/1/file-publication";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LeafIdentity {
@@ -117,6 +118,24 @@ impl GroupFileScope {
             recipients,
         ))
     }
+
+    /// Reuse the group file ledgers and worker with a reserved scope
+    /// discriminator. A semantic membership revision is independent of MLS
+    /// rollover. FileEvent carries the actual origin epoch separately.
+    pub fn from_channel(
+        membership: Id,
+        publisher: &Signed<group::Leaf>,
+        roster: &Roster,
+    ) -> group::Result<(Self, Audience)> {
+        if membership == [0; 32] {
+            return Err(group::Error::Binding);
+        }
+        Self::from_roster(Head { epoch: u64::MAX, id: membership }, publisher, roster)
+    }
+
+    pub fn is_channel(self) -> bool {
+        self.origin.epoch == u64::MAX
+    }
 }
 
 impl file::scope::Sealed for GroupFileScope {}
@@ -125,6 +144,18 @@ impl BlobScope for GroupFileScope {
     const DESCRIPTOR_DOMAIN: &'static [u8] = b"kg:group:file-descriptor/v1\0";
     const CHUNK_DOMAIN: &'static [u8] = b"kg:group:file-chunk/v1\0";
     const MANIFEST_DOMAIN: &'static [u8] = b"kg:group:file-manifest/v1\0";
+
+    fn descriptor_domain(self) -> &'static [u8] {
+        if self.is_channel() { b"kg:channel:file-descriptor/v1\0" } else { Self::DESCRIPTOR_DOMAIN }
+    }
+
+    fn chunk_domain(self) -> &'static [u8] {
+        if self.is_channel() { b"kg:channel:file-chunk/v1\0" } else { Self::CHUNK_DOMAIN }
+    }
+
+    fn manifest_domain(self) -> &'static [u8] {
+        if self.is_channel() { b"kg:channel:file-manifest/v1\0" } else { Self::MANIFEST_DOMAIN }
+    }
 
     fn value(self) -> Value {
         a([
@@ -228,13 +259,43 @@ impl FileEvent {
         scope: GroupFileScope,
         descriptor: &GroupFileDescriptor,
     ) -> group::Result<()> {
-        if signed.data.scope != scope
+        if scope.is_channel() || signed.data.scope != scope
             || descriptor.scope != scope
             || descriptor.digest().map_err(|_| group::Error::Encoding)? != signed.data.descriptor
         {
             return Err(group::Error::Binding);
         }
         signed.verify(scope.author.peer.device, EVENT_SIGNATURE, MAX_EVENT_HEADER)
+    }
+
+    pub fn sign_channel(self, identity: &kilogram_identity::DeviceIdentity) -> group::Result<Signed<Self>> {
+        if self.scope.is_channel() {
+            return Err(group::Error::Binding);
+        }
+        Signed::new(identity, CHANNEL_EVENT_SIGNATURE, self, MAX_EVENT_HEADER)
+    }
+
+    pub fn verify_channel(
+        signed: &Signed<Self>,
+        origin: Head,
+        descriptor_scope: GroupFileScope,
+        descriptor: &GroupFileDescriptor,
+    ) -> group::Result<()> {
+        if !descriptor_scope.is_channel() || origin.epoch == u64::MAX
+            || descriptor.scope != descriptor_scope
+            || signed.data.scope != (GroupFileScope { origin, ..descriptor_scope })
+            || descriptor.digest().map_err(|_| group::Error::Encoding)? != signed.data.descriptor
+        {
+            return Err(group::Error::Binding);
+        }
+        signed.verify(descriptor_scope.author.peer.device, CHANNEL_EVENT_SIGNATURE, MAX_EVENT_HEADER)
+    }
+
+    pub fn verify_channel_author(signed: &Signed<Self>, publisher: Peer) -> group::Result<()> {
+        if signed.data.scope.author.peer != publisher || signed.data.scope.is_channel() {
+            return Err(group::Error::Binding);
+        }
+        signed.verify(publisher.device, CHANNEL_EVENT_SIGNATURE, MAX_EVENT_HEADER)
     }
 }
 
