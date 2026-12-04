@@ -1,0 +1,332 @@
+use super::*;
+use crate::ordered_dialog::runtime2::group_presenter_barrier;
+use crate::peer_chat::desktop::{GroupAction, GroupCommand, GroupEdit, GroupsView, PresentedGroup};
+use kilogram_first_dialog::composer::{GroupDraft, GroupIntent};
+
+pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
+    let mut refresh = tokio::time::Instant::now();
+    let mut older = None::<(u64, String)>;
+    let mut unsaved = BTreeMap::new();
+    loop {
+        group_presenter_barrier("group-before-work", &host.ui.stop).await?;
+        let (edits, action) = port.group_work();
+        unsaved.extend(edits);
+        for (group, text) in std::mem::take(&mut unsaved) {
+            if let Err(error) = save(&host, &group, text.clone()).await {
+                port.group_draft_problem(&group, format!("Черновик группы не сохранён: {error}"));
+                unsaved.insert(group, text);
+            }
+        }
+        if host.ui.stop.load(Ordering::Acquire) {
+            ensure!(
+                unsaved.is_empty(),
+                "Черновик группы остался в памяти при завершении"
+            );
+            return Ok(());
+        }
+        let mut force = false;
+        if let Some(action) = action {
+            let generation = match &action {
+                GroupCommand::Create { generation, .. } => *generation,
+                GroupCommand::Selected(shown, _) | GroupCommand::Send(shown, _) => {
+                    shown.selection()
+                }
+            };
+            let result = match action {
+                GroupCommand::Create { title, request, .. } => host
+                    .client
+                    .command(json!({
+                        "op":"group-create","title":title,"request":artifact::hex(&request),
+                    }))
+                    .await
+                    .map(|_| "Группа создана".to_owned()),
+                GroupCommand::Selected(shown, GroupAction::Older(cursor)) => {
+                    if let Some((generation, id, _)) = port
+                        .group_selection()
+                        .filter(|(_, id, _)| id == &shown.card.id)
+                    {
+                        older = Some((generation, cursor.clone()));
+                        page(&host, &port, generation, &id, Some(&cursor))
+                            .await
+                            .map(|_| String::new())
+                    } else {
+                        Err(anyhow::anyhow!("Показанная группа изменилась"))
+                    }
+                }
+                GroupCommand::Selected(_, GroupAction::Latest) => {
+                    older = None;
+                    Ok(String::new())
+                }
+                GroupCommand::Selected(shown, GroupAction::Archive) => {
+                    if unsaved.contains_key(&shown.card.id) {
+                        Err(anyhow::anyhow!("Черновик группы ещё не записан"))
+                    } else {
+                        archive(&host, &port, &shown).await
+                    }
+                }
+                GroupCommand::Selected(shown, action) => apply(&host, &port, &shown, action).await,
+                GroupCommand::Send(shown, intent) => {
+                    prepare_send(&host, &port, &shown, intent).await
+                }
+            };
+            port.group_report(
+                generation,
+                match result {
+                    Ok(text) if text.is_empty() => None,
+                    Ok(text) => Some(text),
+                    Err(error) => Some(format!("{error:#}")),
+                },
+            );
+            force = true;
+        }
+        if force || tokio::time::Instant::now() >= refresh {
+            if let Ok(value) = host.client.command(json!({"op":"groups"})).await
+                && let Ok(catalogue) = serde_json::from_value::<GroupsView>(value)
+            {
+                let selection = port.group_selection();
+                let revision = selection
+                    .as_ref()
+                    .and_then(|(_, id, _)| catalogue.groups.iter().find(|card| &card.id == id))
+                    .map(|card| card.revision);
+                port.group_refresh(Some(catalogue), None);
+                if let Some((generation, id, current)) = selection
+                    && older.as_ref().is_none_or(|(shown, _)| *shown != generation)
+                    && (force || revision != current.as_ref().map(|page| page.revision))
+                {
+                    let _read = page(&host, &port, generation, &id, None).await;
+                }
+            }
+            refresh = tokio::time::Instant::now()
+                + if unsaved.is_empty() {
+                    Duration::from_millis(650)
+                } else {
+                    Duration::from_secs(2)
+                };
+        }
+        tokio::time::sleep(if unsaved.is_empty() {
+            Duration::from_millis(35)
+        } else {
+            Duration::from_millis(250)
+        })
+        .await;
+    }
+}
+
+async fn page(
+    host: &Host,
+    port: &Port,
+    generation: u64,
+    id: &str,
+    before: Option<&str>,
+) -> Result<()> {
+    let value = host
+        .client
+        .command(json!({"op":"group-history","group":id,"before":before}))
+        .await?;
+    port.group_refresh(None, Some((generation, serde_json::from_value(value)?)));
+    Ok(())
+}
+
+fn draft(host: &Host, group: &str) -> Result<Option<GroupDraft>> {
+    let snapshot = host
+        .composer()?
+        .snapshot()
+        .filter(|snapshot| snapshot.available)
+        .context("Групповые черновики недоступны")?;
+    Ok(snapshot.groups.into_iter().find(|slot| slot.group == group))
+}
+
+async fn save(host: &Host, group: &str, edit: GroupEdit) -> Result<()> {
+    let composer = host.composer()?;
+    let group = group.to_owned();
+    tokio::task::spawn_blocking(move || composer.save_group(group, edit.stamp, edit.text)).await?
+}
+
+async fn prepare_send(
+    host: &Host,
+    port: &Port,
+    shown: &PresentedGroup,
+    intent: GroupIntent,
+) -> Result<String> {
+    ensure!(port.group_authorized(shown), "Показанная группа изменилась");
+    let id = &shown.card.id;
+    let composer = host.composer()?;
+    let (group, original) = (id.clone(), intent.clone());
+    tokio::task::spawn_blocking(move || composer.prepare_group(group, original)).await??;
+    ensure!(
+        port.group_authorized(shown),
+        "Выбор изменился; исходный текст сохранён для проверки"
+    );
+    submit(host, id, intent, SendMode::Submit).await
+}
+
+async fn apply(
+    host: &Host,
+    port: &Port,
+    shown: &PresentedGroup,
+    action: GroupAction,
+) -> Result<String> {
+    ensure!(port.group_authorized(shown), "Показанная группа изменилась");
+    let card = &shown.card;
+    let mut raw = json!({"group":card.id,"head":card.head});
+    let (op, success) = match action {
+        GroupAction::Invite(choice) => {
+            raw["target"] =
+                json!({"relationship":choice.relationship_key(),"context":choice.key()});
+            ("group-invite", "Приглашение поставлено в очередь")
+        }
+        GroupAction::Join { accept } => {
+            raw["invitation"] = json!(
+                card.invitation
+                    .as_ref()
+                    .context("Приглашение изменилось")?
+                    .id
+            );
+            raw["accept"] = json!(accept);
+            (
+                "group-join",
+                if accept {
+                    "Подтверждение вступления поставлено в очередь"
+                } else {
+                    "Приглашение отклонено"
+                },
+            )
+        }
+        GroupAction::Leave => ("group-leave", "Выход сохранён"),
+        GroupAction::Remove(member) => {
+            ensure!(
+                card.members
+                    .iter()
+                    .any(|entry| entry.id == member && !entry.local),
+                "Состав группы изменился"
+            );
+            raw["member"] = json!(member);
+            ("group-remove", "Участник удалён")
+        }
+        GroupAction::Attachment => {
+            raw["op"] = json!("group-attachment");
+            let outcome = host.client.command(raw).await?;
+            ensure!(
+                outcome["status"] == "GroupAttachmentsUnsupported",
+                "Неизвестный ответ о вложении группы"
+            );
+            return Ok("Вложения в группах пока недоступны".into());
+        }
+        GroupAction::Send(_) => anyhow::bail!("Исходный черновик не был закреплён"),
+        GroupAction::Archive => anyhow::bail!("Архив не выбран"),
+        GroupAction::CheckSend | GroupAction::ResumeSend | GroupAction::KeepDraft => {
+            let original = draft(host, &card.id)?
+                .and_then(|slot| slot.pending.clone())
+                .context("Исходная отправка уже завершилась")?;
+            let mode = match action {
+                GroupAction::ResumeSend => {
+                    ensure!(
+                        original.head == card.head,
+                        "Состав изменился. Проверьте прежнюю отправку и подтвердите новое сообщение"
+                    );
+                    SendMode::Submit
+                }
+                GroupAction::KeepDraft => SendMode::Keep,
+                _ => SendMode::Check,
+            };
+            return submit(host, &card.id, original, mode).await;
+        }
+        GroupAction::Older(_) | GroupAction::Latest => {
+            anyhow::bail!("Групповая страница изменилась")
+        }
+    };
+    raw["op"] = json!(op);
+    host.client.command(raw).await?;
+    Ok(success.into())
+}
+
+async fn archive(host: &Host, port: &Port, shown: &PresentedGroup) -> Result<String> {
+    let card = &shown.card;
+    ensure!(
+        port.group_authorized(shown) && card.can_archive,
+        "Показанный архив изменился"
+    );
+    let slot = draft(host, &card.id)?;
+    ensure!(
+        slot.as_ref().is_none_or(|slot| slot.pending.is_none()),
+        "Сначала проверьте исходную отправку"
+    );
+    let state = host
+        .client
+        .command(json!({"op":"group-archive-start","group":card.id,
+        "head":card.head,"revision":card.revision}))
+        .await?;
+    if state["done"] == true {
+        return Ok("Архив уже удалён".into());
+    }
+    let composer = host.composer()?;
+    let id = card.id.clone();
+    tokio::task::spawn_blocking(move || composer.retire_group(id, slot.map(|slot| slot.stamp)))
+        .await??;
+    while !host.ui.stop.load(Ordering::Acquire) {
+        if host
+            .client
+            .command(json!({"op":"group-archive-step","group":card.id,"head":card.head}))
+            .await?["done"]
+            == true
+        {
+            return Ok("Архив удалён".into());
+        }
+        tokio::time::sleep(Duration::from_millis(12)).await;
+    }
+    Ok("Удаление архива можно продолжить после открытия профиля".into())
+}
+
+enum SendMode {
+    Submit,
+    Check,
+    Keep,
+}
+
+async fn submit(host: &Host, group: &str, intent: GroupIntent, mode: SendMode) -> Result<String> {
+    let mut command = json!({
+        "group":group,"head":intent.head,"request":artifact::hex(&intent.request),"text":intent.text,
+    });
+    let submitted = if matches!(mode, SendMode::Submit) {
+        command["op"] = json!("group-send");
+        Some(host.client.command(command.clone()).await)
+    } else {
+        None
+    };
+    command["op"] = json!("group-request");
+    let outcome = host
+        .client
+        .command(command)
+        .await
+        .context("Исходная отправка не подтверждена")?;
+    let event = outcome["event"]
+        .as_str()
+        .map(|id| artifact::unhex(id, 32))
+        .transpose()?
+        .map(|bytes| <[u8; 32]>::try_from(bytes.as_slice()))
+        .transpose()?;
+    if let Some(Ok(stored)) = &submitted {
+        ensure!(
+            stored["event"] == outcome["event"] && event.is_some(),
+            "Групповая квитанция расходится"
+        );
+    }
+    if event.is_none() && !matches!(mode, SendMode::Keep) {
+        if let Some(Err(error)) = submitted {
+            return Err(error.context("Отправка отсутствует. Черновик сохранён"));
+        }
+        return Ok("Отправка отсутствует. Черновик сохранён".into());
+    }
+    if group_presenter_barrier("group-before-receipt", &host.ui.stop).await? {
+        return Ok("Исходная отправка сохранена для проверки после открытия профиля".into());
+    }
+    let composer = host.composer()?;
+    let group = group.to_owned();
+    tokio::task::spawn_blocking(move || composer.finish_group(group, intent, event)).await??;
+    Ok(if event.is_some() {
+        "Сообщение сохранено в очереди"
+    } else {
+        "Черновик сохранён для новой отправки"
+    }
+    .into())
+}

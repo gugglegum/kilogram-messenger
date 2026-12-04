@@ -692,7 +692,7 @@ impl<
             Namespace::Runtime | Namespace::RuntimeProfile
         ) || !matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9
+            RootLayout::Runtime6 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10
         ) {
             return Err(Error::Bound("runtime metadata purpose"));
         }

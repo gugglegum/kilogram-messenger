@@ -89,6 +89,9 @@ pub enum AccountOperation {
     },
     InitializeAttachments(AttachmentUpgrade),
     Attachments(AttachmentChange),
+    InitializeGroups(groups::GroupsUpgrade),
+    Groups(Box<groups::Apply>),
+    GroupArchive(groups::Archive),
 }
 #[derive(Clone, Serialize)]
 pub enum RelationshipTransition {
@@ -314,7 +317,12 @@ impl RuntimeRepository {
             postcard::to_allocvec(&(expected, &operation))
                 .map_err(|_| Error::Bound("account operation"))?,
         );
-        if raw.len() > 2 * PAIR_BYTES {
+        let cap = if matches!(operation, AccountOperation::Groups(_)) {
+            groups::OPERATION_LIMIT
+        } else {
+            2 * PAIR_BYTES
+        };
+        if raw.len() > cap {
             return Err(Error::Bound("account operation"));
         }
         // Account AAD exists even before the first relationship. Legacy
@@ -549,6 +557,18 @@ impl<
         }
         match op {
             AccountOperation::InitializeAttachments(_) => Err(Error::Conflict),
+            AccountOperation::InitializeGroups(upgrade) => {
+                if self.root.layout != RootLayout::RuntimeAttachments9
+                    || upgrade.source_generation != self.root.generation
+                    || upgrade.source_digest != *blake3::hash(&self.root.encode()).as_bytes()
+                    || upgrade.token == [0; 32]
+                {
+                    return Err(Error::Conflict);
+                }
+                Ok(())
+            }
+            AccountOperation::Groups(operation) => self.group_check(operation),
+            AccountOperation::GroupArchive(operation) => self.group_archive_check(*operation),
             AccountOperation::Attachments(_) => {
                 self.attachment_catalogue()?;
                 Ok(())
@@ -728,6 +748,9 @@ impl<
                 self.initialize_attachment_catalogue()
             }
             AccountOperation::Attachments(change) => self.apply_attachment_change(change),
+            AccountOperation::InitializeGroups(upgrade) => self.group_initialize(upgrade),
+            AccountOperation::Groups(operation) => self.group_apply(*operation),
+            AccountOperation::GroupArchive(operation) => self.group_archive_apply(operation),
             AccountOperation::PinOwnAuthority { revision, raw, .. } => {
                 let mut p = self.account_profile()?;
                 if p.enrollment.authority_revision == revision && p.enrollment.authority == raw {

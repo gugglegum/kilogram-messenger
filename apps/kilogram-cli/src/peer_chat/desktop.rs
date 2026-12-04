@@ -16,6 +16,10 @@ mod drafts;
 mod files;
 pub use files::{FileCard, FileStatus};
 pub(super) use files::FileIntent;
+#[path = "desktop/groups.rs"]
+mod groups;
+pub use groups::{GroupAction, GroupCard, GroupDelivery, GroupIdentity, GroupInvitation, GroupMember, GroupPage, GroupPhase, GroupRoute, GroupRow, GroupsView, PresentedGroup};
+pub(super) use groups::{GroupCommand, GroupEdit};
 
 pub(in crate::peer_chat) struct Port {
     pub scope: Arc<()>,
@@ -29,6 +33,7 @@ pub(in crate::peer_chat) struct Port {
     composers: Mutex<Option<kilogram_first_dialog::composer::Handle>>,
     abandon_unsaved_drafts: AtomicBool,
     files: Mutex<files::FilePort>,
+    groups: Mutex<groups::GroupPort>,
 }
 struct State {
     view: AccountView,
@@ -107,6 +112,7 @@ impl Port {
         Self {
             scope: Arc::new(()),
             files: Mutex::new(files::FilePort::default()),
+            groups: Mutex::new(groups::GroupPort::default()),
             state: Mutex::new(State {
                 next: 0,
                 presented_frame: 0,

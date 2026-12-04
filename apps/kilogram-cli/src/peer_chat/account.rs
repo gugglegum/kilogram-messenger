@@ -506,6 +506,7 @@ pub(super) async fn run(
         let catalogue = initialized?;
         let composer_available = host.composer()?.snapshot().is_some_and(|snapshot| snapshot.available);
         prepare_attachments(&host.client, &mut profile, composer_available).await?;
+        prepare_groups(&host.client, &mut profile, host.composer()?, composer_available).await?;
         let loading = host.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
             for item in catalogue["pairs"].as_array().context("Account catalogue")? {
@@ -603,4 +604,39 @@ async fn prepare_attachments(client: &Client3, profile: &mut Profile, composer_a
     let completed = client.command(json!({"op":"initialize-attachments","token":pending.token})).await?;
     ensure!(completed["upgrade"] == expected, "Attachment initialization readback mismatch");
     profile.finish_attachments(&pending)
+}
+
+async fn prepare_groups(client: &Client3, profile: &mut Profile,
+    composer: kilogram_first_dialog::composer::Handle, composer_available: bool,
+) -> Result<()> {
+    let layout = client.command(json!({"op":"groups-layout"})).await?;
+    let pending = match profile.header.groups.clone() {
+        Some(header) => header,
+        None => {
+            ensure!(layout["upgrade"].is_null(), "Missing groups profile fence");
+            if !composer_available || profile.header.version < 4 {
+                return Ok(());
+            }
+            profile.begin_groups(
+                layout["generation"].as_u64().context("Groups predecessor generation")?,
+                layout["digest"].as_str().context("Groups predecessor digest")?.to_owned(),
+            )?
+        }
+    };
+    let expected = json!({"source_generation":pending.source_generation,
+        "source_digest":pending.source_digest,"token":pending.token});
+    if pending.ready {
+        ensure!(layout["upgrade"] == expected, "Groups profile/DB fence mismatch");
+        if composer_available {
+            let token = pending.token.clone();
+            tokio::task::spawn_blocking(move || composer.initialize_groups(token)).await??;
+        }
+        return Ok(());
+    }
+    ensure!(composer_available, "Groups initialization requires the existing composer");
+    let token = pending.token.clone();
+    tokio::task::spawn_blocking(move || composer.initialize_groups(token)).await??;
+    let completed = client.command(json!({"op":"initialize-groups","token":pending.token})).await?;
+    ensure!(completed["upgrade"] == expected, "Groups initialization readback mismatch");
+    profile.finish_groups(&pending)
 }

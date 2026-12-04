@@ -39,6 +39,7 @@ pub(super) struct Handle2 {
     pub(super) diagnostics: Arc<Counters>,
     pub(super) file_pull: Arc<Semaphore>,
     pub(super) file_serve: Arc<Semaphore>,
+    pub(super) group_turn: Arc<Semaphore>,
 }
 impl Handle2 {
     pub async fn call<T: Send + 'static, F: FnOnce(&mut Owner2) -> Result<T> + Send + 'static>(
@@ -73,6 +74,7 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
         diagnostics: owner.diagnostics.clone(),
         file_pull: Arc::new(Semaphore::new(1)),
         file_serve: Arc::new(Semaphore::new(1)),
+        group_turn: Arc::new(Semaphore::new(1)),
     };
     let join = std::thread::Builder::new()
         .name("kilogram-od2-owner".into())
@@ -174,7 +176,7 @@ async fn read_round(
     Ok((send, frame))
 }
 async fn read_data(connection: &Connection, receive: &mut iroh::endpoint::RecvStream) -> Result<wire::ParsedFrame2> {
-    if connection.alpn() == file_wire::ALPN {
+    if group_transfer::supports_files(connection) {
         let mut lane = [0];
         receive.read_exact(&mut lane).await?;
         ensure!(lane == [0], "Expected Ordered Dialog lane");
@@ -183,7 +185,7 @@ async fn read_data(connection: &Connection, receive: &mut iroh::endpoint::RecvSt
 }
 
 async fn write_data_prefix(connection: &Connection, send: &mut iroh::endpoint::SendStream) -> Result<()> {
-    if connection.alpn() == file_wire::ALPN { send.write_all(&[0]).await?; }
+    if group_transfer::supports_files(connection) { send.write_all(&[0]).await?; }
     Ok(())
 }
 async fn rpc(connection: &Connection, dispatch: Dispatch2) -> Result<wire::ParsedFrame2> {
@@ -323,10 +325,20 @@ async fn admit_a(
         handle.call(move |owner| dial_peer(owner, c)).await?;
     let deadline = hint_deadline.map_or(deadline, |end| deadline.min(end));
     handle.diagnostics.stage(c, DialStage::Connect);
-    let (enable_files, fenced) = handle.call(move |owner| Ok((owner.files.is_some(), owner.repository.file_feature_id(c)?.is_some()))).await?;
+    let (enable_files, fenced, enable_groups) = handle.call(move |owner| {
+        let groups = owner.repository.groups_layout().is_ok_and(|layout| layout.upgrade.is_some());
+        Ok((owner.files.is_some(), owner.repository.file_feature_id(c)?.is_some(), groups && c % 2 == 0))
+    }).await?;
     let connection = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline.min(Instant::now() + Duration::from_secs(15))),
         async {
+            if enable_groups {
+                match endpoint.connect(remote.clone(), kilogram_protocol::groups_v1::ALPN).await {
+                    Ok(connection) => return Ok(connection),
+                    Err(error) if unsupported_files_alpn(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
             if enable_files {
                 match endpoint.connect(remote.clone(), file_wire::ALPN).await {
                     Ok(connection) => return Ok(connection),
@@ -436,7 +448,10 @@ async fn admit_b(
     let (c, g, own, permit) = handle
         .call(move |owner| {
             let c = owner.slot(id)?;
-            ensure!(conn.alpn() == file_wire::ALPN || owner.repository.file_feature_id(c)?.is_none(), "File-enabled context requires its negotiated ALPN");
+            ensure!(group_transfer::supports_files(&conn) || owner.repository.file_feature_id(c)?.is_none(), "File-enabled context requires its negotiated ALPN");
+            if conn.alpn() == kilogram_protocol::groups_v1::ALPN {
+                ensure!(owner.repository.groups_layout()?.upgrade.is_some() && c % 2 == 0, "Group ALPN has no active primary context");
+            }
             ensure!(owner.snapshot(c)?.head.role == 1, "B listener role");
             owner.observe_hello_authority(c, &conn, binding, &hello, pair.as_ref(), deadline)?;
             let (g, own, permit) =
@@ -1217,7 +1232,7 @@ pub(super) fn start_transport(
                             let peer=handle.call(move|owner|{let s=owner.snapshot(c)?;Ok(s.spec.accounts[usize::from(1-s.head.role)])}).await?;
                             let _peer=handle.resources.peer(peer)?;
                             drop(handshake);drop(handshake_count);
-                            if connection.alpn() == file_wire::ALPN {
+                            if group_transfer::supports_files(&connection) {
                                 let (tx, rx) = mpsc::channel(2);
                                 tokio::try_join!(
                                     file_transfer::route(&handle, &connection, &link, Some(tx)),
@@ -1345,18 +1360,25 @@ async fn outbound_with_handshake(
             handle.diagnostics.fresh(c, fresh.is_ok());
             fresh?;
             handle.diagnostics.stage(c, DialStage::Serving);
+            let group_turn_ready = tokio::sync::Notify::new();
             let data = async {
                 let mut cursor = 1;
+                let mut direct_turns = 0;
                 loop {
                     data_round_a(handle, &connection, &link, &mut cursor).await?;
+                    direct_turns += 1;
+                    if direct_turns == 4 {
+                        group_turn_ready.notify_one();
+                        direct_turns = 0;
+                    }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
                 #[allow(unreachable_code)]
                 Ok::<_, anyhow::Error>(())
             };
-            if connection.alpn() == file_wire::ALPN {
+            if group_transfer::supports_files(&connection) {
                 file_transfer::negotiate(handle, &connection, &link).await?;
-                tokio::try_join!(file_transfer::route(handle, &connection, &link, None), file_transfer::pull(handle, &connection, &link), data)?;
+                tokio::try_join!(file_transfer::route(handle, &connection, &link, None), file_transfer::pull(handle, &connection, &link), group_transfer::run(handle, &connection, &link, &group_turn_ready), data)?;
             } else {
                 data.await?;
             }

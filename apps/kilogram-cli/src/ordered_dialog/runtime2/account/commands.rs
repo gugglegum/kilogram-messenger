@@ -12,6 +12,20 @@ enum Command {
     NetworkStart,
     AttachmentLayout,
     InitializeAttachments { token: String },
+    GroupsLayout,
+    InitializeGroups { token: String },
+    Groups,
+    GroupHistory { group: String, before: Option<String> },
+    GroupCreate { request: String, title: String },
+    GroupInvite { group: String, head: kilogram_protocol::groups_v1::Head, target: ContextRef3 },
+    GroupJoin { group: String, head: kilogram_protocol::groups_v1::Head, invitation: String, accept: bool },
+    GroupSend { group: String, head: kilogram_protocol::groups_v1::Head, request: String, text: String },
+    GroupRequest { group: String, head: kilogram_protocol::groups_v1::Head, request: String, text: String },
+    GroupLeave { group: String, head: kilogram_protocol::groups_v1::Head },
+    GroupRemove { group: String, head: kilogram_protocol::groups_v1::Head, member: String },
+    GroupAttachment { group: String, head: kilogram_protocol::groups_v1::Head },
+    GroupArchiveStart { group: String, head: kilogram_protocol::groups_v1::Head, revision: u64 },
+    GroupArchiveStep { group: String, head: kilogram_protocol::groups_v1::Head },
     Files { target: ContextRef3 },
     ImportFile { target: ContextRef3, path: String },
     SendFile { target: ContextRef3, object: String, revision: u64, request: String },
@@ -423,10 +437,66 @@ fn execute(
             }
             attachment_layout(&mut owner.repository)
         }
+        Command::GroupsLayout => groups_layout(&mut owner.repository),
+        Command::InitializeGroups { token } => {
+            ensure!(!owner.account_network_requested, "Groups conversion at account startup only");
+            let header = Profile::read_header(&doc.home)?.groups.context("Missing groups initialization")?;
+            ensure!(!header.ready && header.token == token, "Exact groups initialization token");
+            let upgrade = groups_upgrade(&header)?;
+            let layout = owner.repository.groups_layout()?;
+            if layout.upgrade.as_ref() != Some(&upgrade) {
+                commit_pair(owner, &token, Some(header.source_generation), db::AccountOperation::InitializeGroups(upgrade))?;
+            }
+            groups_layout(&mut owner.repository)
+        }
+        Command::Groups => owner.group_view(),
+        Command::GroupHistory { group, before } => owner.group_page(parse_id(&group)?, before.as_deref().map(parse_id).transpose()?),
+        Command::GroupCreate { request, title } => {
+            let group = owner.create_group(group_request_id(&request)?, title)?;
+            Ok(json!({"group":hex(&group)}))
+        }
+        Command::GroupInvite { group, head, target } => {
+            let selected = resolve(owner, &target)?;
+            owner.invite_group(parse_id(&group)?, head, selected)?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::GroupJoin { group, head, invitation, accept } => {
+            owner.join_group(parse_id(&group)?, head, parse_id(&invitation)?, accept)?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::GroupSend { group, head, request, text } => {
+            let event = owner.send_group(parse_id(&group)?, head, group_request_id(&request)?, text)?;
+            Ok(json!({"event":hex(&event)}))
+        }
+        Command::GroupRequest { group, head, request, text } => {
+            let event = owner.group_request(parse_id(&group)?, head, group_request_id(&request)?, &text)?;
+            Ok(json!({"event":event.map(|value|hex(&value))}))
+        }
+        Command::GroupLeave { group, head } => {
+            owner.leave_group(parse_id(&group)?, head)?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::GroupRemove { group, head, member } => {
+            owner.exclude_group_member(parse_id(&group)?, head, parse_id(&member)?)?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::GroupAttachment { group, head } => owner.group_attachment(parse_id(&group)?, head),
+        Command::GroupArchiveStart { group, head, revision } => {
+            Ok(json!({"done":owner.archive_group(parse_id(&group)?, head, Some(revision))?}))
+        }
+        Command::GroupArchiveStep { group, head } => {
+            Ok(json!({"done":owner.archive_group(parse_id(&group)?, head, None)?}))
+        }
         Command::NetworkStart => {
             if let Some(upgrade) = owner.repository.attachment_layout()?.upgrade {
-                let header = Profile::read_header(&doc.home)?.attachments.context("Missing attachment profile fence")?;
+                let profile = Profile::read_header(&doc.home)?;
+                let header = profile.attachments.context("Missing attachment profile fence")?;
                 ensure!(header.ready && attachment_upgrade(&header)? == upgrade, "Attachment profile has not reached Ready");
+                match (profile.groups, owner.repository.groups_layout()?.upgrade) {
+                    (Some(groups), Some(marker)) => ensure!(groups.ready && groups_upgrade(&groups)? == marker, "Groups profile has not reached Ready"),
+                    (None, None) => (),
+                    _ => anyhow::bail!("Groups profile/DB fence mismatch"),
+                }
                 owner.start_files(&doc.home)?;
             }
             owner.account_network_requested = true;
@@ -893,6 +963,30 @@ fn attachment_upgrade(header: &kilogram_first_dialog::account::AttachmentHeader)
 
 fn attachment_layout(repository: &mut db::RuntimeRepository) -> Result<Json> {
     let layout = repository.attachment_layout()?;
+    Ok(json!({"generation":layout.generation,"digest":hex(&layout.digest),
+        "upgrade":layout.upgrade.map(|upgrade|json!({"source_generation":upgrade.source_generation,
+            "source_digest":hex(&upgrade.source_digest),"token":hex(&upgrade.token)}))}))
+}
+fn groups_upgrade(header: &kilogram_first_dialog::account::GroupHeader) -> Result<db::groups::GroupsUpgrade> {
+    Ok(db::groups::GroupsUpgrade {
+        source_generation: header.source_generation,
+        source_digest: parse_id(&header.source_digest)?,
+        token: parse_id(&header.token)?,
+    })
+}
+fn group_request_id(request: &str) -> Result<kilogram_protocol::groups_v1::RequestId> {
+    let bytes = kilogram_first_dialog::artifact::unhex(request, 16)?;
+    let request = bytes.as_slice().try_into().map_err(|_| anyhow::anyhow!("Group request ID"))?;
+    ensure!(request != [0; 16], "Group request ID");
+    Ok(request)
+}
+
+fn groups_layout(repository: &mut db::RuntimeRepository) -> Result<Json> {
+    let attachments = repository.attachment_layout()?;
+    if attachments.upgrade.is_none() {
+        return Ok(Json::Null);
+    }
+    let layout = repository.groups_layout()?;
     Ok(json!({"generation":layout.generation,"digest":hex(&layout.digest),
         "upgrade":layout.upgrade.map(|upgrade|json!({"source_generation":upgrade.source_generation,
             "source_digest":hex(&upgrade.source_digest),"token":hex(&upgrade.token)}))}))

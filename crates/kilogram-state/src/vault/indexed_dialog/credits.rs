@@ -653,7 +653,7 @@ pub(super) fn apply<
             id,
             body,
         } => {
-            if w.root.layout != RootLayout::RuntimeAttachments9 {
+            if !w.root.layout.supports_attachments() {
                 return Err(Error::UnsupportedRuntimeProfile);
             }
             body.event(w.root.context_id(c)?)?;

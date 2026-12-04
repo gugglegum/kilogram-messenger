@@ -4,6 +4,8 @@ use super::super::decision::selection::Binding;
 use super::super::decision::{Input, Intent};
 use super::super::desktop::{FileIntent, FileStatus, Port, Read};
 use super::*;
+#[path = "group_presenter.rs"]
+mod group_presenter;
 use kilogram_first_dialog::send_recovery::RequestOperation;
 use std::collections::BTreeSet;
 
@@ -136,6 +138,7 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
         .clone();
     let readers = readers(&host, &port)?;
     let files = tokio::spawn(file_presenter(host.clone(), port.clone()));
+    let groups = tokio::spawn(group_presenter::run(host.clone(), port.clone()));
     let mut jobs = tokio::task::JoinSet::<(String, Option<u64>, bool, Result<()>)>::new();
     let mut busy = BTreeSet::<String>::new();
     let mut known = BTreeMap::new();
@@ -255,6 +258,11 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
     host.ui.stop.store(true, Ordering::Release);
     let mut cleanup = None;
     if let Err(error) = files.await { cleanup = Some(anyhow::Error::from(error)); }
+    match groups.await {
+        Err(error) => cleanup = Some(anyhow::Error::from(error)),
+        Ok(Err(error)) => cleanup = Some(error),
+        Ok(Ok(())) => (),
+    }
     while let Some(job) = jobs.join_next().await {
         match job {
             Ok((_, action, send, result)) => {

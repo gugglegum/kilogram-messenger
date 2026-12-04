@@ -165,6 +165,25 @@ pub(super) async fn transport_barrier(c: u8, kind: wire::FrameKind, ids: &[Id]) 
     }
     Ok(())
 }
+pub(crate) async fn group_presenter_barrier(
+    name: &'static str,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<bool> {
+    let Some(path) = path()? else { return Ok(false) };
+    if load()?.pause.as_deref() != Some(name) {
+        return Ok(false);
+    }
+    let hit = path.with_extension("group-hit");
+    let mut output = std::fs::File::create(hit)?;
+    serde_json::to_writer(&mut output, &serde_json::json!({"pid":std::process::id(),"point":name}))?;
+    output.sync_all()?;
+    while !stop.load(std::sync::atomic::Ordering::Acquire)
+        && load()?.pause.as_deref() == Some(name)
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(stop.load(std::sync::atomic::Ordering::Acquire))
+}
 pub(super) fn prefix_saved(c: u8, page: u64, public: serde_json::Value) -> Result<()> {
     let Some(path) = path()? else { return Ok(()) };
     let s = load()?;

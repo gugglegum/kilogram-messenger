@@ -149,6 +149,10 @@ pub enum Namespace {
     Author4 = 26,
     Account = 27,
     GlobalRequest = 28,
+    GroupCatalogue = 29,
+    GroupSecrets = 30,
+    GroupHistory = 31,
+    GroupDelivery = 32,
 }
 impl Namespace {
     pub(crate) fn mutable(self) -> bool {
@@ -182,7 +186,17 @@ impl Namespace {
         )
     }
     pub(crate) fn global(self) -> bool {
-        self.author() || matches!(self, Self::Migration | Self::Account | Self::GlobalRequest)
+        self.author() || self.group_slot().is_some() || matches!(self, Self::Migration | Self::Account | Self::GlobalRequest)
+    }
+
+    pub(crate) fn group_slot(self) -> Option<usize> {
+        match self {
+            Self::GroupCatalogue => Some(60),
+            Self::GroupSecrets => Some(61),
+            Self::GroupHistory => Some(62),
+            Self::GroupDelivery => Some(63),
+            _ => None,
+        }
     }
     pub(crate) fn author(self) -> bool {
         matches!(
@@ -239,6 +253,12 @@ impl Key {
     pub(crate) fn slot(self) -> Result<usize> {
         if usize::from(self.context) > super::contacts::MAX_CONTEXTS {
             return Err(Error::Bound("context"));
+        }
+        if let Some(slot) = self.namespace.group_slot() {
+            if usize::from(self.context) != super::contacts::MAX_CONTEXTS {
+                return Err(Error::Bound("group account owner"));
+            }
+            return Ok(slot);
         }
         if self.namespace == Namespace::Account {
             if usize::from(self.context) != super::contacts::MAX_CONTEXTS {

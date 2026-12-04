@@ -243,6 +243,8 @@ pub struct Owner2 {
     pub(super) account_network_requested:bool,
     pub(super) account_network_waiting:bool,
     pub(super) files: Option<attachments::Files>,
+    pub(super) group_cursor: [usize; MAX_CONTEXTS],
+    pub(super) group_chain_unavailable: std::collections::BTreeSet<(Id, Id)>,
     current_cache: [Option<(Id, policy::Current2)>; MAX_CONTEXTS],
     selection_cache: [Option<(Id, wire::StaticSelection2)>; MAX_CONTEXTS],
     native_cache: [Option<(Id, Native2)>; MAX_CONTEXTS],
@@ -341,6 +343,8 @@ impl Owner2 {
             stats: Stats2::with_contexts(if material.contacts { MAX_CONTEXTS } else { 2 }),
             next_connection: 1,
             admissions: std::array::from_fn(|_| None),
+            group_cursor: [0; MAX_CONTEXTS],
+            group_chain_unavailable: Default::default(),
             diagnostics: Arc::new(if material.contacts {
                 super::diagnostics::Counters::contacts(false)
             } else {

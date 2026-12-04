@@ -910,7 +910,7 @@ impl<
             }
             RuntimeOperation::QueueFile { request, attachment, .. } => {
                 Self::rt_active(&h)?;
-                if self.root.layout != RootLayout::RuntimeAttachments9 {
+                if !self.root.layout.supports_attachments() {
                     return Err(Error::UnsupportedRuntimeProfile);
                 }
                 self.consume_file_draft(c, request, &attachment)?;

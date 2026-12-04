@@ -33,6 +33,7 @@ macro_rules! qualify_widget {
     };
 }
 mod files;
+mod groups;
 mod draft_persistence;
 use draft_persistence::DraftAction;
 
@@ -263,6 +264,7 @@ pub(crate) struct AccountDesktopApp {
     gesture_cancel: Option<PresentedCancel>,
     input_consumed: bool,
     active: Option<String>,
+    groups: groups::GroupUi,
     drafts: BTreeMap<String, Draft>,
     unbound: Draft,
     history: BTreeMap<String, History>,
@@ -385,6 +387,7 @@ impl AccountDesktopApp {
             gesture_cancel: None,
             input_consumed: false,
             active: None,
+            groups: groups::GroupUi::default(),
             drafts: BTreeMap::new(),
             unbound: Draft::default(),
             history: BTreeMap::new(),
@@ -427,6 +430,7 @@ impl AccountDesktopApp {
         }
     }
     fn choose(&mut self, choice: &ChoiceRef) {
+        self.groups.reset_selection();
         self.advance_navigation();
         self.composer_focus = None;
         self.decision_open = false;
@@ -765,6 +769,7 @@ impl AccountDesktopApp {
                                 conversation.choice.clone(),
                             ));
                             if response.clicked() {
+                            self.groups.reset_selection();
                                 if self.pointer_selected.as_ref() != Some(&key) {
                                     self.choose(&conversation.choice);
                                 }
@@ -927,6 +932,7 @@ impl AccountDesktopApp {
                 );
                 qualify_widget!(self, "unbound-open", unbound);
                 if unbound.clicked() {
+                    self.groups.reset_selection();
                     self.advance_navigation();
                     self.input_consumed = true;
                     self.selection_input = true;
@@ -942,6 +948,7 @@ impl AccountDesktopApp {
                         }
                     }
                 }
+                self.group_sidebar(ui);
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.small("E2EE · сообщения на ваших устройствах");
                 });
@@ -1484,6 +1491,7 @@ impl eframe::App for AccountDesktopApp {
         };
         self.frame = next;
         self.gesture_target = self.target.clone();
+        self.groups.freeze_gesture(input);
         self.gesture_decision = self.decision.clone();
         self.gesture_cancel = self.cancel.clone();
         self.input_consumed = false;
@@ -1741,8 +1749,13 @@ impl AccountDesktopApp {
                         }
                         self.send_key = false;
                     }
-                    self.chat(ctx, view);
+                    if self.groups.selected.is_some() {
+                        self.group_chat(ctx, view);
+                    } else {
+                        self.chat(ctx, view);
+                    }
                     self.add_panel(ctx);
+                    self.group_create_window(ctx);
                     self.decision_panel(ctx, view);
                 }
                 Lifecycle::Opening | Lifecycle::Creating => {

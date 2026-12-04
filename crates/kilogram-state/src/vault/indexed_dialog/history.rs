@@ -458,7 +458,7 @@ impl<
         let binding = Binding::decode(&projection.binding)?;
         if binding.view != *view || !kilogram_protocol::ordered_dialog_v2::is_user_event(binding.kind) && !projection.text.is_empty()
             || (binding.kind == 4) != projection.attachment.is_some()
-            || (binding.kind == 4 && self.root.layout != RootLayout::RuntimeAttachments9)
+            || (binding.kind == 4 && !self.root.layout.supports_attachments())
         {
             return Err(Error::Integrity("history projection view/kind"));
         }
@@ -586,7 +586,7 @@ impl<
             if id != handle {
                 return Err(Error::Integrity("history Queue request"));
             }
-            if record.kind == 4 && self.root.layout == RootLayout::RuntimeAttachments9 {
+            if record.kind == 4 && self.root.layout.supports_attachments() {
                 HistoryBody::File(HistoryAttachment::from_bytes(body)?)
             } else if record.kind == 3 {
                 HistoryBody::Text(String::from_utf8(body).map_err(|_| Error::Integrity("history Queue text"))?)

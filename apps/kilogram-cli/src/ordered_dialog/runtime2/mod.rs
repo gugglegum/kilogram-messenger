@@ -13,6 +13,9 @@ pub mod account;
 mod admission;
 mod attachments;
 mod file_transfer;
+mod groups_mls;
+mod groups;
+mod group_transfer;
 pub mod config;
 pub mod continuity;
 mod data;
@@ -20,6 +23,7 @@ mod diagnostics;
 pub mod discovery;
 mod handshake;
 mod hooks;
+pub(crate) use hooks::group_presenter_barrier;
 mod lan;
 #[cfg(windows)]
 pub mod lan_metadata;

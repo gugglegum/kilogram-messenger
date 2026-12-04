@@ -27,6 +27,7 @@ pub mod contacts;
 mod contacts_root;
 #[path = "indexed_dialog/contacts_runtime.rs"]
 mod contacts_runtime;
+pub mod groups;
 pub use contacts_runtime::*;
 #[path = "indexed_dialog/credits.rs"]
 mod credits;
@@ -296,10 +297,15 @@ enum RootLayout {
     Migrated7,
     RuntimeContacts8,
     RuntimeAttachments9,
+    RuntimeGroups10,
 }
 impl RootLayout {
     fn is_contacts(self) -> bool {
-        matches!(self, Self::RuntimeContacts8 | Self::RuntimeAttachments9)
+        matches!(self, Self::RuntimeContacts8 | Self::RuntimeAttachments9 | Self::RuntimeGroups10)
+    }
+
+    fn supports_attachments(self) -> bool {
+        matches!(self, Self::RuntimeAttachments9 | Self::RuntimeGroups10)
     }
 }
 
@@ -329,7 +335,7 @@ impl Root {
             RootLayout::Component5 => out.push(5),
             RootLayout::Runtime6 => out.extend_from_slice(b"\x06KGOD2RT\0\x00\x01"),
             RootLayout::Migrated7 => out.extend_from_slice(b"\x07KGOD2MG\0\x00\x01"),
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 => return self.encode_contacts(),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 => return self.encode_contacts(),
         }
         for id in [
             self.incarnation,
@@ -357,7 +363,7 @@ impl Root {
         if raw.len() > 32 * 1024 {
             return Err(Error::Integrity("anchor cap"));
         }
-        if matches!(raw.first(), Some(8 | 9)) {
+        if matches!(raw.first(), Some(8..=10)) {
             return Self::decode_contacts(raw);
         }
         let mut r = Reader::new(raw);
@@ -478,7 +484,7 @@ impl Root {
                     return Err(Error::Integrity("migrated root layout"));
                 }
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 => return Err(Error::UnsupportedRuntimeProfile),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 => return Err(Error::UnsupportedRuntimeProfile),
         }
         let (used, reserved) = self.totals()?;
         for c in 0..2 {
@@ -1026,7 +1032,7 @@ impl IndexedDialogVault {
             RootLayout::Runtime6 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 => {
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
             RootLayout::Migrated7 => {
@@ -1174,7 +1180,7 @@ impl IndexedDialogVault {
         // retain a separate 32 MiB arena while this single writer is in flight.
         let runtime_buffers = if matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9
+            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10
         ) {
             32 * 1024 * 1024
         } else {
@@ -1497,7 +1503,13 @@ impl<
         profiled!(ValueGet, self.get_verified(key))
     }
     fn check_key(&self, key: Key) -> Result<()> {
-        if key.namespace == Namespace::Account {
+        if key.namespace.group_slot().is_some() {
+            if self.root.layout != RootLayout::RuntimeGroups10
+                || usize::from(key.context) != contacts::MAX_CONTEXTS
+            {
+                return Err(Error::Bound("group metadata layout"));
+            }
+        } else if key.namespace == Namespace::Account {
             if !self.root.layout.is_contacts()
                 || usize::from(key.context) != contacts::MAX_CONTEXTS
             {
@@ -1606,7 +1618,7 @@ impl<
     }
     fn valid_global_scope(&self, namespace: Namespace, owner: u8, value: &[u8]) -> Result<bool> {
         let context = self.root.context_id(owner)?;
-        if namespace == Namespace::GlobalRequest && self.root.layout == RootLayout::RuntimeAttachments9 {
+        if namespace == Namespace::GlobalRequest && self.root.layout.supports_attachments() {
             return Ok(history::decode_global_request(value)?.0 == context);
         }
         Ok(value.len() == 64 && value[..32] == context)
@@ -1673,6 +1685,11 @@ impl<
         Ok(())
     }
     fn put(&mut self, key: Key, value: &[u8], reserved: u64, internal: bool) -> Result<()> {
+        if key.namespace.group_slot().is_some()
+            && (!internal || self.root.layout != RootLayout::RuntimeGroups10)
+        {
+            return Err(Error::RuntimeWriterRequired);
+        }
         if matches!(
             key.namespace,
             Namespace::Migration | Namespace::LegacyBudget

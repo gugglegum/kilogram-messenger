@@ -852,7 +852,7 @@ impl<
             self.check_scope(&e, b, fresh)?;
             if genesis != (e.n == 0)
                 || (e.kind == 4) != row.attachment.is_some()
-                || e.kind == 4 && self.root.layout != RootLayout::RuntimeAttachments9
+                || e.kind == 4 && !self.root.layout.supports_attachments()
             {
                 return Err(Error::Conflict);
             }

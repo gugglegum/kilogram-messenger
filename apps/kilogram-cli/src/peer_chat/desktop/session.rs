@@ -133,7 +133,7 @@ impl AppHandle {
                 let upgraded=if exists {
                     let record:Value=serde_json::from_slice(&model::read(&setup_path,256*1024)?)?;
                     match record["version"].as_u64() {
-                        Some(2..=4)=>None,
+                        Some(2..=5)=>None,
                         Some(1)=>{
                             let selected=Setup::open_terminal(&options.home).map_err(|e|anyhow::anyhow!("Прежний профиль недоступен: {e:?}"))?;
                             let state=PeerNetwork::from_legacy(&NetworkState::load(&options.home)?);
@@ -232,7 +232,7 @@ impl AppHandle {
         );
         Ok(())
     }
-    fn frame(&self, frame: u64) -> Result<()> {
+    pub(super) fn frame(&self, frame: u64) -> Result<()> {
         let mut state = self
             .port
             .state
@@ -328,6 +328,7 @@ impl AppHandle {
         })
     }
     pub fn revoke_views(&self) -> Result<()> {
+        self.port.clear_group_selection()?;
         self.ui.prompts.clear();
         self.ui.prompts.selection.suspend()?;
         self.port.try_update(|s| {

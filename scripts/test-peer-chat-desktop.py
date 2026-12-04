@@ -220,8 +220,8 @@ class Window:
         assert not report['forced'] and report['empty_owned_job'] and report['worker_joined'] and report['lease_released']
         if report['owner_started']:assert report['graceful'] and report['reaped'] and report['eof'] and report['helper_cleanup_confirmed']
 
-def pair(left,right,label,during_pending=None,reopen_pending=None,fresh_stale_decisions=False):
-    left.add(label);link=left.invitation();right.add('A',link);link=None
+def pair(left,right,label,during_pending=None,reopen_pending=None,fresh_stale_decisions=False,right_label='A'):
+    left.add(label);link=left.invitation();right.add(right_label,link);link=None
     if during_pending:during_pending()
     prior_decisions=[]
     if reopen_pending:left,right,prior_decisions=reopen_pending(left,right)
@@ -229,7 +229,7 @@ def pair(left,right,label,during_pending=None,reopen_pending=None,fresh_stale_de
     expected_accounts={left.scope:right.inspect()['account'],right.scope:left.inspect()['account']}
     while time.perf_counter()<deadline:
         complete=True
-        for actor,peer in ((left,label),(right,'A')):
+        for actor,peer in ((left,label),(right,right_label)):
             view=actor.inspect();contact=next((c for c in view['contacts'] if c['label']==peer),None)
             if contact:
                 previous=relationships.setdefault(actor.scope,contact['relationship']);assert previous==contact['relationship'],'Pair relationship replaced'
@@ -267,9 +267,9 @@ def pair(left,right,label,during_pending=None,reopen_pending=None,fresh_stale_de
                     last_gesture[actor.scope]=(actor.name,actor.frame['view']['decision']['generation'])
                     actor.click('decision-accept')
         if complete:
-            left.select(label);right.select('A');lv=left.live(label);rv=right.live('A')
+            left.select(label);right.select(right_label);lv=left.live(label);rv=right.live(right_label)
             assert next(c for c in lv['contacts'] if c['label']==label)['peer_account']==rv['account']
-            assert next(c for c in rv['contacts'] if c['label']=='A')['peer_account']==lv['account']
+            assert next(c for c in rv['contacts'] if c['label']==right_label)['peer_account']==lv['account']
             return decisions
         time.sleep(.05)
     raise TimeoutError('GUI pairing deadline')

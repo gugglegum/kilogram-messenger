@@ -410,6 +410,10 @@ impl AccountDesktopApp {
         }
         self.close_prompt = true;
         self.draft_explicit_unsaved = false;
+        if self.groups.has_dirty_drafts(self.view.as_ref()) {
+            self.draft_close_error = Some("Последняя правка в группе ещё не подтверждена".into());
+            return;
+        }
         let retry = self.draft_close_error.is_some();
         self.draft_close_error = None;
         if self.draft_action.is_some() {

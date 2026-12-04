@@ -89,6 +89,8 @@ enum Command {
         widget: String,
         id: u64,
         text: String,
+        #[serde(default)]
+        replace: bool,
     },
     Enter,
     Escape,
@@ -400,7 +402,7 @@ impl Qualification {
                     },
                 ]);
             }
-            Command::Text { widget, id, text } => {
+            Command::Text { widget, id, text, replace } => {
                 ensure!(text.len() <= 16383, "Text input bound");
                 let widget = self.widgets.get(&widget).context("No displayed editor")?;
                 ensure!(
@@ -409,6 +411,15 @@ impl Qualification {
                         && ctx.memory(|m| m.focused()) == Some(widget.id),
                     "Editor focus changed"
                 );
+                if replace {
+                    input.events.push(egui::Event::Key {
+                        key: egui::Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() },
+                    });
+                }
                 input.events.push(egui::Event::Paste(text));
                 self.inspect = Some(seq);
             }
@@ -465,10 +476,14 @@ impl Qualification {
         Ok(())
     }
     pub fn message(&mut self, ui: &egui::Ui, row: &HistoryRow, response: &egui::Response) {
+        self.message_text(ui, row.attachment.as_ref().map_or_else(|| row.text.as_str(), |file| file.name.as_str()), &row.event_id, response);
+    }
+
+    pub fn message_text(&mut self, ui: &egui::Ui, body: &str, event: &str, response: &egui::Response) {
         let Some((seq, text)) = &self.watch else {
             return;
         };
-        if row.attachment.as_ref().map_or_else(|| row.text.as_str(), |file| file.name.as_str()) != text {
+        if body != text {
             return;
         }
         let rect = response.rect.intersect(ui.clip_rect());
@@ -500,7 +515,7 @@ impl Qualification {
             (point.x * ppp).round().max(0.0) as usize,
             (point.y * ppp).round().max(0.0) as usize,
             color,
-            row.event_id.clone(),
+            event.to_owned(),
         );
         self.drawn_watch = Some(Capture {
             seq: *seq,
@@ -603,6 +618,8 @@ mod tests {
                 release: None,
                 background: false,
                 native_focused: None,
+                file_fixture_root: PathBuf::new(),
+                file_pick: None,
             },
             sender,
         )
@@ -637,6 +654,7 @@ mod tests {
                 relay: None,
                 qualification: background.map(|position| Prepared {
                     directory: PathBuf::new(),
+                    file_fixture_root: PathBuf::new(),
                     scope: "builder-only-fixture".into(),
                     background_position: Some(position),
                 }),
@@ -841,6 +859,12 @@ impl AccountDesktopApp {
             snapshot["files"] = json!(files.records.iter().map(|card|json!({"object":card.object,"attachment":card.attachment,
                 "revision":card.revision,"name":card.name,"size":card.size,"state":card.state,"event":card.event,"chunks":card.chunks})).collect::<Vec<_>>());
         }
+        snapshot["group_selection"] = json!(self.groups.selected);
+        snapshot["groups"] = json!(self.handle.as_ref().and_then(AppHandle::groups));
+        snapshot["group_drafts"] = json!(view.composers.iter().flat_map(|snapshot| &snapshot.groups).map(|draft| json!({
+            "group":draft.group,"stamp":draft.stamp,"text":draft.text,
+            "pending":draft.pending.as_ref().map(|intent|json!({"head":intent.head,"request":intent.request,"stamp":intent.stamp}))
+        })).collect::<Vec<_>>());
         q.snapshot(snapshot);
     }
 }

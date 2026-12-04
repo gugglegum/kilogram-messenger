@@ -107,6 +107,110 @@ fn attachment_layout_conversion_pins_the_exact_predecessor_and_reopens() -> Resu
 }
 
 #[test]
+fn groups_migration_and_send_publish_only_with_the_atomic_vault_commit() -> Result<()> {
+    use kilogram_protocol::groups_v1 as group;
+    let (dir, mut repo) = account_fixture()?;
+    let attachment_layout = repo.attachment_layout()?;
+    let attachment = AttachmentUpgrade {
+        source_generation: attachment_layout.generation, source_digest: attachment_layout.digest, token: [8; 32],
+    };
+    repo.account_commit(attachment_layout.generation, attachment.token,
+        AccountOperation::InitializeAttachments(attachment.clone()), &mut || Ok(()))?;
+    let before = repo.account_profile()?;
+    let layout = repo.groups_layout()?;
+    let upgrade = groups::GroupsUpgrade { source_generation: layout.generation, source_digest: layout.digest, token: [9; 32] };
+    let refused = repo.account_commit(layout.generation, upgrade.token, AccountOperation::InitializeGroups(upgrade.clone()),
+        &mut || Err(Error::PolicyRejected("cancel staged group layout")));
+    assert!(matches!(refused, Err(Error::PolicyRejected(_))), "{refused:?}");
+    assert_eq!(repo.groups_layout()?, layout);
+    repo.account_commit(layout.generation, upgrade.token, AccountOperation::InitializeGroups(upgrade.clone()), &mut || Ok(()))?;
+
+    fn signed<T: serde::Serialize>(identity: &kilogram_identity::DeviceIdentity, label: &[u8], data: T) -> Result<group::Signed<T>> {
+        group::Signed::new(identity, label, data, group::MAX_CONTROL).map_err(|_| Error::Integrity("group fixture signature"))
+    }
+
+    let identity = kilogram_identity::DeviceIdentity::generate().map_err(|_| Error::Integrity("group fixture random"))?;
+    let own = group::Peer { account: [1; 32], certificate: [3; 32], device: *identity.device_id().as_bytes() };
+    let other = group::Peer { account: [4; 32], certificate: [5; 32], device: [6; 32] };
+    let id = [10; 32];
+    let head = group::Head { epoch: 1, id: [11; 32] };
+    let leaf = signed(&identity, group::LEAF,
+        group::Leaf { group:id, id:[12; 32], peer:own, signature_key:[13; 32], invitation:[0; 32] })?;
+    let genesis = signed(&identity, group::GENESIS, group::Genesis { group:id, title:"Closed group".into(), creator:own })?;
+    let event = signed(&identity, group::EVENT, group::Event {
+        group:id, head, member:leaf.data.id, request:[1; 16], sequence:1, previous:None,
+        parents: Default::default(), text:"Retained group message".into(),
+    })?;
+    let event_id = group::event_id(&event).map_err(|_| Error::Integrity("group fixture event"))?;
+    let packet = signed(&identity, group::FRAME, group::Message {
+        group:id, head, target:[0; 32], payload:group::Payload::Text {
+            event:event_id, ciphertext:group::Limited::new(vec![21; 100]).unwrap(),
+        },
+    })?;
+    let wire_id = group::frame_id(&packet).unwrap();
+    let record = groups::Record {
+        genesis, revision:1, head, phase:groups::Phase::Active,
+        roster:group::Limited::new(vec![leaf.clone()]).unwrap(), local:Some(leaf), pending:None,
+        frontier:group::Limited::new(vec![groups::Frontier { member:event.data.member, sequence:1, event:event_id }]).unwrap(),
+        events:group::Limited::new(vec![groups::Position { epoch:1, height:1, event:event_id }]).unwrap(),
+        gaps:Default::default(), debts:group::Limited::new(vec![groups::Debt {
+            wire_id, target:other, head, event:Some(event_id), expires:1, membership:false, awaiting_parent:false,
+        }]).unwrap(), seen:Default::default(), transitions:Default::default(), closure:None, conflict:None, unconfirmed:0,
+    };
+    let receipt = groups::RequestReceipt { id:event.data.request, intent:[19;32], event:event_id };
+    let operation = AccountOperation::Groups(Box::new(groups::Apply {
+        before:None, record, secrets:groups::SecretChange::Replace(vec![42; 256]),
+        history:vec![groups::History { event:event.clone(), height:1, waiting:false,
+            deliveries:group::Limited::new(vec![(other,group::Delivery::Queued)]).unwrap() }],
+        abandoned:vec![], request:Some(receipt), delivery:vec![],
+        enqueue:vec![packet.clone()], discard:vec![], retain_transition:None, retire_transition:None,
+    }));
+    let generation = repo.generation();
+    let refused = repo.account_commit(generation, [33;32], operation.clone(), &mut || Err(Error::PolicyRejected("cancel staged group send")));
+    assert!(matches!(refused, Err(Error::PolicyRejected(_))), "{refused:?}");
+    assert!(repo.group_record(id)?.is_none() && repo.group_event(id, event_id)?.is_none()
+        && repo.group_request(id, receipt.id)?.is_none() && repo.group_secrets(id)?.is_none()
+        && repo.group_sequence(&event.data)?.is_none() && repo.group_packet(id, wire_id).is_err());
+    // Discard the return value to model losing the reply after durable apply.
+    let _lost_reply = repo.account_commit(generation, [33;32], operation, &mut || Ok(()))?;
+    drop(repo);
+    let mut repo = RuntimeRepository::open(StateDirectoryLock::acquire(dir.path())?,
+        ExpectedOwner { account:[1;32], claim:[2;32] }, Config::default())?;
+    assert_eq!(repo.groups_layout()?.upgrade, Some(upgrade));
+    assert_eq!(repo.attachment_layout()?.upgrade, Some(attachment));
+    assert_eq!(repo.account_profile()?.incarnation, before.incarnation);
+    assert_eq!(repo.group_request(id, receipt.id)?, Some(receipt));
+    assert_eq!(repo.group_secrets(id)?.as_deref().map(Vec::as_slice), Some([42;256].as_slice()));
+    assert_eq!(repo.group_sequence(&event.data)?, Some(event_id));
+    assert_eq!(repo.group_event(id, event_id)?.unwrap().event, event);
+    assert_eq!(repo.group_packet(id, wire_id)?, packet);
+
+    let mut conflicting = event.data.clone();
+    conflicting.request = [5; 16];
+    conflicting.text = "A second signed event at the same author sequence".into();
+    let conflicting = signed(&identity, group::EVENT, conflicting)?;
+    let conflicting_id = group::event_id(&conflicting).unwrap();
+    let mut record = repo.group_record(id)?.unwrap();
+    let before = record.revision;
+    record.revision += 1;
+    let position = groups::Position { epoch: 1, height: 1, event: conflicting_id };
+    let insert = record.events.binary_search(&position).unwrap_err();
+    record.events.insert(insert, position).unwrap();
+    let operation = AccountOperation::Groups(Box::new(groups::Apply {
+        before: Some(before), record, secrets: groups::SecretChange::Keep,
+        history: vec![groups::History { event: conflicting, height: 1, waiting: false, deliveries: Default::default() }],
+        abandoned: vec![], request: None, delivery: vec![], enqueue: vec![], discard: vec![],
+        retain_transition: None, retire_transition: None,
+    }));
+    let generation = repo.generation();
+    assert!(matches!(repo.account_commit(generation, [34;32], operation, &mut || Ok(())), Err(Error::Conflict)));
+    assert_eq!(repo.generation(), generation);
+    assert_eq!(repo.group_sequence(&event.data)?, Some(event_id));
+    assert!(repo.group_event(id, conflicting_id)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn attachment_export_receipts_stay_bounded_and_preserve_unresolved_results() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = Config::default();

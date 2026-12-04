@@ -296,7 +296,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
     Work<'_, N, V>
 {
     pub(super) fn attachment_catalogue(&mut self) -> Result<Catalogue> {
-        if self.root.layout != RootLayout::RuntimeAttachments9 {
+        if !self.root.layout.supports_attachments() {
             return Err(Error::UnsupportedRuntimeProfile);
         }
         let value = self
@@ -772,7 +772,7 @@ impl RuntimeRepository {
     }
 
     pub fn file_feature_id(&self, context: u8) -> Result<Option<Id>> {
-        if self.store.root.layout != RootLayout::RuntimeAttachments9 {
+        if !self.store.root.layout.supports_attachments() {
             return Ok(None);
         }
         self.read_attachment(|work| {
@@ -787,7 +787,7 @@ impl RuntimeRepository {
     }
 
     pub fn file_feature(&self, context: u8, id: Id) -> Result<Option<Vec<u8>>> {
-        if self.store.root.layout != RootLayout::RuntimeAttachments9 {
+        if !self.store.root.layout.supports_attachments() {
             return Ok(None);
         }
         self.read_attachment(|work| work.get(proof_key(context, id)?))

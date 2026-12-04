@@ -66,6 +66,11 @@ enum Action {
         stamp: Stamp,
     },
     Flush(Vec<(Option<ContextBinding>, Stamp)>),
+    InitializeGroups(String),
+    SaveGroup { group: String, stamp: Stamp, text: Zeroizing<String> },
+    PrepareGroup { group: String, intent: GroupIntent },
+    FinishGroup { group: String, intent: GroupIntent, receipt: Option<[u8; 32]> },
+    RetireGroup { group: String, stamp: Option<Stamp> },
 }
 enum Reply {
     Done,
@@ -129,6 +134,7 @@ impl Service {
                 observation: 0,
                 generation: 0,
                 slots: vec![],
+                groups: vec![],
                 problem: Some("Открываю черновики…".into()),
             }),
             changed,
@@ -362,6 +368,27 @@ impl Handle {
     pub fn snapshot(&self) -> Option<Snapshot> {
         self.shared.snapshot.lock().ok().map(|s| s.clone())
     }
+    pub fn initialize_groups(&self, migration: String) -> Result<()> {
+        self.call(Action::InitializeGroups(migration)).map(|_| ())
+    }
+
+    pub fn save_group(&self, group: String, stamp: Stamp, text: Zeroizing<String>) -> Result<()> {
+        self.call(Action::SaveGroup { group, stamp, text }).map(|_| ())
+    }
+
+    pub fn prepare_group(&self, group: String, intent: GroupIntent) -> Result<()> {
+        self.call(Action::PrepareGroup { group, intent }).map(|_| ())
+    }
+
+    /// The account coordinator supplies a verified Vault event ID after
+    /// exact readback. An explicit abandon releases the original only.
+    pub fn finish_group(&self, group: String, intent: GroupIntent, receipt: Option<[u8; 32]>) -> Result<()> {
+        self.call(Action::FinishGroup { group, intent, receipt }).map(|_| ())
+    }
+
+    pub fn retire_group(&self, group: String, stamp: Option<Stamp>) -> Result<()> {
+        self.call(Action::RetireGroup { group, stamp }).map(|_| ())
+    }
     /// Render-safe: memory only, bounded by the fixed nine editor slots.
     pub fn save(
         &self,
@@ -498,6 +525,7 @@ fn publish(
             observation: 0,
             generation: w.doc.generation,
             slots: w.doc.slots.values().cloned().collect(),
+            groups: w.doc.groups.iter().flat_map(|groups| groups.slots.values().cloned()).collect(),
             problem,
         },
         Err(e) => Snapshot {
@@ -506,6 +534,7 @@ fn publish(
             observation: 0,
             generation: 0,
             slots: vec![],
+            groups: vec![],
             problem: Some(e.clone()),
         },
     };
@@ -670,6 +699,94 @@ fn run(
     let result = (|| -> Result<Reply> {
         match action {
             Action::Reconcile => anyhow::bail!("Reconciliation dispatcher mismatch"),
+            Action::InitializeGroups(migration) => {
+                canonical(&migration)?;
+                w.update(|doc| {
+                    if let Some(groups) = &doc.groups {
+                        ensure!(groups.migration == migration, "Group composer migration changed");
+                    } else {
+                        doc.groups = Some(GroupDrafts { version: 1, migration, slots: BTreeMap::new() });
+                    }
+                    Ok(())
+                })?;
+                Ok(Reply::Done)
+            }
+            Action::SaveGroup { group, stamp, text } => {
+                canonical(&group)?;
+                ensure!(text.len() <= GROUP_BODY_CAP, "Group draft size");
+                w.update(|doc| {
+                    ensure!(stamp.store == doc.epoch && stamp.slot != [0;16] && stamp.revision != 0,
+                        "Group draft stamp");
+                    let slots = &mut doc.groups.as_mut().context("Group drafts unavailable")?.slots;
+                    if let Some(slot) = slots.get_mut(&group) {
+                        ensure!(slot.stamp.slot == stamp.slot, "Group draft slot changed");
+                        if slot.stamp.revision == stamp.revision {
+                            ensure!(slot.text == *text, "Conflicting group draft edit");
+                        }
+                        if slot.stamp.revision < stamp.revision {
+                            slot.stamp = stamp;
+                            slot.text.zeroize();
+                            slot.text = text.as_str().to_owned();
+                        }
+                    } else {
+                        ensure!(slots.len() < GROUP_DRAFT_LIMIT, "Group draft capacity");
+                        slots.insert(group.clone(), GroupDraft {
+                            group, stamp,
+                            text: text.as_str().to_owned(), pending: None, accepted_revision: 0,
+                        });
+                    }
+                    Ok(())
+                })?;
+                Ok(Reply::Done)
+            }
+            Action::PrepareGroup { group, intent } => {
+                w.update(|doc| {
+                    let slot = doc.groups.as_mut().and_then(|groups| groups.slots.get_mut(&group)).context("Group draft missing")?;
+                    if let Some(pending) = &slot.pending {
+                        ensure!(*pending == intent, "Another original operation still protects this draft");
+                    } else {
+                        ensure!(slot.stamp.store == intent.stamp.store && slot.stamp.slot == intent.stamp.slot
+                            && slot.stamp.revision >= intent.stamp.revision
+                            && slot.accepted_revision < intent.stamp.revision
+                            && (slot.stamp.revision != intent.stamp.revision || slot.text == intent.text),
+                            "Captured group draft changed");
+                        slot.pending = Some(intent);
+                    }
+                    Ok(())
+                })?;
+                Ok(Reply::Done)
+            }
+            Action::FinishGroup { group, intent, receipt } => {
+                w.update(|doc| {
+                    let slot = doc.groups.as_mut().and_then(|groups| groups.slots.get_mut(&group)).context("Group draft missing")?;
+                    ensure!(slot.pending.as_ref() == Some(&intent), "Group original changed");
+                    if let Some(event) = receipt {
+                        ensure!(event != [0; 32], "Group receipt event");
+                        slot.accepted_revision = intent.stamp.revision;
+                        if slot.stamp == intent.stamp {
+                            slot.stamp.revision = slot.stamp.revision.checked_add(1).context("Group draft revision")?;
+                            slot.text.zeroize();
+                            slot.text.clear();
+                        }
+                    }
+                    slot.pending = None;
+                    Ok(())
+                })?;
+                Ok(Reply::Done)
+            }
+            Action::RetireGroup { group, stamp } => {
+                canonical(&group)?;
+                w.update(|doc| {
+                    let slots = &mut doc.groups.as_mut().context("Group drafts unavailable")?.slots;
+                    if let Some(slot) = slots.get(&group) {
+                        ensure!(slot.pending.is_none() && stamp == Some(slot.stamp),
+                            "Group draft changed or still has an unresolved send");
+                        slots.remove(&group);
+                    }
+                    Ok(())
+                })?;
+                Ok(Reply::Done)
+            }
             Action::Load(rel) => {
                 if w.blocked || !w.storage.read().is_ok_and(|d| d == w.doc) {
                     w.blocked = true;

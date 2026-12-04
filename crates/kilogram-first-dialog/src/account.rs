@@ -125,11 +125,21 @@ pub struct Header {
     pub composer: Option<crate::composer::Descriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachments: Option<AttachmentHeader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<GroupHeader>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentHeader {
+    pub source_generation: u64,
+    pub source_digest: String,
+    pub token: String,
+    pub ready: bool,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupHeader {
     pub source_generation: u64,
     pub source_digest: String,
     pub token: String,
@@ -177,6 +187,7 @@ impl Profile {
                 network_digest: None,
                 composer: None,
                 attachments: None,
+                groups: None,
             };
             model::write(&file, &serde_json::to_vec_pretty(&header)?, false)?;
             header
@@ -217,6 +228,7 @@ impl Profile {
             network_digest: Some(network_hash),
             composer: None,
             attachments: None,
+            groups: None,
         };
         Self::validate(&setup.home, &header)?;
         // Same retained file object; the v2 fence PRECEDES the DB conversion.
@@ -237,7 +249,7 @@ impl Profile {
     }
     fn validate(home: &Path, h: &Header) -> Result<()> {
         ensure!(
-            matches!(h.version, 2..=4) && h.profile_mode == ACCOUNT_BOOTSTRAP_MODE,
+            matches!(h.version, 2..=5) && h.profile_mode == ACCOUNT_BOOTSTRAP_MODE,
             "Unsupported account header"
         );
         ensure!(
@@ -247,11 +259,17 @@ impl Profile {
         if let Some(d) = &h.composer {
             d.validate()?;
         }
-        ensure!((h.version == 4) == h.attachments.is_some(), "Account attachment version fence");
+        ensure!((h.version >= 4) == h.attachments.is_some(), "Account attachment version fence");
         if let Some(attachments) = &h.attachments {
             artifact::canonical_id(&attachments.source_digest)?;
             artifact::canonical_id(&attachments.token)?;
             ensure!(attachments.source_generation > 0 && h.composer.as_ref().is_some_and(|d| d.ready), "Attachment predecessor");
+        }
+        ensure!((h.version == 5) == h.groups.is_some(), "Account groups version fence");
+        if let Some(groups) = &h.groups {
+            artifact::canonical_id(&groups.source_digest)?;
+            artifact::canonical_id(&groups.token)?;
+            ensure!(groups.source_generation > 0 && h.attachments.as_ref().is_some_and(|a| a.ready), "Groups predecessor");
         }
         artifact::canonical_id(&h.local_id)?;
         ensure!(
@@ -304,6 +322,24 @@ impl Profile {
         let mut ready = pending.clone();
         ready.ready = true;
         next.attachments = Some(ready);
+        self.persist(next)
+    }
+    pub fn begin_groups(&mut self, source_generation: u64, source_digest: String) -> Result<GroupHeader> {
+        ensure!(self.header.version == 4 && self.header.attachments.as_ref().is_some_and(|a| a.ready), "Groups initialization predecessor");
+        let groups = GroupHeader { source_generation, source_digest, token: artifact::id()?, ready: false };
+        let mut next = self.header.clone();
+        next.version = 5;
+        next.groups = Some(groups.clone());
+        self.persist(next)?;
+        Ok(groups)
+    }
+
+    pub fn finish_groups(&mut self, pending: &GroupHeader) -> Result<()> {
+        ensure!(!pending.ready && self.header.groups.as_ref() == Some(pending), "Groups initialization changed");
+        let mut next = self.header.clone();
+        let mut ready = pending.clone();
+        ready.ready = true;
+        next.groups = Some(ready);
         self.persist(next)
     }
     pub fn persist(&mut self, next: Header) -> Result<()> {

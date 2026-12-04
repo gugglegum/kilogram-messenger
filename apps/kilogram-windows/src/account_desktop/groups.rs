@@ -1,0 +1,633 @@
+use super::*;
+use zeroize::Zeroizing;
+
+#[derive(Default)]
+pub(super) struct GroupUi {
+    pub selected: Option<String>,
+    projection: Option<GroupsView>,
+    title: Option<String>,
+    buffers: BTreeMap<String, Zeroizing<String>>,
+    dirty: BTreeMap<String, Option<DraftStamp>>,
+    shown_draft: Option<DraftStamp>,
+    gesture_draft: Option<DraftStamp>,
+    confirmation: Option<(String, Vec<u8>, Option<String>)>,
+    archive_confirmation: Option<(String, Vec<u8>, u64)>,
+    shown: Option<PresentedGroup>,
+    gesture: Option<PresentedGroup>,
+}
+
+impl GroupUi {
+    pub(super) fn reset_selection(&mut self) {
+        self.selected = None;
+        self.confirmation = None;
+        self.archive_confirmation = None;
+        self.shown = None;
+        self.gesture = None;
+        self.shown_draft = None;
+        self.gesture_draft = None;
+    }
+
+    pub(super) fn freeze_gesture(&mut self, input: &egui::RawInput) {
+        if input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::PointerButton {
+                    pressed: true,
+                    button: egui::PointerButton::Primary,
+                    ..
+                } | egui::Event::Key {
+                    pressed: true,
+                    key: egui::Key::Enter | egui::Key::Space,
+                    ..
+                }
+            )
+        }) {
+            self.gesture.clone_from(&self.shown);
+            self.gesture_draft = self.shown_draft;
+        }
+    }
+
+    pub(super) fn has_dirty_drafts(&mut self, view: Option<&AccountView>) -> bool {
+        let drafts = view
+            .and_then(|view| view.composers.as_ref())
+            .filter(|snapshot| snapshot.available);
+        self.dirty.retain(|id, pending| {
+            !pending.is_some_and(|expected| {
+                drafts.is_some_and(|snapshot| {
+                    snapshot
+                        .groups
+                        .iter()
+                        .any(|slot| slot.group == *id && draft_acknowledged(slot.stamp, expected))
+                })
+            })
+        });
+        !self.dirty.is_empty()
+    }
+}
+
+fn draft_acknowledged(actual: DraftStamp, expected: DraftStamp) -> bool {
+    actual.slot == expected.slot
+        && actual.store == expected.store
+        && actual.revision >= expected.revision
+}
+
+fn member_label(view: &AccountView, peer: &GroupIdentity) -> String {
+    let label = if view.account.as_ref() == Some(&peer.account) {
+        "Вы"
+    } else {
+        view.contacts
+            .iter()
+            .find(|contact| contact.peer_account.as_ref() == Some(&peer.account))
+            .map_or("Участник", |contact| contact.label.as_str())
+    };
+    format!("{} · {}", safe(label), peer.device)
+}
+
+fn phase_label(phase: GroupPhase) -> &'static str {
+    match phase {
+        GroupPhase::Invited => "Приглашение",
+        GroupPhase::Joining => "Вступление ожидает подтверждения",
+        GroupPhase::Active => "В группе",
+        GroupPhase::Left => "Вы вышли из группы",
+        GroupPhase::Removed => "Устройство исключено",
+        GroupPhase::Closed => "Группа закрыта",
+        GroupPhase::Conflict => "Состав группы расходится",
+        GroupPhase::Retiring => "Удаление архива начато",
+    }
+}
+
+impl AccountDesktopApp {
+    fn group_projection(&mut self) -> Option<GroupsView> {
+        if let Some(view) = self.handle.as_ref().and_then(AppHandle::groups) {
+            self.groups
+                .buffers
+                .retain(|id, _| view.groups.iter().any(|card| &card.id == id));
+            self.groups
+                .dirty
+                .retain(|id, _| view.groups.iter().any(|card| &card.id == id));
+            if self
+                .groups
+                .selected
+                .as_ref()
+                .is_some_and(|id| !view.groups.iter().any(|card| &card.id == id))
+            {
+                self.groups.reset_selection();
+            }
+            self.groups.projection = Some(view);
+        }
+        self.groups.projection.clone()
+    }
+
+    pub(super) fn group_sidebar(&mut self, ui: &mut egui::Ui) {
+        let Some(groups) = self.group_projection().filter(|groups| groups.supported) else {
+            return;
+        };
+        ui.separator();
+        let add = ui.add_enabled(
+            !self.closing && !self.close_prompt,
+            egui::Button::new("Новая группа"),
+        );
+        qualify_widget!(self, "group-new", add);
+        if add.clicked() {
+            self.groups.title = Some(String::new());
+            self.add_open = false;
+        }
+        for card in groups.groups {
+            let open = ui.add_enabled(
+                !self.closing && !self.close_prompt,
+                egui::Button::new(safe(&card.title))
+                    .selected(self.groups.selected.as_ref() == Some(&card.id)),
+            );
+            qualify_widget!(self, format!("group-open:{}", card.id), open);
+            if open.clicked()
+                && let Some(handle) = &self.handle
+            {
+                match handle.choose_group(&card.id) {
+                    Ok(()) => {
+                        self.advance_navigation();
+                        self.groups.reset_selection();
+                        self.groups.selected = Some(card.id.clone());
+                        self.active = None;
+                        self.target = None;
+                        self.gesture_target = None;
+                        self.decision = None;
+                        self.gesture_decision = None;
+                        self.decision_open = false;
+                        self.ime.clear();
+                    }
+                    Err(error) => self.problem = Some(error.to_string()),
+                }
+            }
+            if card.phase == GroupPhase::Invited {
+                ui.small("Приглашение");
+            }
+        }
+    }
+
+    pub(super) fn group_create_window(&mut self, ctx: &egui::Context) {
+        let Some(mut title) = self.groups.title.take() else {
+            return;
+        };
+        let mut keep = true;
+        egui::Window::new("Новая группа")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                let input =
+                    ui.add(egui::TextEdit::singleline(&mut title).hint_text("Название группы"));
+                qualify_widget!(self, "group-title", input);
+                let create = ui.add_enabled(
+                    !title.trim().is_empty() && !self.closing,
+                    egui::Button::new("Создать"),
+                );
+                qualify_widget!(self, "group-create", create);
+                if create.clicked()
+                    && let Some(handle) = &self.handle
+                {
+                    match handle.create_group(title.trim().to_owned()) {
+                        Ok(()) => keep = false,
+                        Err(error) => self.problem = Some(error.to_string()),
+                    }
+                }
+                if ui.button("Отмена").clicked() {
+                    keep = false;
+                }
+            });
+        if keep {
+            self.groups.title = Some(title);
+        }
+    }
+
+    pub(super) fn group_chat(&mut self, ctx: &egui::Context, view: &AccountView) {
+        self.groups.has_dirty_drafts(Some(view));
+        let Some(id) = self.groups.selected.clone() else {
+            return;
+        };
+        let groups = self.group_projection();
+        let shown = self
+            .handle
+            .as_ref()
+            .and_then(|handle| handle.present_group(&id, self.frame).ok())
+            .or_else(|| {
+                // Keep drawing during a contended read. The action still
+                // needs the current AppHandle selection and Owner epoch.
+                self.groups.shown.clone().filter(|old| old.card.id == id)
+            });
+        if shown.is_some() {
+            self.groups.shown.clone_from(&shown);
+        }
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let (Some(groups), Some(shown)) = (groups, shown) else {
+                ui.label("Читаю группу…");
+                return;
+            };
+            let card = &shown.card;
+            ui.heading(safe(&card.title));
+            let phase = ui.label(phase_label(card.phase));
+            qualify_widget!(self, "group-phase", phase);
+            ui.small(format!("Создатель {}", member_label(view, &card.creator)));
+            if card.waiting > 0 {
+                ui.label(if card.phase == GroupPhase::Active {
+                    "Часть истории ждёт предыдущие сообщения"
+                } else {
+                    "Часть истории осталась неполной"
+                });
+            }
+            if let Some(notice) = groups.notice {
+                let response = ui.label(safe(&notice));
+                qualify_widget!(self, "group-notice", response);
+            }
+            let enabled = !self.closing && !self.close_prompt && !self.add_open
+                && self.groups.title.is_none() && !self.decision_open;
+            self.group_roster(ui, view, &shown, enabled);
+            self.group_archive_button(ui, view, &shown, enabled);
+            if let Some(page) = groups.page.filter(|page| page.id == id && page.head == card.head) {
+                ui.horizontal(|ui| {
+                    if let Some(cursor) = page.older {
+                        let button = ui.add_enabled(enabled, egui::Button::new("Раньше"));
+                        if button.clicked() { self.submit_group(&shown, GroupAction::Older(cursor)); }
+                    }
+                    if ui.button("Последние").clicked() { self.submit_group(&shown, GroupAction::Latest); }
+                });
+                egui::ScrollArea::vertical().id_salt(("group-history", &id)).max_height(280.0)
+                    .stick_to_bottom(true).show(ui, |ui| {
+                        for row in page.rows {
+                            ui.group(|ui| {
+                                let author = card.members.iter().find(|member| member.peer.device == row.author)
+                                    .map_or_else(|| row.author.clone(), |member|member_label(view, &member.peer));
+                                ui.small(author);
+                                let response = history_message(ui, &row.text);
+                                qualify_widget!(self, format!("group-row:{}", row.id), response);
+                                #[cfg(debug_assertions)]
+                                if let Some(q) = &mut self.qualification {
+                                    q.message_text(ui, &row.text, &row.id, &response);
+                                }
+                                if row.waiting { ui.small("Ждём предыдущие сообщения"); }
+                                for delivery in row.delivery {
+                                    let status = match delivery.state {
+                                        kilogram_cli::peer_app::GroupDeliveryState::Queued => "В очереди",
+                                        kilogram_cli::peer_app::GroupDeliveryState::AwaitingParent => "Ждём предыдущие сообщения",
+                                        kilogram_cli::peer_app::GroupDeliveryState::Stored => "Доставлено",
+                                        kilogram_cli::peer_app::GroupDeliveryState::Unknown => "Доставка не подтверждена",
+                                        kilogram_cli::peer_app::GroupDeliveryState::EpochChanged => "Состав изменился до доставки",
+                                        kilogram_cli::peer_app::GroupDeliveryState::Expired => "Срок доставки истёк",
+                                    };
+                                    ui.small(format!("{} · {status}", member_label(view, &delivery.peer)));
+                                }
+                            });
+                        }
+                    });
+            }
+            if card.phase == GroupPhase::Active {
+                self.group_editor(ui, view, &shown, enabled);
+            }
+            self.group_draft_recovery(ui, view, &shown, enabled);
+        });
+    }
+
+    fn group_archive_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &AccountView,
+        shown: &PresentedGroup,
+        enabled: bool,
+    ) {
+        let card = &shown.card;
+        if !matches!(
+            card.phase,
+            GroupPhase::Removed | GroupPhase::Closed | GroupPhase::Retiring
+        ) {
+            return;
+        }
+        let draft_ready = view.composers.as_ref().is_some_and(|snapshot| {
+            snapshot.available
+                && snapshot
+                    .groups
+                    .iter()
+                    .find(|slot| slot.group == card.id)
+                    .is_none_or(|slot| slot.pending.is_none())
+        });
+        let enabled =
+            enabled && card.can_archive && draft_ready && !self.groups.dirty.contains_key(&card.id);
+        if !card.can_archive || !draft_ready {
+            ui.small("Сначала проверьте неподтверждённые операции группы.");
+        }
+        let choice = (card.id.clone(), card.head.id.to_vec(), card.revision);
+        if self.groups.archive_confirmation.as_ref() == Some(&choice) {
+            ui.label("Удалить местную историю и черновик этой группы?");
+            ui.horizontal(|ui| {
+                let confirm =
+                    ui.add_enabled(enabled, egui::Button::new("Удалить историю и черновик"));
+                qualify_widget!(self, "group-archive-confirm", confirm);
+                if confirm.clicked() {
+                    self.submit_group(shown, GroupAction::Archive);
+                    self.groups.archive_confirmation = None;
+                }
+                if ui.button("Отмена").clicked() {
+                    self.groups.archive_confirmation = None;
+                }
+            });
+        } else {
+            let label = if card.phase == GroupPhase::Retiring {
+                "Продолжить удаление архива"
+            } else {
+                "Удалить местный архив"
+            };
+            let archive = ui.add_enabled(enabled, egui::Button::new(label));
+            qualify_widget!(self, "group-archive", archive);
+            if archive.clicked() {
+                self.groups.archive_confirmation = Some(choice);
+            }
+        }
+    }
+
+    fn group_roster(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &AccountView,
+        shown: &PresentedGroup,
+        enabled: bool,
+    ) {
+        let card = &shown.card;
+        if let Some(invitation) = &card.invitation {
+            if card.phase == GroupPhase::Invited {
+                ui.label("Состав при вступлении");
+                for peer in &invitation.audience {
+                    ui.small(member_label(view, peer));
+                }
+                ui.horizontal(|ui| {
+                    let join = ui.add_enabled(enabled, egui::Button::new("Вступить"));
+                    qualify_widget!(self, "group-accept", join);
+                    if join.clicked() {
+                        self.submit_group(shown, GroupAction::Join { accept: true });
+                    }
+                    let decline = ui.add_enabled(enabled, egui::Button::new("Отклонить"));
+                    qualify_widget!(self, "group-decline", decline);
+                    if decline.clicked() {
+                        self.submit_group(shown, GroupAction::Join { accept: false });
+                    }
+                });
+            } else if card.phase == GroupPhase::Active {
+                ui.label(format!(
+                    "Ждём участника · {}",
+                    member_label(view, &invitation.target)
+                ));
+            }
+        }
+        if card.members.is_empty() {
+            return;
+        }
+        let members = ui.collapsing("Участники", |ui| {
+            for member in &card.members {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(member_label(view, &member.peer));
+                    match member.route {
+                        GroupRoute::Waiting => {
+                            ui.small("Ждём разрешённого соединения");
+                        }
+                        GroupRoute::Unsupported => {
+                            ui.small("Версия собеседника не поддерживает группы");
+                        }
+                        GroupRoute::MissingContact => {
+                            ui.small("Нужен подтверждённый контакт");
+                        }
+                        GroupRoute::ChainUnavailable => {
+                            ui.small("Цепочка составов недоступна. Может потребоваться новое вступление.");
+                        }
+                        GroupRoute::Local | GroupRoute::Ready => (),
+                    }
+                    if card.is_creator && card.phase == GroupPhase::Active && !member.local {
+                        let remove = ui.add_enabled(enabled, egui::Button::new("Удалить"));
+                        qualify_widget!(self, format!("group-remove:{}", member.id), remove);
+                        if remove.clicked() {
+                            self.groups.confirmation = Some((
+                                card.id.clone(),
+                                card.head.id.to_vec(),
+                                Some(member.id.clone()),
+                            ));
+                        }
+                    }
+                });
+            }
+        });
+        qualify_widget!(self, "group-member-list", members.header_response);
+        if card.phase != GroupPhase::Active {
+            return;
+        }
+        if card.is_creator && card.invitation.is_none() && card.members.len() < 4 {
+            let invites = ui.collapsing("Пригласить собеседника", |ui| {
+                ui.small("Каждый участник должен иметь подтверждённый контакт с остальными.");
+                for contact in &view.contacts {
+                    if !contact.active
+                        || !contact.approved
+                        || card.members.iter().any(|member| {
+                            contact.peer_account.as_ref() == Some(&member.peer.account)
+                        })
+                    {
+                        continue;
+                    }
+                    if let Some(context) = contact.conversations.first() {
+                        let invite =
+                            ui.add_enabled(enabled, egui::Button::new(safe(&contact.label)));
+                        qualify_widget!(
+                            self,
+                            format!("group-invite:{}", contact.relationship),
+                            invite
+                        );
+                        if invite.clicked() {
+                            self.submit_group(shown, GroupAction::Invite(context.choice.clone()));
+                        }
+                    }
+                }
+            });
+            qualify_widget!(self, "group-invite-list", invites.header_response);
+        }
+        let leave = ui.add_enabled(
+            enabled,
+            egui::Button::new(if card.is_creator {
+                "Закрыть группу"
+            } else {
+                "Покинуть группу"
+            }),
+        );
+        qualify_widget!(self, "group-leave", leave);
+        if leave.clicked() {
+            self.groups.confirmation = Some((card.id.clone(), card.head.id.to_vec(), None));
+        }
+        if let Some((id, head, member)) = self.groups.confirmation.clone() {
+            if id != card.id || head != card.head.id {
+                self.groups.confirmation = None;
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let label = if let Some(member) = member
+                        .as_ref()
+                        .and_then(|id| card.members.iter().find(|entry| &entry.id == id))
+                    {
+                        format!("Удалить {}?", member_label(view, &member.peer))
+                    } else if card.is_creator {
+                        "Закрыть группу для всех?".into()
+                    } else {
+                        "Выйти из группы?".into()
+                    };
+                    ui.label(label);
+                    let confirm = ui.add_enabled(enabled, egui::Button::new("Подтвердить"));
+                    qualify_widget!(self, "group-confirm", confirm);
+                    if confirm.clicked() {
+                        self.groups.confirmation = None;
+                        self.submit_group(
+                            shown,
+                            member.map_or(GroupAction::Leave, GroupAction::Remove),
+                        );
+                    }
+                    if ui.button("Отмена").clicked() {
+                        self.groups.confirmation = None;
+                    }
+                });
+            }
+        }
+    }
+
+    fn group_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &AccountView,
+        shown: &PresentedGroup,
+        enabled: bool,
+    ) {
+        let id = &shown.card.id;
+        let snapshot = view
+            .composers
+            .as_ref()
+            .filter(|snapshot| snapshot.available);
+        let draft =
+            snapshot.and_then(|snapshot| snapshot.groups.iter().find(|slot| &slot.group == id));
+        let buffer = self.groups.buffers.entry(id.clone()).or_default();
+        if let Some(draft) = draft {
+            if !self.groups.dirty.contains_key(id) && draft.text.as_str() != buffer.as_str() {
+                buffer.zeroize();
+                buffer.push_str(&draft.text);
+            }
+        }
+        let editor = ui.add_enabled(
+            enabled && snapshot.is_some(),
+            egui::TextEdit::multiline(&mut **buffer)
+                .id_salt(("group-editor", id))
+                .desired_rows(3)
+                .hint_text("Сообщение группе"),
+        );
+        qualify_widget!(self, "group-editor", editor);
+        if editor.changed() {
+            self.groups.dirty.insert(id.clone(), None);
+        }
+        if self.groups.dirty.get(id) == Some(&None)
+            && let Some(handle) = &self.handle
+        {
+            match handle.save_group_draft(shown, buffer.clone()) {
+                Ok(stamp) => {
+                    self.groups.dirty.insert(id.clone(), Some(stamp));
+                }
+                Err(error) if editor.changed() => self.problem = Some(error.to_string()),
+                Err(_) => (),
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
+        let draft_status = if snapshot.is_none() {
+            "Хранилище групповых черновиков недоступно"
+        } else if self.groups.dirty.contains_key(id) {
+            "Сохраняю черновик…"
+        } else {
+            "Черновик сохранён на этом устройстве"
+        };
+        let status = ui.small(draft_status);
+        qualify_widget!(self, "group-draft-status", status);
+        let stamp = self
+            .groups
+            .dirty
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| draft.map(|slot| slot.stamp));
+        self.groups.shown_draft = stamp;
+        let message = ui.add_enabled(
+            enabled
+                && snapshot.is_some()
+                && draft.is_none_or(|slot| slot.pending.is_none())
+                && stamp.is_some()
+                && !buffer.trim().is_empty()
+                && shown.card.members.len() > 1,
+            egui::Button::new("Отправить"),
+        );
+        qualify_widget!(self, "group-send", message);
+        if message.clicked()
+            && let Some(stamp) = self.groups.gesture_draft
+        {
+            self.submit_group(shown, GroupAction::Send(stamp));
+        }
+        let attachment = ui.add_enabled(enabled, egui::Button::new("Вложения"));
+        qualify_widget!(self, "group-attachment", attachment);
+        if attachment.clicked() {
+            self.submit_group(shown, GroupAction::Attachment);
+        }
+    }
+
+    fn group_draft_recovery(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &AccountView,
+        shown: &PresentedGroup,
+        enabled: bool,
+    ) {
+        let pending = view
+            .composers
+            .as_ref()
+            .filter(|snapshot| snapshot.available)
+            .and_then(|snapshot| {
+                snapshot
+                    .groups
+                    .iter()
+                    .find(|slot| slot.group == shown.card.id)
+            })
+            .and_then(|slot| slot.pending.as_ref());
+        if let Some(pending) = pending {
+            ui.label("Проверка исходной отправки");
+            let check = ui.add_enabled(enabled, egui::Button::new("Проверить отправку"));
+            qualify_widget!(self, "group-send-check", check);
+            if check.clicked() {
+                self.submit_group(shown, GroupAction::CheckSend);
+            }
+            if shown.card.phase == GroupPhase::Active
+                && pending.head == shown.card.head
+                && ui
+                    .add_enabled(enabled, egui::Button::new("Повторить исходную отправку"))
+                    .clicked()
+            {
+                self.submit_group(shown, GroupAction::ResumeSend);
+            }
+            let keep = ui.add_enabled(
+                enabled,
+                egui::Button::new("Сохранить текст для отдельной отправки"),
+            );
+            qualify_widget!(self, "group-send-keep", keep);
+            if keep.clicked() {
+                self.submit_group(shown, GroupAction::KeepDraft);
+            }
+        }
+    }
+
+    fn submit_group(&mut self, shown: &PresentedGroup, action: GroupAction) {
+        if self.input_consumed {
+            return;
+        }
+        let Some(gesture) = &self.groups.gesture else {
+            return;
+        };
+        if gesture.card.id != shown.card.id || gesture.card.head != shown.card.head {
+            return;
+        }
+        self.input_consumed = true;
+        if let Some(handle) = &self.handle
+            && let Err(error) = handle.group_action(gesture, action)
+        {
+            self.problem = Some(error.to_string());
+        }
+    }
+}

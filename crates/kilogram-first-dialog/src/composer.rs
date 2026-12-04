@@ -16,6 +16,8 @@ pub const UNBOUND: &str = "unbound";
 const PLAIN_CAP: usize = 512 * 1024;
 const FILE_CAP: usize = 576 * 1024;
 const BODY_CAP: usize = kilogram_protocol::ordered_dialog_v2::MAX_TEXT;
+const GROUP_BODY_CAP: usize = kilogram_protocol::groups_v1::MAX_TEXT;
+const GROUP_DRAFT_LIMIT: usize = 4;
 
 pub(crate) fn token() -> Result<[u8; 16]> {
     let mut id = [0; 16];
@@ -182,6 +184,44 @@ struct Document {
     slots: BTreeMap<String, Slot>,
     originals: BTreeMap<String, send_intent::Intent>,
     sources: Vec<Source>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    groups: Option<GroupDrafts>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct GroupDrafts {
+    version: u8,
+    migration: String,
+    slots: BTreeMap<String, GroupDraft>,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupDraft {
+    pub group: String,
+    pub stamp: Stamp,
+    pub text: String,
+    pub pending: Option<GroupIntent>,
+    #[serde(default)]
+    accepted_revision: u64,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupIntent {
+    pub stamp: Stamp,
+    pub head: kilogram_protocol::groups_v1::Head,
+    pub request: [u8; 16],
+    pub text: String,
+}
+
+impl Drop for GroupDraft {
+    fn drop(&mut self) { self.text.zeroize(); }
+}
+
+impl Drop for GroupIntent {
+    fn drop(&mut self) { self.text.zeroize(); }
 }
 impl Document {
     fn validate(&self, binding: &ProfileBinding, descriptor: &Descriptor) -> Result<()> {
@@ -246,6 +286,23 @@ impl Document {
                 );
             }
         }
+        if let Some(groups) = &self.groups {
+            canonical(&groups.migration)?;
+            ensure!(groups.version == 1 && groups.slots.len() <= GROUP_DRAFT_LIMIT, "Group draft layout");
+            for (key, slot) in &groups.slots {
+                canonical(key)?;
+                ensure!(*key == slot.group && slot.stamp.store == self.epoch
+                    && slot.stamp.slot != [0; 16] && slot.stamp.revision > 0
+                    && slot.text.len() <= GROUP_BODY_CAP
+                    && slot.accepted_revision <= slot.stamp.revision, "Group draft scope");
+                if let Some(intent) = &slot.pending {
+                    ensure!(intent.stamp.store == self.epoch && intent.stamp.slot == slot.stamp.slot
+                        && intent.stamp.revision <= slot.stamp.revision && intent.stamp.revision > 0
+                        && intent.request != [0; 16] && intent.head.id != [0; 32]
+                        && !intent.text.trim().is_empty() && intent.text.len() <= GROUP_BODY_CAP, "Group draft intent scope");
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -256,6 +313,7 @@ pub struct Snapshot {
     pub observation: u64,
     pub generation: u64,
     pub slots: Vec<Slot>,
+    pub groups: Vec<GroupDraft>,
     pub problem: Option<String>,
 }
 impl Snapshot {
@@ -315,6 +373,7 @@ pub(crate) fn initialize(
         slots,
         originals,
         sources: descriptor.sources.clone(),
+        groups: None,
     };
     io::initialize(&binding, descriptor, &doc)
 }

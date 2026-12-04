@@ -117,6 +117,7 @@ pub(super) async fn route(
     data: Option<mpsc::Sender<Stream>>,
 ) -> Result<()> {
     let mut jobs = JoinSet::new();
+    let mut groups = JoinSet::new();
     loop {
         tokio::select! {
             stream = connection.accept_bi() => {
@@ -136,10 +137,22 @@ pub(super) async fn route(
                         });
                     }
                     FILE_LANE => drop((send, receive)),
+                    super::group_transfer::LANE if connection.alpn() == kilogram_protocol::groups_v1::ALPN => {
+                        if groups.is_empty() {
+                            let handle = handle.clone();
+                            let link = link.clone();
+                            groups.spawn(async move {
+                                let deadline = link.deadline.min(Instant::now() + Duration::from_secs(3));
+                                let _ = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),
+                                    super::group_transfer::serve(&handle, &link, send, receive)).await;
+                            });
+                        }
+                    }
                     _ => anyhow::bail!("Unknown stream lane"),
                 }
             }
             item = jobs.join_next(), if !jobs.is_empty() => { item.transpose()?; }
+            item = groups.join_next(), if !groups.is_empty() => { item.transpose()?; }
         }
     }
 }

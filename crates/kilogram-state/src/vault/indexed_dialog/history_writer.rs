@@ -397,7 +397,7 @@ impl<
                 return self.history_enqueue(c, heads.view, request, HistoryBody::Text(text));
             }
             HistoryOperation::QueueAttachment { request, attachment } => {
-                if self.root.layout != RootLayout::RuntimeAttachments9 { return Err(Error::UnsupportedRuntimeProfile); }
+                if !self.root.layout.supports_attachments() { return Err(Error::UnsupportedRuntimeProfile); }
                 return self.history_enqueue(c, heads.view, request, HistoryBody::File(attachment));
             }
             HistoryOperation::AcceptPending(pending) => {
@@ -585,7 +585,7 @@ impl<
             if row.scope != identity.init.scope {
                 return Err(Error::Conflict);
             }
-            if row.kind == 4 && self.root.layout != RootLayout::RuntimeAttachments9 {
+            if row.kind == 4 && !self.root.layout.supports_attachments() {
                 return Err(Error::UnsupportedRuntimeProfile);
             }
             let id = row.event_id()?;

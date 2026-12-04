@@ -313,7 +313,10 @@ pub async fn bind_fresh_with_files(config: &FreshRoute2, files: bool) -> Result<
 fn alpns(existing: bool, files: bool) -> Vec<Vec<u8>> {
     let mut list = vec![wire::ALPN.to_vec()];
     if existing { list.push(kilogram_protocol::ordered_dialog_v1::ALPN.to_vec()); }
-    if files { list.push(kilogram_protocol::attachments_v1::ALPN.to_vec()); }
+    if files {
+        list.push(kilogram_protocol::attachments_v1::ALPN.to_vec());
+        list.push(kilogram_protocol::groups_v1::ALPN.to_vec());
+    }
     list
 }
 async fn bind_alpns(
@@ -363,7 +366,8 @@ async fn bind_alpns(
 }
 
 pub fn binding(connection: &Connection, local: Id, dialer: bool) -> Result<Id> {
-    ensure!(connection.alpn() == wire::ALPN || connection.alpn() == kilogram_protocol::attachments_v1::ALPN, "unsupported OD2 ALPN");
+    ensure!(connection.alpn() == wire::ALPN || connection.alpn() == kilogram_protocol::attachments_v1::ALPN
+        || connection.alpn() == kilogram_protocol::groups_v1::ALPN, "unsupported OD2 ALPN");
     let remote = *connection.remote_id().as_bytes();
     let (a, b) = if dialer {
         (local, remote)
@@ -371,11 +375,15 @@ pub fn binding(connection: &Connection, local: Id, dialer: bool) -> Result<Id> {
         (remote, local)
     };
     let mut material = [0; 32];
+    let mut context = wire::exporter_context(a, b)?;
+    if connection.alpn() == kilogram_protocol::groups_v1::ALPN {
+        context.extend_from_slice(kilogram_protocol::groups_v1::ALPN);
+    }
     connection
         .export_keying_material(
             &mut material,
             wire::EXPORTER_LABEL,
-            &wire::exporter_context(a, b)?,
+            &context,
         )
         .map_err(|_| anyhow::anyhow!("OD2 TLS exporter"))?;
     let result = wire::exporter_hash(&material);

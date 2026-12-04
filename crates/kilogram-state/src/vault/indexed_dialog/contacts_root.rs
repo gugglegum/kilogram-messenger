@@ -6,6 +6,7 @@ use contacts::{Directory, Peer, Relationship};
 pub(super) const ACCOUNT_OWNER: usize = contacts::MAX_CONTEXTS;
 const HEADER: &[u8; 11] = b"\x08KGOD2AC\0\x00\x01";
 const HEADER_ATTACHMENTS: &[u8; 11] = b"\x09KGOD2AF\0\x00\x01";
+const HEADER_GROUPS: &[u8; 11] = b"\x0aKGOD2AG\0\x00\x01";
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct ContactsRoot {
@@ -18,6 +19,7 @@ pub(super) struct ContactsRoot {
     pub upgrade_reserve: [u64; 2],
     pub context_quotas: [u64; 2],
     pub attachment_upgrade: Option<AttachmentUpgrade>,
+    pub group_upgrade: Option<groups::GroupsUpgrade>,
 }
 impl ContactsRoot {
     pub fn empty(context_quotas: [u64; 2]) -> Self {
@@ -29,6 +31,7 @@ impl ContactsRoot {
             upgrade_reserve: [0; 2],
             context_quotas,
             attachment_upgrade: None,
+            group_upgrade: None,
         }
     }
 }
@@ -140,7 +143,11 @@ impl Root {
     }
     pub(super) fn encode_contacts(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(16 * 1024));
-        out.extend(if self.layout == RootLayout::RuntimeAttachments9 { HEADER_ATTACHMENTS } else { HEADER });
+        out.extend(match self.layout {
+            RootLayout::RuntimeGroups10 => HEADER_GROUPS,
+            RootLayout::RuntimeAttachments9 => HEADER_ATTACHMENTS,
+            _ => HEADER,
+        });
         for id in [
             self.incarnation,
             self.account,
@@ -206,6 +213,11 @@ impl Root {
             out.extend(upgrade.source_digest);
             out.extend(upgrade.token);
         }
+        if let Some(upgrade) = &contacts.group_upgrade {
+            out.extend(upgrade.source_generation.to_be_bytes());
+            out.extend(upgrade.source_digest);
+            out.extend(upgrade.token);
+        }
         out
     }
     pub(super) fn decode_contacts(raw: &[u8]) -> Result<Self> {
@@ -213,6 +225,7 @@ impl Root {
         let layout = match r.take(HEADER.len())? {
             raw if raw == HEADER => RootLayout::RuntimeContacts8,
             raw if raw == HEADER_ATTACHMENTS => RootLayout::RuntimeAttachments9,
+            raw if raw == HEADER_GROUPS => RootLayout::RuntimeGroups10,
             _ => return Err(Error::Integrity("contacts anchor version")),
         };
         let incarnation = r.id()?;
@@ -291,12 +304,25 @@ impl Root {
         for _ in 0..6 {
             extra_ledgers.push(credits::Ledger::decode(&mut r)?);
         }
-        let attachment_upgrade = if layout == RootLayout::RuntimeAttachments9 {
+        let attachment_upgrade = if layout.supports_attachments() {
             let source_generation = r.u64()?;
             if source_generation >= generation {
                 return Err(Error::Integrity("attachment anchor predecessor"));
             }
             Some(AttachmentUpgrade { source_generation, source_digest: r.id()?, token: r.id()? })
+        } else {
+            None
+        };
+        let group_upgrade = if layout == RootLayout::RuntimeGroups10 {
+            let source_generation = r.u64()?;
+            if source_generation >= generation {
+                return Err(Error::Integrity("group anchor predecessor"));
+            }
+            Some(groups::GroupsUpgrade {
+                source_generation,
+                source_digest: r.id()?,
+                token: r.id()?,
+            })
         } else {
             None
         };
@@ -322,6 +348,7 @@ impl Root {
                 upgrade_reserve,
                 context_quotas,
                 attachment_upgrade,
+                group_upgrade,
             })),
         };
         result.check_contacts()?;
@@ -332,7 +359,15 @@ impl Root {
             .contacts
             .as_ref()
             .ok_or(Error::Integrity("contacts extension missing"))?;
-        if (self.layout == RootLayout::RuntimeAttachments9) != extension.attachment_upgrade.is_some()
+        if (self.layout == RootLayout::RuntimeGroups10) != extension.group_upgrade.is_some()
+            || extension.group_upgrade.as_ref().is_some_and(|upgrade| {
+                upgrade.source_generation == 0 || upgrade.source_generation > self.generation
+                    || upgrade.source_digest == [0; 32] || upgrade.token == [0; 32]
+            })
+        {
+            return Err(Error::Integrity("group anchor predecessor"));
+        }
+        if self.layout.supports_attachments() != extension.attachment_upgrade.is_some()
             || extension.attachment_upgrade.as_ref().is_some_and(|upgrade| {
                 upgrade.source_generation == 0 || upgrade.source_generation > self.generation
                     || upgrade.source_digest == [0; 32] || upgrade.token == [0; 32]
@@ -371,7 +406,7 @@ impl Root {
         {
             return Err(Error::Integrity("contacts metadata reserve/configuration"));
         }
-        let attachment_capacity = if self.layout == RootLayout::RuntimeAttachments9 { attachments::CAPACITY as u64 + 1097 } else { 0 };
+        let attachment_capacity = if self.layout.supports_attachments() { attachments::CAPACITY as u64 + 1097 } else { 0 };
         if self.roots[58].count != 1 + u64::from(attachment_capacity != 0)
             || self.roots[58].used[ACCOUNT_OWNER]
                 .checked_add(self.roots[58].reserved[ACCOUNT_OWNER])
@@ -397,7 +432,7 @@ impl Root {
                 Some(slot / 24)
             } else if slot >= 64 {
                 Some(2 + (slot - 64) / 24)
-            } else if slot == 58 {
+            } else if slot == 58 || (self.layout == RootLayout::RuntimeGroups10 && (60..64).contains(&slot)) {
                 Some(ACCOUNT_OWNER)
             } else {
                 None
@@ -473,8 +508,15 @@ impl Root {
                 return Err(Error::Integrity("unregistered contact credit"));
             }
         }
-        if used[ACCOUNT_OWNER]
+        let group_charge = self.roots[60..64].iter().try_fold(0u64, |total, root| {
+            total.checked_add(root.used[ACCOUNT_OWNER])
+                .and_then(|v| v.checked_add(root.reserved[ACCOUNT_OWNER]))
+                .ok_or(Error::Bound("group reserve"))
+        })?;
+        if group_charge > groups::GROUP_QUOTA
+            || used[ACCOUNT_OWNER]
             .checked_add(reserved[ACCOUNT_OWNER])
+            .and_then(|total| total.checked_sub(group_charge))
             .is_none_or(|v| v > extension.account_quota)
         {
             return Err(Error::Quota);

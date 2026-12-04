@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod attachments_v1;
+pub mod groups_v1;
 pub mod canonical_account_recovery_policy_v1;
 pub mod canonical_account_recovery_v1;
 pub mod canonical_account_v1;
