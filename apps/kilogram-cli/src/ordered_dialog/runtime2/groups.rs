@@ -1,7 +1,7 @@
 //! Owner-side group actions and durable delivery.
 use super::{admission::Link2, groups_mls::WorkingMls, owner::Owner2, *};
 use db::groups::{
-    self as store, Apply, Debt, Frontier, History, Pending, Phase, Position, Record,
+    self as store, Application, Apply, Debt, EventHeader, Frontier, History, Pending, Phase, Position, Record,
     RequestReceipt, SecretChange, Seen,
 };
 use kilogram_protocol::groups_v1::{
@@ -10,14 +10,17 @@ use kilogram_protocol::groups_v1::{
 
 mod receive;
 mod view;
+mod files;
 
 struct Change {
     apply: Apply,
+    file: Option<db::group_attachments::Change>,
 }
 
 impl Change {
     fn new(record: Record) -> Self {
         Self {
+            file: None,
             apply: Apply {
                 before: None,
                 record,
@@ -201,7 +204,7 @@ impl Owner2 {
             link.c % 2 == 0
                 && self.leases[usize::from(link.c)]
                     .as_ref()
-                    .is_some_and(|lease| lease.connection.alpn() == group::ALPN),
+                    .is_some_and(|lease| super::group_transfer::supports_groups(&lease.connection)),
             "Group link capability"
         );
         Ok(peer(&current.peers[usize::from(1 - snapshot.head.role)]))
@@ -231,7 +234,7 @@ impl Owner2 {
         Ok(())
     }
 
-    fn group_record_exact(&self, id: Id, head: Head) -> Result<Record> {
+    pub(super) fn group_record_exact(&self, id: Id, head: Head) -> Result<Record> {
         let record = self
             .repository
             .group_record(id)?
@@ -242,14 +245,26 @@ impl Owner2 {
 
     fn save_group(&mut self, change: Change) -> Result<()> {
         let generation = self.repository.generation();
+        let id = change.apply.record.id();
+        let revoke = self.repository.group_record(id)?.is_some_and(|record| {
+            record.head != change.apply.record.head || record.phase != change.apply.record.phase
+        });
+        let group = Box::new(change.apply);
+        let operation = match change.file {
+            Some(file) => db::AccountOperation::GroupFileEvent { group, file },
+            None => db::AccountOperation::Groups(group),
+        };
         let result = self.repository.account_commit(
             generation,
             shared_admin::random()?,
-            db::AccountOperation::Groups(Box::new(change.apply)),
+            operation,
             &mut || Ok(()),
         );
         if self.repository.requires_reopen() {
             self.needs_reopen = true;
+        }
+        if revoke && (result.is_ok() || self.needs_reopen) {
+            self.revoke_group_parts(id);
         }
         result?;
         Ok(())
@@ -268,12 +283,28 @@ impl Owner2 {
         ensure!(record.head == head, "Состав группы изменился");
         let reclaim = revision.is_none();
         if !reclaim && record.phase == Phase::Retiring {
+            if let Some(copy) = self.repository.group_file_copies()?.into_iter().find(|copy|
+                copy.scope.group == id && matches!(copy.state, db::group_attachments::State::Retiring { cleanup_failed: true, .. }))
+            {
+                self.retire_group_file(id, copy.object, copy.revision)?;
+            }
             return Ok(false);
         }
         ensure!(
             revision.is_none_or(|shown| shown == record.revision),
             "Архив изменился"
         );
+        if reclaim && let Some(copy) = self.repository.group_file_copies()?.into_iter()
+            .find(|copy| copy.scope.group == id)
+        {
+            if self.group_removal_in_progress(copy.object) {
+                return Ok(false);
+            }
+            ensure!(!matches!(copy.state, db::group_attachments::State::Retiring { cleanup_failed: true, .. }),
+                "Не удалось удалить локальную копию. Подтвердите повторную уборку архива");
+            self.retire_group_file(id, copy.object, copy.revision)?;
+            return Ok(false);
+        }
         if !reclaim
             && matches!(record.phase, Phase::Removed | Phase::Closed)
             && (!record.debts.is_empty() || record.pending.is_some())
@@ -301,8 +332,12 @@ impl Owner2 {
             self.needs_reopen = true;
         }
         result?;
+        if !reclaim {
+            self.revoke_group_parts(id);
+        }
         let reclaimed = reclaim && self.repository.group_record(id)?.is_none();
         if reclaimed {
+            self.forget_group_io(id);
             self.group_chain_unavailable
                 .retain(|(group, _)| *group != id);
         }
@@ -614,8 +649,9 @@ impl Owner2 {
             },
         )?;
         let mut next = Change::edit(record)?;
+        let event = Application::Text(event);
         let height = self
-            .group_event_height(id, &event)?
+            .group_event_height(id, event.header())?
             .context("Исходная история группы неполна")?;
         store_event(
             &mut next,
@@ -640,27 +676,25 @@ impl Owner2 {
         Ok(event_id)
     }
 
-    fn group_event_height(&self, id: Id, event: &Signed<group::Event>) -> Result<Option<u32>> {
+    fn group_event_height(&self, id: Id, event: EventHeader<'_>) -> Result<Option<u32>> {
         let mut high = 0u32;
         let mut ids = std::collections::BTreeSet::new();
         ensure!(
-            event.data.sequence != 0 && (event.data.sequence == 1) == event.data.previous.is_none(),
+            event.sequence != 0 && (event.sequence == 1) == event.previous.is_none(),
             "Group event sequence"
         );
-        for parent in event.data.previous.iter().chain(event.data.parents.iter()) {
+        for parent in event.previous.iter().chain(event.parents.iter()) {
             ensure!(ids.insert(*parent), "Repeated group event parent");
             let stored = self.repository.group_event(id, *parent)?;
             let Some(stored) = stored.filter(|stored| !stored.waiting) else {
                 return Ok(None);
             };
-            ensure!(
-                stored.event.data.head == event.data.head,
-                "Cross-epoch group event parent"
-            );
-            if event.data.previous == Some(*parent) {
+            let stored_event = stored.event.header();
+            ensure!(stored_event.head == event.head, "Cross-epoch group event parent");
+            if event.previous == Some(*parent) {
                 ensure!(
-                    stored.event.data.member == event.data.member
-                        && stored.event.data.sequence.checked_add(1) == Some(event.data.sequence),
+                    stored_event.member == event.member
+                        && stored_event.sequence.checked_add(1) == Some(event.sequence),
                     "Group predecessor scope"
                 );
             }
@@ -669,6 +703,14 @@ impl Owner2 {
         Ok(Some(
             high.checked_add(1).context("Group causal order bound")?,
         ))
+    }
+
+    fn check_group_application_sequence(&self, record: &Record, event: EventHeader<'_>) -> Result<()> {
+        ensure!(self.repository.group_sequence_at(event.group, event.head, event.member, event.sequence)?.is_none(),
+            "Conflicting signed group event sequence");
+        let previous = record.frontier.iter().find(|row| row.member == event.member).map_or(0, |row| row.sequence);
+        ensure!(event.sequence > previous && event.sequence - previous <= 64, "Group author sequence window");
+        Ok(())
     }
 }
 
@@ -682,14 +724,15 @@ fn send_intent_digest(head: Head, text: &str) -> Id {
 fn store_event(
     next: &mut Change,
     event_id: Id,
-    event: Signed<group::Event>,
+    event: Application,
     height: Option<u32>,
     deliveries: group::Limited<(Peer, Delivery), { group::MEMBERS }>,
 ) -> Result<()> {
     let record = &mut next.apply.record;
+    let header = event.header();
     if let Some(height) = height {
         let entry = Position {
-            epoch: event.data.head.epoch,
+            epoch: header.head.epoch,
             height,
             event: event_id,
         };
@@ -700,18 +743,18 @@ fn store_event(
             .context("Group event already displayed")?;
         record.events.insert(position, entry)?;
         let frontier = Frontier {
-            member: event.data.member,
-            sequence: event.data.sequence,
+            member: header.member,
+            sequence: header.sequence,
             event: event_id,
         };
         if let Some(previous) = record
             .frontier
             .iter_mut()
-            .find(|entry| entry.member == event.data.member)
+            .find(|entry| entry.member == header.member)
         {
             ensure!(
-                previous.sequence < event.data.sequence
-                    && event.data.previous == Some(previous.event),
+                previous.sequence < header.sequence
+                    && header.previous == Some(previous.event),
                 "Group author frontier mismatch"
             );
             *previous = frontier;

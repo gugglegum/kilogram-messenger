@@ -133,7 +133,7 @@ impl AppHandle {
                 let upgraded=if exists {
                     let record:Value=serde_json::from_slice(&model::read(&setup_path,256*1024)?)?;
                     match record["version"].as_u64() {
-                        Some(2..=5)=>None,
+                        Some(version) if kilogram_first_dialog::account::Profile::supports_header_version(version)=>None,
                         Some(1)=>{
                             let selected=Setup::open_terminal(&options.home).map_err(|e|anyhow::anyhow!("Прежний профиль недоступен: {e:?}"))?;
                             let state=PeerNetwork::from_legacy(&NetworkState::load(&options.home)?);

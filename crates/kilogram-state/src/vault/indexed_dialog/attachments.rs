@@ -192,6 +192,22 @@ pub enum AttachmentChange {
     DetachLegacyCopy {
         object: Id,
     },
+    SaveGroupFeature {
+        context: u8,
+        proof: Vec<u8>,
+    },
+    AcknowledgeGroupExport {
+        group: Id,
+        id: Id,
+        manual: bool,
+    },
+    BeginGroupReplace {
+        object: Id,
+        revision: u64,
+        id: Id,
+        conflict: Id,
+        destination: String,
+    },
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -229,6 +245,36 @@ fn charge(size: u64) -> u64 {
 }
 
 impl Catalogue {
+    pub(super) fn has_exports(&self, object: Id) -> bool {
+        self.exports.iter().any(|export| export.object == object)
+    }
+
+    pub(super) fn check_group_copies(&self, copies: &[group_attachments::Copy]) -> Result<()> {
+        use group_attachments::State;
+        if self.copies.len() + copies.len() > 64 {
+            return Err(Error::Quota);
+        }
+        let mut objects: std::collections::BTreeSet<_> = self.copies.iter().map(|copy| copy.object).collect();
+        let mut attachments: std::collections::BTreeSet<_> = self.copies.iter().map(|copy| copy.attachment).collect();
+        let mut count_by_group = std::collections::BTreeMap::<Id, (usize, usize)>::new();
+        let mut charged: u64 = self.copies.iter().map(|copy| charge(copy.size)).sum();
+        for copy in copies {
+            if copy.size > MAX_SIZE || copy.revision == 0
+                || !objects.insert(copy.object) || !attachments.insert(copy.attachment)
+            {
+                return Err(Error::Conflict);
+            }
+            charged += charge(copy.size);
+            let (imports, downloads) = count_by_group.entry(copy.scope.group).or_default();
+            *imports += usize::from(matches!(copy.state, State::Importing | State::Ready));
+            *downloads += usize::from(matches!(copy.state, State::Download(_)));
+            if charged > QUOTA || *imports > 2 || *downloads > 2 {
+                return Err(Error::Quota);
+            }
+        }
+        Ok(())
+    }
+
     fn check(&self, root: &Root) -> Result<()> {
         if self.copies.len() > 64 || self.exports.len() > 64 {
             return Err(Error::Quota);
@@ -309,6 +355,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
 
     fn save_attachment_catalogue(&mut self, catalogue: &Catalogue) -> Result<()> {
         catalogue.check(&self.root)?;
+        self.group_file_quota(catalogue)?;
         let raw = runtime2::packed(catalogue, CAPACITY)?;
         self.put(catalogue_key()?, &raw, (CAPACITY - raw.len()) as u64, false)
     }
@@ -322,7 +369,27 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
 
     pub(super) fn apply_attachment_change(&mut self, change: AttachmentChange) -> Result<()> {
         let mut catalogue = self.attachment_catalogue()?;
+        let change = match change {
+            AttachmentChange::BeginGroupReplace { object, revision, id, conflict, destination } => {
+                let position = catalogue.exports.iter().position(|row| row.id == conflict
+                    && row.object == object && row.destination == destination && !row.replace
+                    && row.result == ExportResult::Conflict).ok_or(Error::Conflict)?;
+                if self.group_export_owner(object)?.is_none() {
+                    return Err(Error::Conflict);
+                }
+                catalogue.exports.remove(position);
+                AttachmentChange::BeginExport { object, revision, id, destination, replace: true }
+            }
+            other => other,
+        };
         match change {
+            AttachmentChange::BeginGroupReplace { .. } => unreachable!(),
+            AttachmentChange::SaveGroupFeature { context, proof } => {
+                if self.root.layout != RootLayout::RuntimeGroupFiles11 || context % 2 != 0 || proof.len() > 1024 {
+                    return Err(Error::Conflict);
+                }
+                return self.put(key(context, b"group-attachment-proof/v1")?, &proof, 0, false);
+            }
             AttachmentChange::SaveFeature { context, id, proof } => {
                 if proof.len() > 1024 || id == [0; 32] {
                     return Err(Error::Bound("attachment feature proof"));
@@ -536,12 +603,16 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 }) {
                     return Err(Error::PolicyRejected("Resolve the previous export first"));
                 }
-                let copy = catalogue.exact(object, revision)?;
-                if !matches!(
-                    copy.state,
-                    AttachmentState::Verified { .. } | AttachmentState::Outgoing { .. }
-                ) {
-                    return Err(Error::Conflict);
+                if catalogue.copies.iter().any(|copy| copy.object == object) {
+                    let copy = catalogue.exact(object, revision)?;
+                    if !matches!(
+                        copy.state,
+                        AttachmentState::Verified { .. } | AttachmentState::Outgoing { .. }
+                    ) {
+                        return Err(Error::Conflict);
+                    }
+                } else {
+                    self.prepare_group_export(object, revision)?;
                 }
                 catalogue.exports.push(Export {
                     id,
@@ -583,6 +654,9 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                     return Ok(());
                 };
                 let export = &catalogue.exports[index];
+                if self.group_export_owner(export.object)?.is_some() {
+                    return Err(Error::Conflict);
+                }
                 let owner = catalogue
                     .copies
                     .iter()
@@ -594,6 +668,18 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                     } else {
                         export.result.settled()
                     })
+                {
+                    return Err(Error::Conflict);
+                }
+                catalogue.exports.remove(index);
+            }
+            AttachmentChange::AcknowledgeGroupExport { group, id, manual } => {
+                let Some(index) = catalogue.exports.iter().position(|export| export.id == id) else {
+                    return Ok(());
+                };
+                let export = &catalogue.exports[index];
+                if self.group_export_owner(export.object)? != Some(group)
+                    || !(if manual { export.result.requires_review() } else { export.result.settled() })
                 {
                     return Err(Error::Conflict);
                 }
@@ -747,27 +833,51 @@ impl RuntimeRepository {
     pub fn unresolved_exports(&self, context: u8) -> Result<Vec<ExportReview>> {
         self.read_attachment(|work| {
             let catalogue = work.attachment_catalogue()?;
-            Ok(catalogue
-                .exports
-                .into_iter()
-                .filter(|export| export.result.requires_review())
-                .filter_map(|export| {
+            let mut rows = Vec::new();
+            for export in catalogue.exports.into_iter().filter(|export| export.result.requires_review()) {
                     // Early profiles allowed deleting a copy with an Unknown export.
                     // Its notice is local to this account and still needs manual review.
                     let owner = catalogue
                         .copies
                         .iter()
                         .find(|copy| copy.object == export.object);
-                    owner
-                        .is_none_or(|copy| copy.context == context)
-                        .then(|| ExportReview {
+                    if owner.is_none_or(|copy| copy.context == context)
+                        && work.group_export_owner(export.object)?.is_none()
+                    {
+                        rows.push(ExportReview {
                             id: export.id,
                             destination: export.destination,
                             result: export.result,
                             orphaned: owner.is_none(),
-                        })
-                })
-                .collect())
+                        });
+                    }
+            }
+            Ok(rows)
+        })
+    }
+
+    pub fn group_export(&self, group: Id, id: Id) -> Result<Option<ExportResult>> {
+        self.read_attachment(|work| {
+            let catalogue = work.attachment_catalogue()?;
+            let Some(export) = catalogue.exports.into_iter().find(|row| row.id == id) else {
+                return Ok(None);
+            };
+            if work.group_export_owner(export.object)? != Some(group) {
+                return Err(Error::Conflict);
+            }
+            Ok(Some(export.result))
+        })
+    }
+
+    pub fn group_exports(&self, group: Id) -> Result<Vec<ExportReview>> {
+        self.read_attachment(|work| {
+            let mut rows = Vec::new();
+            for export in work.attachment_catalogue()?.exports {
+                if work.group_export_owner(export.object)? == Some(group) {
+                    rows.push(ExportReview { id: export.id, destination: export.destination, result: export.result, orphaned: false });
+                }
+            }
+            Ok(rows)
         })
     }
 
@@ -791,5 +901,12 @@ impl RuntimeRepository {
             return Ok(None);
         }
         self.read_attachment(|work| work.get(proof_key(context, id)?))
+    }
+
+    pub fn group_file_feature(&self, context: u8) -> Result<Option<Vec<u8>>> {
+        if self.store.root.layout != RootLayout::RuntimeGroupFiles11 {
+            return Ok(None);
+        }
+        self.read_attachment(|work| work.get(key(context, b"group-attachment-proof/v1")?))
     }
 }

@@ -11,6 +11,8 @@ use db::{
 use kilogram_protocol::attachments_v1::{
     FeatureClaims, FileBinding, FileEvent1, FileFeatureProof1, FileScope,
 };
+use kilogram_protocol::group_files_v1::{Audience, GroupFileBinding, GroupFileDescriptor, GroupFileScope};
+use db::group_attachments::{Change as GroupChange, Copy as GroupCopy, FileRecord, State as GroupState};
 use kilogram_state::local_save::{LocalSaveError, SaveDestination};
 use std::{
     path::{Path, PathBuf},
@@ -24,7 +26,7 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-type Job = Box<dyn FnOnce(&AttachmentStore, &AtomicBool) + Send>;
+type Job = Box<dyn FnOnce(anyhow::Result<&AttachmentStore>, &AtomicBool) + Send>;
 
 #[derive(Clone)]
 pub(super) struct FileIo(mpsc::SyncSender<Job>);
@@ -37,7 +39,7 @@ impl FileIo {
         let (tx, rx) = oneshot::channel();
         self.0
             .try_send(Box::new(move |store, stop| {
-                let _ = tx.send(job(store, stop));
+                let _ = tx.send(store.and_then(|store| job(store, stop)));
             }))
             .map_err(|_| anyhow::anyhow!("Attachment IO queue is busy"))?;
         Ok(rx)
@@ -51,6 +53,8 @@ pub(super) struct Files {
     pending: Vec<Pending>,
     outcomes: std::collections::VecDeque<(Id, &'static str)>,
     copies_in_io: std::collections::BTreeMap<Id, Arc<AtomicBool>>,
+    groups_in_io: std::collections::BTreeMap<Id, Arc<AtomicBool>>,
+    group_imports: std::collections::BTreeMap<Id, Id>,
 }
 
 enum Pending {
@@ -76,22 +80,45 @@ enum Pending {
         revision: u64,
         result: oneshot::Receiver<Result<()>>,
     },
+    GroupOpen {
+        id: Id,
+        scope: GroupFileScope,
+        result: oneshot::Receiver<Result<ImportSource>>,
+    },
+    GroupImport {
+        id: Id,
+        audience: Audience,
+        result: oneshot::Receiver<Result<GroupFileDescriptor>>,
+    },
+    GroupRemove {
+        object: Id,
+        revision: u64,
+        result: oneshot::Receiver<Result<()>>,
+    },
 }
 
 impl Files {
     fn new(profile: &Path) -> Result<Self> {
-        let store = AttachmentStore::under_profile(profile)?;
+        let profile = profile.to_owned();
         let (tx, rx) = mpsc::sync_channel::<Job>(4);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let join = thread::Builder::new()
             .name("kilogram-file-io".into())
             .spawn(move || {
+                let mut store = None;
                 while let Ok(job) = rx.recv() {
                     if stopping.load(Ordering::Acquire) {
                         break;
                     }
-                    job(&store, &stopping);
+                    if let Some(store) = &store {
+                        job(Ok(store), &stopping);
+                    } else {
+                        match AttachmentStore::under_profile(&profile) {
+                            Ok(opened) => job(Ok(store.insert(opened)), &stopping),
+                            Err(error) => job(Err(error.into()), &stopping),
+                        }
+                    }
                 }
             })?;
         Ok(Self {
@@ -101,6 +128,8 @@ impl Files {
             pending: Vec::new(),
             outcomes: std::collections::VecDeque::new(),
             copies_in_io: std::collections::BTreeMap::new(),
+            groups_in_io: std::collections::BTreeMap::new(),
+            group_imports: std::collections::BTreeMap::new(),
         })
     }
 
@@ -133,6 +162,9 @@ enum Completion {
     ),
     Export(Id, Result<()>),
     Remove(Id, u64, Result<()>),
+    GroupOpen(Id, GroupFileScope, Result<ImportSource>),
+    GroupImport(Id, Audience, Result<GroupFileDescriptor>),
+    GroupRemove(Id, u64, Result<()>),
 }
 
 fn take_result<T>(rx: &mut oneshot::Receiver<Result<T>>) -> Option<Result<T>> {
@@ -342,6 +374,12 @@ impl Owner2 {
                         result,
                     } => take_result(result)
                         .map(|result| Completion::Remove(*object, *revision, result)),
+                    Pending::GroupOpen { id, scope, result } => take_result(result)
+                        .map(|result| Completion::GroupOpen(*id, *scope, result)),
+                    Pending::GroupImport { id, audience, result } => take_result(result)
+                        .map(|result| Completion::GroupImport(*id, audience.clone(), result)),
+                    Pending::GroupRemove { object, revision, result } => take_result(result)
+                        .map(|result| Completion::GroupRemove(*object, *revision, result)),
                 };
                 result.map(|result| (index, result))
             })
@@ -397,11 +435,152 @@ impl Owner2 {
                     Ok("removed")
                 }),
             ),
+            Completion::GroupOpen(id, _, _) if stopping => (id, Ok("cancelled")),
+            Completion::GroupOpen(id, scope, result) => (
+                id,
+                result.and_then(|source| self.reserve_group_import(id, scope, source)).map(|()| "preparing"),
+            ),
+            Completion::GroupImport(id, audience, result) => (
+                id,
+                result.and_then(|descriptor| {
+                    let file = FileRecord::new(audience, &descriptor)?;
+                    self.change_group_file(GroupChange::Ready { object: id, revision: 1, file })?;
+                    Ok("ready")
+                }),
+            ),
+            Completion::GroupRemove(object, revision, result) => (
+                object,
+                self.change_group_file(GroupChange::Removed { object, revision, cleanup_failed: result.is_err() })
+                    .and(result)
+                    .map(|()| {
+                        if let Some(files) = self.files.as_mut() {
+                            files.copies_in_io.remove(&object);
+                        }
+                        "removed"
+                    }),
+            ),
         };
         if let Some(files) = self.files.as_mut() {
             files.record(id, result.unwrap_or("failed"));
         }
         true
+    }
+
+    fn reserve_group_import(&mut self, id: Id, scope: GroupFileScope, source: ImportSource) -> Result<()> {
+        let (current, audience) = self.group_file_scope(scope.group, scope.origin)?;
+        ensure!(scope == current, "Состав группы изменился");
+        let attachment = shared_admin::random()?;
+        let binding = GroupFileBinding::new(attachment, scope, source.metadata().size())?;
+        self.change_group_file(GroupChange::Reserve(GroupCopy {
+            object: id, attachment, scope, size: binding.size(), revision: 1, state: GroupState::Importing,
+        }))?;
+        let cancelled = self.copy_cancellation(id)?;
+        let result = self.file_io()?.submit(move |store, stop| {
+            ensure!(!cancelled.load(Ordering::Acquire), "File import cancelled");
+            store.reserve_object(id)?;
+            Ok(store.import(id, binding, source, || stop.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire))?)
+        })?;
+        self.files.as_mut().context("File worker")?.pending.push(Pending::GroupImport { id, audience, result });
+        Ok(())
+    }
+
+    pub(super) fn import_group_file(&mut self, group: Id, head: kilogram_protocol::groups_v1::Head, path: PathBuf) -> Result<Id> {
+        let (scope, _) = self.group_file_scope(group, head)?;
+        let files = self.files.as_mut().context("File worker")?;
+        ensure!(files.pending.len() < 4, "Очередь файлов занята");
+        let id = shared_admin::random()?;
+        let result = files.io.submit(move |_, _| Ok(ImportSource::open(&path)?))?;
+        files.pending.push(Pending::GroupOpen { id, scope, result });
+        files.group_imports.insert(group, id);
+        files.record(id, "preparing");
+        Ok(id)
+    }
+
+    pub(super) fn forward_group_file(
+        &mut self, from: Id, source: Id, revision: u64,
+        target: Id, head: kilogram_protocol::groups_v1::Head,
+    ) -> Result<Id> {
+        let copy = self.group_copy(from, source)?;
+        ensure!(copy.revision == revision, "Исходная копия изменилась");
+        let descriptor = match copy.state {
+            GroupState::Sent(event) | GroupState::Verified { event, .. } => self.group_file_descriptor(from, event)?.1,
+            GroupState::Ready => self.repository.group_file_draft(source)?.context("Подготовленная копия недоступна")?.descriptor()?,
+            _ => anyhow::bail!("Проверенная копия недоступна"),
+        };
+        let (scope, audience) = self.group_file_scope(target, head)?;
+        let io = self.file_io()?;
+        ensure!(self.files.as_ref().is_some_and(|files| files.pending.len() < 4), "Очередь файлов занята");
+        let id = shared_admin::random()?;
+        let attachment = shared_admin::random()?;
+        let binding = GroupFileBinding::new(attachment, scope, copy.size)?;
+        self.change_group_file(GroupChange::Reserve(GroupCopy {
+            object: id, attachment, scope, size: copy.size, revision: 1, state: GroupState::Importing,
+        }))?;
+        let origin = self.copy_cancellation(source)?;
+        let target = self.copy_cancellation(id)?;
+        let result = io.submit(move |store, stop| {
+            ensure!(!target.load(Ordering::Acquire) && !origin.load(Ordering::Acquire), "Подготовка отменена");
+            store.reserve_object(id)?;
+            Ok(store.reimport(source, &descriptor, id, binding, || {
+                stop.load(Ordering::Acquire) || target.load(Ordering::Acquire) || origin.load(Ordering::Acquire)
+            })?)
+        })?;
+        let files = self.files.as_mut().context("File worker")?;
+        files.pending.push(Pending::GroupImport { id, audience, result });
+        files.group_imports.insert(scope.group, id);
+        files.record(id, "preparing");
+        Ok(id)
+    }
+
+    pub(super) fn retire_group_file(&mut self, group: Id, object: Id, revision: u64) -> Result<()> {
+        let copy = self.group_copy(group, object)?;
+        ensure!(copy.revision == revision, "Локальная копия изменилась");
+        let files = self.files.as_ref().context("File worker")?;
+        ensure!(!files.pending.iter().any(|job| matches!(job, Pending::GroupRemove { object: old, .. } if *old == object)),
+            "Удаление файла уже выполняется");
+        if let GroupState::Sent(event) = copy.state {
+            let row = self.repository.group_event(group, event)?.context("Исходное сообщение недоступно")?;
+            ensure!(!row.deliveries.iter().any(|(_, status)| matches!(status,
+                kilogram_protocol::groups_v1::Delivery::Queued | kilogram_protocol::groups_v1::Delivery::Unknown |
+                kilogram_protocol::groups_v1::Delivery::AwaitingParent)), "Исходная отправка ещё не завершена");
+        }
+        let revision = if matches!(copy.state, GroupState::Retiring { .. }) { revision } else {
+            self.change_group_file(GroupChange::Retire { object, revision })?;
+            revision.checked_add(1).context("Ревизия локальной копии")?
+        };
+        self.copy_cancellation(object)?.store(true, Ordering::Release);
+        let size = copy.size;
+        let result = self.file_io()?.submit(move |store, _| Ok(store.remove_owned(object, size)?))?;
+        self.files.as_mut().context("File worker")?.pending.push(Pending::GroupRemove { object, revision, result });
+        Ok(())
+    }
+
+    pub(super) fn group_removal_in_progress(&self, object: Id) -> bool {
+        self.files.as_ref().is_some_and(|files| files.pending.iter()
+            .any(|job| matches!(job, Pending::GroupRemove { object: current, .. } if *current == object)))
+    }
+
+    pub(super) fn group_part_signal(&mut self, group: Id) -> Result<Arc<AtomicBool>> {
+        Ok(self.files.as_mut().context("File worker")?.groups_in_io
+            .entry(group).or_insert_with(|| Arc::new(AtomicBool::new(false))).clone())
+    }
+
+    pub(super) fn revoke_group_parts(&mut self, group: Id) {
+        if let Some(signal) = self.files.as_mut().and_then(|files| files.groups_in_io.remove(&group)) {
+            signal.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn group_import_notice(&self, group: Id) -> Option<&'static str> {
+        let id = *self.files.as_ref()?.group_imports.get(&group)?;
+        self.file_outcome(id).filter(|status| matches!(*status, "failed" | "cancelled"))
+    }
+
+    pub(super) fn forget_group_io(&mut self, group: Id) {
+        self.revoke_group_parts(group);
+        if let Some(files) = &mut self.files {
+            files.group_imports.remove(&group);
+        }
     }
 
     fn reserve_import(&mut self, c: u8, id: Id, source: ImportSource) -> Result<()> {
@@ -581,14 +760,30 @@ impl Owner2 {
             .context("File history row unavailable")?;
         let context = self.snapshot(c)?.head.context;
         let descriptor = row.event(context)?.descriptor;
-        let object = copy.object;
-        self.change_file(Change::BeginExport {
-            object,
-            revision: copy.revision,
-            id,
-            destination: path.clone(),
-            replace,
-        })?;
+        self.start_file_export(id, copy.object, copy.revision, descriptor, path, replace, None)
+    }
+
+    pub(super) fn export_group_file(
+        &mut self, group: Id, event: Id, object: Id, revision: u64, id: Id, path: String, conflict: Option<Id>,
+    ) -> Result<Id> {
+        let copy = self.group_copy(group, object)?;
+        ensure!(copy.revision == revision && matches!(copy.state,
+            GroupState::Sent(saved) | GroupState::Verified { event: saved, .. } if saved == event), "Проверенная копия изменилась");
+        let (_, descriptor) = self.group_file_descriptor(group, event)?;
+        self.start_file_export(id, object, revision, descriptor, path, conflict.is_some(), conflict)
+    }
+
+    fn start_file_export<S: kilogram_protocol::attachments_v1::BlobScope + Send + 'static>(
+        &mut self, id: Id, object: Id, revision: u64,
+        descriptor: kilogram_protocol::attachments_v1::BlobDescriptor<S>, path: String, replace: bool, conflict: Option<Id>,
+    ) -> Result<Id> {
+        self.file_io()?;
+        let reserve = if let Some(conflict) = conflict {
+            Change::BeginGroupReplace { object, revision, id, conflict, destination: path.clone() }
+        } else {
+            Change::BeginExport { object, revision, id, destination: path.clone(), replace }
+        };
+        self.change_file(reserve)?;
         let destination = if replace {
             SaveDestination::ConfirmedReplace(path.into())
         } else {
@@ -617,6 +812,16 @@ impl Owner2 {
             .pending
             .push(Pending::Export { id, result, cancel });
         Ok(id)
+    }
+
+    pub(super) fn group_export_status(&self, group: Id, id: Id) -> Result<(&'static str, bool)> {
+        let Some(result) = self.repository.group_export(group, id)? else {
+            return Ok(("absent", false));
+        };
+        if result == Export::Pending && self.file_outcome(id) == Some("unknown") {
+            return Ok(("unknown", false));
+        }
+        Ok((export_status(&result), result != Export::Pending && !result.requires_review()))
     }
 
     pub(super) fn file_export_status(&self, c: u8, id: Id) -> Result<(&'static str, bool)> {
@@ -918,11 +1123,66 @@ impl Owner2 {
         Ok((snapshot, current))
     }
 
-    pub(super) fn offer_files(&mut self, link: &Link2) -> Result<FileFeatureProof1> {
+    pub(super) fn current_group_feature(
+        &self,
+        snapshot: &db::RuntimeSnapshot,
+        current: &policy::Current2,
+    ) -> Result<()> {
+        let raw = self.repository.group_file_feature(snapshot.context_ordinal)?
+            .context("Участник ещё не подтвердил поддержку файлов в группе")?;
+        let proof = FileFeatureProof1::decode_for(&raw, true)?;
+        let claims = proof.claims();
+        ensure!(claims == group_feature_claims(snapshot, current, claims.negotiation_binding)?
+            && claims.valid_at(now()?), "Разрешение на групповые файлы изменилось или истекло");
+        proof.verify(current.peers.each_ref().map(|peer| peer.certificate().device_id()))?;
+        Ok(())
+    }
+
+    pub(super) fn check_group_feature_link(&self, link: &Link2) -> Result<()> {
+        ensure!(link.c % 2 == 0 && self.repository.group_files_ready()
+            && self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+                super::group_transfer::supports_group_files(&lease.connection)
+            }), "Group files require a Ready primary context and negotiated ALPN");
+        Ok(())
+    }
+
+    pub(super) fn group_file_lease_claims(&self, link: &Link2) -> Result<FeatureClaims> {
+        self.check_group_feature_link(link)?;
+        let context = usize::from(link.c);
+        self.leases[context]
+            .as_ref()
+            .filter(|lease| lease.generation == link.generation && lease.binding == link.binding)
+            .context("No current group file lease")?;
+        let claims = self.group_file_claims[context]
+            .filter(|claims| claims.negotiation_binding == link.binding)
+            .context("No group file proof on this lease")?;
+        ensure!(claims.valid_at(now()?), "Group file proof expired");
+        Ok(claims)
+    }
+
+    pub(super) fn check_group_file_policy(
+        &self,
+        link: &Link2,
+        snapshot: &db::RuntimeSnapshot,
+        current: &policy::Current2,
+    ) -> Result<()> {
+        // The proof signatures have been verified on this lease. The claims
+        // still need to agree with the live policy on each admission and commit.
+        let claims = self.group_file_lease_claims(link)?;
+        ensure!(claims == group_feature_claims(snapshot, current, link.binding)?, "Group file policy changed");
+        Ok(())
+    }
+
+    pub(super) fn offer_files(&mut self, link: &Link2, group: bool) -> Result<FileFeatureProof1> {
         self.file_io()?;
         let (snapshot, current) = self.file_link(link)?;
-        let mut proof =
-            FileFeatureProof1::offer(feature_claims(&snapshot, &current, link.binding)?);
+        let claims = if group {
+            self.check_group_feature_link(link)?;
+            group_feature_claims(&snapshot, &current, link.binding)?
+        } else {
+            feature_claims(&snapshot, &current, link.binding)?
+        };
+        let mut proof = FileFeatureProof1::offer_for(claims, group);
         proof.sign(usize::from(snapshot.head.role), &self.device)?;
         Ok(proof)
     }
@@ -931,10 +1191,16 @@ impl Owner2 {
         &mut self,
         link: &Link2,
         mut proof: FileFeatureProof1,
+        group: bool,
     ) -> Result<FileFeatureProof1> {
         self.file_io()?;
         let (snapshot, current) = self.file_link(link)?;
-        let expected = feature_claims(&snapshot, &current, link.binding)?;
+        let expected = if group {
+            self.check_group_feature_link(link)?;
+            group_feature_claims(&snapshot, &current, link.binding)?
+        } else {
+            feature_claims(&snapshot, &current, link.binding)?
+        };
         ensure!(
             proof.claims() == expected && expected.valid_at(now()?),
             "Invalid file feature negotiation"
@@ -949,13 +1215,31 @@ impl Owner2 {
         )?;
         proof.sign(usize::from(snapshot.head.role), &self.device)?;
         let id = proof.verify(signers)?;
-        self.change_file(Change::SaveFeature {
-            context: link.c,
-            id,
-            proof: proof.encode()?,
-        })?;
+        let proof_bytes = proof.encode()?;
+        if group {
+            if self.repository.group_file_feature(link.c)?.as_deref() != Some(proof_bytes.as_slice()) {
+                self.change_file(Change::SaveGroupFeature { context: link.c, proof: proof_bytes })?;
+            }
+            self.group_file_claims[usize::from(link.c)] = Some(expected);
+        } else {
+            self.change_file(Change::SaveFeature { context: link.c, id, proof: proof_bytes })?;
+        }
         Ok(proof)
     }
+}
+
+fn group_feature_claims(
+    snapshot: &db::RuntimeSnapshot, current: &policy::Current2, binding: Id,
+) -> Result<FeatureClaims> {
+    let mut claims = feature_claims(snapshot, current, binding)?;
+    let local = &snapshot.profile.enrollment.authority;
+    let peer = &snapshot.profile.peer.as_ref().context("Group authority pin")?.authority;
+    let mut authority = [wire::hash(b"", local), wire::hash(b"", peer)];
+    if snapshot.head.role != 0 {
+        authority.swap(0, 1);
+    }
+    claims.consent = wire::hash(b"kg:group:file-current-policy/v1\0", &[claims.consent, authority[0], authority[1]].concat());
+    Ok(claims)
 }
 
 fn file_scope(snapshot: &db::RuntimeSnapshot, current: &policy::Current2, role: u8) -> FileScope {

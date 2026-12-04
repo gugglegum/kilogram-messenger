@@ -92,6 +92,12 @@ pub enum AccountOperation {
     InitializeGroups(groups::GroupsUpgrade),
     Groups(Box<groups::Apply>),
     GroupArchive(groups::Archive),
+    InitializeGroupFiles(groups::GroupsUpgrade),
+    GroupFile(group_attachments::Change),
+    GroupFileEvent {
+        group: Box<groups::Apply>,
+        file: group_attachments::Change,
+    },
 }
 #[derive(Clone, Serialize)]
 pub enum RelationshipTransition {
@@ -567,7 +573,37 @@ impl<
                 }
                 Ok(())
             }
+            AccountOperation::InitializeGroupFiles(upgrade) => {
+                if self.root.layout != RootLayout::RuntimeGroups10
+                    || upgrade.source_generation != self.root.generation
+                    || upgrade.source_digest != *blake3::hash(&self.root.encode()).as_bytes()
+                    || upgrade.token == [0; 32]
+                {
+                    return Err(Error::Conflict);
+                }
+                Ok(())
+            }
             AccountOperation::Groups(operation) => self.group_check(operation),
+            AccountOperation::GroupFileEvent { group, file } => {
+                let event = match file {
+                    group_attachments::Change::Publish { event, .. }
+                    | group_attachments::Change::Receive { event, .. } => event,
+                    _ => return Err(Error::Conflict),
+                };
+                if self.root.layout != RootLayout::RuntimeGroupFiles11
+                    || !group.history.iter().any(|row| matches!(&row.event, groups::Application::File(_))
+                        && row.event.id().ok().as_ref() == Some(event))
+                {
+                    return Err(Error::Conflict);
+                }
+                self.group_check(group)
+            }
+            AccountOperation::GroupFile(change) => {
+                if matches!(change, group_attachments::Change::Receive { .. } | group_attachments::Change::Publish { .. }) {
+                    return Err(Error::Conflict);
+                }
+                Ok(())
+            }
             AccountOperation::GroupArchive(operation) => self.group_archive_check(*operation),
             AccountOperation::Attachments(_) => {
                 self.attachment_catalogue()?;
@@ -749,7 +785,19 @@ impl<
             }
             AccountOperation::Attachments(change) => self.apply_attachment_change(change),
             AccountOperation::InitializeGroups(upgrade) => self.group_initialize(upgrade),
+            AccountOperation::InitializeGroupFiles(upgrade) => {
+                self.preserve_legacy_group_originals()?;
+                self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?
+                    .group_file_upgrade = Some(upgrade);
+                self.root.layout = RootLayout::RuntimeGroupFiles11;
+                Ok(())
+            }
             AccountOperation::Groups(operation) => self.group_apply(*operation),
+            AccountOperation::GroupFile(change) => self.apply_group_file(change),
+            AccountOperation::GroupFileEvent { group, file } => {
+                self.group_apply(*group)?;
+                self.apply_group_file(file)
+            }
             AccountOperation::GroupArchive(operation) => self.group_archive_apply(operation),
             AccountOperation::PinOwnAuthority { revision, raw, .. } => {
                 let mut p = self.account_profile()?;

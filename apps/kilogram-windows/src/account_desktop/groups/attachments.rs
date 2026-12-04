@@ -1,0 +1,439 @@
+use super::*;
+use crate::account_desktop::files::{Picker, size_label};
+
+#[derive(Clone)]
+pub(super) struct SaveSelection {
+    id: String,
+    group: String,
+    head: [u8; 32],
+    event: String,
+    object: String,
+    revision: u64,
+    path: PathBuf,
+}
+
+fn request(original: Option<&str>) -> anyhow::Result<[u8; 16]> {
+    if let Some(id) = original {
+        let bytes = kilogram_first_dialog::artifact::unhex(id, 16)?;
+        return bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Идентификатор отправки изменился"));
+    }
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| anyhow::anyhow!("Идентификатор отправки недоступен"))?;
+    Ok(id)
+}
+
+impl AccountDesktopApp {
+    pub(in crate::account_desktop) fn start_group_save(
+        &mut self,
+        shown: &PresentedGroup,
+        event: &str,
+        file: &GroupFile,
+        path: PathBuf,
+    ) {
+        let Some((object, revision)) = file.object.as_ref().zip(file.revision) else {
+            return;
+        };
+        let result = (|| -> anyhow::Result<String> {
+            let id = kilogram_first_dialog::artifact::id()?;
+            let handle = self
+                .handle
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Аккаунт закрыт"))?;
+            handle.group_action(
+                shown,
+                GroupAction::File(GroupFileAction::Export {
+                    event: event.into(),
+                    object: object.clone(),
+                    revision,
+                    id: id.clone(),
+                    path: path.clone(),
+                    conflict: None,
+                }),
+            )?;
+            Ok(id)
+        })();
+        match result {
+            Ok(id) => {
+                self.groups.export = Some(SaveSelection {
+                    id,
+                    group: shown.card.id.clone(),
+                    head: shown.card.head.id,
+                    event: event.into(),
+                    object: object.clone(),
+                    revision,
+                    path,
+                })
+            }
+            Err(error) => self.problem = Some(error.to_string()),
+        }
+    }
+
+    pub(super) fn group_file_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &AccountView,
+        shown: &PresentedGroup,
+        event: &str,
+        file: &GroupFile,
+        enabled: bool,
+    ) {
+        let label = ui.label(format!("{} · {}", safe(&file.name), size_label(file.size)));
+        qualify_widget!(self, format!("group-file:{event}"), label);
+        let status = match file.status.as_str() {
+            "downloading" => format!(
+                "Скачано {} из {} · ждём автора",
+                size_label(file.downloaded),
+                size_label(file.size)
+            ),
+            "paused" => "Скачивание приостановлено".into(),
+            "unavailable" => "Копия у автора недоступна".into(),
+            "blocked" => "Скачивание недоступно для текущего состава".into(),
+            "integrity" => "Проверка файла не прошла".into(),
+            "storage" => "Ошибка чтения или записи файла".into(),
+            "cleanup" => "Подтвердите повторную уборку копии".into(),
+            "verified" => "Файл проверен".into(),
+            "local" => "Исходная копия на этом устройстве".into(),
+            "retiring" => "Удаляю локальную копию…".into(),
+            _ => String::new(),
+        };
+        if !status.is_empty() {
+            let status = ui.small(status);
+            qualify_widget!(self, format!("group-file-status:{event}"), status);
+        }
+        for peer in &file.verified {
+            ui.small(format!(
+                "{} · проверено получателем",
+                member_label(view, peer)
+            ));
+        }
+        ui.horizontal_wrapped(|ui| {
+            if file.can_download
+                && matches!(
+                    file.status.as_str(),
+                    "available" | "paused" | "downloading" | "unavailable" | "storage"
+                )
+            {
+                let paused = file.status == "downloading";
+                let label = if paused {
+                    "Пауза"
+                } else if file.object.is_some() {
+                    "Продолжить"
+                } else {
+                    "Скачать"
+                };
+                let download = ui.add_enabled(enabled, egui::Button::new(label));
+                qualify_widget!(self, format!("group-download:{event}"), download);
+                if download.clicked() {
+                    self.submit_group(
+                        shown,
+                        GroupAction::File(GroupFileAction::Download {
+                            event: event.into(),
+                            revision: file.revision,
+                            paused,
+                        }),
+                    );
+                }
+            }
+            if matches!(file.status.as_str(), "local" | "verified") {
+                let save = ui.add_enabled(enabled, egui::Button::new("Сохранить как…"));
+                qualify_widget!(self, format!("group-save:{event}"), save);
+                if save.clicked()
+                    && let Some(target) = self.groups.gesture.clone()
+                    && target.card.id == shown.card.id
+                    && target.card.head == shown.card.head
+                {
+                    self.file_picker =
+                        Some(Picker::GroupExport(target, event.into(), file.clone()));
+                }
+                if let Some((object, revision)) = file.object.as_ref().zip(file.revision) {
+                    self.group_forward_menu(ui, shown, object, revision, enabled);
+                }
+            }
+            if let Some((object, revision)) = file.object.as_ref().zip(file.revision) {
+                let remove = ui.add_enabled(enabled, egui::Button::new("Удалить локальную копию"));
+                qualify_widget!(self, format!("group-file-remove:{event}"), remove);
+                if remove.clicked() {
+                    self.submit_group(
+                        shown,
+                        GroupAction::File(GroupFileAction::Retire {
+                            object: object.clone(),
+                            revision,
+                        }),
+                    );
+                }
+            }
+        });
+        if let Some(selection) = self.groups.export.clone().filter(|save| {
+            save.group == shown.card.id && save.head == shown.card.head.id && save.event == event
+        }) && let Some(export) = shown.card.exports.iter().find(|row| row.id == selection.id)
+            && export.result == "Conflict"
+        {
+            ui.small(format!(
+                "Файл уже существует. Заменить {}?",
+                safe(&export.destination)
+            ));
+            let exact = file.revision == selection.revision.checked_add(1)
+                && file.object.as_ref() == Some(&selection.object);
+            let replace = ui.add_enabled(enabled && exact, egui::Button::new("Заменить файл"));
+            qualify_widget!(self, format!("group-replace:{event}"), replace);
+            if replace.clicked() {
+                match kilogram_first_dialog::artifact::id() {
+                    Ok(id) => {
+                        let revision = file.revision.unwrap_or(selection.revision);
+                        self.submit_group(
+                            shown,
+                            GroupAction::File(GroupFileAction::Export {
+                                event: event.into(),
+                                object: selection.object.clone(),
+                                revision,
+                                id: id.clone(),
+                                path: selection.path.clone(),
+                                conflict: Some(selection.id.clone()),
+                            }),
+                        );
+                        self.groups.export = Some(SaveSelection {
+                            id,
+                            revision,
+                            ..selection
+                        });
+                    }
+                    Err(error) => self.problem = Some(error.to_string()),
+                }
+            }
+            if ui.button("Сохранить прежний файл").clicked() {
+                self.groups.export = None;
+                self.submit_group(
+                    shown,
+                    GroupAction::File(GroupFileAction::ExportAcknowledge {
+                        id: selection.id,
+                        manual: false,
+                    }),
+                );
+            }
+        }
+    }
+
+    pub(super) fn group_file_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &AccountView,
+        shown: &PresentedGroup,
+        enabled: bool,
+    ) {
+        if shown.card.phase == GroupPhase::Active {
+            let import = ui.add_enabled(
+                enabled && shown.card.files_ready,
+                egui::Button::new("Прикрепить файл"),
+            );
+            qualify_widget!(self, "group-attachment", import);
+            if import.clicked()
+                && let Some(target) = self.groups.gesture.clone()
+                && target.card.id == shown.card.id
+                && target.card.head == shown.card.head
+            {
+                self.file_picker = Some(Picker::GroupImport(target));
+            } else if !shown.card.files_ready {
+                import.on_hover_text(
+                    "Проверьте поддержку групповых файлов и разрешения всех участников",
+                );
+            }
+        }
+        egui::ScrollArea::vertical()
+            .id_salt(("group-file-operations", &shown.card.id))
+            .max_height(176.0)
+            .show(ui, |ui| {
+                self.group_file_operations(ui, view, shown, enabled)
+            });
+    }
+
+    fn group_file_operations(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &AccountView,
+        shown: &PresentedGroup,
+        enabled: bool,
+    ) {
+        for copy in &shown.card.imports {
+            ui.group(|ui| {
+                ui.small(format!(
+                    "{} · {}",
+                    safe(copy.name.as_deref().unwrap_or("Файл")),
+                    size_label(copy.size)
+                ));
+                if copy.status == "ready" {
+                    for member in shown.card.members.iter().filter(|leaf| !leaf.local) {
+                        ui.small(format!("Кому: {}", member_label(view, &member.peer)));
+                    }
+                    let send = ui.add_enabled(
+                        enabled && shown.card.files_ready,
+                        egui::Button::new(if copy.original.is_some() {
+                            "Повторить исходную отправку"
+                        } else {
+                            "Отправить файл"
+                        }),
+                    );
+                    qualify_widget!(self, format!("group-file-send:{}", copy.object), send);
+                    if send.clicked() {
+                        match request(copy.original.as_deref()) {
+                            Ok(request) => self.submit_group(
+                                shown,
+                                GroupAction::File(GroupFileAction::Send {
+                                    object: copy.object.clone(),
+                                    revision: copy.revision,
+                                    request,
+                                }),
+                            ),
+                            Err(error) => self.problem = Some(error.to_string()),
+                        }
+                    }
+                } else if copy.status == "stale" {
+                    ui.small("Состав изменился");
+                    self.group_forward_menu(ui, shown, &copy.object, copy.revision, enabled);
+                } else {
+                    ui.small(match copy.status.as_str() {
+                        "stale" => "Состав изменился. Подготовьте файл для текущих участников",
+                        "interrupted" => "Подготовка прервана",
+                        "cleanup" => "Папка копии ещё не удалена",
+                        "retiring" => "Удаляю локальную копию…",
+                        _ => "Подготавливаю файл…",
+                    });
+                }
+                if let Some(original) = &copy.original {
+                    let check = ui
+                        .add_enabled(enabled, egui::Button::new("Проверить отправку"))
+                        .clicked();
+                    let cancel = ui
+                        .add_enabled(enabled, egui::Button::new("Оставить копию без отправки"))
+                        .clicked();
+                    if check || cancel {
+                        match request(Some(original)) {
+                            Ok(request) => self.submit_group(
+                                shown,
+                                GroupAction::File(GroupFileAction::Reconcile {
+                                    object: copy.object.clone(),
+                                    revision: copy.revision,
+                                    request,
+                                    origin: copy.origin,
+                                    cancel,
+                                }),
+                            ),
+                            Err(error) => self.problem = Some(error.to_string()),
+                        }
+                    }
+                }
+                if copy.original.is_none() && ui.button("Удалить подготовленную копию").clicked()
+                {
+                    self.submit_group(
+                        shown,
+                        GroupAction::File(GroupFileAction::Retire {
+                            object: copy.object.clone(),
+                            revision: copy.revision,
+                        }),
+                    );
+                }
+            });
+        }
+        if let Some(notice) = shown.card.file_import_notice.as_deref() {
+            let label = ui.small(if notice == "cancelled" {
+                "Подготовка отменена"
+            } else {
+                "Не удалось подготовить файл. Проверьте его доступность и размер до 128 МиБ"
+            });
+            qualify_widget!(self, "group-import-notice", label);
+        }
+        for export in &shown.card.exports {
+            if export.result == "Conflict"
+                && self
+                    .groups
+                    .export
+                    .as_ref()
+                    .is_some_and(|save| save.id == export.id)
+            {
+                continue;
+            }
+            let (status, manual) = match export.result.as_str() {
+                Some("Pending") => ("Сохраняю файл…", false),
+                Some("Saved") => ("Файл сохранён", false),
+                Some("Conflict") => ("Существующий файл сохранён", false),
+                Some("Unknown") | None => {
+                    ("Проверьте файл и временную копию в папке назначения", true)
+                }
+                _ => ("Сохранение прервано", false),
+            };
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.small(format!("{} · {status}", safe(&export.destination)));
+                qualify_widget!(self, format!("group-export:{}", export.id), label);
+                if let Some(name) = export
+                    .result
+                    .get("WithCleanup")
+                    .and_then(|row| row.get("temporary_name"))
+                    .and_then(|name| name.as_str())
+                {
+                    ui.small(safe(name));
+                }
+                if export.result != "Pending"
+                    && ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(if manual {
+                                "Проверено вручную"
+                            } else {
+                                "Закрыть"
+                            }),
+                        )
+                        .clicked()
+                {
+                    self.submit_group(
+                        shown,
+                        GroupAction::File(GroupFileAction::ExportAcknowledge {
+                            id: export.id.clone(),
+                            manual,
+                        }),
+                    );
+                }
+            });
+        }
+    }
+
+    fn group_forward_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        shown: &PresentedGroup,
+        object: &str,
+        revision: u64,
+        enabled: bool,
+    ) {
+        let choices: Vec<_> = self
+            .groups
+            .projection
+            .as_ref()
+            .into_iter()
+            .flat_map(|projection| &projection.groups)
+            .filter(|card| card.files_ready)
+            .map(|card| (card.id.clone(), card.head, card.title.clone()))
+            .collect();
+        if enabled && !choices.is_empty() {
+            let menu = ui.menu_button("Подготовить новую копию…", |ui| {
+                for (id, head, title) in &choices {
+                    let choice = ui.button(safe(title));
+                    qualify_widget!(self, format!("group-forward-target:{id}"), choice);
+                    if choice.clicked() {
+                        self.submit_group(
+                            shown,
+                            GroupAction::File(GroupFileAction::Forward {
+                                object: object.into(),
+                                revision,
+                                target: id.clone(),
+                                head: *head,
+                            }),
+                        );
+                        ui.close();
+                    }
+                }
+            });
+            qualify_widget!(self, format!("group-forward:{object}"), menu.response);
+        }
+    }
+}

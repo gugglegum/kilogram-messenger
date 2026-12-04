@@ -7,6 +7,7 @@ pub(super) const ACCOUNT_OWNER: usize = contacts::MAX_CONTEXTS;
 const HEADER: &[u8; 11] = b"\x08KGOD2AC\0\x00\x01";
 const HEADER_ATTACHMENTS: &[u8; 11] = b"\x09KGOD2AF\0\x00\x01";
 const HEADER_GROUPS: &[u8; 11] = b"\x0aKGOD2AG\0\x00\x01";
+const HEADER_GROUP_FILES: &[u8; 11] = b"\x0bKGOD2GF\0\x00\x01";
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct ContactsRoot {
@@ -20,6 +21,7 @@ pub(super) struct ContactsRoot {
     pub context_quotas: [u64; 2],
     pub attachment_upgrade: Option<AttachmentUpgrade>,
     pub group_upgrade: Option<groups::GroupsUpgrade>,
+    pub group_file_upgrade: Option<groups::GroupsUpgrade>,
 }
 impl ContactsRoot {
     pub fn empty(context_quotas: [u64; 2]) -> Self {
@@ -32,6 +34,7 @@ impl ContactsRoot {
             context_quotas,
             attachment_upgrade: None,
             group_upgrade: None,
+            group_file_upgrade: None,
         }
     }
 }
@@ -144,6 +147,7 @@ impl Root {
     pub(super) fn encode_contacts(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(16 * 1024));
         out.extend(match self.layout {
+            RootLayout::RuntimeGroupFiles11 => HEADER_GROUP_FILES,
             RootLayout::RuntimeGroups10 => HEADER_GROUPS,
             RootLayout::RuntimeAttachments9 => HEADER_ATTACHMENTS,
             _ => HEADER,
@@ -218,6 +222,11 @@ impl Root {
             out.extend(upgrade.source_digest);
             out.extend(upgrade.token);
         }
+        if let Some(upgrade) = &contacts.group_file_upgrade {
+            out.extend(upgrade.source_generation.to_be_bytes());
+            out.extend(upgrade.source_digest);
+            out.extend(upgrade.token);
+        }
         out
     }
     pub(super) fn decode_contacts(raw: &[u8]) -> Result<Self> {
@@ -226,6 +235,7 @@ impl Root {
             raw if raw == HEADER => RootLayout::RuntimeContacts8,
             raw if raw == HEADER_ATTACHMENTS => RootLayout::RuntimeAttachments9,
             raw if raw == HEADER_GROUPS => RootLayout::RuntimeGroups10,
+            raw if raw == HEADER_GROUP_FILES => RootLayout::RuntimeGroupFiles11,
             _ => return Err(Error::Integrity("contacts anchor version")),
         };
         let incarnation = r.id()?;
@@ -313,10 +323,23 @@ impl Root {
         } else {
             None
         };
-        let group_upgrade = if layout == RootLayout::RuntimeGroups10 {
+        let group_upgrade = if layout.supports_groups() {
             let source_generation = r.u64()?;
             if source_generation >= generation {
                 return Err(Error::Integrity("group anchor predecessor"));
+            }
+            Some(groups::GroupsUpgrade {
+                source_generation,
+                source_digest: r.id()?,
+                token: r.id()?,
+            })
+        } else {
+            None
+        };
+        let group_file_upgrade = if layout == RootLayout::RuntimeGroupFiles11 {
+            let source_generation = r.u64()?;
+            if source_generation >= generation {
+                return Err(Error::Integrity("group file anchor predecessor"));
             }
             Some(groups::GroupsUpgrade {
                 source_generation,
@@ -349,6 +372,7 @@ impl Root {
                 context_quotas,
                 attachment_upgrade,
                 group_upgrade,
+                group_file_upgrade,
             })),
         };
         result.check_contacts()?;
@@ -359,13 +383,24 @@ impl Root {
             .contacts
             .as_ref()
             .ok_or(Error::Integrity("contacts extension missing"))?;
-        if (self.layout == RootLayout::RuntimeGroups10) != extension.group_upgrade.is_some()
+        if self.layout.supports_groups() != extension.group_upgrade.is_some()
             || extension.group_upgrade.as_ref().is_some_and(|upgrade| {
                 upgrade.source_generation == 0 || upgrade.source_generation > self.generation
                     || upgrade.source_digest == [0; 32] || upgrade.token == [0; 32]
             })
         {
             return Err(Error::Integrity("group anchor predecessor"));
+        }
+        if (self.layout == RootLayout::RuntimeGroupFiles11) != extension.group_file_upgrade.is_some()
+            || extension.group_file_upgrade.as_ref().is_some_and(|upgrade| {
+                upgrade.source_generation == 0 || upgrade.source_generation > self.generation
+                    || upgrade.source_digest == [0; 32] || upgrade.token == [0; 32]
+                    || extension.group_upgrade.as_ref().is_none_or(|old| {
+                        old.source_generation >= upgrade.source_generation
+                    })
+            })
+        {
+            return Err(Error::Integrity("group file anchor predecessor"));
         }
         if self.layout.supports_attachments() != extension.attachment_upgrade.is_some()
             || extension.attachment_upgrade.as_ref().is_some_and(|upgrade| {
@@ -432,7 +467,7 @@ impl Root {
                 Some(slot / 24)
             } else if slot >= 64 {
                 Some(2 + (slot - 64) / 24)
-            } else if slot == 58 || (self.layout == RootLayout::RuntimeGroups10 && (60..64).contains(&slot)) {
+            } else if slot == 58 || (self.layout.supports_groups() && (60..64).contains(&slot)) {
                 Some(ACCOUNT_OWNER)
             } else {
                 None

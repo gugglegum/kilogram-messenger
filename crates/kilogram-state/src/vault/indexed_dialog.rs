@@ -28,6 +28,7 @@ mod contacts_root;
 #[path = "indexed_dialog/contacts_runtime.rs"]
 mod contacts_runtime;
 pub mod groups;
+pub mod group_attachments;
 pub use contacts_runtime::*;
 #[path = "indexed_dialog/credits.rs"]
 mod credits;
@@ -298,14 +299,19 @@ enum RootLayout {
     RuntimeContacts8,
     RuntimeAttachments9,
     RuntimeGroups10,
+    RuntimeGroupFiles11,
 }
 impl RootLayout {
     fn is_contacts(self) -> bool {
-        matches!(self, Self::RuntimeContacts8 | Self::RuntimeAttachments9 | Self::RuntimeGroups10)
+        matches!(self, Self::RuntimeContacts8) || self.supports_attachments()
     }
 
     fn supports_attachments(self) -> bool {
-        matches!(self, Self::RuntimeAttachments9 | Self::RuntimeGroups10)
+        matches!(self, Self::RuntimeAttachments9) || self.supports_groups()
+    }
+
+    fn supports_groups(self) -> bool {
+        matches!(self, Self::RuntimeGroups10 | Self::RuntimeGroupFiles11)
     }
 }
 
@@ -335,7 +341,7 @@ impl Root {
             RootLayout::Component5 => out.push(5),
             RootLayout::Runtime6 => out.extend_from_slice(b"\x06KGOD2RT\0\x00\x01"),
             RootLayout::Migrated7 => out.extend_from_slice(b"\x07KGOD2MG\0\x00\x01"),
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 => return self.encode_contacts(),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 => return self.encode_contacts(),
         }
         for id in [
             self.incarnation,
@@ -363,7 +369,7 @@ impl Root {
         if raw.len() > 32 * 1024 {
             return Err(Error::Integrity("anchor cap"));
         }
-        if matches!(raw.first(), Some(8..=10)) {
+        if matches!(raw.first(), Some(8..=11)) {
             return Self::decode_contacts(raw);
         }
         let mut r = Reader::new(raw);
@@ -484,7 +490,7 @@ impl Root {
                     return Err(Error::Integrity("migrated root layout"));
                 }
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 => return Err(Error::UnsupportedRuntimeProfile),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 => return Err(Error::UnsupportedRuntimeProfile),
         }
         let (used, reserved) = self.totals()?;
         for c in 0..2 {
@@ -1032,7 +1038,7 @@ impl IndexedDialogVault {
             RootLayout::Runtime6 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 => {
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
             RootLayout::Migrated7 => {
@@ -1180,7 +1186,7 @@ impl IndexedDialogVault {
         // retain a separate 32 MiB arena while this single writer is in flight.
         let runtime_buffers = if matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10
+            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11
         ) {
             32 * 1024 * 1024
         } else {
@@ -1504,7 +1510,7 @@ impl<
     }
     fn check_key(&self, key: Key) -> Result<()> {
         if key.namespace.group_slot().is_some() {
-            if self.root.layout != RootLayout::RuntimeGroups10
+            if !self.root.layout.supports_groups()
                 || usize::from(key.context) != contacts::MAX_CONTEXTS
             {
                 return Err(Error::Bound("group metadata layout"));
@@ -1686,7 +1692,7 @@ impl<
     }
     fn put(&mut self, key: Key, value: &[u8], reserved: u64, internal: bool) -> Result<()> {
         if key.namespace.group_slot().is_some()
-            && (!internal || self.root.layout != RootLayout::RuntimeGroups10)
+            && (!internal || !self.root.layout.supports_groups())
         {
             return Err(Error::RuntimeWriterRequired);
         }

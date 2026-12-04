@@ -1,6 +1,8 @@
 use super::*;
 use zeroize::Zeroizing;
 
+mod attachments;
+
 #[derive(Default)]
 pub(super) struct GroupUi {
     pub selected: Option<String>,
@@ -14,6 +16,7 @@ pub(super) struct GroupUi {
     archive_confirmation: Option<(String, Vec<u8>, u64)>,
     shown: Option<PresentedGroup>,
     gesture: Option<PresentedGroup>,
+    export: Option<attachments::SaveSelection>,
 }
 
 impl GroupUi {
@@ -25,6 +28,7 @@ impl GroupUi {
         self.gesture = None;
         self.shown_draft = None;
         self.gesture_draft = None;
+        self.export = None;
     }
 
     pub(super) fn freeze_gesture(&mut self, input: &egui::RawInput) {
@@ -241,6 +245,7 @@ impl AccountDesktopApp {
                 && self.groups.title.is_none() && !self.decision_open;
             self.group_roster(ui, view, &shown, enabled);
             self.group_archive_button(ui, view, &shown, enabled);
+            self.group_file_controls(ui, view, &shown, enabled);
             if let Some(page) = groups.page.filter(|page| page.id == id && page.head == card.head) {
                 ui.horizontal(|ui| {
                     if let Some(cursor) = page.older {
@@ -249,18 +254,24 @@ impl AccountDesktopApp {
                     }
                     if ui.button("Последние").clicked() { self.submit_group(&shown, GroupAction::Latest); }
                 });
-                egui::ScrollArea::vertical().id_salt(("group-history", &id)).max_height(280.0)
+                let history_height = (ui.available_height() - if card.phase == GroupPhase::Active { 116.0 } else { 28.0 })
+                    .clamp(64.0, 280.0);
+                egui::ScrollArea::vertical().id_salt(("group-history", &id)).max_height(history_height)
                     .stick_to_bottom(true).show(ui, |ui| {
                         for row in page.rows {
                             ui.group(|ui| {
                                 let author = card.members.iter().find(|member| member.peer.device == row.author)
                                     .map_or_else(|| row.author.clone(), |member|member_label(view, &member.peer));
                                 ui.small(author);
-                                let response = history_message(ui, &row.text);
-                                qualify_widget!(self, format!("group-row:{}", row.id), response);
-                                #[cfg(debug_assertions)]
-                                if let Some(q) = &mut self.qualification {
-                                    q.message_text(ui, &row.text, &row.id, &response);
+                                if let Some(file) = &row.file {
+                                    self.group_file_row(ui, view, &shown, &row.id, file, enabled);
+                                } else {
+                                    let response = history_message(ui, &row.text);
+                                    qualify_widget!(self, format!("group-row:{}", row.id), response);
+                                    #[cfg(debug_assertions)]
+                                    if let Some(q) = &mut self.qualification {
+                                        q.message_text(ui, &row.text, &row.id, &response);
+                                    }
                                 }
                                 if row.waiting { ui.small("Ждём предыдущие сообщения"); }
                                 for delivery in row.delivery {
@@ -561,11 +572,6 @@ impl AccountDesktopApp {
             && let Some(stamp) = self.groups.gesture_draft
         {
             self.submit_group(shown, GroupAction::Send(stamp));
-        }
-        let attachment = ui.add_enabled(enabled, egui::Button::new("Вложения"));
-        qualify_widget!(self, "group-attachment", attachment);
-        if attachment.clicked() {
-            self.submit_group(shown, GroupAction::Attachment);
         }
     }
 

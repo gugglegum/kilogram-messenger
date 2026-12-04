@@ -8,7 +8,7 @@ pub(super) struct Resources2 {
     active: AtomicUsize,
     peak: AtomicUsize,
     refused: AtomicU64,
-    mailbox: Mutex<Option<tokio::sync::mpsc::WeakSender<super::runtime::Job2>>>,
+    mailbox: Mutex<Option<[tokio::sync::mpsc::WeakSender<super::runtime::Job2>; 2]>>,
     max_queued: AtomicUsize,
     contacts: bool,
     handshakes: AtomicUsize,
@@ -72,23 +72,26 @@ impl Resources2 {
     pub fn group_failed(&self) {
         self.group_failures.fetch_add(1, Ordering::Relaxed);
     }
-    pub fn bind_mailbox(&self, sender: &tokio::sync::mpsc::Sender<super::runtime::Job2>) {
+    pub fn bind_mailbox(&self, senders: [&tokio::sync::mpsc::Sender<super::runtime::Job2>; 2]) {
         *self
             .mailbox
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender.downgrade());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(senders.map(|sender| sender.downgrade()));
     }
     pub fn observed_mailbox(&self, count: usize) {
         self.max_queued.fetch_max(count, Ordering::Relaxed);
     }
     pub fn snapshot(&self) -> serde_json::Value {
-        let queued = self
+        let queued: usize = self
             .mailbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .and_then(|s| s.upgrade())
-            .map_or(0, |s| s.max_capacity() - s.capacity());
+            .into_iter()
+            .flatten()
+            .filter_map(|sender| sender.upgrade())
+            .map(|sender| sender.max_capacity() - sender.capacity())
+            .sum();
         let mut value = serde_json::json!({"connections":self.active.load(Ordering::Acquire),"peak_connections":self.peak.load(Ordering::Acquire),"refused_before_spawn":self.refused.load(Ordering::Acquire),"mailbox":queued,"peak_mailbox":self.max_queued.load(Ordering::Acquire),"connection_limit":self.connection_limit(),"mailbox_limit":16,"frame_limit":1024*1024,"bidi_limit":4,"uni_limit":0});
         if self.contacts {
             value["handshakes"] = self.handshakes.load(Ordering::Acquire).into();

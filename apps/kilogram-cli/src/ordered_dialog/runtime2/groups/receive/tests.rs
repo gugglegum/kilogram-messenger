@@ -115,7 +115,10 @@ impl Member {
 
 fn disposable() -> Result<tempfile::TempDir> {
     let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.tmp/usable-peer-chat/native-group-corrections");
+        .ancestors()
+        .nth(2)
+        .context("Workspace fixture directory")?
+        .join(".tmp/usable-peer-chat/native-group-corrections");
     std::fs::create_dir_all(&parent)?;
     Ok(tempfile::Builder::new()
         .prefix("groups-")
@@ -144,6 +147,166 @@ fn install(
     let mut change = Change::new(record);
     change.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
     owner.save_group(change)
+}
+
+#[test]
+fn group_file_durable_original_and_partial_copy_survive_reopen() -> Result<()> {
+    use db::group_attachments::{Change as FileChange, Copy, FileRecord, Intent, State};
+    use kilogram_protocol::group_files_v1::{self as file, GroupFileBinding, GroupFileDescriptor, GroupFileScope};
+    use db::attachment_store::{AttachmentStore, ImportSource};
+
+    let Base { dir, a, b, mut creator, mut continuing, id, head, .. } = Base::new()?;
+    for owner in [&mut creator, &mut continuing] {
+        let layout = owner.repository.group_files_layout()?;
+        owner.repository.account_commit(layout.generation, [153; 32],
+            db::AccountOperation::InitializeGroupFiles(store::GroupsUpgrade {
+                source_generation: layout.generation, source_digest: layout.digest, token: [153; 32],
+            }), &mut || Ok(()))?;
+    }
+
+    let roster = record(&creator, id)?;
+    let own = roster.local.as_ref().context("Author leaf")?;
+    let (scope, audience) = GroupFileScope::from_roster(head, own, &roster.roster)?;
+    let source = dir.path().join("original.bin");
+    let bytes = (0..256 * 1024 + 73).map(|index| (index % 251) as u8).collect::<Vec<_>>();
+    std::fs::write(&source, &bytes)?;
+    let author_home = dir.path().join("a");
+    let store = AttachmentStore::under_profile(&author_home)?;
+    let object = [166; 32];
+    let attachment = [167; 32];
+    let request = [168; 16];
+    let intent = Intent { group: id, head, request, object, revision: 2 };
+    creator.change_group_file(FileChange::Reserve(Copy {
+        object, attachment, scope, revision: 1, state: State::Importing, size: bytes.len() as u64,
+    }))?;
+    store.reserve_object(object)?;
+    let descriptor = store.import(object, GroupFileBinding::new(attachment, scope, bytes.len() as u64)?,
+        ImportSource::open(&source)?, || false)?;
+    creator.change_group_file(FileChange::Ready { object, revision: 1, file: FileRecord::new(audience, &descriptor)? })?;
+    creator.change_group_file(FileChange::Remember(intent))?;
+    std::fs::write(&source, b"changed after Ready")?;
+    drop(creator);
+    let mut creator = a.owner(&author_home, false)?;
+    assert!(creator.group_file_request(intent)?.is_none());
+    assert_eq!(creator.repository.group_file_intent(object)?, Some(intent));
+    assert!(record(&creator, id)?.events.is_empty());
+    let durable_work = creator.group_protect(id)?;
+    let signed = file::FileEvent { scope, request, sequence: 1, previous: None, parents: Default::default(),
+        descriptor: descriptor.digest()? }.sign(&a.device)?;
+    let event = file::event_id(&signed)?;
+    let ciphertext = group::Limited::new(durable_work.encrypt_file(own, &signed, &descriptor)?)?;
+    let packet = creator.group_packet(id, head, [0; 32], Payload::File { event, ciphertext: ciphertext.clone() })?;
+    let wire_id = group::frame_id(&packet)?;
+    let recipient = peer(&b.credential()?);
+    let mut next = Change::edit(roster)?;
+    store_event(&mut next, event, Application::File(signed), Some(1),
+        group::Limited::new(vec![(recipient, Delivery::Queued)])?)?;
+    next.apply.request = Some(RequestReceipt { id: request, intent: intent.digest()?, event });
+    next.apply.secrets = SecretChange::Replace(durable_work.snapshot()?.to_vec());
+    next.queue(packet.clone(), &[recipient], Some(event), false)?;
+    next.file = Some(FileChange::Publish { intent, event });
+    creator.save_group(next)?;
+
+    // Drop the reply. The recovered author finds the original before B returns.
+    drop(creator);
+    let mut creator = a.owner(&author_home, false)?;
+    assert_eq!(creator.group_file_request(intent)?, Some(event));
+    assert!(creator.group_file_request(Intent { revision: 3, ..intent }).is_err());
+    let conflict = creator.send_group(id, head, request, "different message type".into()).unwrap_err();
+    assert!(conflict.to_string().contains("другим сообщением"));
+    assert_eq!(creator.repository.group_packet(id, wire_id)?, packet);
+    assert_eq!(creator.repository.group_file_copies()?.len(), 1);
+    assert!(continuing.repository.group_event(id, event)?.is_none());
+    let author = peer(&a.credential()?);
+    // The test orders an authenticated carrier turn without a socket.
+    continuing.group_ingest_from(author, packet.clone())?.context("File receipt")?;
+    continuing.group_ingest_from(author, packet)?.context("Repeated receipt")?;
+    assert_eq!(record(&continuing, id)?.events.len(), 1);
+    assert!(continuing.repository.group_file_copies()?.is_empty());
+
+    let receiver = [169; 32];
+    continuing.change_group_file(FileChange::Download { group: id, event, object: receiver })?;
+    let receiver_home = dir.path().join("b");
+    let destination = AttachmentStore::under_profile(&receiver_home)?;
+    destination.reserve_object(receiver)?;
+    let (_, received) = continuing.group_file_descriptor(id, event)?;
+    assert_eq!(received.digest()?, descriptor.digest()?);
+    let manifest_bytes = store.read_manifest(object, &descriptor)?;
+    let mut wrong_manifest = manifest_bytes.clone();
+    wrong_manifest[0] ^= 1;
+    assert!(destination.store_uncommitted_manifest(receiver, &received, &wrong_manifest).is_err());
+    destination.store_uncommitted_manifest(receiver, &received, &manifest_bytes)?;
+    continuing.change_group_file(FileChange::Part { object: receiver, revision: 1, index: None })?;
+    let manifest = destination.read_open_manifest(receiver, &received)?;
+    destination.store_uncommitted_chunk(receiver, &received, &manifest, 0, &store.read_chunk(object, &manifest, 0)?)?;
+    continuing.change_group_file(FileChange::Part { object: receiver, revision: 2, index: Some(0) })?;
+    let last = store.read_chunk(object, &manifest, 1)?;
+    assert!(destination.store_uncommitted_chunk(receiver, &received, &manifest, 0, &last).is_err());
+    let partial = receiver_home.join("attachments-v1").join(hex(&receiver)).join("001");
+    std::fs::write(&partial, &last[..12])?;
+    drop(continuing);
+    let mut continuing = b.owner(&receiver_home, false)?;
+    let copy = continuing.group_copy(id, receiver)?;
+    assert!(matches!(copy.state, State::Download(row) if row.manifest && row.has(0) && !row.has(1)));
+    assert_eq!(std::fs::read(&partial)?, last[..12]);
+    destination.store_uncommitted_chunk(receiver, &received, &manifest, 1, &last)?;
+    assert_eq!(std::fs::read(&partial)?, last);
+    continuing.change_group_file(FileChange::Part { object: receiver, revision: 3, index: Some(1) })?;
+    destination.verify(receiver, &received, || false)?;
+    continuing.change_group_file(FileChange::Verified { object: receiver, revision: 4, deadline: now()? + 60 })?;
+    let selected = continuing.group_copy(id, receiver)?;
+    continuing.change_group_file(FileChange::Reported { object: receiver, revision: selected.revision, head })?;
+    assert_eq!(continuing.group_copy(id, receiver)?.revision, selected.revision);
+    let saved = dir.path().join("saved.bin");
+    continuing.start_files(&receiver_home)?;
+    let export = [170; 32];
+    continuing.export_group_file(id, event, receiver, selected.revision, export, saved.to_string_lossy().into(), None)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while continuing.group_export_status(id, export)?.0 == "writing" {
+        ensure!(std::time::Instant::now() < deadline, "Group export completion deadline");
+        continuing.poll_file_io();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(continuing.group_export_status(id, export)?.0, "saved");
+    continuing.finish_files();
+    assert_eq!(std::fs::read(&saved)?, bytes);
+    let wrong = GroupFileDescriptor::new(attachment, file::GroupFileScope { audience: [0; 32], ..scope },
+        received.metadata.clone(), received.plaintext_digest, received.manifest_digest,
+        zeroize::Zeroizing::new(*received.key()));
+    assert!(destination.verify(receiver, &wrong, || false).is_err());
+    let wrong_key = GroupFileDescriptor::new(attachment, scope, received.metadata.clone(),
+        received.plaintext_digest, received.manifest_digest, zeroize::Zeroizing::new([173; 32]));
+    assert!(destination.verify(receiver, &wrong_key, || false).is_err());
+
+    // Reserve the ordinary export without running its job to model loss of
+    // the local result. Reopen must expose Unknown and keep both copies.
+    let ambiguous = [171; 32];
+    let unchanged = dir.path().join("unchanged.bin");
+    std::fs::write(&unchanged, b"prior contents")?;
+    continuing.change_file(db::AttachmentChange::BeginExport {
+        object: receiver, revision: continuing.group_copy(id, receiver)?.revision,
+        id: ambiguous, destination: unchanged.to_string_lossy().into(), replace: false,
+    })?;
+    drop(continuing);
+    let mut continuing = b.owner(&receiver_home, false)?;
+    continuing.start_files(&receiver_home)?;
+    assert_eq!(continuing.group_export_status(id, ambiguous)?, ("unknown", false));
+    assert!(!continuing.repository.can_archive_group_files(id)?);
+    let selected = continuing.group_copy(id, receiver)?;
+    let other_path = dir.path().join("unexecuted.bin");
+    assert!(continuing.export_group_file(id, event, receiver, selected.revision, [172; 32],
+        other_path.to_string_lossy().into(), None).is_err());
+    assert!(continuing.retire_group_file(id, receiver, selected.revision).is_err());
+    assert!(!other_path.exists());
+    assert_eq!(std::fs::read(&unchanged)?, b"prior contents");
+    continuing.change_file(db::AttachmentChange::AcknowledgeGroupExport {
+        group: id, id: ambiguous, manual: true,
+    })?;
+    assert_eq!(continuing.group_export_status(id, ambiguous)?, ("absent", false));
+    assert!(continuing.repository.can_archive_group_files(id)?);
+    continuing.finish_files();
+    println!("GROUP_FILE_ORIGINAL event={} wire={} verified={}", hex(&event), hex(&wire_id), hex(&received.plaintext_digest));
+    Ok(())
 }
 
 struct Base {
@@ -805,7 +968,7 @@ fn queue_original(
     store_event(
         &mut change,
         event_id,
-        event,
+        event.into(),
         Some(1),
         group::Limited::new(vec![(recipient, Delivery::Queued)])?,
     )?;

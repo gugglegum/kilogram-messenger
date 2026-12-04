@@ -32,6 +32,7 @@ pub(super) type Job2 = Box<dyn FnOnce(&mut Owner2) + Send>;
 #[derive(Clone)]
 pub(super) struct Handle2 {
     sender: mpsc::Sender<Job2>,
+    file_sender: mpsc::Sender<Job2>,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) resources: Arc<resources::Resources2>,
     pub(super) catalogue_changes: tokio::sync::watch::Sender<()>,
@@ -46,13 +47,30 @@ impl Handle2 {
         &self,
         f: F,
     ) -> Result<T> {
+        self.call_on(&self.sender, f).await
+    }
+
+    pub(super) async fn call_file<T: Send + 'static, F: FnOnce(&mut Owner2) -> Result<T> + Send + 'static>(
+        &self,
+        f: F,
+    ) -> Result<T> {
+        self.call_on(&self.file_sender, f).await
+    }
+
+    async fn call_on<T: Send + 'static, F: FnOnce(&mut Owner2) -> Result<T> + Send + 'static>(
+        &self,
+        sender: &mpsc::Sender<Job2>,
+        f: F,
+    ) -> Result<T> {
         let submit = timing::span(timing::Metric::MailboxSubmit);
-        let permit = self.sender.reserve().await.context("owner stopped")?;
+        let permit = sender.reserve().await.context("owner stopped")?;
         drop(submit);
         let queued = timing::instant();
         let (tx, rx) = oneshot::channel();
-        self.resources
-            .observed_mailbox(self.sender.max_capacity() - self.sender.capacity());
+        self.resources.observed_mailbox(
+            self.sender.max_capacity() - self.sender.capacity()
+                + self.file_sender.max_capacity() - self.file_sender.capacity(),
+        );
         permit.send(Box::new(move |owner| {
             timing::record(timing::Metric::MailboxQueue, queued);
             let _timing = timing::span(timing::Metric::OwnerJob);
@@ -62,11 +80,16 @@ impl Handle2 {
     }
 }
 pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::JoinHandle<()>)> {
-    let (sender, mut receiver) = mpsc::channel::<Job2>(16);
+    const FILE_INBOX: usize = 2;
+    const OWNER_INBOX: usize = 16;
+    const INTERACTIVE_TURNS: u8 = 3;
+    let (sender, mut receiver) = mpsc::channel::<Job2>(OWNER_INBOX - FILE_INBOX);
+    let (file_sender, mut file_receiver) = mpsc::channel::<Job2>(FILE_INBOX);
     let stop = Arc::new(AtomicBool::new(false));
-    owner.resources.bind_mailbox(&sender);
+    owner.resources.bind_mailbox([&sender, &file_sender]);
     let handle = Handle2 {
         sender,
+        file_sender,
         stop: stop.clone(),
         resources: owner.resources.clone(),
         transport_changes: owner.transport_changes.clone(),
@@ -80,6 +103,7 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
         .name("kilogram-od2-owner".into())
         .spawn(move || {
             let mut next = 0;
+            let mut interactive_turns = 0u8;
             let mut receive_turn = [false; MAX_CONTEXTS];
             let mut retry_at = [Instant::now(); MAX_CONTEXTS];
             let mut last_error: [Option<String>; MAX_CONTEXTS] = std::array::from_fn(|_| None);
@@ -87,12 +111,27 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
                 owner.expire_public_import();
                 owner.expire_lan_candidates(Instant::now());
                 let mut worked = false;
-                match receiver.try_recv() {
-                    Ok(job) => {
+                // Text and control need room even when both file directions are
+                // busy. An available file still gets a turn after at most three
+                // interactive jobs, through the same Owner and commit gate.
+                let job = if interactive_turns >= INTERACTIVE_TURNS {
+                    file_receiver.try_recv().map(|job| (job, false))
+                        .or_else(|_| receiver.try_recv().map(|job| (job, true)))
+                } else {
+                    receiver.try_recv().map(|job| (job, true))
+                        .or_else(|_| file_receiver.try_recv().map(|job| (job, false)))
+                };
+                match job {
+                    Ok((job, interactive)) => {
+                        interactive_turns = if interactive {
+                            interactive_turns.saturating_add(1).min(INTERACTIVE_TURNS)
+                        } else {
+                            0
+                        };
                         job(&mut owner);
                         worked = true;
                     }
-                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+                    Err(_) if receiver.is_closed() && file_receiver.is_closed() => break,
                     Err(_) => {}
                 }
                 if owner.repository.requires_reopen() {
@@ -120,7 +159,9 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
                 let c = owner.enabled[next % owner.enabled.len()];
                 next = (next + 1) % owner.enabled.len();
                 if Instant::now() < retry_at[usize::from(c)] {
-                    timing::idle_sleep(Duration::from_millis(2));
+                    if !worked {
+                        timing::idle_sleep(Duration::from_millis(2));
+                    }
                     continue;
                 }
                 // Empty turns use poison-checked authenticated root/ledger counters.
@@ -325,13 +366,23 @@ async fn admit_a(
         handle.call(move |owner| dial_peer(owner, c)).await?;
     let deadline = hint_deadline.map_or(deadline, |end| deadline.min(end));
     handle.diagnostics.stage(c, DialStage::Connect);
-    let (enable_files, fenced, enable_groups) = handle.call(move |owner| {
+    let (enable_files, fenced, enable_groups, enable_group_files) = handle.call(move |owner| {
         let groups = owner.repository.groups_layout().is_ok_and(|layout| layout.upgrade.is_some());
-        Ok((owner.files.is_some(), owner.repository.file_feature_id(c)?.is_some(), groups && c % 2 == 0))
+        let files = owner.files.is_some();
+        let group_files = files && groups && c % 2 == 0
+            && owner.repository.group_files_layout().is_ok_and(|layout| layout.upgrade.is_some());
+        Ok((files, owner.repository.file_feature_id(c)?.is_some(), groups && c % 2 == 0, group_files))
     }).await?;
     let connection = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline.min(Instant::now() + Duration::from_secs(15))),
         async {
+            if enable_group_files {
+                match endpoint.connect(remote.clone(), kilogram_protocol::group_files_v1::ALPN).await {
+                    Ok(connection) => return Ok(connection),
+                    Err(error) if unsupported_files_alpn(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
             if enable_groups {
                 match endpoint.connect(remote.clone(), kilogram_protocol::groups_v1::ALPN).await {
                     Ok(connection) => return Ok(connection),
@@ -449,7 +500,10 @@ async fn admit_b(
         .call(move |owner| {
             let c = owner.slot(id)?;
             ensure!(group_transfer::supports_files(&conn) || owner.repository.file_feature_id(c)?.is_none(), "File-enabled context requires its negotiated ALPN");
-            if conn.alpn() == kilogram_protocol::groups_v1::ALPN {
+            if group_transfer::supports_group_files(&conn) {
+                ensure!(owner.files.is_some() && owner.repository.group_files_layout()?.upgrade.is_some(), "Group files profile is not Ready");
+            }
+            if group_transfer::supports_groups(&conn) {
                 ensure!(owner.repository.groups_layout()?.upgrade.is_some() && c % 2 == 0, "Group ALPN has no active primary context");
             }
             ensure!(owner.snapshot(c)?.head.role == 1, "B listener role");

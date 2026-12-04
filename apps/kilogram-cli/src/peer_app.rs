@@ -5,7 +5,7 @@ pub use crate::peer_chat::desktop::{
     DraftWrite, FileCard, FileStatus, HistoryAttachment, HistoryBatch, HistoryRow, Lifecycle, OpenOptions, OwnerView, PageRef, PendingSend,
     PresentedCancel, PresentedDecision, PresentedTarget, RecoveryWords, SendPresentation, SendRef,
     SendState, SendUpdate, TargetOffer,
-    GroupAction, GroupCard, GroupDelivery, GroupIdentity, GroupInvitation, GroupMember, GroupPage, GroupPhase, GroupRoute, GroupRow, GroupsView, PresentedGroup,
+    GroupAction, GroupCard, GroupDelivery, GroupExport, GroupFile, GroupFileAction, GroupIdentity, GroupImport, GroupInvitation, GroupMember, GroupPage, GroupPhase, GroupRoute, GroupRow, GroupsView, PresentedGroup,
 };
 use anyhow::{Result, ensure};
 pub use kilogram_protocol::groups_v1::Delivery as GroupDeliveryState;

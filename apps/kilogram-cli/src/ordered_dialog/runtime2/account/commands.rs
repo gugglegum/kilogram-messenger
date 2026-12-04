@@ -14,6 +14,8 @@ enum Command {
     InitializeAttachments { token: String },
     GroupsLayout,
     InitializeGroups { token: String },
+    GroupFilesLayout,
+    InitializeGroupFiles { token: String },
     Groups,
     GroupHistory { group: String, before: Option<String> },
     GroupCreate { request: String, title: String },
@@ -24,6 +26,16 @@ enum Command {
     GroupLeave { group: String, head: kilogram_protocol::groups_v1::Head },
     GroupRemove { group: String, head: kilogram_protocol::groups_v1::Head, member: String },
     GroupAttachment { group: String, head: kilogram_protocol::groups_v1::Head },
+    GroupFileImport { group: String, head: kilogram_protocol::groups_v1::Head, path: std::path::PathBuf },
+    GroupFileForward { group: String, head: kilogram_protocol::groups_v1::Head, object: String, revision: u64, target: String, target_head: kilogram_protocol::groups_v1::Head },
+    GroupFileSend { group: String, head: kilogram_protocol::groups_v1::Head, request: String, object: String, revision: u64 },
+    GroupFileStatus { group: String, head: kilogram_protocol::groups_v1::Head, request: String, object: String, revision: u64, expected: Option<String> },
+    GroupFileCancelIntent { group: String, head: kilogram_protocol::groups_v1::Head, request: String, object: String, revision: u64 },
+    GroupFileDownload { group: String, head: kilogram_protocol::groups_v1::Head, event: String, revision: Option<u64>, paused: bool },
+    GroupFileRetire { group: String, head: kilogram_protocol::groups_v1::Head, object: String, revision: u64 },
+    GroupFileExport { group: String, head: kilogram_protocol::groups_v1::Head, event: String, object: String, revision: u64, id: String, path: String, conflict: Option<String> },
+    GroupFileExportStatus { group: String, id: String },
+    GroupFileExportAck { group: String, head: kilogram_protocol::groups_v1::Head, id: String, manual: bool },
     GroupArchiveStart { group: String, head: kilogram_protocol::groups_v1::Head, revision: u64 },
     GroupArchiveStep { group: String, head: kilogram_protocol::groups_v1::Head },
     Files { target: ContextRef3 },
@@ -449,6 +461,17 @@ fn execute(
             }
             groups_layout(&mut owner.repository)
         }
+        Command::GroupFilesLayout => group_layout_json(owner.repository.group_files_layout()?),
+        Command::InitializeGroupFiles { token } => {
+            ensure!(!owner.account_network_requested, "Group files conversion at account startup only");
+            let header = Profile::read_header(&doc.home)?.group_files.context("Missing group files initialization")?;
+            ensure!(!header.ready && header.token == token, "Exact group files initialization token");
+            let upgrade = groups_upgrade(&header)?;
+            if owner.repository.group_files_layout()?.upgrade.as_ref() != Some(&upgrade) {
+                commit_pair(owner, &token, Some(header.source_generation), db::AccountOperation::InitializeGroupFiles(upgrade))?;
+            }
+            group_layout_json(owner.repository.group_files_layout()?)
+        }
         Command::Groups => owner.group_view(),
         Command::GroupHistory { group, before } => owner.group_page(parse_id(&group)?, before.as_deref().map(parse_id).transpose()?),
         Command::GroupCreate { request, title } => {
@@ -481,6 +504,67 @@ fn execute(
             Ok(json!({"accepted":true}))
         }
         Command::GroupAttachment { group, head } => owner.group_attachment(parse_id(&group)?, head),
+        Command::GroupFileImport { group, head, path } => {
+            let id = owner.import_group_file(parse_id(&group)?, head, path)?;
+            Ok(json!({"object":hex(&id)}))
+        }
+        Command::GroupFileForward { group, head, object, revision, target, target_head } => {
+            let group = parse_id(&group)?;
+            owner.group_record_exact(group, head)?;
+            let id = owner.forward_group_file(group, parse_id(&object)?, revision, parse_id(&target)?, target_head)?;
+            Ok(json!({"object":hex(&id)}))
+        }
+        Command::GroupFileSend { group, head, request, object, revision } => {
+            let intent = db::group_attachments::Intent {
+                group: parse_id(&group)?, head, request: group_request_id(&request)?,
+                object: parse_id(&object)?, revision,
+            };
+            Ok(json!({"event":hex(&owner.send_group_file(intent)?)}))
+        }
+        Command::GroupFileStatus { group, head, request, object, revision, expected } => {
+            let intent = db::group_attachments::Intent {
+                group: parse_id(&group)?, head, request: group_request_id(&request)?,
+                object: parse_id(&object)?, revision,
+            };
+            let event = owner.group_file_request(intent)?;
+            if let Some(expected) = expected {
+                ensure!(event == Some(parse_id(&expected)?), "Квитанция исходного файлового сообщения изменилась");
+            }
+            Ok(json!({"event":event.map(|event| hex(&event))}))
+        }
+        Command::GroupFileCancelIntent { group, head, request, object, revision } => {
+            owner.cancel_group_file_intent(db::group_attachments::Intent {
+                group: parse_id(&group)?, head, request: group_request_id(&request)?,
+                object: parse_id(&object)?, revision,
+            })?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::GroupFileDownload { group, head, event, revision, paused } => {
+            owner.download_group_file(parse_id(&group)?, head, parse_id(&event)?, revision, paused)?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::GroupFileRetire { group, head, object, revision } => {
+            let group = parse_id(&group)?;
+            owner.group_record_exact(group, head)?;
+            owner.retire_group_file(group, parse_id(&object)?, revision)?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::GroupFileExport { group, head, event, object, revision, id, path, conflict } => {
+            let group = parse_id(&group)?;
+            owner.group_record_exact(group, head)?;
+            let id = owner.export_group_file(group, parse_id(&event)?, parse_id(&object)?, revision, parse_id(&id)?, path, conflict.as_deref().map(parse_id).transpose()?)?;
+            Ok(json!({"id":hex(&id)}))
+        }
+        Command::GroupFileExportStatus { group, id } => {
+            let (state, acknowledge) = owner.group_export_status(parse_id(&group)?, parse_id(&id)?)?;
+            Ok(json!({"state":state,"acknowledge":acknowledge}))
+        }
+        Command::GroupFileExportAck { group, head, id, manual } => {
+            let group = parse_id(&group)?;
+            owner.group_record_exact(group, head)?;
+            owner.change_file(db::AttachmentChange::AcknowledgeGroupExport { group, id: parse_id(&id)?, manual })?;
+            Ok(json!({"accepted":true}))
+        }
         Command::GroupArchiveStart { group, head, revision } => {
             Ok(json!({"done":owner.archive_group(parse_id(&group)?, head, Some(revision))?}))
         }
@@ -488,8 +572,17 @@ fn execute(
             Ok(json!({"done":owner.archive_group(parse_id(&group)?, head, None)?}))
         }
         Command::NetworkStart => {
+            let profile = Profile::read_header(&doc.home)?;
+            if owner.repository.attachment_layout()?.upgrade.is_some() {
+                match (profile.group_files.as_ref(), owner.repository.group_files_layout()?.upgrade) {
+                    (Some(files), Some(marker)) => ensure!(files.ready && groups_upgrade(files)? == marker, "Group files profile has not reached Ready"),
+                    (None, None) => (),
+                    _ => anyhow::bail!("Group files profile/DB fence mismatch"),
+                }
+            } else {
+                ensure!(profile.group_files.is_none(), "Group files profile/DB fence mismatch");
+            }
             if let Some(upgrade) = owner.repository.attachment_layout()?.upgrade {
-                let profile = Profile::read_header(&doc.home)?;
                 let header = profile.attachments.context("Missing attachment profile fence")?;
                 ensure!(header.ready && attachment_upgrade(&header)? == upgrade, "Attachment profile has not reached Ready");
                 match (profile.groups, owner.repository.groups_layout()?.upgrade) {
@@ -986,7 +1079,10 @@ fn groups_layout(repository: &mut db::RuntimeRepository) -> Result<Json> {
     if attachments.upgrade.is_none() {
         return Ok(Json::Null);
     }
-    let layout = repository.groups_layout()?;
+    group_layout_json(repository.groups_layout()?)
+}
+
+fn group_layout_json(layout: db::groups::Layout) -> Result<Json> {
     Ok(json!({"generation":layout.generation,"digest":hex(&layout.digest),
         "upgrade":layout.upgrade.map(|upgrade|json!({"source_generation":upgrade.source_generation,
             "source_digest":hex(&upgrade.source_digest),"token":hex(&upgrade.token)}))}))

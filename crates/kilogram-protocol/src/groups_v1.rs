@@ -352,6 +352,10 @@ pub enum Payload {
     },
     RelayAdvance(Signed<Transition>),
     DecisionEvidence(Decision),
+    File {
+        event: Id,
+        ciphertext: Limited<u8, MAX_APPLICATION>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

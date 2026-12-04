@@ -127,6 +127,8 @@ pub struct Header {
     pub attachments: Option<AttachmentHeader>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups: Option<GroupHeader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_files: Option<GroupHeader>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -152,6 +154,10 @@ pub struct Profile {
     pub phrase: Option<zeroize::Zeroizing<String>>,
 }
 impl Profile {
+    pub fn supports_header_version(version: u64) -> bool {
+        (2..=6).contains(&version)
+    }
+
     pub fn acquire(home: &Path) -> Result<Self> {
         let (home, ownership) = Setup::account_ownership(home)?;
         let file = home.join("setup.json");
@@ -188,6 +194,7 @@ impl Profile {
                 composer: None,
                 attachments: None,
                 groups: None,
+                group_files: None,
             };
             model::write(&file, &serde_json::to_vec_pretty(&header)?, false)?;
             header
@@ -229,6 +236,7 @@ impl Profile {
             composer: None,
             attachments: None,
             groups: None,
+            group_files: None,
         };
         Self::validate(&setup.home, &header)?;
         // Same retained file object; the v2 fence PRECEDES the DB conversion.
@@ -249,7 +257,7 @@ impl Profile {
     }
     fn validate(home: &Path, h: &Header) -> Result<()> {
         ensure!(
-            matches!(h.version, 2..=5) && h.profile_mode == ACCOUNT_BOOTSTRAP_MODE,
+            Self::supports_header_version(u64::from(h.version)) && h.profile_mode == ACCOUNT_BOOTSTRAP_MODE,
             "Unsupported account header"
         );
         ensure!(
@@ -265,11 +273,20 @@ impl Profile {
             artifact::canonical_id(&attachments.token)?;
             ensure!(attachments.source_generation > 0 && h.composer.as_ref().is_some_and(|d| d.ready), "Attachment predecessor");
         }
-        ensure!((h.version == 5) == h.groups.is_some(), "Account groups version fence");
+        ensure!((h.version >= 5) == h.groups.is_some(), "Account groups version fence");
         if let Some(groups) = &h.groups {
             artifact::canonical_id(&groups.source_digest)?;
             artifact::canonical_id(&groups.token)?;
             ensure!(groups.source_generation > 0 && h.attachments.as_ref().is_some_and(|a| a.ready), "Groups predecessor");
+        }
+        ensure!((h.version == 6) == h.group_files.is_some(), "Account group files version fence");
+        if let Some(files) = &h.group_files {
+            artifact::canonical_id(&files.source_digest)?;
+            artifact::canonical_id(&files.token)?;
+            ensure!(
+                h.groups.as_ref().is_some_and(|group| group.ready && group.source_generation < files.source_generation),
+                "Group files predecessor"
+            );
         }
         artifact::canonical_id(&h.local_id)?;
         ensure!(
@@ -340,6 +357,25 @@ impl Profile {
         let mut ready = pending.clone();
         ready.ready = true;
         next.groups = Some(ready);
+        self.persist(next)
+    }
+
+    pub fn begin_group_files(&mut self, source_generation: u64, source_digest: String) -> Result<GroupHeader> {
+        ensure!(self.header.version == 5 && self.header.groups.as_ref().is_some_and(|a| a.ready), "Group files initialization predecessor");
+        let files = GroupHeader { source_generation, source_digest, token: artifact::id()?, ready: false };
+        let mut next = self.header.clone();
+        next.version = 6;
+        next.group_files = Some(files.clone());
+        self.persist(next)?;
+        Ok(files)
+    }
+
+    pub fn finish_group_files(&mut self, pending: &GroupHeader) -> Result<()> {
+        ensure!(!pending.ready && self.header.group_files.as_ref() == Some(pending), "Group files initialization changed");
+        let mut next = self.header.clone();
+        let mut ready = pending.clone();
+        ready.ready = true;
+        next.group_files = Some(ready);
         self.persist(next)
     }
     pub fn persist(&mut self, next: Header) -> Result<()> {

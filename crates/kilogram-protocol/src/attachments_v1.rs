@@ -6,6 +6,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::ordered_dialog_v1::{self as wire, Id, Value, a, b, decode, encode, hash, u};
+use crate::{group_files_v1 as group_file, groups_v1 as group};
 
 pub const ALPN: &[u8] = b"kilogram/m1/ordered-dialog/cbor/2/files/1";
 pub const FILE_KIND: u8 = 4;
@@ -89,6 +90,12 @@ pub enum FileFrameHeader {
     Unavailable(PartRequest),
     Verified(PeerVerifiedAck1),
     AckStored(PartRequest),
+    GroupFeature(Vec<u8>),
+    GroupPull(group_file::PartRequest),
+    GroupPart { request: group_file::PartRequest, length: usize },
+    GroupUnavailable(group_file::PartRequest),
+    GroupVerified(group::Signed<group_file::Verified>),
+    GroupAckStored(group_file::PartRequest),
 }
 
 const VERIFIED_SIGN: &[u8] = b"kg:od2:file-verified/v1\0";
@@ -171,6 +178,24 @@ impl FileFrameHeader {
             Self::Unavailable(request) => (3, request.value()),
             Self::Verified(ack) => (4, ack.value()),
             Self::AckStored(request) => (5, request.value()),
+            Self::GroupFeature(raw) if raw.len() <= PROOF_CAP => (6, b(raw)),
+            Self::GroupFeature(_) => return Err(Error::Invalid("group feature frame length")),
+            Self::GroupPull(request) => (7, group_request(*request)?),
+            Self::GroupPart { request, length } => {
+                if !(SEALED_OVERHEAD..=request.payload_limit()?).contains(length) {
+                    return Err(Error::Invalid("group part frame length"));
+                }
+                (8, a([group_request(*request)?, u(*length as u64)]))
+            }
+            Self::GroupUnavailable(request) => (9, group_request(*request)?),
+            Self::GroupVerified(ack) => {
+                if ack.data.request.part.is_some() || ack.data.size > MAX_SIZE {
+                    return Err(Error::Invalid("group verification scope"));
+                }
+                ack.data.request.payload_limit()?;
+                (10, b(group::encode(ack, MAX_FRAME_HEADER).map_err(|_| Error::Invalid("group file verification"))?))
+            }
+            Self::GroupAckStored(request) => (11, group_request(*request)?),
         };
         Ok(a([u(VERSION), u(tag), body]))
     }
@@ -199,6 +224,19 @@ impl FileFrameHeader {
             3 => Self::Unavailable(PartRequest::parse(&fields[2])?),
             4 => Self::Verified(PeerVerifiedAck1::parse(&fields[2])?),
             5 => Self::AckStored(PartRequest::parse(&fields[2])?),
+            6 => Self::GroupFeature(fields[2].bytes()?.to_vec()),
+            7 => Self::GroupPull(parse_group_request(&fields[2])?),
+            8 => {
+                let part = fields[2].fields(2)?;
+                Self::GroupPart {
+                    request: parse_group_request(&part[0])?,
+                    length: usize::try_from(part[1].uint()?).map_err(|_| Error::Invalid("group part frame length"))?,
+                }
+            }
+            9 => Self::GroupUnavailable(parse_group_request(&fields[2])?),
+            10 => Self::GroupVerified(group::decode(fields[2].bytes()?, MAX_FRAME_HEADER)
+                .map_err(|_| Error::Invalid("group file verification"))?),
+            11 => Self::GroupAckStored(parse_group_request(&fields[2])?),
             _ => return Err(Error::Invalid("file frame kind")),
         };
         frame.value()?;
@@ -207,10 +245,22 @@ impl FileFrameHeader {
 
     pub fn payload_len(&self) -> usize {
         match self {
-            Self::Part { length, .. } => *length,
+            Self::Part { length, .. } | Self::GroupPart { length, .. } => *length,
             _ => 0,
         }
     }
+}
+
+fn group_request(request: group_file::PartRequest) -> Result<Value> {
+    request.payload_limit()?;
+    Ok(b(group::encode(&request, MAX_FRAME_HEADER).map_err(|_| Error::Invalid("group file request"))?))
+}
+
+fn parse_group_request(value: &Value) -> Result<group_file::PartRequest> {
+    let request: group_file::PartRequest = group::decode(value.bytes()?, MAX_FRAME_HEADER)
+        .map_err(|_| Error::Invalid("group file request"))?;
+    request.payload_limit()?;
+    Ok(request)
 }
 
 #[derive(Debug, Error)]
@@ -291,13 +341,19 @@ impl FeatureClaims {
 pub struct FileFeatureProof1 {
     claims: FeatureClaims,
     signatures: [Option<[u8; 64]>; 2],
+    group: bool,
 }
 
 impl FileFeatureProof1 {
     pub fn offer(claims: FeatureClaims) -> Self {
+        Self::offer_for(claims, false)
+    }
+
+    pub fn offer_for(claims: FeatureClaims, group: bool) -> Self {
         Self {
             claims,
             signatures: [None, None],
+            group,
         }
     }
 
@@ -319,6 +375,10 @@ impl FileFeatureProof1 {
     }
 
     pub fn decode(raw: &[u8]) -> Result<Self> {
+        Self::decode_for(raw, false)
+    }
+
+    pub fn decode_for(raw: &[u8], group: bool) -> Result<Self> {
         let value = decode(raw, PROOF_CAP)?;
         let fields = value.fields(2)?;
         let signatures = fields[1].fields(2)?;
@@ -326,6 +386,7 @@ impl FileFeatureProof1 {
         Ok(Self {
             claims: FeatureClaims::parse(&fields[0])?,
             signatures: [signature(0)?, signature(1)?],
+            group,
         })
     }
 
@@ -334,7 +395,7 @@ impl FileFeatureProof1 {
             return Err(Error::Invalid("feature signer role"));
         }
         Ok(wire::signing_bytes(
-            PROOF_SIGN,
+            if self.group { b"kg:group:file-support/v1\0" } else { PROOF_SIGN },
             &a([u(role as u64), self.claims.value()]),
             PROOF_CAP,
         )?)
@@ -359,10 +420,25 @@ impl FileFeatureProof1 {
         for (role, signer) in signers.into_iter().enumerate() {
             self.verify_signer(role, signer)?;
         }
-        Ok(hash(PROOF_ID, &self.encode()?))
+        let label = if self.group { b"kg:group:file-support-id/v1\0".as_slice() } else { PROOF_ID };
+        Ok(hash(label, &self.encode()?))
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+pub(crate) mod scope {
+    pub trait Sealed {}
+}
+
+/// The application scope selects the exact authenticated encoding for a blob.
+pub trait BlobScope: scope::Sealed + Copy + Eq {
+    const DESCRIPTOR_DOMAIN: &'static [u8];
+    const CHUNK_DOMAIN: &'static [u8];
+    const MANIFEST_DOMAIN: &'static [u8];
+
+    fn value(self) -> Value;
+    fn parse(value: &Value) -> Result<Self>;
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileScope {
@@ -373,7 +449,13 @@ pub struct FileScope {
     pub recipient_device: Id,
 }
 
-impl FileScope {
+impl scope::Sealed for FileScope {}
+
+impl BlobScope for FileScope {
+    const DESCRIPTOR_DOMAIN: &'static [u8] = DESCRIPTOR_DIGEST;
+    const CHUNK_DOMAIN: &'static [u8] = CHUNK_AAD;
+    const MANIFEST_DOMAIN: &'static [u8] = MANIFEST_AAD;
+
     fn value(self) -> Value {
         a([
             b(self.context),
@@ -434,19 +516,21 @@ impl FileMetadata {
 /// Contains the attachment key and is restricted to authenticated storage and
 /// the ratchet payload. Use `FileMetadata` for UI and terminal projections.
 #[derive(Clone)]
-pub struct FileDescriptor1 {
+pub struct BlobDescriptor<S> {
     pub attachment_id: Id,
-    pub scope: FileScope,
+    pub scope: S,
     pub metadata: FileMetadata,
     pub plaintext_digest: Id,
     pub manifest_digest: Id,
     key: Zeroizing<Id>,
 }
 
-impl FileDescriptor1 {
+pub type FileDescriptor1 = BlobDescriptor<FileScope>;
+
+impl<S: BlobScope> BlobDescriptor<S> {
     pub fn new(
         attachment_id: Id,
-        scope: FileScope,
+        scope: S,
         metadata: FileMetadata,
         plaintext_digest: Id,
         manifest_digest: Id,
@@ -466,8 +550,8 @@ impl FileDescriptor1 {
         &self.key
     }
 
-    pub fn binding(&self) -> FileBinding {
-        FileBinding {
+    pub fn binding(&self) -> BlobBinding<S> {
+        BlobBinding {
             attachment_id: self.attachment_id,
             scope: self.scope,
             size: self.metadata.size,
@@ -495,7 +579,7 @@ impl FileDescriptor1 {
         let metadata = FileMetadata::new(fields[9].text()?.to_owned(), fields[3].uint()?)?;
         let descriptor = Self::new(
             fields[1].fixed()?,
-            FileScope::parse(&fields[2])?,
+            S::parse(&fields[2])?,
             metadata,
             fields[6].fixed()?,
             fields[7].fixed()?,
@@ -522,7 +606,7 @@ impl FileDescriptor1 {
     }
 
     pub fn digest(&self) -> Result<Id> {
-        Ok(hash(DESCRIPTOR_DIGEST, &self.encode()?))
+        Ok(hash(S::DESCRIPTOR_DOMAIN, &self.encode()?))
     }
 }
 
@@ -559,14 +643,16 @@ impl FileEvent1 {
 
 /// Immutable binding shared by the draft worker and descriptor projection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FileBinding {
+pub struct BlobBinding<S> {
     pub attachment_id: Id,
-    pub scope: FileScope,
+    pub scope: S,
     size: u64,
 }
 
-impl FileBinding {
-    pub fn new(attachment_id: Id, scope: FileScope, size: u64) -> Result<Self> {
+pub type FileBinding = BlobBinding<FileScope>;
+
+impl<S: BlobScope> BlobBinding<S> {
+    pub fn new(attachment_id: Id, scope: S, size: u64) -> Result<Self> {
         if size > MAX_SIZE {
             return Err(Error::Invalid("size"));
         }
@@ -608,7 +694,7 @@ impl FileBinding {
             .into_iter()
             .chain([u(index as u64), u(len as u64)]);
         Ok(wire::signing_bytes(
-            CHUNK_AAD,
+            S::CHUNK_DOMAIN,
             &a(fields),
             MAX_FRAME_HEADER,
         )?)
@@ -620,7 +706,7 @@ impl FileBinding {
             .into_iter()
             .chain([u(self.chunk_count() as u64)]);
         Ok(wire::signing_bytes(
-            MANIFEST_AAD,
+            S::MANIFEST_DOMAIN,
             &a(fields),
             MAX_FRAME_HEADER,
         )?)
@@ -634,13 +720,15 @@ pub struct ChunkCommitment {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Manifest1 {
-    binding: FileBinding,
+pub struct BlobManifest<S> {
+    binding: BlobBinding<S>,
     chunks: Vec<ChunkCommitment>,
 }
 
-impl Manifest1 {
-    pub fn new(binding: FileBinding, chunks: Vec<ChunkCommitment>) -> Result<Self> {
+pub type Manifest1 = BlobManifest<FileScope>;
+
+impl<S: BlobScope> BlobManifest<S> {
+    pub fn new(binding: BlobBinding<S>, chunks: Vec<ChunkCommitment>) -> Result<Self> {
         if chunks.len() != binding.chunk_count() {
             return Err(Error::Invalid("manifest chunk count"));
         }
@@ -669,7 +757,7 @@ impl Manifest1 {
         Ok(encode(&a(fields), MAX_MANIFEST - SEALED_OVERHEAD)?)
     }
 
-    pub fn decode(raw: &[u8], binding: FileBinding) -> Result<Self> {
+    pub fn decode(raw: &[u8], binding: BlobBinding<S>) -> Result<Self> {
         let value = decode(raw, MAX_MANIFEST - SEALED_OVERHEAD)?;
         let fields = value.fields(6)?;
         if fields[..4] != binding.value() || fields[4].uint()? != binding.chunk_count() as u64 {

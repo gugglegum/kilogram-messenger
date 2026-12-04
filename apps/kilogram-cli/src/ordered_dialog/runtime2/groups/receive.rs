@@ -68,6 +68,9 @@ impl Owner2 {
         let starting = &mut self.group_cursor[usize::from(context)];
         *starting = starting.wrapping_add(1);
         let hint_turn = *starting % 8 == 0;
+        let file_protocol = self.leases[usize::from(context)].as_ref().is_some_and(|lease| {
+            super::super::group_transfer::supports_group_files(&lease.connection)
+        });
         let offset = (if hint_turn { *starting / 8 } else { *starting }) % records.len();
         records.rotate_left(offset);
         for record in records {
@@ -77,6 +80,7 @@ impl Owner2 {
             if self.reconcile_group_deadlines(&record, wall)?.is_some() {
                 return Ok(None);
             }
+            let application_allowed = file_protocol || !self.repository.group_has_file_epoch(record.id(), record.head)?;
             let selected = record
                 .debts
                 .iter()
@@ -85,6 +89,7 @@ impl Owner2 {
                     record.debts.iter().find(|debt| {
                         debt.target == target
                             && record.phase == Phase::Active
+                            && application_allowed
                             && debt.head == record.head
                             && !hint_turn
                             && !debt.awaiting_parent
@@ -94,6 +99,7 @@ impl Owner2 {
                     record.debts.iter().find(|debt| {
                         debt.target == target
                             && record.phase == Phase::Active
+                            && application_allowed
                             && debt.head == record.head
                             && !hint_turn
                             && debt.awaiting_parent
@@ -145,6 +151,19 @@ impl Owner2 {
         packet: Packet,
     ) -> Result<Option<Packet>> {
         let from = self.group_link(link)?;
+        if matches!(&packet.data.payload, Payload::File { .. } | Payload::Text { .. }) {
+            let file_protocol = self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+                super::super::group_transfer::supports_group_files(&lease.connection)
+            });
+            if matches!(&packet.data.payload, Payload::File { .. }) {
+                ensure!(file_protocol, "Group file on legacy ALPN");
+                let (snapshot, policy) = self.file_link(link)?;
+                self.current_group_feature(&snapshot, &policy)?;
+            } else {
+                ensure!(file_protocol || !self.repository.group_has_file_epoch(packet.data.group, packet.data.head)?,
+                    "Group application epoch needs a compatible link");
+            }
+        }
         self.group_ingest_from(from, packet)
     }
 
@@ -161,7 +180,7 @@ impl Owner2 {
         ensure!(
             target == own.device
                 || target == [0; 32]
-                    && matches!(payload, Payload::Text { .. } | Payload::Advance(_)),
+                    && matches!(payload, Payload::Text { .. } | Payload::File { .. } | Payload::Advance(_)),
             "Group frame recipient"
         );
         let record = self.repository.group_record(id)?;
@@ -518,8 +537,9 @@ impl Owner2 {
                             delivery = Delivery::EpochChanged;
                         } else if let Some(existing) = self.repository.group_event(id, event_id)? {
                             ensure!(
-                                existing.event.author == from.device
-                                    && existing.event.data.head == head,
+                                matches!(&existing.event, Application::Text(_))
+                                    && existing.event.header().author == from.device
+                                    && existing.event.header().head == head,
                                 "Group event ID/author"
                             );
                             delivery = if existing.waiting {
@@ -557,7 +577,8 @@ impl Owner2 {
                             } else {
                                 ensure!(opened.data.sequence <= 64, "Group first sequence bound");
                             }
-                            let height = self.group_event_height(id, &opened)?;
+                            let opened = Application::Text(opened);
+                            let height = self.group_event_height(id, opened.header())?;
                             delivery = if height.is_some() {
                                 Delivery::Stored
                             } else {
@@ -567,6 +588,10 @@ impl Owner2 {
                             next.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
                         }
                         event = Some(event_id);
+                    }
+                    Payload::File { event: id, ciphertext } => {
+                        delivery = self.receive_group_file(&mut next, from, head, id, &ciphertext)?;
+                        event = Some(id);
                     }
                     Payload::Leave { member } => {
                         self.check_group_leave(&next.apply.record, own, from, head, member)?;
@@ -1321,8 +1346,8 @@ impl Owner2 {
                     .repository
                     .group_event(id, *gap)?
                     .context("Retained group gap missing")?;
-                if row.event.data.head == record.head
-                    && let Some(height) = self.group_event_height(id, &row.event)?
+                if row.event.header().head == record.head
+                    && let Some(height) = self.group_event_height(id, row.event.header())?
                 {
                     candidate = Some((*gap, row, height));
                     break;

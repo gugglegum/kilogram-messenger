@@ -507,6 +507,9 @@ pub(super) async fn run(
         let composer_available = host.composer()?.snapshot().is_some_and(|snapshot| snapshot.available);
         prepare_attachments(&host.client, &mut profile, composer_available).await?;
         prepare_groups(&host.client, &mut profile, host.composer()?, composer_available).await?;
+        if profile.header.groups.as_ref().is_some_and(|group| group.ready) {
+            prepare_group_files(&host.client, &mut profile).await?;
+        }
         let loading = host.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
             for item in catalogue["pairs"].as_array().context("Account catalogue")? {
@@ -639,4 +642,27 @@ async fn prepare_groups(client: &Client3, profile: &mut Profile,
     let completed = client.command(json!({"op":"initialize-groups","token":pending.token})).await?;
     ensure!(completed["upgrade"] == expected, "Groups initialization readback mismatch");
     profile.finish_groups(&pending)
+}
+
+async fn prepare_group_files(client: &Client3, profile: &mut Profile) -> Result<()> {
+    let layout = client.command(json!({"op":"group-files-layout"})).await?;
+    let pending = match profile.header.group_files.clone() {
+        Some(header) => header,
+        None => {
+            ensure!(layout["upgrade"].is_null(), "Missing group files profile fence");
+            profile.begin_group_files(
+                layout["generation"].as_u64().context("Group files predecessor generation")?,
+                layout["digest"].as_str().context("Group files predecessor digest")?.to_owned(),
+            )?
+        }
+    };
+    let expected = json!({"source_generation":pending.source_generation,
+        "source_digest":pending.source_digest,"token":pending.token});
+    if pending.ready {
+        ensure!(layout["upgrade"] == expected, "Group files profile/DB fence mismatch");
+        return Ok(());
+    }
+    let completed = client.command(json!({"op":"initialize-group-files","token":pending.token})).await?;
+    ensure!(completed["upgrade"] == expected, "Group files initialization readback mismatch");
+    profile.finish_group_files(&pending)
 }

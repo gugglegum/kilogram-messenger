@@ -3,6 +3,8 @@ use super::*;
 pub(super) enum Picker {
     Import(PresentedTarget),
     Export(PresentedTarget, HistoryRow),
+    GroupImport(PresentedGroup),
+    GroupExport(PresentedGroup, String, GroupFile),
 }
 
 pub(super) struct ExportSelection {
@@ -241,8 +243,9 @@ impl AccountDesktopApp {
         };
         let Some(handle) = &self.handle else { return };
         let name = match &picker {
-            Picker::Import(_) => None,
+            Picker::Import(_) | Picker::GroupImport(_) => None,
             Picker::Export(_, row) => row.attachment.as_ref().map(|file| file.name.as_str()),
+            Picker::GroupExport(_, _, file) => Some(file.name.as_str()),
         };
         #[cfg(debug_assertions)]
         let fixture = self
@@ -271,6 +274,14 @@ impl AccountDesktopApp {
                     }
                     Err(error) => self.problem = Some(error.to_string()),
                 }
+            }
+            Picker::GroupImport(shown) => {
+                if let Err(error) = handle.group_action(&shown, GroupAction::File(GroupFileAction::Import(path))) {
+                    self.problem = Some(error.to_string());
+                }
+            }
+            Picker::GroupExport(shown, event, file) => {
+                self.start_group_save(&shown, &event, &file, path);
             }
         }
     }

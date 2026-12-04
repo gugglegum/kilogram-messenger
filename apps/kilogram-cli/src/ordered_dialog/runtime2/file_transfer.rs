@@ -14,6 +14,8 @@ use std::{
 };
 use tokio::{sync::mpsc, task::JoinSet};
 
+mod group_parts;
+
 const FILE_LANE: u8 = 1;
 const CHUNK_ROUND: Duration = Duration::from_secs(15);
 const TRANSFER_RATE: usize = 1024 * 1024;
@@ -57,12 +59,19 @@ async fn write_frame(
     header: Header,
     payload: &[u8],
 ) -> Result<()> {
+    write_frame_checked(send, link, header, payload, || Ok(())).await
+}
+
+async fn write_frame_checked(
+    send: &mut SendStream, link: &Link2, header: Header, payload: &[u8],
+    current: impl Fn() -> Result<()>,
+) -> Result<()> {
     let check = || -> Result<()> {
         ensure!(
             link.valid.load(Ordering::Acquire) && Instant::now() < link.deadline,
             "File stream lease expired"
         );
-        Ok(())
+        current()
     };
     check()?;
     let raw = header.encode()?;
@@ -92,20 +101,34 @@ pub(super) async fn negotiate(
     connection: &Connection,
     link: &Link2,
 ) -> Result<()> {
+    negotiate_feature(handle, connection, link, false).await?;
+    if super::group_transfer::supports_group_files(connection) {
+        negotiate_feature(handle, connection, link, true).await?;
+    }
+    Ok(())
+}
+
+async fn negotiate_feature(
+    handle: &Handle2, connection: &Connection, link: &Link2, group: bool,
+) -> Result<()> {
     let owned = link.clone();
-    let offer = handle.call(move |owner| owner.offer_files(&owned)).await?;
+    let offer = handle.call(move |owner| owner.offer_files(&owned, group)).await?;
     let response = tokio::time::timeout_at(deadline(link), async {
         let (mut send, mut receive) = connection.open_bi().await?;
-        write_frame(&mut send, link, Header::Feature(offer.encode()?), &[]).await?;
+        let raw = offer.encode()?;
+        let header = if group { Header::GroupFeature(raw) } else { Header::Feature(raw) };
+        write_frame(&mut send, link, header, &[]).await?;
         read_frame(&mut receive, false).await
     })
     .await??;
-    let (Header::Feature(raw), _) = response else {
-        anyhow::bail!("File support reply")
+    let raw = match response {
+        (Header::Feature(raw), _) if !group => raw,
+        (Header::GroupFeature(raw), _) if group => raw,
+        _ => anyhow::bail!("File support reply"),
     };
     let owned = link.clone();
     handle
-        .call(move |owner| owner.finish_file_offer(&owned, FileFeatureProof1::decode(&raw)?))
+        .call(move |owner| owner.finish_file_offer(&owned, FileFeatureProof1::decode_for(&raw, group)?, group))
         .await?;
     Ok(())
 }
@@ -137,7 +160,7 @@ pub(super) async fn route(
                         });
                     }
                     FILE_LANE => drop((send, receive)),
-                    super::group_transfer::LANE if connection.alpn() == kilogram_protocol::groups_v1::ALPN => {
+                    super::group_transfer::LANE if super::group_transfer::supports_groups(connection) => {
                         if groups.is_empty() {
                             let handle = handle.clone();
                             let link = link.clone();
@@ -165,21 +188,28 @@ async fn serve(
 ) -> Result<()> {
     let (header, _) = read_frame(&mut receive, true).await?;
     match header {
-        Header::Feature(raw) => {
+        feature @ (Header::Feature(_) | Header::GroupFeature(_)) => {
+            let (raw, group) = match feature {
+                Header::Feature(raw) => (raw, false),
+                Header::GroupFeature(raw) => (raw, true),
+                _ => unreachable!(),
+            };
             let owned = link.clone();
             let proof = handle
                 .call(move |owner| {
-                    owner.finish_file_offer(&owned, FileFeatureProof1::decode(&raw)?)
+                    owner.finish_file_offer(&owned, FileFeatureProof1::decode_for(&raw, group)?, group)
                 })
                 .await?;
-            write_frame(&mut send, link, Header::Feature(proof.encode()?), &[]).await
+            let raw = proof.encode()?;
+            let header = if group { Header::GroupFeature(raw) } else { Header::Feature(raw) };
+            write_frame(&mut send, link, header, &[]).await
         }
         Header::Pull(request) => {
             let _permit = handle.file_serve.acquire().await?;
             let started = Instant::now();
             let owned = link.clone();
             let Some((io, object, descriptor, cancelled)) = handle
-                .call(move |owner| owner.serve_file(&owned, request))
+                .call_file(move |owner| owner.serve_file(&owned, request))
                 .await?
             else {
                 return write_frame(&mut send, link, Header::Unavailable(request), &[]).await;
@@ -199,7 +229,7 @@ async fn serve(
                 .await??;
             let owned = link.clone();
             handle
-                .call(move |owner| owner.file_link(&owned).map(|_| ()))
+                .call_file(move |owner| owner.file_link(&owned).map(|_| ()))
                 .await?;
             ensure!(!cancelled.load(Ordering::Acquire), "File copy removed");
             write_frame(
@@ -222,6 +252,13 @@ async fn serve(
                 .call(move |owner| owner.receive_file_ack(&owned, ack))
                 .await?;
             write_frame(&mut send, link, Header::AckStored(request), &[]).await
+        }
+        Header::GroupPull(request) => group_parts::serve(handle, link, &mut send, request).await,
+        Header::GroupVerified(ack) => {
+            let request = ack.data.request;
+            let owned = link.clone();
+            handle.call(move |owner| owner.receive_group_file_ack(&owned, ack)).await?;
+            write_frame(&mut send, link, Header::GroupAckStored(request), &[]).await
         }
         _ => anyhow::bail!("Unexpected incoming attachment frame"),
     }
@@ -271,7 +308,7 @@ async fn download_io_result<T>(
     };
     let link = link.clone();
     handle
-        .call(move |owner| {
+        .call_file(move |owner| {
             owner.file_link(&link)?;
             owner.note_file_problem(link.c, object, revision, reason)
         })
@@ -281,15 +318,23 @@ async fn download_io_result<T>(
 
 pub(super) async fn pull(handle: &Handle2, connection: &Connection, link: &Link2) -> Result<()> {
     let mut previous = None;
+    let mut previous_group = None;
+    let mut group_turn = false;
     loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
         ensure!(
             Instant::now() < link.deadline && link.valid.load(Ordering::Acquire),
             "File pull lease expired"
         );
+        if super::group_transfer::supports_group_files(connection) {
+            group_turn = !group_turn;
+            if group_turn && group_parts::pull_one(handle, connection, link, &mut previous_group).await? {
+                continue;
+            }
+        }
         let owned = link.clone();
         let Some((io, transfer)) = handle
-            .call(move |owner| owner.next_file_pull(&owned, previous))
+            .call_file(move |owner| owner.next_file_pull(&owned, previous))
             .await?
         else {
             continue;
@@ -304,7 +349,7 @@ pub(super) async fn pull(handle: &Handle2, connection: &Connection, link: &Link2
             let cancelled = transfer.cancelled;
             let owned = link.clone();
             handle
-                .call(move |owner| {
+                .call_file(move |owner| {
                     owner.file_link(&owned)?;
                     ensure!(
                         owner.file_copy(owned.c, object)?.revision == revision,
@@ -348,7 +393,7 @@ pub(super) async fn pull(handle: &Handle2, connection: &Connection, link: &Link2
                     if matches!(header, Header::Unavailable(echo) if echo == request) {
                         let owned = link.clone();
                         handle
-                            .call(move |owner| {
+                            .call_file(move |owner| {
                                 owner.file_link(&owned)?;
                                 owner.note_file_problem(
                                     owned.c,
@@ -409,7 +454,7 @@ pub(super) async fn pull(handle: &Handle2, connection: &Connection, link: &Link2
             };
             let owned = link.clone();
             handle
-                .call(move |owner| {
+                .call_file(move |owner| {
                     owner.file_link(&owned)?;
                     owner.change_file(change)
                 })

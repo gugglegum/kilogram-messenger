@@ -260,17 +260,22 @@ impl RouteConfig2 {
     }
 }
 pub async fn bind(config: &RouteConfig2) -> Result<Endpoint> {
-    bind_alpns(config, config.effective()?, false, false, false).await
+    bind_alpns(config, config.effective()?, false, false, false, false).await
 }
 /// Existing dialogs use negotiated ALPN to select their closed wire decoder.
 /// The fresh S4 entry point keeps its original single-ALPN behavior.
 pub async fn bind_existing(config: &RouteConfig2) -> Result<Endpoint> {
-    bind_alpns(config, config.effective()?, true, false, false).await
+    bind_alpns(config, config.effective()?, true, false, false, false).await
 }
 pub async fn bind_fresh(config: &FreshRoute2) -> Result<Endpoint> {
     bind_fresh_with_files(config, false).await
 }
 pub async fn bind_fresh_with_files(config: &FreshRoute2, files: bool) -> Result<Endpoint> {
+    bind_fresh_with_group_files(config, files, false).await
+}
+
+pub async fn bind_fresh_with_group_files(config: &FreshRoute2, files: bool, group_files: bool) -> Result<Endpoint> {
+    ensure!(!group_files || files, "Group files require the shared file lane");
     if config.internet {
         let endpoint = Endpoint::builder(presets::N0)
             .clear_address_lookup()
@@ -289,7 +294,7 @@ pub async fn bind_fresh_with_files(config: &FreshRoute2, files: bool) -> Result<
                 .as_ref()
                 .context("Internet relay")?
                 .parse::<RelayUrl>()?]))
-            .alpns(alpns(false, files))
+            .alpns(alpns(false, files, group_files))
             .bind()
             .await?;
         // Direct IP remains usable while a relay is unavailable. Iroh keeps
@@ -302,6 +307,7 @@ pub async fn bind_fresh_with_files(config: &FreshRoute2, files: bool) -> Result<
         false,
         config.lan().is_some(),
         files,
+        group_files,
     )
     .await?;
     if let Err(error) = config.advertisement(&endpoint) {
@@ -310,12 +316,15 @@ pub async fn bind_fresh_with_files(config: &FreshRoute2, files: bool) -> Result<
     }
     Ok(endpoint)
 }
-fn alpns(existing: bool, files: bool) -> Vec<Vec<u8>> {
+fn alpns(existing: bool, files: bool, group_files: bool) -> Vec<Vec<u8>> {
     let mut list = vec![wire::ALPN.to_vec()];
     if existing { list.push(kilogram_protocol::ordered_dialog_v1::ALPN.to_vec()); }
     if files {
         list.push(kilogram_protocol::attachments_v1::ALPN.to_vec());
         list.push(kilogram_protocol::groups_v1::ALPN.to_vec());
+    }
+    if group_files {
+        list.insert(0, kilogram_protocol::group_files_v1::ALPN.to_vec());
     }
     list
 }
@@ -325,6 +334,7 @@ async fn bind_alpns(
     existing: bool,
     lan: bool,
     files: bool,
+    group_files: bool,
 ) -> Result<Endpoint> {
     let mut builder = Endpoint::builder(presets::Minimal)
         .clear_address_lookup()
@@ -337,7 +347,7 @@ async fn bind_alpns(
                 .receive_window((4_u32 * 1024 * 1024).into())
                 .build(),
         )
-        .alpns(alpns(existing, files));
+        .alpns(alpns(existing, files, group_files));
     if lan {
         builder = builder
             .portmapper_config(PortmapperConfig::Disabled)
@@ -366,8 +376,10 @@ async fn bind_alpns(
 }
 
 pub fn binding(connection: &Connection, local: Id, dialer: bool) -> Result<Id> {
-    ensure!(connection.alpn() == wire::ALPN || connection.alpn() == kilogram_protocol::attachments_v1::ALPN
-        || connection.alpn() == kilogram_protocol::groups_v1::ALPN, "unsupported OD2 ALPN");
+    let protocol = connection.alpn();
+    let groups = protocol == kilogram_protocol::groups_v1::ALPN || protocol == kilogram_protocol::group_files_v1::ALPN;
+    ensure!(protocol == wire::ALPN || protocol == kilogram_protocol::attachments_v1::ALPN
+        || groups, "unsupported OD2 ALPN");
     let remote = *connection.remote_id().as_bytes();
     let (a, b) = if dialer {
         (local, remote)
@@ -376,8 +388,8 @@ pub fn binding(connection: &Connection, local: Id, dialer: bool) -> Result<Id> {
     };
     let mut material = [0; 32];
     let mut context = wire::exporter_context(a, b)?;
-    if connection.alpn() == kilogram_protocol::groups_v1::ALPN {
-        context.extend_from_slice(kilogram_protocol::groups_v1::ALPN);
+    if groups {
+        context.extend_from_slice(protocol);
     }
     connection
         .export_keying_material(

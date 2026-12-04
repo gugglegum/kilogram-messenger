@@ -222,6 +222,7 @@ pub struct Owner2 {
     pub(super) device: DeviceIdentity,
     pub(super) encryption: DeviceEncryptionIdentity,
     pub(super) leases: [Option<Lease2>; MAX_CONTEXTS],
+    pub(super) group_file_claims: [Option<kilogram_protocol::attachments_v1::FeatureClaims>; MAX_CONTEXTS],
     pub(super) route: FreshRoute2,
     pub(super) lan_endpoint: Option<Endpoint>,
     #[cfg(test)]
@@ -336,6 +337,7 @@ impl Owner2 {
             device,
             encryption,
             leases: std::array::from_fn(|_| None),
+            group_file_claims: [None; MAX_CONTEXTS],
             route,
             lan_endpoint: None,
             enabled,

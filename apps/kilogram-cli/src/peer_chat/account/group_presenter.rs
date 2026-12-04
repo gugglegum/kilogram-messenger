@@ -1,6 +1,6 @@
 use super::*;
 use crate::ordered_dialog::runtime2::group_presenter_barrier;
-use crate::peer_chat::desktop::{GroupAction, GroupCommand, GroupEdit, GroupsView, PresentedGroup};
+use crate::peer_chat::desktop::{GroupAction, GroupCommand, GroupEdit, GroupFileAction, GroupsView, PresentedGroup};
 use kilogram_first_dialog::composer::{GroupDraft, GroupIntent};
 
 pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
@@ -88,10 +88,14 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
                     .as_ref()
                     .and_then(|(_, id, _)| catalogue.groups.iter().find(|card| &card.id == id))
                     .map(|card| card.revision);
+                let live_files = selection.as_ref().and_then(|(_, id, _)| {
+                    catalogue.groups.iter().find(|card| &card.id == id)
+                }).is_some_and(|card| card.files_ready || !card.imports.is_empty() || !card.exports.is_empty());
                 port.group_refresh(Some(catalogue), None);
                 if let Some((generation, id, current)) = selection
                     && older.as_ref().is_none_or(|(shown, _)| *shown != generation)
-                    && (force || revision != current.as_ref().map(|page| page.revision))
+                    && (force || live_files || current.as_ref().is_some_and(|page| page.rows.iter().any(|row| row.file.is_some()))
+                        || revision != current.as_ref().map(|page| page.revision))
                 {
                     let _read = page(&host, &port, generation, &id, None).await;
                 }
@@ -212,6 +216,7 @@ async fn apply(
             );
             return Ok("Вложения в группах пока недоступны".into());
         }
+        GroupAction::File(action) => return file_action(host, raw, action).await,
         GroupAction::Send(_) => anyhow::bail!("Исходный черновик не был закреплён"),
         GroupAction::Archive => anyhow::bail!("Архив не выбран"),
         GroupAction::CheckSend | GroupAction::ResumeSend | GroupAction::KeepDraft => {
@@ -238,6 +243,82 @@ async fn apply(
     raw["op"] = json!(op);
     host.client.command(raw).await?;
     Ok(success.into())
+}
+
+async fn file_action(host: &Host, mut raw: Value, action: GroupFileAction) -> Result<String> {
+    let (op, notice) = match action {
+        GroupFileAction::Import(path) => {
+            raw["path"] = json!(path);
+            ("group-file-import", "Подготавливаю файл…")
+        }
+        GroupFileAction::Forward { object, revision, target, head } => {
+            raw["object"] = json!(object);
+            raw["revision"] = json!(revision);
+            raw["target"] = json!(target);
+            raw["target_head"] = json!(head);
+            ("group-file-forward", "Подготавливаю новую копию для выбранной группы…")
+        }
+        GroupFileAction::Send { object, revision, request } => {
+            raw["object"] = json!(object);
+            raw["revision"] = json!(revision);
+            raw["request"] = json!(artifact::hex(&request));
+            raw["op"] = json!("group-file-send");
+            let submitted = host.client.command(raw.clone()).await;
+            raw["op"] = json!("group-file-status");
+            raw["expected"] = submitted.as_ref().map_or(Value::Null, |row| row["event"].clone());
+            let status = host.client.command(raw).await.context("Исходная отправка файла не подтверждена")?;
+            if status["event"].is_string() {
+                return Ok("Исходный файл поставлен в очередь".into());
+            }
+            submitted?;
+            anyhow::bail!("Результат отправки файла ещё не подтверждён");
+        }
+        GroupFileAction::Reconcile { object, revision, request, origin, cancel } => {
+            raw["object"] = json!(object);
+            raw["revision"] = json!(revision);
+            raw["request"] = json!(artifact::hex(&request));
+            raw["head"] = json!(origin);
+            if cancel {
+                ("group-file-cancel-intent", "Исходное намерение отменено, локальная копия сохранена")
+            } else {
+                raw["op"] = json!("group-file-status");
+                let status = host.client.command(raw).await?;
+                return Ok(if status["event"].is_string() {
+                    "Исходный файл поставлен в очередь".into()
+                } else {
+                    "Отправка пока не зафиксирована".into()
+                });
+            }
+        }
+        GroupFileAction::Download { event, revision, paused } => {
+            raw["event"] = json!(event);
+            raw["revision"] = json!(revision);
+            raw["paused"] = json!(paused);
+            ("group-file-download", if paused { "Скачивание приостановлено" } else { "Скачивание запрошено" })
+        }
+        GroupFileAction::Retire { object, revision } => {
+            raw["object"] = json!(object);
+            raw["revision"] = json!(revision);
+            ("group-file-retire", "Удаляю локальную копию…")
+        }
+        GroupFileAction::Export { event, object, revision, id, path, conflict } => {
+            raw["event"] = json!(event);
+            raw["object"] = json!(object);
+            raw["revision"] = json!(revision);
+            raw["id"] = json!(id);
+            raw["path"] = json!(path);
+            raw["conflict"] = json!(conflict);
+            ("group-file-export", "Сохраняю файл…")
+        }
+        GroupFileAction::ExportAcknowledge { id, manual } => {
+            raw["id"] = json!(id);
+            raw["manual"] = json!(manual);
+            ("group-file-export-ack", "")
+        }
+    };
+    raw["op"] = json!(op);
+    host.client.command(raw).await?;
+    Ok(notice.into())
 }
 
 async fn archive(host: &Host, port: &Port, shown: &PresentedGroup) -> Result<String> {

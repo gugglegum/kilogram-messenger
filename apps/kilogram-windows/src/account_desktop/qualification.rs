@@ -85,6 +85,11 @@ enum Command {
         widget: String,
         id: u64,
     },
+    ScrollGroupHistory {
+        widget: String,
+        id: u64,
+        points: i16,
+    },
     Text {
         widget: String,
         id: u64,
@@ -401,6 +406,27 @@ impl Qualification {
                         modifiers: Default::default(),
                     },
                 ]);
+            }
+            Command::ScrollGroupHistory { widget, id, points } => {
+                ensure!(
+                    widget.starts_with("group-file:") || widget.starts_with("group-row:"),
+                    "Scroll requires a displayed group history anchor"
+                );
+                let anchor = self.widgets.get(&widget).context("No displayed group history anchor")?;
+                ensure!(
+                    anchor.id.value() == id && anchor.eligible_center && (1..=240).contains(&points.unsigned_abs()),
+                    "Group history scroll geometry changed or exceeded bounds"
+                );
+                isolate_modeled_motion(input);
+                input.events.extend([
+                    egui::Event::PointerMoved(anchor.rect.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, f32::from(points)),
+                        modifiers: Default::default(),
+                    },
+                ]);
+                self.inspect = Some(seq);
             }
             Command::Text { widget, id, text, replace } => {
                 ensure!(text.len() <= 16383, "Text input bound");

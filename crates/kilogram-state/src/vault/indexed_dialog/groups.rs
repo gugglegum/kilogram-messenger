@@ -1,6 +1,6 @@
 //! Group records share the authenticated Vault and its one writer.
 use super::{contacts_root::ACCOUNT_OWNER, *};
-use kilogram_protocol::groups_v1 as group;
+use kilogram_protocol::{group_files_v1 as files, groups_v1 as group};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use zeroize::Zeroize;
@@ -187,14 +187,92 @@ impl Record {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Application {
+    Text(group::Signed<group::Event>),
+    File(group::Signed<files::FileEvent>),
+}
+
+#[derive(Clone, Copy)]
+pub struct EventHeader<'a> {
+    pub group: Id,
+    pub head: group::Head,
+    pub member: Id,
+    pub request: group::RequestId,
+    pub author: Id,
+    pub sequence: u32,
+    pub previous: Option<Id>,
+    pub parents: &'a [Id],
+}
+
+impl Application {
+    pub fn header(&self) -> EventHeader<'_> {
+        match self {
+            Self::Text(event) => EventHeader {
+                group: event.data.group,
+                head: event.data.head,
+                member: event.data.member,
+                request: event.data.request,
+                author: event.author,
+                sequence: event.data.sequence,
+                previous: event.data.previous,
+                parents: &event.data.parents,
+            },
+            Self::File(event) => EventHeader {
+                group: event.data.scope.group,
+                head: event.data.scope.origin,
+                member: event.data.scope.author.member,
+                request: event.data.request,
+                author: event.author,
+                sequence: event.data.sequence,
+                previous: event.data.previous,
+                parents: &event.data.parents,
+            },
+        }
+    }
+
+    pub fn id(&self) -> group::Result<Id> {
+        match self {
+            Self::Text(event) => group::event_id(event),
+            Self::File(event) => files::event_id(event),
+        }
+    }
+}
+
+impl From<group::Signed<group::Event>> for Application {
+    fn from(event: group::Signed<group::Event>) -> Self {
+        Self::Text(event)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyHistory<T> {
+    event: group::Signed<T>,
+    height: u32,
+    waiting: bool,
+    deliveries: group::Limited<(group::Peer, group::Delivery), { group::MEMBERS }>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct History {
-    pub event: group::Signed<group::Event>,
+    pub event: Application,
     pub height: u32,
     pub waiting: bool,
     pub deliveries: group::Limited<(group::Peer, group::Delivery), { group::MEMBERS }>,
 }
 impl History {
+    fn decode(raw: &[u8], file: bool) -> Result<Self> {
+        let (event, height, waiting, deliveries) = if file {
+            let row: LegacyHistory<files::FileEvent> = decode(raw)?;
+            (Application::File(row.event), row.height, row.waiting, row.deliveries)
+        } else {
+            let row: LegacyHistory<group::Event> = decode(raw)?;
+            (Application::Text(row.event), row.height, row.waiting, row.deliveries)
+        };
+        Ok(Self { event, height, waiting, deliveries })
+    }
+
     fn unconfirmed(&self) -> u32 {
         self.deliveries
             .iter()
@@ -296,14 +374,41 @@ fn request_key(id: Id, request: group::RequestId) -> Result<Key> {
     )
 }
 
-fn sequence_key(event: &group::Event) -> Result<Key> {
+fn application_original(header: EventHeader<'_>) -> Id {
+    let mut bytes = [0; 80];
+    bytes[..32].copy_from_slice(&header.head.id);
+    bytes[32..64].copy_from_slice(&header.member);
+    bytes[64..].copy_from_slice(&header.request);
+    group::digest(b"application-original-v1", &bytes)
+}
+
+fn legacy_originals_key(group: Id) -> Result<Key> {
+    scoped(Namespace::GroupHistory, group, group::digest(b"legacy-originals-v1", &group))
+}
+
+fn application_original_key(header: EventHeader<'_>) -> Result<Key> {
+    scoped(Namespace::GroupHistory, header.group, application_original(header))
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyOriginals {
+    head: group::Head,
+    originals: group::Limited<Id, { HISTORY_LIMIT + GAP_LIMIT }>,
+}
+
+fn history_key(id: Id, event: Id, file: bool) -> Result<Key> {
+    let event = if file { group::digest(b"vault-file-history-v1", &event) } else { event };
+    scoped(Namespace::GroupHistory, id, event)
+}
+
+fn sequence_key(group_id: Id, head: group::Head, member: Id, sequence: u32) -> Result<Key> {
     let mut scope = Vec::with_capacity(32 + 32 + 4);
-    scope.extend_from_slice(&event.head.id);
-    scope.extend_from_slice(&event.member);
-    scope.extend_from_slice(&event.sequence.to_be_bytes());
+    scope.extend_from_slice(&head.id);
+    scope.extend_from_slice(&member);
+    scope.extend_from_slice(&sequence.to_be_bytes());
     scoped(
         Namespace::GroupHistory,
-        event.group,
+        group_id,
         group::digest(b"vault-sequence", &scope),
     )
 }
@@ -336,7 +441,17 @@ impl RuntimeRepository {
         })
     }
 
-    fn read_groups<T>(
+    pub fn group_files_layout(&self) -> Result<Layout> {
+        let mut layout = self.groups_layout()?;
+        layout.upgrade = self.store.root.contacts.as_ref().and_then(|r| r.group_file_upgrade.clone());
+        Ok(layout)
+    }
+
+    pub fn group_files_ready(&self) -> bool {
+        !self.store.poisoned && self.store.root.layout == RootLayout::RuntimeGroupFiles11
+    }
+
+    pub(super) fn read_groups<T>(
         &self,
         read: impl FnOnce(
             &mut Work<
@@ -349,7 +464,7 @@ impl RuntimeRepository {
         if self.store.poisoned {
             return Err(Error::ReopenRequired);
         }
-        if self.store.root.layout != RootLayout::RuntimeGroups10 {
+        if !self.store.root.layout.supports_groups() {
             return Err(Error::UnsupportedRuntimeProfile);
         }
         let tx = self.store.vault.database.begin_read().map_err(db)?;
@@ -398,9 +513,9 @@ impl RuntimeRepository {
         self.read_groups(|work| {
             ids.iter()
                 .map(|event| {
-                    work.get(scoped(Namespace::GroupHistory, id, *event)?)?
+                    work.application_history(id, *event)?
+                        .map(|(_, row)| row)
                         .ok_or(Error::Conflict)
-                        .and_then(|bytes| decode(&bytes))
                 })
                 .collect()
         })
@@ -408,9 +523,7 @@ impl RuntimeRepository {
 
     pub fn group_event(&self, id: Id, event: Id) -> Result<Option<History>> {
         self.read_groups(|work| {
-            work.get(scoped(Namespace::GroupHistory, id, event)?)?
-                .map(|bytes| decode(&bytes))
-                .transpose()
+            Ok(work.application_history(id, event)?.map(|(_, row)| row))
         })
     }
 
@@ -428,8 +541,14 @@ impl RuntimeRepository {
     }
 
     pub fn group_sequence(&self, event: &group::Event) -> Result<Option<Id>> {
+        self.group_sequence_at(event.group, event.head, event.member, event.sequence)
+    }
+
+    pub fn group_sequence_at(
+        &self, group: Id, head: group::Head, member: Id, sequence: u32,
+    ) -> Result<Option<Id>> {
         self.read_groups(|work| {
-            work.get(sequence_key(event)?)?
+            work.get(sequence_key(group, head, member, sequence)?)?
                 .as_deref()
                 .map(decode)
                 .transpose()
@@ -456,6 +575,20 @@ impl RuntimeRepository {
 impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [u8], &'static [u8]>>
     Work<'_, N, V>
 {
+    pub(super) fn application_history(&mut self, group: Id, event: Id) -> Result<Option<(Key, History)>> {
+        for file in [false, true] {
+            let key = history_key(group, event, file)?;
+            if let Some(raw) = self.get(key)? {
+                let row = History::decode(&raw, file)?;
+                if row.event.header().group != group || row.event.id().ok() != Some(event) {
+                    return Err(Error::Integrity("group history binding"));
+                }
+                return Ok(Some((key, row)));
+            }
+        }
+        Ok(None)
+    }
+
     fn group_ids(&mut self) -> Result<group::Limited<Id, RECORD_LIMIT>> {
         decode(
             &self
@@ -483,6 +616,9 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
     }
 
     pub(super) fn group_archive_check(&mut self, operation: Archive) -> Result<()> {
+        if !self.group_files_archivable(operation.id, operation.reclaim)? {
+            return Err(Error::PolicyRejected("Group archive still owns file copies"));
+        }
         let record = self.group_record(operation.id)?.ok_or(Error::Conflict)?;
         if record.head != operation.head || record.revision != operation.revision {
             return Err(Error::StaleGeneration);
@@ -518,18 +654,22 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 .take(ARCHIVE_BATCH)
                 .collect();
             for event in &events {
-                let destination = scoped(Namespace::GroupHistory, id, *event)?;
-                let row: History = decode(&self.get(destination)?.ok_or(Error::Conflict)?)?;
+                let (destination, row) = self.application_history(id, *event)?.ok_or(Error::Conflict)?;
                 if row.unconfirmed() != 0 {
                     return Err(Error::Integrity("unresolved group archive row"));
                 }
-                let request = request_key(id, row.event.data.request)?;
+                let header = row.event.header();
+                let request = request_key(id, header.request)?;
                 if let Some(raw) = self.get(request)?
                     && decode::<RequestReceipt>(&raw)?.event == *event
                 {
                     self.remove(request)?;
                 }
-                self.remove(sequence_key(&row.event.data)?)?;
+                self.remove(sequence_key(id, header.head, header.member, header.sequence)?)?;
+                self.forget_application_original(header, *event)?;
+                if matches!(&row.event, Application::File(_)) {
+                    self.remove_group_file_history(id, *event)?;
+                }
                 self.remove(destination)?;
             }
             record
@@ -549,6 +689,11 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 .transitions
                 .retain(|(_, _, digest)| !transitions.contains(digest));
             if record.events.is_empty() && record.gaps.is_empty() && record.transitions.is_empty() {
+                self.remove_group_file_epoch(id)?;
+                let originals = legacy_originals_key(id)?;
+                if self.get(originals)?.is_some() {
+                    self.remove(originals)?;
+                }
                 let mut ids = self.group_ids()?;
                 ids.retain(|entry| *entry != id);
                 self.put(index_key()?, &encode(&ids)?, 0, true)?;
@@ -577,11 +722,73 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         self.put(index_key()?, &encode(&Vec::<Id>::new())?, 0, true)
     }
 
+    pub(super) fn preserve_legacy_group_originals(&mut self) -> Result<()> {
+        for id in self.group_ids()?.into_vec() {
+            let record = self.group_record(id)?.ok_or(Error::Integrity("missing group"))?;
+            let mut originals = BTreeSet::new();
+            let active_positions = record.events.iter().filter(|position| position.epoch == record.head.epoch)
+                .map(|position| position.event).chain(record.gaps.iter().copied());
+            for event in active_positions {
+                let (_, history) = self.application_history(id, event)?.ok_or(Error::Integrity("missing group history"))?;
+                let header = history.event.header();
+                if header.head == record.head {
+                    originals.insert(application_original(header));
+                }
+            }
+            if !originals.is_empty() {
+                let originals = group::Limited::new(originals.into_iter().collect())
+                    .map_err(|_| Error::Bound("legacy group originals"))?;
+                let retained = LegacyOriginals { head: record.head, originals };
+                self.put(legacy_originals_key(id)?, &encode(&retained)?, 0, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn track_application_original(&mut self, row: &History, event: Id) -> Result<()> {
+        if self.root.layout != RootLayout::RuntimeGroupFiles11 {
+            return Ok(());
+        }
+        let header = row.event.header();
+        let key = application_original_key(header)?;
+        if let Some(raw) = self.get(key)? {
+            if decode::<Id>(&raw)? != event {
+                return Err(Error::Conflict);
+            }
+            return Ok(());
+        }
+        if matches!(&row.event, Application::File(_))
+            && let Some(raw) = self.get(legacy_originals_key(header.group)?)?
+        {
+            let legacy: LegacyOriginals = decode(&raw)?;
+            if legacy.head == header.head && legacy.originals.binary_search(&application_original(header)).is_ok() {
+                return Err(Error::Conflict);
+            }
+        }
+        self.put(key, &encode(&event)?, 0, true)
+    }
+
+    fn forget_application_original(&mut self, header: EventHeader<'_>, event: Id) -> Result<()> {
+        let key = application_original_key(header)?;
+        if self.root.layout == RootLayout::RuntimeGroupFiles11
+            && let Some(raw) = self.get(key)?
+            && decode::<Id>(&raw)? == event
+        {
+            self.remove(key)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn group_check(&mut self, operation: &Apply) -> Result<()> {
-        if self.root.layout != RootLayout::RuntimeGroups10 {
+        if !self.root.layout.supports_groups() {
             return Err(Error::UnsupportedRuntimeProfile);
         }
         let record = &operation.record;
+        if self.root.layout != RootLayout::RuntimeGroupFiles11 && operation.history.iter()
+            .any(|row| matches!(&row.event, Application::File(_)))
+        {
+            return Err(Error::UnsupportedRuntimeProfile);
+        }
         record.validate()?;
         let prior = self.group_record(record.id())?;
         if record.phase == Phase::Retiring
@@ -669,13 +876,16 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             }
         }
         for event in &operation.history {
-            if event.event.data.group != id || event.event.data.text.len() > group::MAX_TEXT {
+            let header = event.event.header();
+            if header.group != id
+                || matches!(&event.event, Application::Text(text) if text.data.text.len() > group::MAX_TEXT)
+            {
                 return Err(Error::Bound("group event"));
             }
-            let event_id =
-                group::event_id(&event.event).map_err(|_| Error::Bound("group event ID"))?;
+            let event_id = event.event.id().map_err(|_| Error::Bound("group event ID"))?;
+            self.track_application_original(event, event_id)?;
             let position = Position {
-                epoch: event.event.data.head.epoch,
+                epoch: header.head.epoch,
                 height: event.height,
                 event: event_id,
             };
@@ -686,10 +896,9 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             } {
                 return Err(Error::Conflict);
             }
-            let destination = scoped(Namespace::GroupHistory, id, event_id)?;
-            if let Some(raw) = self.get(destination)? {
-                let previous: History = decode(&raw)?;
-                if previous.event != event.event {
+            let destination = history_key(id, event_id, matches!(event.event, Application::File(_)))?;
+            if let Some((existing, previous)) = self.application_history(id, event_id)? {
+                if existing != destination || previous.event != event.event {
                     return Err(Error::Conflict);
                 }
                 operation.record.unconfirmed = operation
@@ -703,7 +912,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 .unconfirmed
                 .checked_add(event.unconfirmed())
                 .ok_or(Error::Bound("group delivery count"))?;
-            let sequence = sequence_key(&event.event.data)?;
+            let sequence = sequence_key(id, header.head, header.member, header.sequence)?;
             if let Some(raw) = self.get(sequence)? {
                 if decode::<Id>(&raw)? != event_id {
                     return Err(Error::Conflict);
@@ -714,15 +923,19 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             self.put(destination, &encode(event)?, 0, true)?;
         }
         for event in operation.abandoned {
-            let destination = scoped(Namespace::GroupHistory, id, event)?;
-            let previous: History = decode(&self.get(destination)?.ok_or(Error::Conflict)?)?;
+            let (destination, previous) = self.application_history(id, event)?.ok_or(Error::Conflict)?;
+            let header = previous.event.header();
             if !previous.waiting
                 || operation.record.gaps.contains(&event)
-                || previous.event.data.head == operation.record.head
+                || header.head == operation.record.head
             {
                 return Err(Error::Conflict);
             }
-            self.remove(sequence_key(&previous.event.data)?)?;
+            self.remove(sequence_key(id, header.head, header.member, header.sequence)?)?;
+            self.forget_application_original(header, event)?;
+            if matches!(&previous.event, Application::File(_)) {
+                self.remove_group_file_history(id, event)?;
+            }
             self.remove(destination)?;
             operation.record.unconfirmed = operation
                 .record
@@ -732,13 +945,14 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         }
         if let Some(request) = operation.request {
             let row = operation.history.iter().find(|row| {
-                row.event.data.request == request.id
-                    && group::event_id(&row.event).ok() == Some(request.event)
+                let header = row.event.header();
+                header.request == request.id
+                    && row.event.id().ok() == Some(request.event)
                     && operation
                         .record
                         .local
                         .as_ref()
-                        .is_some_and(|own| own.data.id == row.event.data.member)
+                        .is_some_and(|own| own.data.id == header.member)
             });
             let destination = request_key(id, request.id)?;
             if row.is_none() || self.get(destination)?.is_some() {
@@ -747,8 +961,8 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             self.put(destination, &encode(&request)?, 0, true)?;
         }
         for update in operation.delivery {
-            let destination = scoped(Namespace::GroupHistory, id, update.event)?;
-            let mut row: History = decode(&self.get(destination)?.ok_or(Error::Conflict)?)?;
+            let (destination, mut row) =
+                self.application_history(id, update.event)?.ok_or(Error::Conflict)?;
             let before = row.unconfirmed();
             let (_, state) = row
                 .deliveries

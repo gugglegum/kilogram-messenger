@@ -380,11 +380,30 @@ impl WorkingMls {
         own: &group::Signed<group::Leaf>,
         event: &group::Signed<group::Event>,
     ) -> Result<Vec<u8>> {
-        let mut mls = self.group()?;
-        ensure!(self.current_head(&mls)? == event.data.head, "MLS text head");
         let data = Zeroizing::new(group::encode(event, group::MAX_APPLICATION)?);
+        self.encrypt_application(own, event.data.head, &data)
+    }
+
+    pub fn encrypt_file(
+        &self,
+        own: &group::Signed<group::Leaf>,
+        event: &group::Signed<kilogram_protocol::group_files_v1::FileEvent>,
+        descriptor: &kilogram_protocol::group_files_v1::GroupFileDescriptor,
+    ) -> Result<Vec<u8>> {
+        let data = kilogram_protocol::group_files_v1::encode_application(event, descriptor)?;
+        self.encrypt_application(own, event.data.scope.origin, &data)
+    }
+
+    fn encrypt_application(
+        &self,
+        own: &group::Signed<group::Leaf>,
+        expected: group::Head,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut mls = self.group()?;
+        ensure!(self.current_head(&mls)? == expected, "MLS application head");
         let message = mls
-            .create_message(&self.provider, &self.signer(&own.data)?, &data)
+            .create_message(&self.provider, &self.signer(&own.data)?, data)
             .map_err(|_| anyhow!("MLS application send"))?;
         tls_encode(&message, group::MAX_APPLICATION)
     }
@@ -395,6 +414,48 @@ impl WorkingMls {
         expected: group::Head,
         bytes: &[u8],
     ) -> Result<group::Signed<group::Event>> {
+        let data = self.decrypt_application(sender, expected, bytes)?;
+        let event: group::Signed<group::Event> = group::decode(&data, group::MAX_APPLICATION)?;
+        event.verify(
+            sender.data.peer.device,
+            group::EVENT,
+            group::MAX_APPLICATION,
+        )?;
+        ensure!(
+            event.data.group == self.id
+                && event.data.head == expected
+                && event.data.member == sender.data.id,
+            "Signed event scope"
+        );
+        Ok(event)
+    }
+
+    pub fn decrypt_file(
+        &self,
+        sender: &group::Signed<group::Leaf>,
+        expected: group::Head,
+        roster: &group::Roster,
+        bytes: &[u8],
+    ) -> Result<(
+        group::Signed<kilogram_protocol::group_files_v1::FileEvent>,
+        kilogram_protocol::group_files_v1::GroupFileDescriptor,
+        kilogram_protocol::group_files_v1::Audience,
+    )> {
+        use kilogram_protocol::group_files_v1::{self as file, FileEvent, GroupFileScope};
+        let data = self.decrypt_application(sender, expected, bytes)?;
+        let (event, descriptor) = file::decode_application(&data)?;
+        let (scope, audience) = GroupFileScope::from_roster(expected, sender, roster)?;
+        ensure!(scope.group == self.id, "MLS file group");
+        FileEvent::verify(&event, scope, &descriptor)?;
+        Ok((event, descriptor, audience))
+    }
+
+    fn decrypt_application(
+        &self,
+        sender: &group::Signed<group::Leaf>,
+        expected: group::Head,
+        bytes: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let mut mls = self.group()?;
         ensure!(self.current_head(&mls)? == expected, "MLS receive head");
         let message = mls
@@ -409,20 +470,7 @@ impl WorkingMls {
         else {
             anyhow::bail!("Expected MLS application message");
         };
-        let data = Zeroizing::new(application.into_bytes());
-        let event: group::Signed<group::Event> = group::decode(&data, group::MAX_APPLICATION)?;
-        event.verify(
-            sender.data.peer.device,
-            group::EVENT,
-            group::MAX_APPLICATION,
-        )?;
-        ensure!(
-            event.data.group == self.id
-                && event.data.head == expected
-                && event.data.member == sender.data.id,
-            "Signed event scope"
-        );
-        Ok(event)
+        Ok(Zeroizing::new(application.into_bytes()))
     }
 }
 

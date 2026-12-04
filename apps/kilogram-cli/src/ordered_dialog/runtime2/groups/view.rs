@@ -23,6 +23,7 @@ impl Owner2 {
         let clock_floor = self.group_clock_floor(account.wall_high_water);
         let deadline_wall = now().ok().filter(|wall| *wall >= clock_floor);
         let mut cards = Vec::new();
+        let copies = self.repository.group_file_copies()?;
         for mut record in self.repository.group_records()? {
             if let Some(wall) = deadline_wall
                 && let Some(updated) = self.reconcile_group_deadlines(&record, wall)?
@@ -63,7 +64,7 @@ impl Owner2 {
                             lease.valid.load(std::sync::atomic::Ordering::Acquire)
                                 && std::time::Instant::now() < lease.deadline
                         }) {
-                            Some(lease) if lease.connection.alpn() == group::ALPN => "Ready",
+                            Some(lease) if super::super::group_transfer::supports_groups(&lease.connection) => "Ready",
                             Some(_) => "Unsupported",
                             None => "Waiting",
                         }
@@ -74,11 +75,34 @@ impl Owner2 {
                     "local":own(member.data.peer),"route":route})
                 })
                 .collect::<Vec<_>>();
+            let files_ready = self.group_file_scope(record.id(), record.head).is_ok();
+            let mut imports = Vec::new();
+            for copy in copies.iter().filter(|copy| copy.scope.group == record.id() && copy.state.event().is_none()) {
+                use db::group_attachments::State;
+                let info = self.repository.group_file_draft(copy.object)?.map(|file| file.descriptor()).transpose()?;
+                let original = self.repository.group_file_intent(copy.object)?;
+                let status = match copy.state {
+                    State::Ready if copy.scope.origin == record.head => "ready",
+                    State::Ready => "stale",
+                    State::Importing if self.file_outcome(copy.object) == Some("preparing") => "preparing",
+                    State::Importing => "interrupted",
+                    State::Retiring { cleanup_failed: true, .. } => "cleanup",
+                    _ => "retiring",
+                };
+                imports.push(json!({"object":hex(&copy.object),"revision":copy.revision,
+                    "name":info.as_ref().map(|descriptor| descriptor.metadata.name()),"size":copy.size,
+                    "status":status,"origin":copy.scope.origin,"original":original.map(|intent| hex(&intent.request))}));
+            }
+            let exports = self.repository.group_exports(record.id())?.into_iter().map(|export| {
+                json!({"id":hex(&export.id),"destination":export.destination,"result":export.result })
+            }).collect::<Vec<_>>();
             cards.push(json!({
                 "id":hex(&record.id()),"title":record.genesis.data.title,"head":record.head,
                 "phase":record.phase,"revision":record.revision,"creator":identity(record.genesis.data.creator),
                 "is_creator":own(record.genesis.data.creator),"members":members,"invitation":invitation,
-                "waiting":record.gaps.len(), "can_archive":record.can_archive(),
+                "waiting":record.gaps.len(), "can_archive":record.can_archive() && self.repository.can_archive_group_files(record.id())?,
+                "files_ready":files_ready,"imports":imports,"exports":exports,
+                "file_import_notice":self.group_import_notice(record.id()),
             }));
         }
         Ok(json!({"supported":true,"groups":cards,"resources":self.resources.snapshot()}))
@@ -111,14 +135,25 @@ impl Owner2 {
             .map(|row| row.event)
             .collect::<Vec<_>>();
         let history = self.repository.group_history(id, &visible)?;
+        let copies = self.repository.group_file_copies()?;
         let mut rows = Vec::new();
         let mut used = 0;
         let mut first = end;
         for (id, row) in visible.iter().zip(history).rev() {
+            let header = row.event.header();
+            let text = match &row.event {
+                Application::Text(event) => event.data.text.as_str(),
+                Application::File(_) => "",
+            };
+            let file = if matches!(&row.event, Application::File(_)) {
+                Some(self.group_file_card(&record, *id, &copies)?)
+            } else {
+                None
+            };
             let json = json!({
-                "id":hex(id),"head":row.event.data.head,"author":hex(&row.event.author),
-                "height":row.height,"waiting":row.waiting,"text":row.event.data.text,
-                "request":hex(&row.event.data.request),
+                "id":hex(id),"head":header.head,"author":hex(&header.author),
+                "height":row.height,"waiting":row.waiting,"text":text,
+                "request":hex(&header.request),"file":file,
                 "delivery":row.deliveries.iter().map(|(peer,state)| {
                     let wire = record.debts.iter().find(|debt|debt.event == Some(*id) && debt.target == *peer);
                     json!({"peer":identity(*peer),"state":state,"wire":wire.map(|debt|hex(&debt.wire_id))})
@@ -140,6 +175,45 @@ impl Owner2 {
             json!({"id":hex(&id),"head":record.head,"revision":record.revision,
             "rows":rows,"older":(first != 0 && first != end).then(||hex(&record.events[first].event))}),
         )
+    }
+
+    fn group_file_card(&self, record: &Record, event: Id, copies: &[db::group_attachments::Copy]) -> Result<Value> {
+        use db::group_attachments::State;
+        use kilogram_protocol::group_files_v1::LeafIdentity;
+        let (file, descriptor) = self.group_file_descriptor(record.id(), event)?;
+        let member = |leaf: &Signed<group::Leaf>| LeafIdentity::from_leaf(leaf).ok();
+        let can_download = record.phase == Phase::Active
+            && record.local.as_ref().and_then(member).is_some_and(|leaf| file.audience.contains(&leaf))
+            && record.roster.iter().any(|leaf| member(leaf) == Some(descriptor.scope.author));
+        let copy = copies.iter().find(|copy| copy.scope.group == record.id() && copy.state.event() == Some(event));
+        let (status, downloaded) = match copy.map(|copy| &copy.state) {
+            Some(State::Sent(_)) => ("local", descriptor.metadata.size()),
+            Some(State::Verified { .. }) => ("verified", descriptor.metadata.size()),
+            Some(State::Download(download)) => {
+                let done = (0..descriptor.binding().chunk_count()).filter(|index| download.has(*index))
+                    .map(|index| descriptor.binding().chunk_len(index).unwrap_or_default() as u64).sum();
+                let status = match download.problem {
+                    Some(db::DownloadProblem::Unavailable) => "unavailable",
+                    Some(db::DownloadProblem::Integrity) => "integrity",
+                    Some(db::DownloadProblem::Cleanup) => "cleanup",
+                    Some(db::DownloadProblem::Storage) => "storage",
+                    None if download.paused => "paused",
+                    None if !can_download => "blocked",
+                    None => "downloading",
+                };
+                (status, done)
+            }
+            Some(State::Retiring { cleanup_failed: true, .. }) => ("cleanup", 0),
+            Some(State::Retiring { .. }) => ("retiring", 0),
+            _ if can_download => ("available", 0),
+            _ => ("blocked", 0),
+        };
+        Ok(json!({
+            "name":descriptor.metadata.name(),"size":descriptor.metadata.size(),
+            "can_download":can_download,"downloaded":downloaded,"status":status,
+            "object":copy.map(|copy|hex(&copy.object)),"revision":copy.map(|copy|copy.revision),
+            "verified":file.verified.iter().map(|leaf| identity(leaf.peer)).collect::<Vec<_>>(),
+        }))
     }
 
     pub(in crate::ordered_dialog::runtime2) fn group_request(

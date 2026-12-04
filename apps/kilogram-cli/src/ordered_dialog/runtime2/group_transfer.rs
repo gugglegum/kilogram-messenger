@@ -10,8 +10,15 @@ use std::{
 pub(super) const LANE: u8 = 2;
 
 pub(super) fn supports_files(connection: &Connection) -> bool {
-    let protocol = connection.alpn();
-    protocol == group::ALPN || protocol == kilogram_protocol::attachments_v1::ALPN
+    supports_groups(connection) || connection.alpn() == kilogram_protocol::attachments_v1::ALPN
+}
+
+pub(super) fn supports_groups(connection: &Connection) -> bool {
+    connection.alpn() == group::ALPN || supports_group_files(connection)
+}
+
+pub(super) fn supports_group_files(connection: &Connection) -> bool {
+    connection.alpn() == kilogram_protocol::group_files_v1::ALPN
 }
 
 fn live(link: &Link2) -> Result<()> {
@@ -144,7 +151,7 @@ pub(super) async fn run(
     link: &Link2,
     direct_turns: &tokio::sync::Notify,
 ) -> Result<()> {
-    if connection.alpn() != group::ALPN || link.c % 2 != 0 {
+    if !supports_groups(connection) || link.c % 2 != 0 {
         return Ok(());
     }
     loop {

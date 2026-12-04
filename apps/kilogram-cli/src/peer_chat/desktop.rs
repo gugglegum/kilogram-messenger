@@ -18,7 +18,7 @@ pub use files::{FileCard, FileStatus};
 pub(super) use files::FileIntent;
 #[path = "desktop/groups.rs"]
 mod groups;
-pub use groups::{GroupAction, GroupCard, GroupDelivery, GroupIdentity, GroupInvitation, GroupMember, GroupPage, GroupPhase, GroupRoute, GroupRow, GroupsView, PresentedGroup};
+pub use groups::{GroupAction, GroupCard, GroupDelivery, GroupExport, GroupFile, GroupFileAction, GroupIdentity, GroupImport, GroupInvitation, GroupMember, GroupPage, GroupPhase, GroupRoute, GroupRow, GroupsView, PresentedGroup};
 pub(super) use groups::{GroupCommand, GroupEdit};
 
 pub(in crate::peer_chat) struct Port {

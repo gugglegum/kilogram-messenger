@@ -9,8 +9,8 @@ use std::{
 };
 
 use kilogram_protocol::attachments_v1::{
-    CHUNK_SIZE, ChunkCommitment, FileBinding, FileDescriptor1, FileMetadata, MAX_MANIFEST,
-    Manifest1, SEALED_OVERHEAD,
+    BlobBinding, BlobDescriptor, BlobManifest, BlobScope, CHUNK_SIZE, ChunkCommitment,
+    FileMetadata, MAX_MANIFEST, SEALED_OVERHEAD,
 };
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -145,37 +145,21 @@ impl AttachmentStore {
 
     /// The caller reserves quota and the object before giving the IO worker
     /// this source. An error leaves a known reservation for explicit cleanup.
-    pub fn import(
+    pub fn import<S: BlobScope>(
         &self,
         object_id: Id,
-        binding: FileBinding,
+        binding: BlobBinding<S>,
         mut source: ImportSource,
         cancelled: impl Fn() -> bool,
-    ) -> Result<FileDescriptor1> {
+    ) -> Result<BlobDescriptor<S>> {
         if binding.size() != source.metadata.size() {
             return Err(AttachmentIoError::SourceChanged);
         }
         let object = self.object(object_id);
         ensure_directory(&object)?;
-        let mut key = Zeroizing::new([0; 32]);
-        getrandom::fill(key.as_mut()).map_err(|_| super::Error::Bound("secure random"))?;
-        let mut buffer = Zeroizing::new(vec![0; CHUNK_SIZE]);
-        let mut digest = blake3::Hasher::new();
-        let mut chunks = Vec::with_capacity(binding.chunk_count());
-        for index in 0..binding.chunk_count() {
-            check_cancelled(&cancelled)?;
-            let len = binding.chunk_len(index)?;
-            source.file.read_exact(&mut buffer[..len])?;
-            digest.update(&buffer[..len]);
-            let ciphertext = seal(&key, &binding.chunk_aad(index)?, &buffer[..len])?;
-            write_new(&chunk_path(&object, index), &ciphertext)?;
-            chunks.push(ChunkCommitment {
-                ciphertext_digest: digest_of(&ciphertext),
-                plaintext_len: len,
-            });
-        }
-        require_eof(&mut source.file)?;
+        let prepared = write_parts(&object, binding, &mut source.file, &cancelled)?;
         source.file.rewind()?;
+        let mut buffer = Zeroizing::new(vec![0; CHUNK_SIZE]);
         let mut check = blake3::Hasher::new();
         for index in 0..binding.chunk_count() {
             check_cancelled(&cancelled)?;
@@ -185,37 +169,44 @@ impl AttachmentStore {
         }
         require_eof(&mut source.file)?;
         let metadata = source.file.metadata()?;
-        let plaintext_digest = *digest.finalize().as_bytes();
         if metadata.len() != source.metadata.size()
             || metadata.modified()? != source.modified
-            || check.finalize().as_bytes() != &plaintext_digest
+            || check.finalize().as_bytes() != &prepared.digest
         {
             return Err(AttachmentIoError::SourceChanged);
         }
         check_cancelled(&cancelled)?;
-        let manifest = Manifest1::new(binding, chunks)?;
-        let ciphertext = seal(&key, &binding.manifest_aad()?, &manifest.encode()?)?;
-        write_new(&object.join("manifest"), &ciphertext)?;
-        Ok(FileDescriptor1::new(
-            binding.attachment_id,
-            binding.scope,
-            source.metadata,
-            plaintext_digest,
-            digest_of(&ciphertext),
-            key,
-        ))
+        prepared.finish(&object, binding, source.metadata)
     }
 
-    pub fn read_manifest(&self, object_id: Id, descriptor: &FileDescriptor1) -> Result<Vec<u8>> {
+    pub fn reimport<A: BlobScope, B: BlobScope>(
+        &self, source: Id, descriptor: &BlobDescriptor<A>, object: Id, binding: BlobBinding<B>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<BlobDescriptor<B>> {
+        if source == object || binding.size() != descriptor.metadata.size() {
+            return Err(AttachmentIoError::InvalidObject);
+        }
+        let destination = self.object(object);
+        ensure_directory(&destination)?;
+        let mut source = self.reader(source, descriptor)?;
+        let prepared = write_parts(&destination, binding, &mut source, &cancelled)?;
+        if prepared.digest != descriptor.plaintext_digest {
+            return Err(AttachmentIoError::ContentMismatch);
+        }
+        check_cancelled(&cancelled)?;
+        prepared.finish(&destination, binding, descriptor.metadata.clone())
+    }
+
+    pub fn read_manifest<S: BlobScope>(&self, object_id: Id, descriptor: &BlobDescriptor<S>) -> Result<Vec<u8>> {
         self.read_verified_manifest(object_id, descriptor)
             .map(|(ciphertext, _)| ciphertext)
     }
 
-    fn read_verified_manifest(
+    fn read_verified_manifest<S: BlobScope>(
         &self,
         object_id: Id,
-        descriptor: &FileDescriptor1,
-    ) -> Result<(Vec<u8>, Manifest1)> {
+        descriptor: &BlobDescriptor<S>,
+    ) -> Result<(Vec<u8>, BlobManifest<S>)> {
         let object = self.object(object_id);
         ensure_directory(&object)?;
         let ciphertext = read_bounded(&object.join("manifest"), MAX_MANIFEST)?;
@@ -223,20 +214,20 @@ impl AttachmentStore {
         Ok((ciphertext, manifest))
     }
 
-    pub fn read_open_manifest(
+    pub fn read_open_manifest<S: BlobScope>(
         &self,
         object_id: Id,
-        descriptor: &FileDescriptor1,
-    ) -> Result<Manifest1> {
+        descriptor: &BlobDescriptor<S>,
+    ) -> Result<BlobManifest<S>> {
         self.read_verified_manifest(object_id, descriptor)
             .map(|(_, manifest)| manifest)
     }
 
     /// Only write the manifest while its database bit is unset.
-    pub fn store_uncommitted_manifest(
+    pub fn store_uncommitted_manifest<S: BlobScope>(
         &self,
         object_id: Id,
-        descriptor: &FileDescriptor1,
+        descriptor: &BlobDescriptor<S>,
         ciphertext: &[u8],
     ) -> Result<()> {
         open_manifest(descriptor, ciphertext)?;
@@ -245,7 +236,7 @@ impl AttachmentStore {
         write_uncommitted(&object.join("manifest"), ciphertext)
     }
 
-    pub fn read_chunk(&self, object_id: Id, manifest: &Manifest1, index: usize) -> Result<Vec<u8>> {
+    pub fn read_chunk<S: BlobScope>(&self, object_id: Id, manifest: &BlobManifest<S>, index: usize) -> Result<Vec<u8>> {
         let entry = manifest
             .chunks()
             .get(index)
@@ -261,11 +252,11 @@ impl AttachmentStore {
     }
 
     /// Only write a chunk whose database bit is unset.
-    pub fn store_uncommitted_chunk(
+    pub fn store_uncommitted_chunk<S: BlobScope>(
         &self,
         object_id: Id,
-        descriptor: &FileDescriptor1,
-        manifest: &Manifest1,
+        descriptor: &BlobDescriptor<S>,
+        manifest: &BlobManifest<S>,
         index: usize,
         ciphertext: &[u8],
     ) -> Result<()> {
@@ -275,10 +266,10 @@ impl AttachmentStore {
         write_uncommitted(&chunk_path(&object, index), ciphertext)
     }
 
-    pub fn verify(
+    pub fn verify<S: BlobScope>(
         &self,
         object_id: Id,
-        descriptor: &FileDescriptor1,
+        descriptor: &BlobDescriptor<S>,
         cancelled: impl Fn() -> bool,
     ) -> Result<()> {
         let manifest = self.read_open_manifest(object_id, descriptor)?;
@@ -294,24 +285,15 @@ impl AttachmentStore {
         Ok(())
     }
 
-    pub fn export(
+    pub fn export<S: BlobScope>(
         &self,
         object_id: Id,
-        descriptor: &FileDescriptor1,
+        descriptor: &BlobDescriptor<S>,
         destination: SaveDestination,
         cancelled: impl Fn() -> bool,
     ) -> Result<()> {
-        let manifest = self.read_open_manifest(object_id, descriptor)?;
-        let source = AttachmentReader {
-            store: self,
-            object_id,
-            descriptor,
-            manifest,
-            next: 0,
-            chunk: Cursor::new(Zeroizing::new(Vec::new())),
-        };
         save_local_file(
-            source,
+            self.reader(object_id, descriptor)?,
             descriptor.metadata.size(),
             blake3::Hash::from_bytes(descriptor.plaintext_digest),
             destination,
@@ -319,9 +301,61 @@ impl AttachmentStore {
         )?;
         Ok(())
     }
+
+    fn reader<'a, S: BlobScope>(&'a self, object_id: Id, descriptor: &'a BlobDescriptor<S>) -> Result<AttachmentReader<'a, S>> {
+        Ok(AttachmentReader {
+            store: self,
+            object_id,
+            descriptor,
+            manifest: self.read_open_manifest(object_id, descriptor)?,
+            next: 0,
+            chunk: Cursor::new(Zeroizing::new(Vec::new())),
+        })
+    }
 }
 
-pub fn open_manifest(descriptor: &FileDescriptor1, ciphertext: &[u8]) -> Result<Manifest1> {
+struct Prepared {
+    key: Zeroizing<Id>,
+    digest: Id,
+    chunks: Vec<ChunkCommitment>,
+}
+
+impl Prepared {
+    fn finish<S: BlobScope>(
+        self, object: &Path, binding: BlobBinding<S>, metadata: FileMetadata,
+    ) -> Result<BlobDescriptor<S>> {
+        let manifest = BlobManifest::new(binding, self.chunks)?;
+        let ciphertext = seal(&self.key, &binding.manifest_aad()?, &manifest.encode()?)?;
+        write_new(&object.join("manifest"), &ciphertext)?;
+        Ok(BlobDescriptor::new(binding.attachment_id, binding.scope, metadata, self.digest, digest_of(&ciphertext), self.key))
+    }
+}
+
+fn write_parts<S: BlobScope>(
+    object: &Path, binding: BlobBinding<S>, source: &mut impl Read, cancelled: &impl Fn() -> bool,
+) -> Result<Prepared> {
+    let mut key = Zeroizing::new([0; 32]);
+    getrandom::fill(key.as_mut()).map_err(|_| super::Error::Bound("secure random"))?;
+    let mut buffer = Zeroizing::new(vec![0; CHUNK_SIZE]);
+    let mut digest = blake3::Hasher::new();
+    let mut chunks = Vec::with_capacity(binding.chunk_count());
+    for index in 0..binding.chunk_count() {
+        check_cancelled(cancelled)?;
+        let len = binding.chunk_len(index)?;
+        source.read_exact(&mut buffer[..len])?;
+        digest.update(&buffer[..len]);
+        let ciphertext = seal(&key, &binding.chunk_aad(index)?, &buffer[..len])?;
+        write_new(&chunk_path(object, index), &ciphertext)?;
+        chunks.push(ChunkCommitment {
+            ciphertext_digest: digest_of(&ciphertext),
+            plaintext_len: len,
+        });
+    }
+    require_eof(source)?;
+    Ok(Prepared { key, digest: *digest.finalize().as_bytes(), chunks })
+}
+
+pub fn open_manifest<S: BlobScope>(descriptor: &BlobDescriptor<S>, ciphertext: &[u8]) -> Result<BlobManifest<S>> {
     if ciphertext.len() > MAX_MANIFEST || digest_of(ciphertext) != descriptor.manifest_digest {
         return Err(AttachmentIoError::ContentMismatch);
     }
@@ -332,12 +366,12 @@ pub fn open_manifest(descriptor: &FileDescriptor1, ciphertext: &[u8]) -> Result<
         ciphertext,
         MAX_MANIFEST,
     )?;
-    Ok(Manifest1::decode(&plaintext, binding)?)
+    Ok(BlobManifest::decode(&plaintext, binding)?)
 }
 
-fn open_chunk(
-    descriptor: &FileDescriptor1,
-    manifest: &Manifest1,
+fn open_chunk<S: BlobScope>(
+    descriptor: &BlobDescriptor<S>,
+    manifest: &BlobManifest<S>,
     index: usize,
     ciphertext: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>> {
@@ -474,7 +508,7 @@ fn read_bounded(path: &Path, cap: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn require_eof(file: &mut File) -> Result<()> {
+fn require_eof(file: &mut impl Read) -> Result<()> {
     match file.read_exact(&mut [0]) {
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
         Ok(()) => Err(AttachmentIoError::SourceChanged),
@@ -482,16 +516,16 @@ fn require_eof(file: &mut File) -> Result<()> {
     }
 }
 
-struct AttachmentReader<'a> {
+struct AttachmentReader<'a, S> {
     store: &'a AttachmentStore,
     object_id: Id,
-    descriptor: &'a FileDescriptor1,
-    manifest: Manifest1,
+    descriptor: &'a BlobDescriptor<S>,
+    manifest: BlobManifest<S>,
     next: usize,
     chunk: Cursor<Zeroizing<Vec<u8>>>,
 }
 
-impl Read for AttachmentReader<'_> {
+impl<S: BlobScope> Read for AttachmentReader<'_, S> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() {
             return Ok(0);
@@ -521,7 +555,7 @@ impl Read for AttachmentReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kilogram_protocol::attachments_v1::FileScope;
+    use kilogram_protocol::attachments_v1::{FileBinding, FileScope};
 
     fn leave_partial(path: &Path, ciphertext: &[u8]) -> Result<()> {
         let prefix = &ciphertext[..ciphertext.len() / 2];

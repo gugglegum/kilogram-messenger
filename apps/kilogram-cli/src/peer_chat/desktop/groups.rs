@@ -28,6 +28,14 @@ pub struct GroupCard {
     pub invitation: Option<GroupInvitation>,
     pub waiting: usize,
     pub can_archive: bool,
+    #[serde(default)]
+    pub files_ready: bool,
+    #[serde(default)]
+    pub imports: Vec<GroupImport>,
+    #[serde(default)]
+    pub exports: Vec<GroupExport>,
+    #[serde(default)]
+    pub file_import_notice: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -95,6 +103,38 @@ pub struct GroupRow {
     pub text: String,
     pub request: String,
     pub delivery: Vec<GroupDelivery>,
+    #[serde(default)]
+    pub file: Option<GroupFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct GroupFile {
+    pub name: String,
+    pub size: u64,
+    pub status: String,
+    pub can_download: bool,
+    pub downloaded: u64,
+    pub object: Option<String>,
+    pub revision: Option<u64>,
+    pub verified: Vec<GroupIdentity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct GroupImport {
+    pub object: String,
+    pub revision: u64,
+    pub name: Option<String>,
+    pub size: u64,
+    pub original: Option<String>,
+    pub origin: Head,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct GroupExport {
+    pub id: String,
+    pub destination: String,
+    pub result: serde_json::Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -127,8 +167,20 @@ pub enum GroupAction {
     Remove(String),
     Archive,
     Attachment,
+    File(GroupFileAction),
     Older(String),
     Latest,
+}
+
+pub enum GroupFileAction {
+    Import(std::path::PathBuf),
+    Forward { object: String, revision: u64, target: String, head: Head },
+    Send { object: String, revision: u64, request: [u8; 16] },
+    Reconcile { object: String, revision: u64, request: [u8; 16], origin: Head, cancel: bool },
+    Download { event: String, revision: Option<u64>, paused: bool },
+    Retire { object: String, revision: u64 },
+    Export { event: String, object: String, revision: u64, id: String, path: std::path::PathBuf, conflict: Option<String> },
+    ExportAcknowledge { id: String, manual: bool },
 }
 
 pub(in crate::peer_chat) enum GroupCommand {

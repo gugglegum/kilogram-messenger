@@ -160,7 +160,7 @@ fn groups_migration_and_send_publish_only_with_the_atomic_vault_commit() -> Resu
     let receipt = groups::RequestReceipt { id:event.data.request, intent:[19;32], event:event_id };
     let operation = AccountOperation::Groups(Box::new(groups::Apply {
         before:None, record, secrets:groups::SecretChange::Replace(vec![42; 256]),
-        history:vec![groups::History { event:event.clone(), height:1, waiting:false,
+        history:vec![groups::History { event:event.clone().into(), height:1, waiting:false,
             deliveries:group::Limited::new(vec![(other,group::Delivery::Queued)]).unwrap() }],
         abandoned:vec![], request:Some(receipt), delivery:vec![],
         enqueue:vec![packet.clone()], discard:vec![], retain_transition:None, retire_transition:None,
@@ -182,7 +182,7 @@ fn groups_migration_and_send_publish_only_with_the_atomic_vault_commit() -> Resu
     assert_eq!(repo.group_request(id, receipt.id)?, Some(receipt));
     assert_eq!(repo.group_secrets(id)?.as_deref().map(Vec::as_slice), Some([42;256].as_slice()));
     assert_eq!(repo.group_sequence(&event.data)?, Some(event_id));
-    assert_eq!(repo.group_event(id, event_id)?.unwrap().event, event);
+    assert_eq!(repo.group_event(id, event_id)?.unwrap().event, groups::Application::Text(event.clone()));
     assert_eq!(repo.group_packet(id, wire_id)?, packet);
 
     let mut conflicting = event.data.clone();
@@ -198,7 +198,7 @@ fn groups_migration_and_send_publish_only_with_the_atomic_vault_commit() -> Resu
     record.events.insert(insert, position).unwrap();
     let operation = AccountOperation::Groups(Box::new(groups::Apply {
         before: Some(before), record, secrets: groups::SecretChange::Keep,
-        history: vec![groups::History { event: conflicting, height: 1, waiting: false, deliveries: Default::default() }],
+        history: vec![groups::History { event: conflicting.into(), height: 1, waiting: false, deliveries: Default::default() }],
         abandoned: vec![], request: None, delivery: vec![], enqueue: vec![], discard: vec![],
         retain_transition: None, retire_transition: None,
     }));
