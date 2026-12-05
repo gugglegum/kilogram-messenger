@@ -136,6 +136,25 @@ fn version_row(ui: &mut egui::Ui, item: &MessageVersion) -> egui::Response {
 mod tests {
     use super::*;
 
+    #[test]
+    fn desktop_workspace_message_menu_identity_tracks_selection_and_visible_predecessor() {
+        let selection = egui::Id::new(("direct", 1));
+        let initial = MessageVersion {
+            event: "original".into(),
+            version: 0,
+            text: None,
+            retracted: false,
+            conflict: false,
+            history_disposition: HistoryDisposition::Applied,
+            delivery: None,
+        };
+        let revised = MessageVersion { event: "revision".into(), version: 1, ..initial.clone() };
+        let old = message_menu_id(selection, "original", Some(&initial), None);
+        assert_ne!(old, message_menu_id(selection, "original", Some(&revised), None));
+        assert_ne!(old, message_menu_id(selection, "another-original", Some(&initial), None));
+        assert_ne!(old, message_menu_id(egui::Id::new(("direct", 2)), "original", Some(&initial), None));
+    }
+
     fn texts<'a>(shape: &'a egui::Shape, output: &mut Vec<&'a str>) {
         match shape {
             egui::Shape::Text(text) => output.push(text.galley.text()),
@@ -227,6 +246,7 @@ mod tests {
 
 pub(super) fn row_actions(
     ui: &mut egui::Ui,
+    selection: egui::Id,
     event: &str,
     text: &str,
     version: Option<&MessageVersion>,
@@ -242,8 +262,9 @@ pub(super) fn row_actions(
     }
     let mut action = None;
     if version.is_some() || edit.is_some() {
-        ui.push_id(("revision-row", event), |ui| {
-            ui.horizontal_wrapped(|ui| {
+        let menu_id = message_menu_id(selection, event, version, edit);
+        ui.push_id(menu_id, |ui| {
+            let menu = ui.menu_button("⋯", |ui| {
                 let history = ui.small_button("История изменений");
                 #[cfg(debug_assertions)]
                 if let Some(q) = qualification.as_mut() {
@@ -251,6 +272,7 @@ pub(super) fn row_actions(
                 }
                 if history.clicked() {
                     action = Some(RowAction::History(event.to_owned()));
+                    ui.close();
                 }
                 if let Some(edit) = edit {
                     let modify = ui.add_enabled(
@@ -269,12 +291,33 @@ pub(super) fn row_actions(
                             text: Zeroizing::new(text.to_owned()),
                             retract: retract.clicked(),
                         });
+                        ui.close();
                     }
                 }
-            })
+            });
+            let button = menu.response.on_hover_text("Действия с сообщением");
+            let _ = &button;
+            #[cfg(debug_assertions)]
+            if let Some(q) = qualification.as_mut() {
+                q.record(format!("revision-actions:{event}"), &button);
+            }
         });
     }
     action
+}
+
+fn message_menu_id(
+    selection: egui::Id,
+    event: &str,
+    version: Option<&MessageVersion>,
+    edit: Option<&EditTarget>,
+) -> egui::Id {
+    selection.with((
+        "revision-row",
+        event,
+        version.map(|v| (&v.event, v.version, v.retracted, v.conflict)),
+        edit.map(|target| (target.predecessor, target.version)),
+    ))
 }
 
 impl AccountDesktopApp {

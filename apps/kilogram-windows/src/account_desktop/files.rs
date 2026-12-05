@@ -55,7 +55,7 @@ pub(super) fn export_observation(state: &str) -> Option<&'static str> {
 }
 
 impl AccountDesktopApp {
-    pub(super) fn file_controls(
+    pub(super) fn attachment_button(
         &mut self,
         ui: &mut egui::Ui,
         target: Option<&PresentedTarget>,
@@ -77,6 +77,15 @@ impl AccountDesktopApp {
         if !status.supported && attach.hovered() {
             attach.on_hover_text("Собеседник ещё не подтвердил поддержку файлов");
         }
+    }
+
+    pub(super) fn file_activity(
+        &mut self,
+        ui: &mut egui::Ui,
+        target: &PresentedTarget,
+        status: &FileStatus,
+        enabled: bool,
+    ) {
         for card in status.records.iter().filter(|card| card.event.is_none()) {
             ui.horizontal_wrapped(|ui| {
                 if let Some(name) = &card.name {
@@ -147,10 +156,7 @@ impl AccountDesktopApp {
             qualify_widget!(self, "file-status", label);
         }
         if !status.exports.is_empty() {
-            egui::ScrollArea::vertical()
-                .id_salt((target.key(), "export-review"))
-                .max_height(156.0)
-                .show(ui, |ui| {
+            ui.push_id((target.key(), "export-review"), |ui| {
                     for export in &status.exports {
                         let title = if export.orphaned {
                             "Сохранение прежней удалённой копии"

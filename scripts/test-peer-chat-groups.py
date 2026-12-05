@@ -58,7 +58,6 @@ def create_group(window, title):
     return card(window.wait(card, 30))["id"]
 
 def archive(window, identifier):
-    window.ready_widget("group-archive", 50)
     window.click("group-archive")
     window.click("group-archive-confirm")
     window.wait(lambda view: group(view, identifier) is None and not any(

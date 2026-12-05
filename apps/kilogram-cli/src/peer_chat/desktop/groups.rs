@@ -126,6 +126,8 @@ pub struct GroupRow {
     pub id: String,
     pub head: Head,
     pub author: String,
+    #[serde(default)]
+    pub origin: kilogram_state::indexed_dialog::groups::HistoryOrigin,
     pub height: u32,
     pub waiting: bool,
     pub text: String,

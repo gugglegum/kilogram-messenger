@@ -111,7 +111,7 @@ def wait_predecessor(window, event, revision, context=None):
         item = row(view, event, context)
         if context is None:
             return (item and (item.get("version") or {}).get("event") == revision
-                    and window.widget("revision-retract:" + event))
+                    and window.widget("revision-actions:" + event))
         target = item and item.get("edit")
         return target and bytes(target["predecessor"]).hex() == revision
 
@@ -327,7 +327,11 @@ def direct_flow(a, b, start, stop, control=None):
     b = start("B-повторно", b)
     b.select("Автор")
     assert render(b, watch(b, replacement))[1] == event
+    b.click("revision-actions:" + event)
+    b.ready_widget("revision-history:" + event)
     assert not b.widget("revision-edit:" + event)
+    b.click("revision-history:" + event)
+    b.click("revision-history-close")
     continuation = None
     version = 2
     if control:
@@ -771,7 +775,7 @@ def main():
             open_room(b,room)
             GROUPS.expect_group(b,room,original)
             original_id = original["id"]
-            assert not b.widget("revision-edit:"+original_id)
+            assert row(b.inspect(), original_id, room)["edit"] is None
             text = name+" • версия 👩‍💻"
             edit(a,original_id,text)
             confirmed = reconcile(a,original_id)

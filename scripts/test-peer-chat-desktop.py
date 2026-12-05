@@ -96,6 +96,32 @@ class Window:
         self.wait(lambda _:bool(self.widget(tag) and self.widget(tag)['enabled'] and self.widget(tag)['eligible_center']),seconds)
         return self.widget(tag)
     def click(self,tag):
+        create = {'add-open', 'scope-invite-open', 'group-new', 'channel-new',
+                  'scoped-group-new', 'scoped-channel-new'}
+        details = {'group-member-list', 'group-invite-list', 'group-leave',
+                   'group-archive', 'scope-disclosure-open', 'scope-transition',
+                   'scope-device-panel'}
+        workspace = {
+            'composer', 'send', 'group-editor', 'group-send', 'file-attach',
+            'group-attachment', 'conversation-create-menu', 'unbound-open',
+        }
+        draft = {'draft-save', 'draft-discard'}
+        revision = tag.startswith(('revision-edit:', 'revision-history:', 'revision-retract:'))
+        if tag in create | details | workspace | draft or revision:
+            self.inspect()
+            if self.widget('conversation-details-close') and (tag in create | workspace | draft or revision):
+                self._click('conversation-details-close')
+            if not self.widget(tag):
+                if tag in create and self.widget('conversation-create-menu'):
+                    self._click('conversation-create-menu')
+                elif tag in details and self.widget('conversation-details') and not self.widget('conversation-details-close'):
+                    self._click('conversation-details')
+                elif tag in draft and self.widget('composer-draft-menu'):
+                    self._click('composer-draft-menu')
+                elif revision:
+                    self._click('revision-actions:' + tag.split(':', 1)[1])
+        return self._click(tag)
+    def _click(self,tag):
         widget=self.ready_widget(tag);seq=self.command('click',widget=tag,id=widget['id'])
         _,self.frame=self.until(lambda e:e.get('kind')=='frame' and e['seq']==seq);return self.frame['view']
     def text(self,tag,text):

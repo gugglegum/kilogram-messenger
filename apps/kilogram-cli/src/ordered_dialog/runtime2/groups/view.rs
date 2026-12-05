@@ -215,7 +215,7 @@ impl Owner2 {
         let mut rows = Vec::new();
         let mut used = 0;
         let mut first = end;
-        for (id, row) in visible.iter().zip(history).rev() {
+        for (id, (row, origin)) in visible.iter().zip(history).rev() {
             let header = row.event.header();
             if matches!(row.event, Application::Revision(_)) {
                 first = start + visible.iter().position(|event| event == id).context("Missing history position")?;
@@ -236,7 +236,7 @@ impl Owner2 {
                 (Value::Null, Value::Null)
             };
             let mut json = json!({
-                "id":hex(id),"head":header.head,"author":hex(&header.author),
+                "id":hex(id),"head":header.head,"author":hex(&header.author),"origin":origin,
                 "height":row.height,"waiting":row.waiting,"text":text,
                 "request":hex(&header.request),"file":file,
                 "version":version,"edit":edit,

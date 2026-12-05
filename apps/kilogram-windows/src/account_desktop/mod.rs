@@ -37,6 +37,7 @@ mod groups;
 mod disclosure;
 mod revisions;
 mod draft_persistence;
+mod workspace;
 use draft_persistence::DraftAction;
 
 pub(crate) struct Options {
@@ -297,6 +298,7 @@ pub(crate) struct AccountDesktopApp {
     scope_device_invitation: Zeroizing<String>,
     scope_recovery_open: bool,
     disclosure: disclosure::Panel,
+    details_open: bool,
     scope_recovery_package: String,
     scope_recovery_witness: String,
     scope_recovery_passphrase: Zeroizing<String>,
@@ -431,6 +433,7 @@ impl AccountDesktopApp {
             scope_device_invitation: Zeroizing::new(String::new()),
             scope_recovery_open: false,
             disclosure: disclosure::Panel::default(),
+            details_open: false,
             scope_recovery_package: String::new(),
             scope_recovery_witness: String::new(),
             scope_recovery_passphrase: Zeroizing::new(String::new()),
@@ -686,6 +689,7 @@ impl AccountDesktopApp {
         }
     }
     fn advance_navigation(&mut self) {
+        self.details_open = false;
         if let Some(next) = self.navigation_epoch.checked_add(1) {
             self.navigation_epoch = next;
         } else {
@@ -717,16 +721,18 @@ impl AccountDesktopApp {
     fn sidebar(&mut self, ctx: &egui::Context, view: &AccountView) {
         let mut rectangles = Vec::new();
         egui::SidePanel::left("contacts")
-            .default_width(230.0)
-            .min_width(170.0)
+            .default_width(216.0)
+            .width_range(170.0..=260.0)
             .show(ctx, |ui| {
-                ui.heading("Собеседники");
+                ui.heading("Чаты");
+                let creation = ui.menu_button("Создать…", |ui| {
                 let add = ui.add_enabled(
                     !self.closing && view.contacts.len() < 4,
                     egui::Button::new("+ Добавить"),
                 );
                 qualify_widget!(self, "add-open", add);
                 if add.clicked() {
+                    ui.close();
                     self.input_consumed = true;
                     self.add_open = true;
                     self.decision_open = false;
@@ -744,12 +750,59 @@ impl AccountDesktopApp {
                         egui::Button::new("Контекстное приглашение"));
                     qualify_widget!(self, "scope-invite-open", invite);
                     if invite.clicked() {
+                        ui.close();
                         self.scope_invite_open = true;
                         self.add_open = false;
                         self.input_consumed = true;
                     }
                 }
+                    self.group_creation(ui);
+                });
+                qualify_widget!(self, "conversation-create-menu", creation.response);
                 ui.separator();
+                egui::TopBottomPanel::bottom("conversation-nav-footer")
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 4)))
+                    .default_height(59.0)
+                    .show_inside(ui, |ui| {
+                let unbound = ui.add_enabled(
+                    !self.closing && !self.close_prompt,
+                    egui::Button::new(if self.unbound.is_empty() {
+                        "Черновик без адресата"
+                    } else {
+                        "Есть черновик без адресата"
+                    }),
+                );
+                qualify_widget!(self, "unbound-open", unbound);
+                if unbound.clicked() {
+                    self.groups.reset_selection();
+                    self.advance_navigation();
+                    self.input_consumed = true;
+                    self.selection_input = true;
+                    self.active = None;
+                    self.target = None;
+                    self.gesture_target = None;
+                    self.decision = None;
+                    self.gesture_decision = None;
+                    self.ime.clear();
+                    if let Some(handle) = &self.handle {
+                        if let Err(e) = handle.show_unbound() {
+                            self.problem = Some(e.to_string());
+                        }
+                    }
+                }
+                        if view.scoped_available {
+                            let recovery = ui.add_enabled(
+                                !self.closing, egui::Button::new("Комплект идентичностей").small());
+                            qualify_widget!(self, "scope-recovery-open", recovery);
+                            if recovery.clicked() { self.scope_recovery_open = true; }
+                        }
+                    });
+                egui::ScrollArea::vertical()
+                    .id_salt("conversation-navigation")
+                    .auto_shrink([false, false])
+                    .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR
+                        | egui::scroll_area::ScrollSource::MOUSE_WHEEL)
+                    .show(ui, |ui| {
                 if let Some(invitation) = &view.invitation {
                     ui.label(format!(
                         "Приглашение для {}",
@@ -779,6 +832,9 @@ impl AccountDesktopApp {
                     ui.small("Отправьте одну ссылку собеседнику");
                     ui.separator();
                 }
+                if !view.contacts.is_empty() {
+                    workspace::section(ui, "Личные");
+                }
                 for contact in &view.contacts {
                     ui.push_id(&contact.relationship, |ui| {
                         let unread: u64 = contact
@@ -791,6 +847,7 @@ impl AccountDesktopApp {
                         } else {
                             safe(&contact.label)
                         };
+                        let width = ui.available_width();
                         if let Some(conversation) = contact.conversations.first() {
                             let key = conversation.choice.key();
                             let response = ui
@@ -799,8 +856,8 @@ impl AccountDesktopApp {
                                         !self.closing
                                             && !self.close_prompt
                                             && self.displayed_contacts.contains(&key),
-                                        egui::Button::new(label)
-                                            .selected(self.active.as_ref() == Some(&key)),
+                                        workspace::navigation_row(
+                                            &label, self.active.as_ref() == Some(&key), width),
                                     )
                                 })
                                 .inner;
@@ -900,7 +957,8 @@ impl AccountDesktopApp {
                                     && self
                                         .displayed_contacts
                                         .contains(&format!("contact:{}", contact.relationship)),
-                                egui::Button::new(label),
+                                workspace::navigation_row(
+                                    &label, view.focused_contact.as_ref() == Some(&contact.relationship), width),
                             );
                             if ui.is_rect_visible(response.rect) {
                                 self.drawn_contacts
@@ -965,7 +1023,7 @@ impl AccountDesktopApp {
                             }
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(3.0);
                 }
                 ui.separator();
                 if view.decision.is_some() || view.contacts.iter().any(|c| c.needs_decision) {
@@ -983,40 +1041,7 @@ impl AccountDesktopApp {
                         self.decision_open = true;
                     }
                 }
-                let unbound = ui.add_enabled(
-                    !self.closing && !self.close_prompt,
-                    egui::Button::new(if self.unbound.is_empty() {
-                        "Черновик без адресата"
-                    } else {
-                        "Есть черновик без адресата"
-                    }),
-                );
-                qualify_widget!(self, "unbound-open", unbound);
-                if unbound.clicked() {
-                    self.groups.reset_selection();
-                    self.advance_navigation();
-                    self.input_consumed = true;
-                    self.selection_input = true;
-                    self.active = None;
-                    self.target = None;
-                    self.gesture_target = None;
-                    self.decision = None;
-                    self.gesture_decision = None;
-                    self.ime.clear();
-                    if let Some(handle) = &self.handle {
-                        if let Err(e) = handle.show_unbound() {
-                            self.problem = Some(e.to_string());
-                        }
-                    }
-                }
                 self.group_sidebar(ui);
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.small("E2EE · сообщения на ваших устройствах");
-                    if view.scoped_available {
-                        let recovery = ui.add_enabled(!self.closing, egui::Button::new("Комплект идентичностей").small());
-                        qualify_widget!(self, "scope-recovery-open", recovery);
-                        if recovery.clicked() { self.scope_recovery_open = true; }
-                    }
                 });
             });
         self.contact_rects = rectangles;
@@ -1205,14 +1230,16 @@ impl AccountDesktopApp {
                     ui.heading(if view.contacts.is_empty(){"Добро пожаловать в Kilogram"}else{"Выберите переписку"});
                     ui.label("История хранится на ваших устройствах. Добавьте собеседника одним приглашением.");
                 }
-                ui.separator();ui.label("Черновик без адресата. Он не будет отправлен автоматически.");
-                let enabled=!self.closing&&!self.close_prompt&&self.draft_action.is_none()&&!view.composers.as_ref().is_some_and(|s|s.loading);
-                let response=ui.add_enabled_ui(enabled,|ui|self.unbound.edit(ui,egui::Id::new("unbound-draft"))).inner;
-                self.last_editor=Some(kilogram_first_dialog::composer::UNBOUND.into());
-                qualify_widget!(self,"unbound-composer",response);
-                let status=ui.small(self.unbound.status());qualify_widget!(self,"draft-status",status);
-                let (save,discard)=ui.horizontal(|ui|{let a=ui.add_enabled(enabled&&self.unbound.reference.is_some(),egui::Button::new("Сохранить сейчас"));qualify_widget!(self,"draft-save",a);let b=ui.add_enabled(enabled&&!self.unbound.is_empty()&&self.unbound.reference.is_some(),egui::Button::new("Удалить черновик"));qualify_widget!(self,"draft-discard",b);(a.clicked(),b.clicked())}).inner;
-                if save{self.save_current_draft(None);}if discard{self.discard_current_draft(None);}
+                workspace::composer(ui, "unbound", |ui| {
+                    ui.separator();ui.label("Черновик без адресата. Он не будет отправлен автоматически.");
+                    let enabled=!self.closing&&!self.close_prompt&&self.draft_action.is_none()&&!view.composers.as_ref().is_some_and(|s|s.loading);
+                    let response=ui.add_enabled_ui(enabled,|ui|self.unbound.edit(ui,egui::Id::new("unbound-draft"))).inner;
+                    self.last_editor=Some(kilogram_first_dialog::composer::UNBOUND.into());
+                    qualify_widget!(self,"unbound-composer",response);
+                    let status=ui.small(self.unbound.status());qualify_widget!(self,"draft-status",status);
+                    let (save,discard)=ui.horizontal(|ui|{let a=ui.add_enabled(enabled&&self.unbound.reference.is_some(),egui::Button::new("Сохранить сейчас"));qualify_widget!(self,"draft-save",a);let b=ui.add_enabled(enabled&&!self.unbound.is_empty()&&self.unbound.reference.is_some(),egui::Button::new("Удалить черновик"));qualify_widget!(self,"draft-discard",b);(a.clicked(),b.clicked())}).inner;
+                    if save{self.save_current_draft(None);}if discard{self.discard_current_draft(None);}
+                });
                 return;
             };
             let key=conversation.choice.key();
@@ -1223,27 +1250,121 @@ impl AccountDesktopApp {
             }
             let context=conversation.choice.draft_binding();
             let draft_binding_matches=!self.drafts.get(&key).is_some_and(|d|d.context.as_ref().is_some_and(|old|*old!=context)||d.reference.as_ref().is_some_and(|r|!r.matches_choice(&conversation.choice)));
-            ui.heading(safe(&contact.label));
-            if conversation.scoped {
-                let context_identity = ui.small(format!("Контекстная переписка · отпечаток {}", context.peer_account));
-                qualify_widget!(self,"scoped-fingerprint",context_identity);
-                if contact.conversations.first().is_some_and(|first| first.choice.key() == key) {
-                    self.disclosure_panel(ui, view, file_target.as_ref());
-                    self.scoped_advance(ui, view, contact, file_target.as_ref());
-                }
-            } else if conversation.previous {
-                ui.small("Прежняя переписка · история и ранее отправленные сообщения");
-            } else if view.scoped_available && contact.active && contact.approved && contact.conversations.first().is_some_and(|first| first.choice.key() == key) {
-                self.scoped_upgrade(ui, view, contact, file_target.as_ref());
+            let kind = if conversation.previous {
+                "Прежняя личная переписка"
+            } else if conversation.scoped {
+                "Контекстная переписка"
+            } else {
+                "Личная переписка"
+            };
+            let (setup, details_button) = workspace::header(
+                ui, &safe(&contact.label), kind,
+                contact.conversation_label(conversation, view.network_waiting), self.details_open,
+            );
+            qualify_widget!(self, "setup-status", setup);
+            qualify_widget!(self, "conversation-details", details_button);
+            if details_button.clicked() {
+                self.details_open = !self.details_open;
             }
-            let setup = ui.label(contact.conversation_label(conversation, view.network_waiting));
-            qualify_widget!(self,"setup-status",setup);
+            let mut details = self.details_open;
+            let close_details = workspace::details(ui.ctx(), &safe(&contact.label), &mut details, |ui| {
+                ui.small("История доступна локально. Доставка на устройство не означает прочтение.");
+                if conversation.scoped {
+                    let identity = ui.add(egui::Label::new(format!("Отпечаток {}", context.peer_account)).wrap());
+                    qualify_widget!(self, "scoped-fingerprint", identity);
+                    if contact.conversations.first().is_some_and(|first| first.choice.key() == key) {
+                        self.disclosure_panel(ui, view, file_target.as_ref());
+                        self.scoped_advance(ui, view, contact, file_target.as_ref());
+                    }
+                } else if conversation.previous {
+                    ui.small("История и ранее отправленные сообщения");
+                } else if view.scoped_available && contact.active && contact.approved
+                    && contact.conversations.first().is_some_and(|first| first.choice.key() == key)
+                {
+                    self.scoped_upgrade(ui, view, contact, file_target.as_ref());
+                }
+            });
+            if let Some(close) = close_details {
+                qualify_widget!(self, "conversation-details-close", close);
+            }
+            self.details_open = details;
             if let Some(issue)=&view.network_issue{ui.colored_label(ui.visuals().warn_fg_color,safe(issue));}
-            ui.small("История доступна локально. Доставка на устройство не означает прочтение.");
             if conversation.waiting_revisions > 0 { ui.small(format!("Редакции ожидают исходную версию · {}", conversation.waiting_revisions)); }
             if conversation.unavailable_revisions > 0 { ui.small(format!("Редакции сохранены отдельно. Исходная версия недоступна · {}", conversation.unavailable_revisions)); }
             if conversation.installed && !conversation.permission_is_current() && !conversation.scoped {
                 ui.horizontal(|ui|{ui.label("Разрешение на отправку сейчас недоступно");let renew=ui.push_id(("renew",&key,self.gesture_target.as_ref().map(PresentedTarget::generation)),|ui|ui.button("Посмотреть новые условия")).inner;qualify_widget!(self,"renew",renew);if renew.clicked(){if let(Some(handle),Some(target))=(&self.handle,&self.gesture_target){match handle.renew(target){Ok(_)=>{self.decision_open=true;self.decision=None;self.gesture_decision=None;},Err(e)=>self.problem=Some(e.to_string())}}}});
+            }
+            workspace::composer(ui, &key, |ui| {
+                if !draft_binding_matches{ui.colored_label(ui.visuals().warn_fg_color,"Есть черновик прежнего контекста. Он сохранён отдельно и не будет показан или отправлен этому собеседнику.");return;}
+                if !self.unbound.is_empty(){
+                    ui.horizontal(|ui|{ui.label("Есть текст без адресата");let transfer=ui.push_id(("transfer-unbound",&key,self.unbound.revision,self.gesture_target.as_ref().map(PresentedTarget::generation)),|ui|ui.add_enabled(!self.close_prompt&&!self.closing&&self.draft_action.is_none()&&self.gesture_target.as_ref().is_some_and(|t|t.key()==key),egui::Button::new("Вставить этот черновик сюда"))).inner;qualify_widget!(self,"draft-transfer",transfer);if transfer.clicked(){self.start_transfer(&key);}});
+                }
+                let target_ready=self.gesture_target.as_ref().is_some_and(|t|t.key()==key) && !self.input_consumed && !self.closing && !self.close_prompt && !self.add_open && !self.help_open && self.problem.is_none() && !(self.decision_open && view.decision.is_some());
+                let ready=conversation.installed && conversation.queue_ready && conversation.permission_is_current() && !view.network_waiting && !self.ime.waiting() && target_ready && self.draft_action.is_none() && self.pending.get(&key).is_none_or(|s|!s.blocks_new_message());
+                if conversation.installed && conversation.permission_is_current() && !conversation.queue_ready {ui.small("Готовлю переписку к первой отправке. Текст остаётся в черновике.");}
+                let context_capacity = view.composers.as_ref().map_or(8, |snapshot| snapshot.context_capacity);
+                if !self.drafts.contains_key(&key) && self.drafts.len() >= context_capacity {
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("Достигнут предел черновиков переписок: {context_capacity}."));
+                    return;
+                }
+                let draft=self.drafts.entry(key.clone()).or_default();
+                draft.context=Some(context);
+                draft.persistence_expected=view.composers.is_some();
+                let editor_enabled=!self.closing&&!self.close_prompt&&self.draft_action.is_none()&&!view.composers.as_ref().is_some_and(|s|s.loading);
+                let response=ui.add_enabled_ui(editor_enabled,|ui|draft.edit(ui,editor_id(&key))).inner;self.last_editor=Some(key.clone());
+                focus_composer(&mut self.composer_focus,&key,self.navigation_epoch,target_ready,&response);
+                qualify_widget!(self,"composer",response);
+                if draft.rejected{ui.colored_label(ui.visuals().warn_fg_color,"Предел4096 байт; предыдущий черновик сохранён");}
+                if self.ime.matches(Some(&key),self.navigation_epoch) && !self.ime.preedit.is_empty(){ui.small(self.ime.preedit.as_str());}
+                let status=ui.small(draft.status());qualify_widget!(self,"draft-status",status);
+                let send_ready=composer_can_send(ready&&(!draft.persistence_expected||draft.reference.is_some()),draft);
+                let enter=send_ready && response.has_focus() && !self.ime.waiting() && self.send_key;
+                self.send_key=false;
+                let revision = draft.revision;
+                let saved = draft.reference.is_some();
+                let can_discard = saved && !draft.is_empty();
+                let (clicked, save, discard) = ui.horizontal_wrapped(|ui| {
+                    let send = send_button(ui, send_ready, &key,
+                        self.gesture_target.as_ref().map_or(0, PresentedTarget::generation), revision);
+                    qualify_widget!(self, "send", send);
+                    self.attachment_button(ui, file_target.as_ref(), file_view.as_ref(), target_ready && !self.input_consumed);
+                    let actions = ui.menu_button("Черновик", |ui| {
+                        let save = ui.add_enabled(editor_enabled && saved, egui::Button::new("Сохранить сейчас"));
+                        qualify_widget!(self, "draft-save", save);
+                        let discard = ui.add_enabled(editor_enabled && can_discard, egui::Button::new("Удалить черновик"));
+                        qualify_widget!(self, "draft-discard", discard);
+                        if save.clicked() || discard.clicked() {
+                            ui.close();
+                        }
+                        (save.clicked(), discard.clicked())
+                    });
+                    qualify_widget!(self, "composer-draft-menu", actions.response);
+                    let (save, discard) = actions.inner.unwrap_or_default();
+                    (send.clicked(), save, discard)
+                }).inner;
+                if save{self.save_current_draft(Some(&key));}if discard{self.discard_current_draft(Some(&key));}
+                if enter || clicked{self.send();}
+            });
+            if let Some(current)=self.pending.get(&key).cloned(){
+                let reference=current.reference();let state=current.state().clone();
+                ui.label(match state{SendState::Checking=>"Сохраняю…",SendState::Queued=>"В очереди на этом устройстве",SendState::Materialized=>"В локальной истории; доставка не подтверждена",SendState::Delivered=>"На устройстве собеседника",SendState::Refused=>"Не принято в очередь; текст остаётся в черновике",SendState::NotFound=>"Исходный запрос не найден в локальной очереди",SendState::Blocked=>"Отправка заблокирована; проверьте исходную операцию",_=>"Проверяю исходную отправку"});
+                if current.draft_clear_pending(){ui.small("Очередь подтверждена; сохранение состояния черновика не подтверждено.");}
+                ui.horizontal_wrapped(|ui|{
+                    if current.draft_clear_pending() || matches!(state,SendState::Unconfirmed|SendState::RetryAvailable|SendState::NotFound) {let inspect=ui.button("Проверить отправку");qualify_widget!(self,"send-inspect",inspect);if inspect.clicked(){if let Some(handle)=&self.handle{if let Err(e)=handle.inspect_send(&reference,false){self.problem=Some(e.to_string());}}}}
+                    if matches!(state,SendState::RetryAvailable|SendState::NotFound) {let retry=ui.button("Повторить исходную операцию");qualify_widget!(self,"send-resume",retry);if retry.clicked(){if let Some(handle)=&self.handle{if let Err(e)=handle.inspect_send(&reference,true){self.problem=Some(e.to_string());}}}}
+                });
+            }
+            if let (Some(target), Some(status)) = (file_target.as_ref(), file_view.as_ref())
+                && (status.action.is_some() || !status.exports.is_empty()
+                    || status.records.iter().any(|card| card.event.is_none()))
+            {
+                workspace::auxiliary(ui, ("direct-file-activity", &key), |ui| {
+                    let enabled = target.key() == key && !self.input_consumed && !self.closing
+                        && !self.close_prompt && !self.add_open && !self.help_open
+                        && self.problem.is_none() && !(self.decision_open && view.decision.is_some())
+                        && self.draft_action.is_none();
+                    self.file_activity(ui, target, status, enabled);
+                });
             }
             let history=self.history.entry(key.clone()).or_default();
             history.unread=0;
@@ -1268,11 +1389,9 @@ impl AccountDesktopApp {
             let revision_target = file_target.clone().map(RevisionSelection::Direct);
             let mut revision_row = None;
             let mut revision_offer = None;
-            let composer_height=232.0+if self.unbound.is_empty(){0.0}else{32.0};
-            history_scroller(&key,ui.available_height()-composer_height).show(ui,|ui|{
+            history_scroller(&key,ui.available_height()).show(ui,|ui|{
                 for row in &history.rows {
-                    let layout=if row.incoming{egui::Layout::left_to_right(egui::Align::TOP)}else{egui::Layout::right_to_left(egui::Align::TOP)};
-                    ui.with_layout(layout,|ui|{egui::Frame::group(ui.style()).show(ui,|ui|{
+                    workspace::bubble(ui, !row.incoming, |ui| {
                         if let Some(file)=&row.attachment {
                             ui.push_id(("attachment", &row.event_id), |ui| {
                                 ui.vertical(|ui| {
@@ -1345,20 +1464,21 @@ impl AccountDesktopApp {
                         #[cfg(debug_assertions)]
                         if let Some(q)=&mut self.qualification{q.message_text(ui,text,&row.event_id,&response);}
                         if revision_target.is_some() && let Some(action) = revisions::row_actions(
-                            ui, &row.event_id, text, row.version.as_ref(), row.edit.as_ref(),
+                            ui, egui::Id::new((&key, self.navigation_epoch,
+                                file_target.as_ref().map(PresentedTarget::generation))),
+                            &row.event_id, text, row.version.as_ref(), row.edit.as_ref(),
                             #[cfg(debug_assertions)] &mut self.qualification,
                         ) { revision_row = Some(action); }
-                    });});
-                    ui.add_space(4.0);
+                    });
                 }
                 for pending in view.pending.iter().filter(|p|p.reference.context_key()==key && !history.rows.iter().any(|r|r.request_id==p.reference.request_id())) {
-                    egui::Frame::group(ui.style()).show(ui,|ui|{history_message(ui,pending.text.as_str());ui.small("Сохранено на этом устройстве; проверяю доставку");});
+                    workspace::bubble(ui,true,|ui|{history_message(ui,pending.text.as_str());ui.small("Сохранено на этом устройстве; проверяю доставку");});
                 }
                 if let Some(current)=self.pending.get(&key)
                     && current.blocks_new_message()
                     && !view.pending.iter().any(|p|p.reference.same_request(current.reference()))
                     && !history.rows.iter().any(|r|r.request_id==current.reference().request_id()) {
-                    egui::Frame::group(ui.style()).show(ui,|ui|{
+                    workspace::bubble(ui,true,|ui|{
                         history_message(ui,current.reference().original_text());
                         ui.small("Исходный текст сохранён в этом окне; результат отправки ещё проверяется");
                     });
@@ -1371,50 +1491,6 @@ impl AccountDesktopApp {
                 }
                 self.revision_editor(ui.ctx(), view, &target, revision_offer.as_ref());
             }
-            if let Some(current)=self.pending.get(&key).cloned(){
-                let reference=current.reference();let state=current.state().clone();
-                ui.label(match state{SendState::Checking=>"Сохраняю…",SendState::Queued=>"В очереди на этом устройстве",SendState::Materialized=>"В локальной истории; доставка не подтверждена",SendState::Delivered=>"На устройстве собеседника",SendState::Refused=>"Не принято в очередь; текст остаётся в черновике",SendState::NotFound=>"Исходный запрос не найден в локальной очереди",SendState::Blocked=>"Отправка заблокирована; проверьте исходную операцию",_=>"Проверяю исходную отправку"});
-                if current.draft_clear_pending(){ui.small("Очередь подтверждена; сохранение состояния черновика не подтверждено.");}
-                ui.horizontal_wrapped(|ui|{
-                    if current.draft_clear_pending() || matches!(state,SendState::Unconfirmed|SendState::RetryAvailable|SendState::NotFound) {let inspect=ui.button("Проверить отправку");qualify_widget!(self,"send-inspect",inspect);if inspect.clicked(){if let Some(handle)=&self.handle{if let Err(e)=handle.inspect_send(&reference,false){self.problem=Some(e.to_string());}}}}
-                    if matches!(state,SendState::RetryAvailable|SendState::NotFound) {let retry=ui.button("Повторить исходную операцию");qualify_widget!(self,"send-resume",retry);if retry.clicked(){if let Some(handle)=&self.handle{if let Err(e)=handle.inspect_send(&reference,true){self.problem=Some(e.to_string());}}}}
-                });
-            }
-            if !draft_binding_matches{ui.colored_label(ui.visuals().warn_fg_color,"Есть черновик прежнего контекста. Он сохранён отдельно и не будет показан или отправлен этому собеседнику.");return;}
-            if !self.unbound.is_empty(){
-                ui.horizontal(|ui|{ui.label("Есть текст без адресата");let transfer=ui.push_id(("transfer-unbound",&key,self.unbound.revision,self.gesture_target.as_ref().map(PresentedTarget::generation)),|ui|ui.add_enabled(!self.close_prompt&&!self.closing&&self.draft_action.is_none()&&self.gesture_target.as_ref().is_some_and(|t|t.key()==key),egui::Button::new("Вставить этот черновик сюда"))).inner;qualify_widget!(self,"draft-transfer",transfer);if transfer.clicked(){self.start_transfer(&key);}});
-            }
-            let target_ready=self.gesture_target.as_ref().is_some_and(|t|t.key()==key) && !self.input_consumed && !self.closing && !self.close_prompt && !self.add_open && !self.help_open && self.problem.is_none() && !(self.decision_open && view.decision.is_some());
-            let ready=conversation.installed && conversation.queue_ready && conversation.permission_is_current() && !view.network_waiting && !self.ime.waiting() && target_ready && self.draft_action.is_none() && self.pending.get(&key).is_none_or(|s|!s.blocks_new_message());
-            if conversation.installed && conversation.permission_is_current() && !conversation.queue_ready {ui.small("Готовлю переписку к первой отправке. Текст остаётся в черновике.");}
-            let context_capacity = view.composers.as_ref().map_or(8, |snapshot| snapshot.context_capacity);
-            if !self.drafts.contains_key(&key) && self.drafts.len() >= context_capacity {
-                ui.colored_label(ui.visuals().warn_fg_color, format!("Достигнут предел черновиков переписок: {context_capacity}."));
-                return;
-            }
-            let draft=self.drafts.entry(key.clone()).or_default();
-            draft.context=Some(context);
-            draft.persistence_expected=view.composers.is_some();
-            let editor_enabled=!self.closing&&!self.close_prompt&&self.draft_action.is_none()&&!view.composers.as_ref().is_some_and(|s|s.loading);
-            let response=ui.add_enabled_ui(editor_enabled,|ui|draft.edit(ui,editor_id(&key))).inner;self.last_editor=Some(key.clone());
-            focus_composer(&mut self.composer_focus,&key,self.navigation_epoch,target_ready,&response);
-            qualify_widget!(self,"composer",response);
-            if draft.rejected{ui.colored_label(ui.visuals().warn_fg_color,"Предел4096 байт; предыдущий черновик сохранён");}
-            if self.ime.matches(Some(&key),self.navigation_epoch) && !self.ime.preedit.is_empty(){ui.small(self.ime.preedit.as_str());}
-            let status=ui.small(draft.status());qualify_widget!(self,"draft-status",status);
-            let send_ready=composer_can_send(ready&&(!draft.persistence_expected||draft.reference.is_some()),draft);
-            let enter=send_ready && response.has_focus() && !self.ime.waiting() && self.send_key;
-            self.send_key=false;
-            let send=send_button(ui,send_ready,&key,self.gesture_target.as_ref().map_or(0,PresentedTarget::generation),draft.revision);
-            qualify_widget!(self,"send",send);
-            let clicked=send.clicked();
-            let (save,discard)=ui.horizontal(|ui|{let a=ui.add_enabled(editor_enabled&&draft.reference.is_some(),egui::Button::new("Сохранить сейчас"));qualify_widget!(self,"draft-save",a);let b=ui.add_enabled(editor_enabled&&!draft.is_empty()&&draft.reference.is_some(),egui::Button::new("Удалить черновик"));qualify_widget!(self,"draft-discard",b);(a.clicked(),b.clicked())}).inner;
-            ui.small("Enter — отправить · Shift+Enter — новая строка");
-            if save{self.save_current_draft(Some(&key));}if discard{self.discard_current_draft(Some(&key));}
-            if enter || clicked{self.send();}
-            // Attachment availability changes independently of a text gesture.
-            // Keep the composer and its buttons above the attachment panel.
-            self.file_controls(ui, file_target.as_ref(), file_view.as_ref(), target_ready && !self.input_consumed);
         });
     }
 
@@ -2082,6 +2158,7 @@ impl AccountDesktopApp {
         });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.help_open = false;
+            self.details_open = false;
             if self.decision_open {
                 self.decision_open = false;
                 self.decision = None;

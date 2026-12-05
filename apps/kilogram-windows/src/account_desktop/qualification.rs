@@ -81,6 +81,7 @@ struct Input {
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 enum Command {
     Inspect,
+    NarrowWorkspace,
     Click {
         widget: String,
         id: u64,
@@ -376,6 +377,11 @@ impl Qualification {
         let seq = next.seq;
         match next.command {
             Command::Inspect => self.inspect = Some(seq),
+            Command::NarrowWorkspace => {
+                ensure!(self.background, "Narrow workspace requires an offscreen case");
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(680.0, 520.0)));
+                self.inspect = Some(seq);
+            }
             Command::FilePicker { export, name } => {
                 let name = std::path::Path::new(&name);
                 ensure!(name.file_name() == Some(name.as_os_str()) && name.as_os_str().len() <= 240, "Fixture file name");

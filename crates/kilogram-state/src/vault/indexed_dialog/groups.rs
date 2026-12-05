@@ -297,6 +297,16 @@ pub struct History {
     pub waiting: bool,
     pub deliveries: group::Limited<(group::Peer, group::Delivery), { group::MEMBERS }>,
 }
+
+/// Local history projection. Origins are derived when reading the Vault.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryOrigin {
+    Own,
+    Incoming,
+    #[default]
+    Unknown,
+}
 impl History {
     fn decode(raw: &[u8], kind: HistoryKind) -> Result<Self> {
         let (event, height, waiting, deliveries) = match kind {
@@ -571,16 +581,29 @@ impl RuntimeRepository {
         })
     }
 
-    pub fn group_history(&self, id: Id, ids: &[Id]) -> Result<Vec<History>> {
+    pub fn group_history(&self, id: Id, ids: &[Id]) -> Result<Vec<(History, HistoryOrigin)>> {
         if ids.len() > 128 {
             return Err(Error::Bound("group page"));
         }
         self.read_groups(|work| {
             ids.iter()
                 .map(|event| {
-                    work.application_history(id, *event)?
-                        .map(|(_, row)| row)
-                        .ok_or(Error::Conflict)
+                    let (_, row) = work.application_history(id, *event)?.ok_or(Error::Conflict)?;
+                    if matches!(row.event, Application::Revision(_)) {
+                        return Ok((row, HistoryOrigin::Unknown));
+                    }
+                    // A local original and its request receipt are committed together.
+                    // Archive removes the receipt with the exact event. A remote
+                    // original can use the same request ID, so compare its event ID too.
+                    let request = row.event.header().request;
+                    let receipt = work.get(request_key(id, request)?)?;
+                    let receipt = receipt.as_deref().map(decode::<RequestReceipt>).transpose()?;
+                    let origin = if receipt.is_some_and(|receipt| receipt.id == request && receipt.event == *event) {
+                        HistoryOrigin::Own
+                    } else {
+                        HistoryOrigin::Incoming
+                    };
+                    Ok((row, origin))
                 })
                 .collect()
         })

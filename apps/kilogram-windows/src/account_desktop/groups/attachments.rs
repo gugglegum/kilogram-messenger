@@ -216,10 +216,9 @@ impl AccountDesktopApp {
         }
     }
 
-    pub(super) fn group_file_controls(
+    pub(super) fn group_attachment_button(
         &mut self,
         ui: &mut egui::Ui,
-        view: &AccountView,
         shown: &PresentedGroup,
         enabled: bool,
     ) {
@@ -241,15 +240,9 @@ impl AccountDesktopApp {
                 );
             }
         }
-        egui::ScrollArea::vertical()
-            .id_salt(("group-file-operations", &shown.card.id))
-            .max_height(176.0)
-            .show(ui, |ui| {
-                self.group_file_operations(ui, view, shown, enabled)
-            });
     }
 
-    fn group_file_operations(
+    pub(super) fn group_file_operations(
         &mut self,
         ui: &mut egui::Ui,
         view: &AccountView,

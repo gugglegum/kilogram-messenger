@@ -537,6 +537,9 @@ def join_scoped_room(author, reader, contact_label, card):
     groups.open_group(author, identifier)
     selected_contact = contact(author.inspect(), contact_label)
     invite = "group-invite:" + selected_contact["relationship"]
+    if author.widget("conversation-details") and not author.widget("conversation-details-close"):
+        author.click("conversation-details")
+        author.inspect()
     if not author.widget(invite):
         author.click("group-invite-list")
     author.click(invite)

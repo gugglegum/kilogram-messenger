@@ -122,17 +122,17 @@ impl AccountDesktopApp {
         self.groups.projection.clone()
     }
 
-    pub(super) fn group_sidebar(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn group_creation(&mut self, ui: &mut egui::Ui) {
         let Some(groups) = self.group_projection().filter(|groups| groups.supported) else {
             return;
         };
-        ui.separator();
         let add = ui.add_enabled(
             !self.closing && !self.close_prompt,
             egui::Button::new("Новая группа"),
         );
         qualify_widget!(self, "group-new", add);
         if add.clicked() {
+            ui.close();
             self.groups.title = Some((String::new(), false, false));
             self.add_open = false;
         }
@@ -143,6 +143,7 @@ impl AccountDesktopApp {
             );
             qualify_widget!(self, "channel-new", add);
             if add.clicked() {
+                ui.close();
                 self.groups.title = Some((String::new(), true, false));
                 self.add_open = false;
             }
@@ -153,39 +154,55 @@ impl AccountDesktopApp {
                 let create = ui.add_enabled(!self.closing && !self.close_prompt, egui::Button::new(label));
                 qualify_widget!(self, if channel { "scoped-channel-new" } else { "scoped-group-new" }, create);
                 if create.clicked() {
+                    ui.close();
                     self.groups.title = Some((String::new(), channel, true));
                     self.add_open = false;
                 }
             }
         }
-        for card in groups.groups {
-            let open = ui.add_enabled(
-                !self.closing && !self.close_prompt,
-                egui::Button::new(safe(&card.title))
-                    .selected(self.groups.selected.as_ref() == Some(&card.id)),
-            );
-            qualify_widget!(self, format!("group-open:{}", card.id), open);
-            if open.clicked()
-                && let Some(handle) = &self.handle
-            {
-                match handle.choose_group(&card.id) {
-                    Ok(()) => {
-                        self.advance_navigation();
-                        self.groups.reset_selection();
-                        self.groups.selected = Some(card.id.clone());
-                        self.active = None;
-                        self.target = None;
-                        self.gesture_target = None;
-                        self.decision = None;
-                        self.gesture_decision = None;
-                        self.decision_open = false;
-                        self.ime.clear();
-                    }
-                    Err(error) => self.problem = Some(error.to_string()),
-                }
+    }
+
+    pub(super) fn group_sidebar(&mut self, ui: &mut egui::Ui) {
+        let Some(groups) = self.group_projection().filter(|groups| groups.supported) else {
+            return;
+        };
+        for (channel, heading) in [(false, "Группы"), (true, "Каналы")] {
+            let mut cards = groups.groups.iter()
+                .filter(|card| card.channel_audience.is_some() == channel)
+                .peekable();
+            if cards.peek().is_some() {
+                workspace::section(ui, heading);
             }
-            if card.phase == GroupPhase::Invited {
-                ui.small("Приглашение");
+            for card in cards {
+                let width = ui.available_width();
+                let open = ui.add_enabled(
+                    !self.closing && !self.close_prompt,
+                    workspace::navigation_row(
+                        &safe(&card.title), self.groups.selected.as_ref() == Some(&card.id), width),
+                );
+                qualify_widget!(self, format!("group-open:{}", card.id), open);
+                if open.clicked()
+                    && let Some(handle) = &self.handle
+                {
+                    match handle.choose_group(&card.id) {
+                        Ok(()) => {
+                            self.advance_navigation();
+                            self.groups.reset_selection();
+                            self.groups.selected = Some(card.id.clone());
+                            self.active = None;
+                            self.target = None;
+                            self.gesture_target = None;
+                            self.decision = None;
+                            self.gesture_decision = None;
+                            self.decision_open = false;
+                            self.ime.clear();
+                        }
+                        Err(error) => self.problem = Some(error.to_string()),
+                    }
+                }
+                if card.phase != GroupPhase::Active {
+                    ui.small(phase_label(card.phase));
+                }
             }
         }
     }
@@ -264,11 +281,11 @@ impl AccountDesktopApp {
             };
             let card = &shown.card;
             let channel = card.channel_audience.is_some();
-            ui.heading(safe(&card.title));
-            let phase = ui.label(if channel {
+            let kind = if channel { "Закрытый канал" } else { "Группа" };
+            let status = if channel {
                 match card.phase {
-                    GroupPhase::Active if card.is_creator => "Закрытый канал · Издатель",
-                    GroupPhase::Active => "Закрытый канал · Только чтение",
+                    GroupPhase::Active if card.is_creator => "Издатель",
+                    GroupPhase::Active => "Только чтение",
                     GroupPhase::Joining => "Подписка ожидает подтверждения",
                     GroupPhase::Left => "Вы отписались",
                     GroupPhase::Closed => "Канал закрыт",
@@ -276,10 +293,14 @@ impl AccountDesktopApp {
                 }
             } else {
                 phase_label(card.phase)
-            });
+            };
+            let (phase, details_button) =
+                workspace::header(ui, &safe(&card.title), kind, status, self.details_open);
             qualify_widget!(self, "group-phase", phase);
-            let role = if channel { "Издатель" } else { "Создатель" };
-            ui.small(format!("{role} {}", member_label(view, &card.creator)));
+            qualify_widget!(self, "conversation-details", details_button);
+            if details_button.clicked() {
+                self.details_open = !self.details_open;
+            }
             if card.channel_expired > 0 {
                 ui.label(format!("Пропущено публикаций по сроку доставки · {}", card.channel_expired));
             }
@@ -305,9 +326,32 @@ impl AccountDesktopApp {
             }
             let enabled = !self.closing && !self.close_prompt && !self.add_open
                 && self.groups.title.is_none() && !self.decision_open;
-            self.group_roster(ui, view, &shown, enabled);
-            self.group_archive_button(ui, view, &shown, enabled);
-            self.group_file_controls(ui, view, &shown, enabled);
+            if !self.details_open {
+                self.group_pending(ui, view, &shown, enabled);
+            }
+            let mut details = self.details_open;
+            let close_details = workspace::details(ui.ctx(), &safe(&card.title), &mut details, |ui| {
+                let role = if channel { "Издатель" } else { "Создатель" };
+                ui.small(format!("{role} {}", member_label(view, &card.creator)));
+                self.group_pending(ui, view, &shown, enabled);
+                self.group_roster(ui, view, &shown, enabled);
+                self.group_archive_button(ui, view, &shown, enabled);
+            });
+            if let Some(close) = close_details {
+                qualify_widget!(self, "conversation-details-close", close);
+            }
+            self.details_open = details;
+            if card.phase == GroupPhase::Active && (!channel || card.is_creator) {
+                workspace::composer(ui, &id, |ui| self.group_editor(ui, view, &shown, enabled));
+            }
+            if !card.imports.is_empty() || !card.exports.is_empty() || card.file_import_notice.is_some() {
+                workspace::auxiliary(ui, ("room-file-activity", &id), |ui| {
+                    self.group_file_operations(ui, view, &shown, enabled);
+                });
+            }
+            workspace::auxiliary(ui, ("room-draft-activity", &id), |ui| {
+                self.group_draft_recovery(ui, view, &shown, enabled);
+            });
             let revision_target = RevisionSelection::Group(shown.clone());
             let mut revision_offer = None;
             if let Some(page) = groups.page.filter(|page| page.id == id && page.head == card.head) {
@@ -318,15 +362,24 @@ impl AccountDesktopApp {
                     }
                     if ui.button("Последние").clicked() { self.submit_group(&shown, GroupAction::Latest); }
                 });
-                let history_height = (ui.available_height() - if card.phase == GroupPhase::Active { 116.0 } else { 28.0 })
-                    .clamp(64.0, 280.0);
-                egui::ScrollArea::vertical().id_salt(("group-history", &id)).max_height(history_height)
-                    .stick_to_bottom(true).show(ui, |ui| {
+                history_scroller(&id, ui.available_height()).show(ui, |ui| {
                         for row in page.rows {
-                            ui.group(|ui| {
-                                let author = card.members.iter().find(|member| member.peer.device == row.author)
-                                    .map_or_else(|| row.author.clone(), |member|member_label(view, &member.peer));
-                                ui.small(author);
+                            workspace::group_bubble(ui, row.origin, |ui| {
+                                let author = if row.origin == GroupHistoryOrigin::Own {
+                                    "Вы".to_owned()
+                                } else if row.origin == GroupHistoryOrigin::Unknown {
+                                    "Автор не установлен".to_owned()
+                                } else if channel && row.author == card.creator.device {
+                                    "Издатель".to_owned()
+                                } else if let Some(contact) = card.members.iter().find(|member| member.peer.device == row.author).and_then(|member| view.contacts.iter()
+                                    .find(|contact| contact.peer_account.as_ref() == Some(&member.peer.account))) {
+                                    safe(&contact.label)
+                                } else {
+                                    let prefix: String = row.author.chars().take(8).collect();
+                                    format!("Участник · {prefix}")
+                                };
+                                ui.add(egui::Label::new(egui::RichText::new(author).small().strong()).truncate())
+                                    .on_hover_text(&row.author);
                                 if let Some(file) = &row.file {
                                     self.group_file_row(ui, view, &shown, &row.id, file, enabled);
                                 } else {
@@ -341,14 +394,20 @@ impl AccountDesktopApp {
                                         q.message_text(ui, text, &row.id, &response);
                                     }
                                     if enabled && let Some(action) = revisions::row_actions(
-                                        ui, &row.id, text, row.version.as_ref(), row.edit.as_ref(),
+                                        ui, egui::Id::new((&id, self.navigation_epoch, card.head.id)),
+                                        &row.id, text, row.version.as_ref(), row.edit.as_ref(),
                                         #[cfg(debug_assertions)] &mut self.qualification,
                                     ) {
                                         let room = if channel { "Канал" } else { "Группа" };
                                         let audience = card.members.iter().filter(|member| !member.local)
                                             .map(|member| member_label(view, &member.peer)).collect::<Vec<_>>().join(", ");
-                                        self.revision_row(&revision_target, action, &format!("{room} · {}", card.title),
-                                            &format!("Получатели текущего состава · {audience}"));
+                                        if let Some(gesture) = self.groups.gesture.clone()
+                                            && gesture.card.id == card.id && gesture.card.head == card.head
+                                        {
+                                            self.revision_row(&RevisionSelection::Group(gesture), action,
+                                                &format!("{room} · {}", card.title),
+                                                &format!("Получатели текущего состава · {audience}"));
+                                        }
                                     }
                                 }
                                 if row.waiting { ui.small("Ждём предыдущие сообщения"); }
@@ -367,10 +426,6 @@ impl AccountDesktopApp {
                         }
                     });
             }
-            if card.phase == GroupPhase::Active && (!channel || card.is_creator) {
-                self.group_editor(ui, view, &shown, enabled);
-            }
-            self.group_draft_recovery(ui, view, &shown, enabled);
             self.revision_editor(ui.ctx(), view, &revision_target, revision_offer.as_ref());
         });
     }
@@ -431,7 +486,7 @@ impl AccountDesktopApp {
         }
     }
 
-    fn group_roster(
+    fn group_pending(
         &mut self,
         ui: &mut egui::Ui,
         view: &AccountView,
@@ -486,6 +541,20 @@ impl AccountDesktopApp {
                 self.submit_group(shown, GroupAction::ConfirmScopedBinding(binding.request.clone()));
             }
         }
+    }
+
+    fn group_roster(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &AccountView,
+        shown: &PresentedGroup,
+        enabled: bool,
+    ) {
+        let card = &shown.card;
+        if card.members.is_empty() {
+            return;
+        }
+        let channel = card.channel_audience.is_some();
         let members = ui.collapsing("Участники", |ui| {
             for member in &card.members {
                 ui.horizontal_wrapped(|ui| {
@@ -647,13 +716,19 @@ impl AccountDesktopApp {
                 buffer.push_str(&draft.text);
             }
         }
-        let editor = ui.add_enabled(
-            enabled && snapshot.is_some(),
-            egui::TextEdit::multiline(&mut **buffer)
-                .id_salt(("group-editor", id))
-                .desired_rows(3)
-                .hint_text(if channel { "Публикация канала" } else { "Сообщение группе" }),
-        );
+        let editor = egui::ScrollArea::vertical()
+            .id_salt(("group-editor-viewport", id))
+            .max_height(90.0)
+            .show(ui, |ui| {
+                ui.add_enabled(
+                    enabled && snapshot.is_some(),
+                    egui::TextEdit::multiline(&mut **buffer)
+                        .id_salt(("group-editor", id))
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(if channel { "Публикация канала" } else { "Сообщение группе" }),
+                )
+            }).inner;
         qualify_widget!(self, "group-editor", editor);
         if editor.changed() {
             self.groups.dirty.insert(id.clone(), None);
@@ -686,16 +761,21 @@ impl AccountDesktopApp {
             .copied()
             .unwrap_or_else(|| draft.map(|slot| slot.stamp));
         self.groups.shown_draft = stamp;
-        let message = ui.add_enabled(
-            enabled
-                && snapshot.is_some()
-                && draft.is_none_or(|slot| slot.pending.is_none())
-                && stamp.is_some()
-                && !buffer.trim().is_empty()
-                && shown.card.members.len() > 1,
-            egui::Button::new(if channel { "Опубликовать" } else { "Отправить" }),
-        );
-        qualify_widget!(self, "group-send", message);
+        let has_text = !buffer.trim().is_empty();
+        let message = ui.horizontal_wrapped(|ui| {
+            let message = ui.add_enabled(
+                enabled
+                    && snapshot.is_some()
+                    && draft.is_none_or(|slot| slot.pending.is_none())
+                    && stamp.is_some()
+                    && has_text
+                    && shown.card.members.len() > 1,
+                egui::Button::new(if channel { "Опубликовать" } else { "Отправить" }),
+            );
+            qualify_widget!(self, "group-send", message);
+            self.group_attachment_button(ui, shown, enabled);
+            message
+        }).inner;
         if message.clicked()
             && let Some(stamp) = self.groups.gesture_draft
         {

@@ -104,6 +104,9 @@ fn contact_flow_selected_context_and_expiry_use_the_actual_chat_formatter() -> R
         c.route = Some("direct".into());
         c.observed_at = Some(Instant::now());
         let c = &mut contact.conversations[1];
+        // Exercise the archived header on the second exact Owner binding.
+        // This is a presentation observation, like the routes below.
+        c.previous = true;
         c.installed = true;
         c.permission_current = true;
         c.permission_expires = None;
@@ -116,12 +119,19 @@ fn contact_flow_selected_context_and_expiry_use_the_actual_chat_formatter() -> R
         let mut check =
             |view: &AccountView, key: &str, wanted: &str, forbidden: &str| -> Result<()> {
                 let actual = render(&mut app, &ctx, view, key);
+                let expected_kind = if key == secondary {
+                    "Прежняя личная переписка"
+                } else if view.contacts[0].conversations[0].scoped {
+                    "Контекстная переписка"
+                } else {
+                    "Личная переписка"
+                };
                 ensure!(
-                    actual.iter().any(|t| t == wanted),
+                    actual.iter().any(|t| t == &format!("{expected_kind} · {wanted}")),
                     "Selected chat header missing {wanted:?}: {actual:?}"
                 );
                 ensure!(
-                    !actual.iter().any(|t| t == forbidden),
+                    !actual.iter().any(|t| t.ends_with(&format!(" · {forbidden}"))),
                     "Other context/draft claim rendered in selected chat"
                 );
                 rows.push(serde_json::json!({"selected":key,"expected":wanted,"rendered":actual}));

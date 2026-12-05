@@ -15,6 +15,7 @@ pub use crate::ordered_dialog::runtime2::scoped_recovery::Operation as ScopedRec
 use anyhow::{Result, ensure};
 pub use kilogram_protocol::groups_v1::Delivery as GroupDeliveryState;
 pub use kilogram_state::indexed_dialog::revisions::HistoryDisposition;
+pub use kilogram_state::indexed_dialog::groups::HistoryOrigin as GroupHistoryOrigin;
 pub use kilogram_first_dialog::composer::{
     ContextBinding as DraftContext, Slot as DraftSlot, Snapshot as DraftSnapshot,
     Stamp as DraftStamp, Ticket as DraftTicket,
