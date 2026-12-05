@@ -225,6 +225,30 @@ struct OnlineScoped {
 }
 
 #[test]
+fn scoped_direct_file_confirmed_replacement() -> Result<()> {
+    std::thread::Builder::new()
+        .name("kilogram-scoped-file-fixture".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    let OnlineScoped { mut actors, slots, .. } = online_scoped_accounts(false).await?;
+                    let target = slots[2][0];
+                    let result = async {
+                        actors.wait(2, target, 2).await?;
+                        scoped_direct_file(&actors, slots[0][2], target).await
+                    }.await;
+                    let cleanup = actors.close().await;
+                    result.and(cleanup)
+                })
+        })?
+        .join()
+        .map_err(|_| anyhow::anyhow!("Scoped file fixture panicked"))?
+}
+
+#[test]
 fn scoped_rooms_use_scoped_members_and_confirmed_carriers() -> Result<()> {
     std::thread::Builder::new()
         .name("kilogram-scoped-room-fixture".into())
@@ -759,10 +783,13 @@ async fn scoped_direct_file(actors: &Accounts, source: u8, target: u8) -> Result
                 .context("Scoped Ready revision")
         })
         .await?;
+    let before = receiver
+        .call(move |owner| Ok(owner.repository.counts(target)?.sources))
+        .await?;
     sender
         .call(move |owner| owner.queue_file(source, object, revision, [63; 16]))
         .await?;
-    actors.wait(2, target, 5).await?;
+    actors.wait(2, target, before + 1).await?;
     let event = sender
         .call(move |owner| {
             owner
@@ -784,7 +811,9 @@ async fn scoped_direct_file(actors: &Accounts, source: u8, target: u8) -> Result
     receiver
         .call(move |owner| owner.download_file(target, event, false))
         .await?;
-    ready("Scoped file was not verified", async || {
+    // The verification receipt can advance the receiver's copy revision.
+    // Wait for it before capturing replacement consent for that revision.
+    ready("Scoped file verification receipt did not settle", async || {
         receiver
             .call(move |owner| {
                 let view = owner.file_view(target)?;
@@ -792,7 +821,11 @@ async fn scoped_direct_file(actors: &Accounts, source: u8, target: u8) -> Result
                     .as_array()
                     .context("Scoped file rows")?
                     .iter()
-                    .any(|row| row["event"] == hex(&event) && row["state"] == "verified"))
+                    .any(|row| {
+                        row["event"] == hex(&event)
+                            && row["state"] == "verified"
+                            && row["verification_reported"] == true
+                    }))
             })
             .await
     })
@@ -800,10 +833,11 @@ async fn scoped_direct_file(actors: &Accounts, source: u8, target: u8) -> Result
 
     let destination = actors._dir.path().join("scoped-save.bin");
     let sentinel = b"existing save";
-    for (id, replace, status) in [
-        ([63; 32], false, "saved"),
-        ([64; 32], false, "conflict"),
-        ([65; 32], true, "saved"),
+    let conflict_id = [64; 32];
+    for (id, conflict, status) in [
+        ([63; 32], None, "saved"),
+        (conflict_id, None, "conflict"),
+        ([65; 32], Some(conflict_id), "saved"),
     ] {
         if status == "conflict" {
             std::fs::write(&destination, sentinel)?;
@@ -813,7 +847,9 @@ async fn scoped_direct_file(actors: &Accounts, source: u8, target: u8) -> Result
             .context("Unicode test destination")?
             .to_owned();
         receiver
-            .call(move |owner| owner.export_file(target, id, event, path, replace))
+            .call(move |owner| {
+                owner.export_file(target, id, event, path, conflict.is_some(), conflict)
+            })
             .await?;
         ready("Scoped save did not reach expected outcome", async || {
             receiver
@@ -829,6 +865,13 @@ async fn scoped_direct_file(actors: &Accounts, source: u8, target: u8) -> Result
         ensure!(
             std::fs::read(&destination)? == expected,
             "Scoped saved bytes differ"
+        );
+        println!(
+            "SCOPED_FILE_EXPORT event={} operation={} confirmed_conflict={} status={status} exact_bytes={}",
+            hex(&event),
+            hex(&id),
+            conflict.as_ref().map(|id| hex(id)).unwrap_or_else(|| "none".into()),
+            expected.len()
         );
     }
     Ok(())

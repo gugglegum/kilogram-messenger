@@ -1,5 +1,5 @@
 use super::*;
-use crate::account_desktop::files::{Picker, size_label};
+use crate::account_desktop::files::{Picker, export_observation, size_label};
 
 #[derive(Clone)]
 pub(super) struct SaveSelection {
@@ -93,7 +93,8 @@ impl AccountDesktopApp {
             "integrity" => "Проверка файла не прошла".into(),
             "storage" => "Ошибка чтения или записи файла".into(),
             "cleanup" => "Подтвердите повторную уборку копии".into(),
-            "verified" => "Файл проверен".into(),
+            "verified" if file.verification_reported => "Файл проверен. Подтверждение принято отправителем".into(),
+            "verified" => "Файл проверен. Подтверждение ещё отправляется".into(),
             "local" => "Исходная копия на этом устройстве".into(),
             "retiring" => "Удаляю локальную копию…".into(),
             _ => String::new(),
@@ -356,7 +357,8 @@ impl AccountDesktopApp {
             {
                 continue;
             }
-            let (status, manual) = match export.result.as_str() {
+            let (status, manual) = export_observation(&export.state)
+                .map_or_else(|| match export.result.as_str() {
                 Some("Pending") => ("Сохраняю файл…", false),
                 Some("Saved") => ("Файл сохранён", false),
                 Some("Conflict") => ("Существующий файл сохранён", false),
@@ -364,7 +366,7 @@ impl AccountDesktopApp {
                     ("Проверьте файл и временную копию в папке назначения", true)
                 }
                 _ => ("Сохранение прервано", false),
-            };
+            }, |status| (status, true));
             ui.horizontal_wrapped(|ui| {
                 let label = ui.small(format!("{} · {status}", safe(&export.destination)));
                 qualify_widget!(self, format!("group-export:{}", export.id), label);
@@ -376,25 +378,53 @@ impl AccountDesktopApp {
                 {
                     ui.small(safe(name));
                 }
-                if export.result != "Pending"
-                    && ui
-                        .add_enabled(
-                            enabled,
-                            egui::Button::new(if manual {
-                                "Проверено вручную"
-                            } else {
-                                "Закрыть"
-                            }),
-                        )
-                        .clicked()
-                {
-                    self.submit_group(
-                        shown,
-                        GroupAction::File(GroupFileAction::ExportAcknowledge {
-                            id: export.id.clone(),
-                            manual,
+                if let Some(code) = export.os_error {
+                    ui.small(format!("Код ошибки удаления {code}"));
+                }
+                if export.can_check {
+                    let check = ui.add_enabled(enabled, egui::Button::new("Проверить содержимое"));
+                    qualify_widget!(self, format!("group-check-export:{}", export.id), check);
+                    if check.clicked() {
+                        self.submit_group(shown, GroupAction::File(GroupFileAction::ExportCheck {
+                            id: export.id.clone(), discard: false,
+                        }));
+                    }
+                }
+                if export.can_discard {
+                    let discard = ui.add_enabled(enabled, egui::Button::new("Удалить только временный файл"));
+                    qualify_widget!(self, format!("group-discard-export-temp:{}", export.id), discard);
+                    if discard.clicked() {
+                        self.submit_group(shown, GroupAction::File(GroupFileAction::ExportCheck {
+                            id: export.id.clone(), discard: true,
+                        }));
+                    }
+                }
+                if export.result == "Pending" {
+                    let cancel = ui.add_enabled(enabled, egui::Button::new("Отменить сохранение"));
+                    qualify_widget!(self, format!("group-cancel-export:{}", export.id), cancel);
+                    if cancel.clicked() {
+                        self.submit_group(shown, GroupAction::File(GroupFileAction::ExportCancel { id: export.id.clone() }));
+                    }
+                }
+                if export.result != "Pending" {
+                    let close = ui.add_enabled(
+                        enabled,
+                        egui::Button::new(if manual && export.state != "content-present" {
+                            "Оставить файлы и закрыть запись"
+                        } else {
+                            "Закрыть"
                         }),
                     );
+                    qualify_widget!(self, format!("group-resolve-export:{}", export.id), close);
+                    if close.clicked() {
+                        self.submit_group(
+                            shown,
+                            GroupAction::File(GroupFileAction::ExportAcknowledge {
+                                id: export.id.clone(),
+                                manual,
+                            }),
+                        );
+                    }
                 }
             });
         }

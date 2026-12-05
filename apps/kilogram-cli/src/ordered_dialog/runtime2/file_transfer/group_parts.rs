@@ -44,7 +44,7 @@ pub(super) async fn serve(
     let _permit = handle.file_serve.acquire().await?;
     let started = Instant::now();
     let owned = link.clone();
-    let Some((io, copy, descriptor, signals)) = handle
+    let Some((io, copy, descriptor, signals, reader)) = handle
         .call_file(move |owner| owner.serve_group_part(&owned, request))
         .await?
     else {
@@ -53,8 +53,10 @@ pub(super) async fn serve(
     let object = copy.object;
     let io_signal = signals.group.clone();
     let io_copy = signals.copy.clone();
+    let io_reader = reader.clone();
     let part = io
         .submit(move |store, stop| {
+            let _reader = io_reader;
             ensure!(
                 !stop.load(Ordering::Acquire)
                     && !io_signal.load(Ordering::Acquire)
@@ -69,6 +71,7 @@ pub(super) async fn serve(
             }
         })?
         .await?;
+    hooks::hold_file_read(&object, "room").await?;
     let owned = link.clone();
     handle
         .call_file(move |owner| {
@@ -99,6 +102,7 @@ pub(super) async fn serve(
     )
     .await?;
     pace(started, bytes.len()).await;
+    drop(reader);
     Ok(())
 }
 
@@ -389,6 +393,7 @@ impl Owner2 {
             Copy,
             GroupFileDescriptor,
             Signals,
+            Arc<()>,
         )>,
     > {
         let (_, descriptor) = self.authorize_group_part(link, request, true)?;
@@ -404,7 +409,8 @@ impl Owner2 {
             group: self.group_part_signal(copy.scope.group)?,
             copy: self.copy_cancellation(copy.object)?,
         };
-        Ok(Some((self.file_io()?, copy, descriptor, signals)))
+        let reader = self.file_read_lease(copy.object)?;
+        Ok(Some((self.file_io()?, copy, descriptor, signals, reader)))
     }
 
     pub(super) fn receive_group_file_ack(

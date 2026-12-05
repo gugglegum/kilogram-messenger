@@ -2,6 +2,7 @@
 //! readable store after the joined worker and repository agree on the lease.
 
 use super::*;
+use crate::local_save::ExportObservation;
 use kilogram_protocol::attachments_v1::{CHUNK_SIZE, MAX_CHUNKS, MAX_SIZE, SEALED_OVERHEAD};
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +68,24 @@ pub enum ExportResult {
         temporary_name: Option<String>,
         os_error: Option<i32>,
     },
+    // Keep the earlier postcard discriminants and record layout readable.
+    TrackedPending(ExportContent),
+    TrackedConflict(ExportContent),
+    Recovery {
+        content: ExportContent,
+        issue: ExportIssue,
+        observation: ExportObservation,
+        cleanup: bool,
+        os_error: Option<i32>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExportContent {
+    pub revision: u64,
+    pub size: u64,
+    pub digest: Id,
+    pub owned_temporary: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -78,12 +97,26 @@ pub enum ExportIssue {
 }
 
 impl ExportResult {
+    pub fn pending(&self) -> bool {
+        matches!(self, Self::Pending | Self::TrackedPending(_))
+    }
+
     pub fn requires_review(&self) -> bool {
-        matches!(self, Self::Unknown | Self::WithCleanup { .. })
+        matches!(self, Self::Unknown | Self::WithCleanup { .. } | Self::Recovery { .. })
     }
 
     fn settled(&self) -> bool {
-        !matches!(self, Self::Pending) && !self.requires_review()
+        !self.pending() && !self.requires_review()
+    }
+}
+
+fn unconfirmed(content: ExportContent, issue: ExportIssue, cleanup: bool, os_error: Option<i32>) -> ExportResult {
+    ExportResult::Recovery {
+        content,
+        issue,
+        observation: ExportObservation::Unchecked,
+        cleanup,
+        os_error,
     }
 }
 
@@ -92,6 +125,11 @@ pub struct ExportReview {
     pub destination: String,
     pub result: ExportResult,
     pub orphaned: bool,
+}
+
+pub struct ExportOperation {
+    pub destination: String,
+    pub result: ExportResult,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -210,6 +248,22 @@ pub enum AttachmentChange {
     },
     SaveChannelFeature { context: u8, proof: Vec<u8> },
     SaveRevisionFeature { context: u8, proof: Vec<u8> },
+    BeginTrackedExport {
+        object: Id,
+        id: Id,
+        destination: String,
+        replace: bool,
+        conflict: Option<Id>,
+        content: ExportContent,
+    },
+    ExportTemporaryCreated { id: Id },
+    ExportObserved {
+        id: Id,
+        observation: ExportObservation,
+        discarded: bool,
+        discard_failed: bool,
+        discard_error: Option<i32>,
+    },
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -373,7 +427,29 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
 
     pub(super) fn apply_attachment_change(&mut self, change: AttachmentChange) -> Result<()> {
         let mut catalogue = self.attachment_catalogue()?;
+        let mut tracked = None;
         let change = match change {
+            AttachmentChange::BeginTrackedExport { object, id, destination, replace, conflict, content } => {
+                if content.owned_temporary || content.size > MAX_SIZE || replace != conflict.is_some() {
+                    return Err(Error::Conflict);
+                }
+                if let Some(conflict) = conflict {
+                    let position = catalogue.exports.iter().position(|row| row.id == conflict
+                        && row.object == object && row.destination == destination && !row.replace
+                        && matches!(&row.result, ExportResult::TrackedConflict(previous)
+                            if previous.revision.checked_add(1) == Some(content.revision)
+                                && previous.size == content.size && previous.digest == content.digest))
+                        .ok_or(Error::Conflict)?;
+                    catalogue.exports.remove(position);
+                } else {
+                    // A fresh picker selection supersedes the older choice for this copy.
+                    catalogue.exports.retain(|row| row.object != object
+                        || !matches!(row.result, ExportResult::TrackedConflict(_)));
+                }
+                let revision = content.revision;
+                tracked = Some(content);
+                AttachmentChange::BeginExport { object, revision, id, destination, replace }
+            }
             AttachmentChange::BeginGroupReplace { object, revision, id, conflict, destination } => {
                 let position = catalogue.exports.iter().position(|row| row.id == conflict
                     && row.object == object && row.destination == destination && !row.replace
@@ -387,7 +463,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             other => other,
         };
         match change {
-            AttachmentChange::BeginGroupReplace { .. } => unreachable!(),
+            AttachmentChange::BeginGroupReplace { .. } | AttachmentChange::BeginTrackedExport { .. } => unreachable!(),
             AttachmentChange::SaveGroupFeature { context, proof } => {
                 if !self.root.layout.supports_group_files() || context % 2 != 0 || proof.len() > 1024 {
                     return Err(Error::Conflict);
@@ -621,7 +697,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 }) {
                     return Err(Error::PolicyRejected("Resolve the previous export first"));
                 }
-                if catalogue.copies.iter().any(|copy| copy.object == object) {
+                let size = if catalogue.copies.iter().any(|copy| copy.object == object) {
                     let copy = catalogue.exact(object, revision)?;
                     if !matches!(
                         copy.state,
@@ -629,16 +705,27 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                     ) {
                         return Err(Error::Conflict);
                     }
+                    copy.size
                 } else {
-                    self.prepare_group_export(object, revision)?;
+                    self.prepare_group_export(object, revision)?
+                };
+                if tracked.as_ref().is_some_and(|content| content.size != size) {
+                    return Err(Error::Conflict);
                 }
                 catalogue.exports.push(Export {
                     id,
                     object,
                     destination,
                     replace,
-                    result: ExportResult::Pending,
+                    result: tracked.map_or(ExportResult::Pending, ExportResult::TrackedPending),
                 });
+            }
+            AttachmentChange::ExportTemporaryCreated { id } => {
+                let export = catalogue.exports.iter_mut().find(|row| row.id == id).ok_or(Error::Conflict)?;
+                let ExportResult::TrackedPending(content) = &mut export.result else {
+                    return Err(Error::Conflict);
+                };
+                content.owned_temporary = true;
             }
             AttachmentChange::FinishExport { id, result } => {
                 let export = catalogue
@@ -646,7 +733,8 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                     .iter_mut()
                     .find(|record| record.id == id)
                     .ok_or(Error::Conflict)?;
-                if export.result != ExportResult::Pending || result == ExportResult::Pending {
+                if !export.result.pending() || result.pending()
+                    || matches!(result, ExportResult::TrackedConflict(_) | ExportResult::Recovery { .. }) {
                     return Err(Error::Conflict);
                 }
                 if let ExportResult::WithCleanup {
@@ -660,7 +748,39 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 {
                     return Err(Error::Bound("export temporary name"));
                 }
-                export.result = result;
+                export.result = match (&export.result, result) {
+                    (ExportResult::TrackedPending(content), ExportResult::Unknown) =>
+                        unconfirmed(content.clone(), ExportIssue::Unknown, false, None),
+                    (ExportResult::TrackedPending(content), ExportResult::WithCleanup {
+                        primary, temporary_name, os_error,
+                    }) => {
+                        let mut content = content.clone();
+                        content.owned_temporary |= temporary_name.as_deref() == Some(
+                            crate::local_save::export_temporary_name(id).as_str());
+                        unconfirmed(content, primary, true, os_error)
+                    }
+                    (ExportResult::TrackedPending(content), ExportResult::Conflict) =>
+                        ExportResult::TrackedConflict(content.clone()),
+                    (_, result) => result,
+                };
+            }
+            AttachmentChange::ExportObserved { id, observation, discarded, discard_failed, discard_error } => {
+                let export = catalogue.exports.iter_mut().find(|row| row.id == id).ok_or(Error::Conflict)?;
+                if let ExportResult::TrackedPending(content) = &export.result {
+                    export.result = unconfirmed(content.clone(), ExportIssue::Unknown, false, None);
+                }
+                let ExportResult::Recovery { content, observation: last, cleanup, os_error, .. } =
+                    &mut export.result else { return Err(Error::Conflict) };
+                *last = observation;
+                if discarded {
+                    if !content.owned_temporary { return Err(Error::Conflict); }
+                    content.owned_temporary = false;
+                    *cleanup = false;
+                    *os_error = None;
+                } else if discard_failed {
+                    *cleanup = true;
+                    *os_error = discard_error;
+                }
             }
             AttachmentChange::AcknowledgeExport {
                 context,
@@ -706,8 +826,11 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             AttachmentChange::RecoverExports => {
                 catalogue.exports.retain(|export| !export.result.settled());
                 for export in &mut catalogue.exports {
-                    if export.result == ExportResult::Pending {
-                        export.result = ExportResult::Unknown;
+                    match &export.result {
+                        ExportResult::Pending => export.result = ExportResult::Unknown,
+                        ExportResult::TrackedPending(content) =>
+                            export.result = unconfirmed(content.clone(), ExportIssue::Unknown, false, None),
+                        _ => (),
                     }
                 }
             }
@@ -729,6 +852,8 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 catalogue.copies.retain(|copy| copy.object != object);
             }
             AttachmentChange::Retire { object, revision } => {
+                catalogue.exports.retain(|export| export.object != object
+                    || !matches!(export.result, ExportResult::TrackedConflict(_)));
                 if catalogue
                     .exports
                     .iter()
@@ -814,13 +939,17 @@ impl RuntimeRepository {
     }
 
     pub fn export_result(&self, id: Id) -> Result<Option<ExportResult>> {
+        Ok(self.export_operation(id)?.map(|export| export.result))
+    }
+
+    pub fn export_operation(&self, id: Id) -> Result<Option<ExportOperation>> {
         self.read_attachment(|work| {
             Ok(work
                 .attachment_catalogue()?
                 .exports
                 .into_iter()
                 .find(|export| export.id == id)
-                .map(|export| export.result))
+                .map(|export| ExportOperation { destination: export.destination, result: export.result }))
         })
     }
 
@@ -852,7 +981,8 @@ impl RuntimeRepository {
         self.read_attachment(|work| {
             let catalogue = work.attachment_catalogue()?;
             let mut rows = Vec::new();
-            for export in catalogue.exports.into_iter().filter(|export| export.result.requires_review()) {
+            for export in catalogue.exports.into_iter().filter(|export| export.result.requires_review()
+                || matches!(export.result, ExportResult::TrackedPending(_))) {
                     // Early profiles allowed deleting a copy with an Unknown export.
                     // Its notice is local to this account and still needs manual review.
                     let owner = catalogue

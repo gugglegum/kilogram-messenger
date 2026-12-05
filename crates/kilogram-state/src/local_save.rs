@@ -20,6 +20,21 @@ pub enum SaveDestination {
     ConfirmedReplace(PathBuf),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ExportObservation {
+    Unchecked,
+    Present,
+    Missing,
+    Different,
+    TemporaryOnly,
+    BothPaths,
+    Unavailable,
+}
+
+pub fn export_temporary_name(id: [u8; 32]) -> String {
+    format!(".kilogram-export-{}.tmp", blake3::Hash::from_bytes(id).to_hex())
+}
+
 #[derive(Debug, Error)]
 pub enum LocalSaveError {
     #[error("Unsupported save destination {0:?}")]
@@ -28,6 +43,8 @@ pub enum LocalSaveError {
     DestinationExists(PathBuf),
     #[error("Save cancelled")]
     Cancelled,
+    #[error("Publication stopped with a retained temporary file")]
+    PublicationInterrupted,
     #[error("Failed to read the source: {0}")]
     SourceRead(#[source] io::Error),
     #[error("File contents differ from the expected size of {expected} bytes")]
@@ -56,10 +73,37 @@ pub enum LocalSaveError {
 /// Cancellation is cooperative between reads and at the final publish check.
 /// A cancellation after that check cannot retract the published file.
 pub fn save_local_file(
+    source: impl Read,
+    expected_size: u64,
+    expected_digest: blake3::Hash,
+    destination: SaveDestination,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), LocalSaveError> {
+    save(source, expected_size, expected_digest, destination, None, || Ok(()), || Ok(true), cancelled)
+}
+
+pub(crate) fn save_recorded_local_file(
+    source: impl Read,
+    expected_size: u64,
+    expected_digest: blake3::Hash,
+    destination: SaveDestination,
+    id: [u8; 32],
+    record_creation: impl FnOnce() -> io::Result<()>,
+    before_publication: impl FnOnce() -> io::Result<bool>,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), LocalSaveError> {
+    let name = export_temporary_name(id);
+    save(source, expected_size, expected_digest, destination, Some(&name), record_creation, before_publication, cancelled)
+}
+
+fn save(
     mut source: impl Read,
     expected_size: u64,
     expected_digest: blake3::Hash,
     destination: SaveDestination,
+    name: Option<&str>,
+    record_creation: impl FnOnce() -> io::Result<()>,
+    before_publication: impl FnOnce() -> io::Result<bool>,
     cancelled: impl Fn() -> bool,
 ) -> Result<(), LocalSaveError> {
     let (path, replace) = match destination {
@@ -68,8 +112,22 @@ pub fn save_local_file(
     };
     check_cancelled(&cancelled)?;
     let parent = destination_parent(&path)?;
-    let mut temporary =
-        NamedTempFile::new_in(parent).map_err(io_at("create the temporary file", parent))?;
+    let mut temporary = match name {
+        Some(name) => {
+            if names_temporary(&path, name) {
+                return Err(LocalSaveError::InvalidDestination(path));
+            }
+            tempfile::Builder::new().prefix(name).rand_bytes(0).tempfile_in(parent)
+        }
+        None => NamedTempFile::new_in(parent),
+    }
+    .map_err(io_at("create the temporary file", parent))?;
+    if let Err(error) = record_creation() {
+        let error = if cancelled() { LocalSaveError::Cancelled } else {
+            io_at("record the temporary file", temporary.path())(error)
+        };
+        return Err(close_after_error(temporary, error));
+    }
 
     if let Err(error) = prepare(
         &mut temporary,
@@ -78,9 +136,21 @@ pub fn save_local_file(
         expected_digest,
         &cancelled,
     )
-    .and_then(|()| check_cancelled(&cancelled))
     {
         return Err(close_after_error(temporary, error));
+    }
+    let publish = match before_publication().map_err(io_at("prepare publication", &path))
+        .and_then(|publish| check_cancelled(&cancelled).map(|()| publish))
+    {
+        Ok(publish) => publish,
+        Err(error) => return Err(close_after_error(temporary, error)),
+    };
+    if !publish {
+        return match temporary.keep() {
+            Ok(_) => Err(LocalSaveError::PublicationInterrupted),
+            Err(error) => Err(close_after_error(error.file,
+                io_at("retain the temporary file", &path)(error.error))),
+        };
     }
 
     let persisted = if replace {
@@ -98,6 +168,78 @@ pub fn save_local_file(
             };
             Err(close_after_error(error.file, failure))
         }
+    }
+}
+
+/// Reads only the exact recorded paths in an ordinary local directory. Presence
+/// of identical final bytes provides no information about who wrote them.
+pub fn observe_export(path: &Path, id: [u8; 32], size: u64, digest: blake3::Hash) -> ExportObservation {
+    let probe = || -> Result<ExportObservation, LocalSaveError> {
+        let parent = destination_parent(path)?;
+        let name = export_temporary_name(id);
+        let temporary = parent.join(&name);
+        if names_temporary(path, &name) {
+            return Err(LocalSaveError::InvalidDestination(path.into()));
+        }
+        let final_exists = ordinary_file_exists(path)?;
+        if ordinary_file_exists(&temporary)? {
+            return Ok(if final_exists { ExportObservation::BothPaths } else { ExportObservation::TemporaryOnly });
+        }
+        if !final_exists {
+            return Ok(ExportObservation::Missing);
+        }
+        let mut file = fs::File::open(path).map_err(io_at("open the saved file", path))?;
+        if file.metadata().map_err(io_at("inspect the saved file", path))?.len() != size {
+            return Ok(ExportObservation::Different);
+        }
+        let mut reader = (&mut file).take(size);
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = Zeroizing::new([0; BUFFER_SIZE]);
+        loop {
+            let count = match reader.read(&mut buffer[..]) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result.map_err(io_at("read the saved file", path))?,
+            };
+            if count == 0 { break; }
+            hasher.update(&buffer[..count]);
+        }
+        let complete = reader.limit() == 0 && file.read(&mut buffer[..1])
+            .map_err(io_at("read the saved file", path))? == 0;
+        Ok(if complete && hasher.finalize() == digest {
+            ExportObservation::Present
+        } else {
+            ExportObservation::Different
+        })
+    };
+    probe().unwrap_or(ExportObservation::Unavailable)
+}
+
+/// Used after the owner has checked a durable record of successful temporary
+/// creation and received a fresh, explicit discard request for that operation.
+pub fn discard_export_temporary(path: &Path, id: [u8; 32]) -> Result<(), LocalSaveError> {
+    let name = export_temporary_name(id);
+    let temporary = destination_parent(path)?.join(&name);
+    if names_temporary(path, &name) {
+        return Err(LocalSaveError::InvalidDestination(temporary));
+    }
+    if ordinary_file_exists(&temporary)? {
+        fs::remove_file(&temporary).map_err(io_at("remove the temporary file", &temporary))?;
+    }
+    Ok(())
+}
+
+fn names_temporary(path: &Path, name: &str) -> bool {
+    path.file_name().and_then(|value| value.to_str()).is_some_and(|value| {
+        if cfg!(windows) { value.eq_ignore_ascii_case(name) } else { value == name }
+    })
+}
+
+fn ordinary_file_exists(path: &Path) -> Result<bool, LocalSaveError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !is_reparse_point(&metadata) => Ok(true),
+        Ok(_) => Err(LocalSaveError::InvalidDestination(path.into())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_at("inspect the export path", path)(error)),
     }
 }
 

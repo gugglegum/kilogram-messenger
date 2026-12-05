@@ -257,15 +257,21 @@ async fn serve(
             let _permit = handle.file_serve.acquire().await?;
             let started = Instant::now();
             let owned = link.clone();
-            let Some((io, object, descriptor, cancelled)) = handle
-                .call_file(move |owner| owner.serve_file(&owned, request))
+            let Some(((io, object, descriptor, cancelled), reader)) = handle
+                .call_file(move |owner| {
+                    let Some(source) = owner.serve_file(&owned, request)? else { return Ok(None) };
+                    let reader = owner.file_read_lease(source.1)?;
+                    Ok(Some((source, reader)))
+                })
                 .await?
             else {
                 return write_frame(&mut send, link, Header::Unavailable(request), &[]).await;
             };
             let io_cancelled = cancelled.clone();
+            let io_reader = reader.clone();
             let part = io
                 .submit(move |store, _| {
+                    let _reader = io_reader;
                     ensure!(!io_cancelled.load(Ordering::Acquire), "File copy removed");
                     match request.part {
                         Part::Manifest => Ok(store.read_manifest(object, &descriptor)?),
@@ -276,6 +282,7 @@ async fn serve(
                     }
                 })?
                 .await??;
+            hooks::hold_file_read(&object, "direct").await?;
             let owned = link.clone();
             handle
                 .call_file(move |owner| owner.file_link(&owned).map(|_| ()))
@@ -292,6 +299,7 @@ async fn serve(
             )
             .await?;
             pace(started, part.len()).await;
+            drop(reader);
             Ok(())
         }
         Header::Verified(ack) => {
@@ -300,6 +308,9 @@ async fn serve(
             handle
                 .call(move |owner| owner.receive_file_ack(&owned, ack))
                 .await?;
+            if hooks::file_fixture("withhold-file-verification", &request.event, "direct")? {
+                return Ok(());
+            }
             write_frame(&mut send, link, Header::AckStored(request), &[]).await
         }
         Header::GroupPull(request) => group_parts::serve(handle, link, &mut send, request).await,
@@ -307,6 +318,9 @@ async fn serve(
             let request = ack.data.request;
             let owned = link.clone();
             handle.call(move |owner| owner.receive_group_file_ack(&owned, ack)).await?;
+            if hooks::file_fixture("withhold-file-verification", &request.event, "room")? {
+                return Ok(());
+            }
             write_frame(&mut send, link, Header::GroupAckStored(request), &[]).await
         }
         _ => anyhow::bail!("Unexpected incoming attachment frame"),
@@ -673,7 +687,7 @@ impl Owner2 {
                             request,
                             descriptor.plaintext_digest,
                             descriptor.metadata.size(),
-                            &self.device,
+                            self.context_device(link.c)?,
                         )?)
                     } else {
                         Next::Pull(request)

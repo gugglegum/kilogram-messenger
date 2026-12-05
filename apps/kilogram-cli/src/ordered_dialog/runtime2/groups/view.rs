@@ -160,9 +160,8 @@ impl Owner2 {
                     "name":info.as_ref().map(|descriptor| descriptor.metadata.name()),"size":copy.size,
                     "status":status,"origin":copy.scope.origin,"original":original.map(|intent| hex(&intent.request))}));
             }
-            let exports = self.repository.group_exports(record.id())?.into_iter().map(|export| {
-                json!({"id":hex(&export.id),"destination":export.destination,"result":export.result })
-            }).collect::<Vec<_>>();
+            let exports = self.repository.group_exports(record.id())?.into_iter()
+                .map(|export| self.export_review_view(export)).collect::<Vec<_>>();
             cards.push(json!({
                 "id":hex(&record.id()),"title":record.genesis.data.title,"head":record.head,
                 "phase":record.phase,"revision":record.revision,"creator":identity(record.genesis.data.creator),
@@ -300,10 +299,13 @@ impl Owner2 {
             _ if can_download => ("available", 0),
             _ => ("blocked", 0),
         };
+        let verification_reported = copy.is_some_and(|copy| matches!(copy.state,
+            State::Verified { reported: Some(head), .. } if head == record.head));
         Ok(json!({
             "name":descriptor.metadata.name(),"size":descriptor.metadata.size(),
             "can_download":can_download,"downloaded":downloaded,"status":status,
             "object":copy.map(|copy|hex(&copy.object)),"revision":copy.map(|copy|copy.revision),
+            "verification_reported":verification_reported,
             "verified":file.verified.iter().map(|leaf| identity(leaf.peer)).collect::<Vec<_>>(),
         }))
     }

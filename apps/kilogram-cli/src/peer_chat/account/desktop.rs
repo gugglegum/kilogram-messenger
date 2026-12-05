@@ -568,8 +568,8 @@ async fn file_presenter(host: Arc<Host>, port: Arc<Port>) {
                 FileIntent::Import(path) => json!({"op":"import-file","target":target,"path":path}),
                 FileIntent::Send { object, revision, request } => json!({"op":"send-file","target":target,"object":object,"revision":revision,"request":artifact::hex(&request)}),
                 FileIntent::Download { event, paused } => json!({"op":"download-file","target":target,"event":event,"paused":paused}),
-                FileIntent::Export { id, event, path, replace } => {
-                    let reply = host.client.command(json!({"op":"export-file","target":target,"id":id,"event":event,"destination":path,"replace":replace})).await;
+                FileIntent::Export { id, event, path, conflict } => {
+                    let reply = host.client.command(json!({"op":"export-file","target":target,"id":id,"event":event,"destination":path,"replace":conflict.is_some(),"conflict":conflict})).await;
                     exports.insert(context.clone(), id.clone());
                     if reply.is_ok() {
                         port.finish_file_action(&context, None, true, "writing", Some(&id));
@@ -579,6 +579,8 @@ async fn file_presenter(host: Arc<Host>, port: Arc<Port>) {
                 FileIntent::Retire { object, revision } => json!({"op":"retire-file","target":target,"object":object,"revision":revision}),
                 FileIntent::CancelExport { id } => json!({"op":"cancel-file-export","target":target,"id":id}),
                 FileIntent::ResolveExport { id } => json!({"op":"acknowledge-export","target":target,"id":id,"manual":true}),
+                FileIntent::DeclineReplace { id } => json!({"op":"acknowledge-export","target":target,"id":id,"manual":false}),
+                FileIntent::CheckExport { id, discard } => json!({"op":"check-file-export","target":target,"id":id,"discard":discard}),
             };
             match host.client.command(command).await {
                 Ok(reply) => {
@@ -606,7 +608,7 @@ async fn file_presenter(host: Arc<Host>, port: Arc<Port>) {
             }
             if let Some(id) = actions.get(&context) {
                 if let Ok(reply) = host.client.command(json!({"op":"file-action-status","id":id})).await {
-                    if let Some(state @ ("ready" | "saved" | "conflict" | "failed" | "unknown" | "cancelled" | "removed")) = reply["state"].as_str() {
+                    if let Some(state @ ("ready" | "saved" | "conflict" | "failed" | "unknown" | "cancelled" | "removed" | "checked" | "remove-cleanup")) = reply["state"].as_str() {
                         port.finish_file_action(&context, None, true, state, None);
                         actions.remove(&context);
                     }

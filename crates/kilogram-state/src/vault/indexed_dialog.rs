@@ -20,7 +20,7 @@ mod backend;
 pub mod attachment_store;
 #[path = "indexed_dialog/attachments.rs"]
 mod attachments;
-pub use attachments::{AttachmentChange, AttachmentCopy, AttachmentState, DownloadProblem, ExportIssue, ExportResult, ExportReview};
+pub use attachments::{AttachmentChange, AttachmentCopy, AttachmentState, DownloadProblem, ExportContent, ExportIssue, ExportOperation, ExportResult, ExportReview};
 #[path = "indexed_dialog/contacts.rs"]
 pub mod contacts;
 #[path = "indexed_dialog/contacts_root.rs"]

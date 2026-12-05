@@ -348,6 +348,15 @@ async fn file_action(host: &Host, port: &Port, mut raw: Value, action: GroupFile
             raw["manual"] = json!(manual);
             ("group-file-export-ack", "")
         }
+        GroupFileAction::ExportCheck { id, discard } => {
+            raw["id"] = json!(id);
+            raw["discard"] = json!(discard);
+            ("group-file-export-check", "Проверяю файл…")
+        }
+        GroupFileAction::ExportCancel { id } => {
+            raw["id"] = json!(id);
+            ("group-file-export-cancel", "Отменяю сохранение…")
+        }
     };
     raw["op"] = json!(op);
     host.client.command(raw).await?;

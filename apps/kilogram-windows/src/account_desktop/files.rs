@@ -42,6 +42,18 @@ pub(super) fn copy_removal(ui: &mut egui::Ui, card: &FileCard) -> egui::Response
     ui.button(label)
 }
 
+pub(super) fn export_observation(state: &str) -> Option<&'static str> {
+    Some(match state {
+        "content-present" => "Файл содержит проверенные данные",
+        "destination-missing" => "Выбранный файл отсутствует",
+        "content-different" => "Содержимое выбранного файла отличается",
+        "temporary-only" => "Остался временный файл. Конечный файл отсутствует",
+        "both-paths" => "Найдены конечный и временный файлы. Результат сохранения неизвестен",
+        "check-unavailable" => "Не удалось проверить сохранение",
+        _ => return None,
+    })
+}
+
 impl AccountDesktopApp {
     pub(super) fn file_controls(
         &mut self,
@@ -120,8 +132,11 @@ impl AccountDesktopApp {
             Some("saved") => Some("Файл сохранён"),
             Some("writing") => Some("Записываю файл…"),
             Some("cancelling") => Some("Отменяю сохранение…"),
+            Some("checking-export") => Some("Проверяю содержимое файла…"),
             Some("cancelled") => Some("Сохранение отменено"),
             Some("removed") => Some("Локальная копия удалена"),
+            Some("read-in-progress") => Some("Файл ещё читается. Повторите удаление после передачи"),
+            Some("remove-cleanup") => Some("Удаление не завершилось. Повторите очистку локальной копии"),
             Some("unknown") => Some("Результат действия с файлом пока не подтверждён"),
             Some("cleanup") => Some("Сохранение прервано. Временный файл может остаться."),
             Some("failed" | "absent" | "changed") => Some("Действие с файлом не выполнено"),
@@ -141,15 +156,41 @@ impl AccountDesktopApp {
                             "Сохранение прежней удалённой копии"
                         } else if export.state == "unknown" {
                             "Результат сохранения неизвестен"
+                        } else if export.can_check {
+                            "Проверка сохранения"
                         } else {
                             "Проверьте временный файл"
                         };
                         ui.push_id(&export.id, |ui| {
-                            ui.collapsing(title, |ui| {
+                            let review = egui::CollapsingHeader::new(title)
+                                .id_salt("recorded-export")
+                                .show(ui, |ui| {
                                 if export.orphaned && export.state == "unknown" {
                                     ui.small("Результат сохранения неизвестен");
                                 }
                                 ui.label(format!("Проверьте файл {}", safe(&export.destination)));
+                                if let Some(message) = export_observation(&export.state) {
+                                    let label = ui.small(message);
+                                    qualify_widget!(self, &format!("file-export-observation:{}", export.id), label);
+                                }
+                                if export.can_check {
+                                    let check = ui.add_enabled(enabled, egui::Button::new("Проверить содержимое"));
+                                    qualify_widget!(self, &format!("file-check-export:{}", export.id), check);
+                                    if check.clicked() && let Some(handle) = &self.handle
+                                        && let Err(error) = handle.check_file_export(target, &export.id, false)
+                                    {
+                                        self.problem = Some(error.to_string());
+                                    }
+                                }
+                                if export.can_discard {
+                                    let discard = ui.add_enabled(enabled, egui::Button::new("Удалить только временный файл"));
+                                    qualify_widget!(self, &format!("file-discard-export-temp:{}", export.id), discard);
+                                    if discard.clicked() && let Some(handle) = &self.handle
+                                        && let Err(error) = handle.check_file_export(target, &export.id, true)
+                                    {
+                                        self.problem = Some(error.to_string());
+                                    }
+                                }
                                 if export.cleanup {
                                     if let Some(name) = &export.temporary_name {
                                         ui.label(format!(
@@ -165,8 +206,9 @@ impl AccountDesktopApp {
                                         ui.small(format!("Код ошибки удаления {code}"));
                                     }
                                 }
-                                let checked =
-                                    ui.add_enabled(enabled, egui::Button::new("Я проверил"));
+                                let checked = ui.add_enabled(enabled, egui::Button::new(
+                                    if export.state == "content-present" { "Закрыть" } else { "Оставить файлы и закрыть запись" },
+                                ));
                                 qualify_widget!(
                                     self,
                                     &format!("file-resolve-export:{}", export.id),
@@ -180,6 +222,7 @@ impl AccountDesktopApp {
                                     self.problem = Some(error.to_string());
                                 }
                             });
+                            qualify_widget!(self, &format!("file-export-review:{}", export.id), review.header_response);
                         });
                     }
                 });
@@ -220,10 +263,15 @@ impl AccountDesktopApp {
                     .inner;
                 if replace && let Some(handle) = &self.handle {
                     if let Err(error) =
-                        handle.export_file(&export.target, &export.row, export.path.clone(), true)
+                        handle.export_file(&export.target, &export.row, export.path.clone(), Some(export.id.clone()))
                     {
                         self.problem = Some(error.to_string());
                     }
+                }
+                if cancel && let Some(handle) = &self.handle
+                    && let Err(error) = handle.decline_file_replace(target, &export.id)
+                {
+                    self.problem = Some(error.to_string());
                 }
                 if replace || cancel {
                     self.file_export = None;
@@ -263,7 +311,7 @@ impl AccountDesktopApp {
                 }
             }
             Picker::Export(target, row) => {
-                match handle.export_file(&target, &row, path.clone(), false) {
+                match handle.export_file(&target, &row, path.clone(), None) {
                     Ok(id) => {
                         self.file_export = Some(ExportSelection {
                             id,

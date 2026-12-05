@@ -16,7 +16,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use super::{Id, open, seal};
-use crate::local_save::{LocalSaveError, SaveDestination, destination_parent, save_local_file};
+use crate::local_save::{LocalSaveError, SaveDestination, destination_parent, save_local_file, save_recorded_local_file};
 
 #[derive(Debug, Error)]
 pub enum AttachmentIoError {
@@ -297,6 +297,29 @@ impl AttachmentStore {
             descriptor.metadata.size(),
             blake3::Hash::from_bytes(descriptor.plaintext_digest),
             destination,
+            cancelled,
+        )?;
+        Ok(())
+    }
+
+    pub fn export_recorded<S: BlobScope>(
+        &self,
+        object_id: Id,
+        descriptor: &BlobDescriptor<S>,
+        destination: SaveDestination,
+        id: Id,
+        record_creation: impl FnOnce() -> io::Result<()>,
+        before_publication: impl FnOnce() -> io::Result<bool>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<()> {
+        save_recorded_local_file(
+            self.reader(object_id, descriptor)?,
+            descriptor.metadata.size(),
+            blake3::Hash::from_bytes(descriptor.plaintext_digest),
+            destination,
+            id,
+            record_creation,
+            before_publication,
             cancelled,
         )?;
         Ok(())

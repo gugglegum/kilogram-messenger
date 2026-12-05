@@ -149,6 +149,8 @@ pub struct GroupFile {
     pub object: Option<String>,
     pub revision: Option<u64>,
     pub verified: Vec<GroupIdentity>,
+    #[serde(default)]
+    pub verification_reported: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -167,6 +169,14 @@ pub struct GroupExport {
     pub id: String,
     pub destination: String,
     pub result: serde_json::Value,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub can_check: bool,
+    #[serde(default)]
+    pub can_discard: bool,
+    pub temporary_name: Option<String>,
+    pub os_error: Option<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -217,6 +227,8 @@ pub enum GroupFileAction {
     Retire { object: String, revision: u64 },
     Export { event: String, object: String, revision: u64, id: String, path: std::path::PathBuf, conflict: Option<String> },
     ExportAcknowledge { id: String, manual: bool },
+    ExportCheck { id: String, discard: bool },
+    ExportCancel { id: String },
 }
 
 #[cfg(test)]

@@ -3,6 +3,89 @@
 use super::*;
 
 #[test]
+fn tracked_attachment_export_consent_and_recovery_follow_the_exact_operation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config::default();
+    let expected = || ExpectedOwner { account: [1; 32], claim: [2; 32] };
+    let mut repo = RuntimeRepository::create_account(
+        StateDirectoryLock::acquire(dir.path())?,
+        AccountCreationClaim {
+            account: [1; 32],
+            claim: [2; 32],
+            signing_secret: Zeroizing::new([3; 32]),
+            encryption_secret: Zeroizing::new([4; 32]),
+        },
+        enrollment(), config,
+    )?;
+    let relationship = relation(10)?;
+    repo.account_commit(repo.generation(), [5; 32], AccountOperation::Register {
+        relationship: relationship.clone(), metadata: vec![10],
+    }, &mut || Ok(()))?;
+    install(&mut repo, 0, &relationship, 10)?;
+    let layout = repo.attachment_layout()?;
+    repo.account_commit(layout.generation, [9; 32], AccountOperation::InitializeAttachments(AttachmentUpgrade {
+        source_generation: layout.generation, source_digest: layout.digest, token: [9; 32],
+    }), &mut || Ok(()))?;
+    let apply = |repo: &mut RuntimeRepository, change| -> Result<()> {
+        let generation = repo.generation();
+        let id = *blake3::hash(&generation.to_le_bytes()).as_bytes();
+        repo.account_commit(generation, id, AccountOperation::Attachments(change), &mut || Ok(()))?;
+        Ok(())
+    };
+    let object = [70; 32];
+    let other = [71; 32];
+    for object in [object, other] {
+        apply(&mut repo, AttachmentChange::SeedVerifiedCopy { context: 0, object })?;
+    }
+    let conflict = [72; 32];
+    let id = [73; 32];
+    let digest = *blake3::hash(b"").as_bytes();
+    let content = |revision, digest| ExportContent {
+        revision, size: 0, digest, owned_temporary: false,
+    };
+    apply(&mut repo, AttachmentChange::BeginTrackedExport {
+        object, id: conflict, destination: "chosen.bin".into(), replace: false,
+        conflict: None, content: content(1, digest),
+    })?;
+    apply(&mut repo, AttachmentChange::FinishExport { id: conflict, result: ExportResult::Conflict })?;
+    let replace = |object, path: &str, content| AttachmentChange::BeginTrackedExport {
+        object, id, destination: path.into(), replace: true, conflict: Some(conflict), content,
+    };
+    let generation = repo.generation();
+    for changed in [
+        replace(other, "chosen.bin", content(2, digest)),
+        replace(object, "changed.bin", content(2, digest)),
+        replace(object, "chosen.bin", content(1, digest)),
+        replace(object, "chosen.bin", content(2, [0; 32])),
+    ] {
+        assert!(matches!(apply(&mut repo, changed), Err(Error::Conflict)));
+        assert_eq!(repo.generation(), generation);
+        assert_eq!(repo.export_result(id)?, None);
+    }
+    apply(&mut repo, replace(object, "chosen.bin", content(2, digest)))?;
+    apply(&mut repo, AttachmentChange::ExportTemporaryCreated { id })?;
+    drop(repo);
+    let mut repo = RuntimeRepository::open(StateDirectoryLock::acquire(dir.path())?, expected(), config)?;
+    apply(&mut repo, AttachmentChange::RecoverExports)?;
+    let operation = repo.export_operation(id)?.ok_or(Error::Conflict)?;
+    assert_eq!(operation.destination, "chosen.bin");
+    let ExportResult::Recovery { content, observation, .. } = operation.result else {
+        panic!("Tracked export was not recovered");
+    };
+    assert!(content.owned_temporary);
+    assert_eq!(content.digest, digest);
+    assert_eq!(content.revision, 2);
+    assert_eq!(observation, crate::local_save::ExportObservation::Unchecked);
+    assert!(matches!(apply(&mut repo, AttachmentChange::Retire { object, revision: 3 }), Err(Error::Conflict)));
+    apply(&mut repo, AttachmentChange::AcknowledgeExport { context: 0, id, manual: true })?;
+    apply(&mut repo, AttachmentChange::Retire { object, revision: 3 })?;
+    apply(&mut repo, AttachmentChange::Removed { object, revision: 4 })?;
+    assert!(matches!(apply(&mut repo, replace(object, "chosen.bin", content.clone())), Err(Error::Conflict)));
+    assert!(repo.attachment_copies()?.iter().all(|copy| copy.object != object));
+    Ok(())
+}
+
+#[test]
 fn runtime_contacts_shared_physical_budget_prepays_additional_protected_contexts() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = Config {

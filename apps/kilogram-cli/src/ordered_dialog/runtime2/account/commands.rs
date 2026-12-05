@@ -147,16 +147,19 @@ enum Command {
     GroupFileExport { group: String, head: kilogram_protocol::groups_v1::Head, event: String, object: String, revision: u64, id: String, path: String, conflict: Option<String> },
     GroupFileExportStatus { group: String, id: String },
     GroupFileExportAck { group: String, head: kilogram_protocol::groups_v1::Head, id: String, manual: bool },
+    GroupFileExportCheck { group: String, head: kilogram_protocol::groups_v1::Head, id: String, discard: bool },
+    GroupFileExportCancel { group: String, head: kilogram_protocol::groups_v1::Head, id: String },
     GroupArchiveStart { group: String, head: kilogram_protocol::groups_v1::Head, revision: u64 },
     GroupArchiveStep { group: String, head: kilogram_protocol::groups_v1::Head },
     Files { target: ContextRef3 },
     ImportFile { target: ContextRef3, path: String },
     SendFile { target: ContextRef3, object: String, revision: u64, request: String },
     DownloadFile { target: ContextRef3, event: String, paused: bool },
-    ExportFile { target: ContextRef3, id: String, event: String, destination: String, replace: bool },
+    ExportFile { target: ContextRef3, id: String, event: String, destination: String, replace: bool, conflict: Option<String> },
     RetireFile { target: ContextRef3, object: String, revision: u64 },
     CancelFileExport { target: ContextRef3, id: String },
     ExportStatus { target: ContextRef3, id: String },
+    CheckFileExport { target: ContextRef3, id: String, discard: bool },
     AcknowledgeExport { target: ContextRef3, id: String, manual: bool },
     FileActionStatus { id: String },
     FileRequest { target: ContextRef3, request: String },
@@ -542,13 +545,18 @@ fn execute(
             owner.download_file(resolve(owner, &target)?, parse_id(&event)?, paused)?;
             Ok(json!({"accepted":true}))
         }
-        Command::ExportFile { target, id, event, destination, replace } => {
-            let id = owner.export_file(resolve(owner, &target)?, parse_id(&id)?, parse_id(&event)?, destination, replace)?;
+        Command::ExportFile { target, id, event, destination, replace, conflict } => {
+            let id = owner.export_file(resolve(owner, &target)?, parse_id(&id)?, parse_id(&event)?, destination, replace,
+                conflict.as_deref().map(parse_id).transpose()?)?;
             Ok(json!({"id":hex(&id),"state":"writing"}))
         }
         Command::RetireFile { target, object, revision } => {
             let object = parse_id(&object)?;
-            owner.retire_file(resolve(owner, &target)?, object, revision)?;
+            let context = resolve(owner, &target)?;
+            if owner.file_copy(context, object)?.revision == revision && owner.file_has_reader(object) {
+                return Ok(json!({"state":"read-in-progress"}));
+            }
+            owner.retire_file(context, object, revision)?;
             Ok(json!({"id":hex(&object),"state":"retiring"}))
         }
         Command::CancelFileExport { target, id } => {
@@ -558,6 +566,13 @@ fn execute(
         Command::ExportStatus { target, id } => {
             let (state, acknowledge) = owner.file_export_status(resolve(owner, &target)?, parse_id(&id)?)?;
             Ok(json!({"state":state,"acknowledge":acknowledge}))
+        }
+        Command::CheckFileExport { target, id, discard } => {
+            let id = parse_id(&id)?;
+            let context = resolve(owner, &target)?;
+            ensure!(owner.repository.attachment_export_context(id)? == Some(context), "Save selection changed");
+            owner.check_file_export(id, discard)?;
+            Ok(json!({"state":"checking-export","id":hex(&id)}))
         }
         Command::AcknowledgeExport { target, id, manual } => {
             owner.acknowledge_file_export(resolve(owner, &target)?, parse_id(&id)?, manual)?;
@@ -927,7 +942,23 @@ fn execute(
         Command::GroupFileExportAck { group, head, id, manual } => {
             let group = parse_id(&group)?;
             owner.group_record_exact(group, head)?;
-            owner.change_file(db::AttachmentChange::AcknowledgeGroupExport { group, id: parse_id(&id)?, manual })?;
+            owner.acknowledge_group_export(group, parse_id(&id)?, manual)?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::GroupFileExportCheck { group, head, id, discard } => {
+            let group = parse_id(&group)?;
+            let id = parse_id(&id)?;
+            owner.group_record_exact(group, head)?;
+            ensure!(owner.repository.group_export(group, id)?.is_some(), "Save selection changed");
+            owner.check_file_export(id, discard)?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::GroupFileExportCancel { group, head, id } => {
+            let group = parse_id(&group)?;
+            let id = parse_id(&id)?;
+            owner.group_record_exact(group, head)?;
+            ensure!(owner.repository.group_export(group, id)?.is_some(), "Save selection changed");
+            owner.cancel_export(id)?;
             Ok(json!({"accepted":true}))
         }
         Command::GroupArchiveStart { group, head, revision } => {

@@ -3,7 +3,7 @@ use super::*;
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +39,7 @@ pub(super) struct Schedule2 {
     #[serde(default)]
     pub io_after: u64,
     pub scoped_advance_hold: Option<String>,
+    pub file_fixture: Option<String>,
 }
 fn path() -> Result<Option<PathBuf>> {
     let path = std::env::var_os("KILOGRAM_TEST_OD2_SCHEDULE");
@@ -84,10 +85,50 @@ pub(super) fn load() -> Result<Schedule2> {
                 .is_none_or(|n| (1..=300).contains(&n))
             && schedule.scoped_advance_hold.as_deref().is_none_or(|hold| {
                 matches!(hold, "before-activation" | "before-locators" | "after-activation-reply")
+            })
+            && schedule.file_fixture.as_deref().is_none_or(|fixture| {
+                matches!(fixture, "withhold-file-verification" | "hold-file-read"
+                    | "fail-export-before-publish" | "hold-export-before-publish" | "hold-export-after-publish"
+                    | "withhold-export-result" | "retain-export-temp")
             }),
         "verification control bounds"
     );
     Ok(schedule)
+}
+pub(super) fn file_fixture(name: &str, id: &Id, kind: &str) -> Result<bool> {
+    let Some(path) = path()? else { return Ok(false) };
+    if load()?.file_fixture.as_deref() != Some(name) {
+        return Ok(false);
+    }
+    let hit = path.with_extension("file-hit");
+    let value = serde_json::json!({"point":name,"id":hex(id),"kind":kind});
+    std::fs::write(hit, serde_json::to_vec(&value)?)?;
+    Ok(true)
+}
+
+pub(super) async fn hold_file_read(object: &Id, kind: &str) -> Result<()> {
+    if file_fixture("hold-file-read", object, kind)? {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while load()?.file_fixture.as_deref() == Some("hold-file-read") {
+            ensure!(tokio::time::Instant::now() < deadline, "Controlled file read barrier timed out");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn hold_file_export(name: &str, id: &Id, cancelled: &impl Fn() -> bool) -> std::io::Result<()> {
+    let barrier = || -> Result<()> {
+        if file_fixture(name, id, "export")? {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !cancelled() && load()?.file_fixture.as_deref() == Some(name) {
+                ensure!(Instant::now() < deadline, "Controlled export barrier timed out");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Ok(())
+    };
+    barrier().map_err(std::io::Error::other)
 }
 impl Schedule2 {
     pub fn applies(&self, c: u8) -> bool {

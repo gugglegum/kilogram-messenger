@@ -11,6 +11,8 @@ pub struct FileCard {
     pub name: Option<String>,
     pub event: Option<String>,
     pub chunks: Option<u32>,
+    #[serde(default)]
+    pub verification_reported: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -22,6 +24,10 @@ pub struct ExportReview {
     pub temporary_name: Option<String>,
     pub os_error: Option<i32>,
     pub orphaned: bool,
+    #[serde(default)]
+    pub can_check: bool,
+    #[serde(default)]
+    pub can_discard: bool,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -65,7 +71,7 @@ pub(in crate::peer_chat) enum FileIntent {
         id: String,
         event: String,
         path: PathBuf,
-        replace: bool,
+        conflict: Option<String>,
     },
     Retire {
         object: String,
@@ -76,6 +82,13 @@ pub(in crate::peer_chat) enum FileIntent {
     },
     ResolveExport {
         id: String,
+    },
+    DeclineReplace {
+        id: String,
+    },
+    CheckExport {
+        id: String,
+        discard: bool,
     },
 }
 
@@ -134,7 +147,7 @@ impl AppHandle {
         target: &PresentedTarget,
         row: &HistoryRow,
         path: PathBuf,
-        replace: bool,
+        conflict: Option<String>,
     ) -> Result<String> {
         ensure!(row.attachment.is_some(), "Показанное вложение изменилось");
         let mut id = [0; 32];
@@ -146,7 +159,7 @@ impl AppHandle {
                 id: id.clone(),
                 event: row.event_id.clone(),
                 path,
-                replace,
+                conflict,
             },
         )?;
         Ok(id)
@@ -168,6 +181,14 @@ impl AppHandle {
 
     pub fn resolve_file_export(&self, target: &PresentedTarget, id: &str) -> Result<()> {
         self.file_action(target, FileIntent::ResolveExport { id: id.into() })
+    }
+
+    pub fn decline_file_replace(&self, target: &PresentedTarget, id: &str) -> Result<()> {
+        self.file_action(target, FileIntent::DeclineReplace { id: id.into() })
+    }
+
+    pub fn check_file_export(&self, target: &PresentedTarget, id: &str, discard: bool) -> Result<()> {
+        self.file_action(target, FileIntent::CheckExport { id: id.into(), discard })
     }
 
     fn file_action(&self, target: &PresentedTarget, intent: FileIntent) -> Result<()> {
@@ -248,6 +269,16 @@ impl AppHandle {
             ),
             FileIntent::ResolveExport { id } => ensure!(
                 files.view.exports.iter().any(|export| export.id == *id),
+                "Результат сохранения изменился"
+            ),
+            FileIntent::DeclineReplace { id } => ensure!(
+                files.view.action.as_deref() == Some("conflict")
+                    && files.view.action_id.as_ref() == Some(id),
+                "Сохранение изменилось"
+            ),
+            FileIntent::CheckExport { id, discard } => ensure!(
+                files.view.exports.iter().any(|export| export.id == *id
+                    && if *discard { export.can_discard } else { export.can_check }),
                 "Результат сохранения изменился"
             ),
         }

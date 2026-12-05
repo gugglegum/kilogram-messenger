@@ -4,6 +4,69 @@ use super::*;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn recorded_save_checks_exact_paths_and_discards_only_its_temporary() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let destination = directory.path().join("final.txt");
+    let id = [1; 32];
+    let temporary = directory.path().join(export_temporary_name(id));
+    let expected = b"complete new file";
+    let size = expected.len() as u64;
+    let digest = blake3::hash(expected);
+    let observe = || observe_export(&destination, id, size, digest);
+    let recorded = Cell::new(false);
+    let old = b"complete old file";
+
+    assert_eq!(observe(), ExportObservation::Missing);
+    fs::write(&destination, old)?;
+    assert_eq!(observe(), ExportObservation::Different);
+    let result = save_recorded_local_file(
+        expected.as_slice(),
+        size,
+        digest,
+        SaveDestination::ConfirmedReplace(destination.clone()),
+        id,
+        || {
+            assert_eq!(fs::metadata(&temporary)?.len(), 0);
+            assert_eq!(fs::read(&destination)?, old);
+            recorded.set(true);
+            Ok(())
+        },
+        || {
+            assert!(recorded.get());
+            assert_eq!(fs::read(&temporary)?, expected);
+            Ok(false)
+        },
+        || false,
+    );
+    assert!(matches!(result, Err(LocalSaveError::PublicationInterrupted)));
+    assert_eq!(observe(), ExportObservation::BothPaths);
+    assert_eq!(fs::read(&destination)?, old);
+    assert_eq!(fs::read(&temporary)?, expected);
+
+    // A name collision cannot register, overwrite or discard the old temp.
+    let other = directory.path().join("other.txt");
+    assert!(save_recorded_local_file(
+        expected.as_slice(), size, digest, SaveDestination::CreateNew(other.clone()),
+        id, || panic!("existing path must not be registered"), || Ok(true), || false,
+    ).is_err());
+    assert!(!other.exists());
+    assert_eq!(fs::read(&temporary)?, expected);
+
+    fs::remove_file(&destination)?;
+    assert_eq!(observe(), ExportObservation::TemporaryOnly);
+    discard_export_temporary(&destination, id)?;
+    assert_eq!(observe(), ExportObservation::Missing);
+
+    save_recorded_local_file(
+        expected.as_slice(), size, digest, SaveDestination::CreateNew(destination.clone()),
+        id, || Ok(()), || Ok(true), || false,
+    )?;
+    assert_eq!(observe(), ExportObservation::Present);
+    assert_only_file(&destination, expected)?;
+    Ok(())
+}
+
 fn assert_only_file(path: &Path, expected: &[u8]) -> io::Result<()> {
     let bytes = fs::read(path)?;
     assert_eq!(bytes, expected);

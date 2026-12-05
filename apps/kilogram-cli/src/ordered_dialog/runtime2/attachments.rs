@@ -5,7 +5,7 @@ use super::{
 };
 use db::attachment_store::{AttachmentIoError, AttachmentStore, ImportSource};
 use db::{
-    AttachmentChange as Change, AttachmentState as State, DownloadProblem, ExportIssue,
+    AttachmentChange as Change, AttachmentState as State, DownloadProblem, ExportContent, ExportIssue,
     ExportResult as Export,
 };
 use kilogram_protocol::attachments_v1::{
@@ -13,11 +13,11 @@ use kilogram_protocol::attachments_v1::{
 };
 use kilogram_protocol::group_files_v1::{Audience, GroupFileBinding, GroupFileDescriptor, GroupFileScope};
 use db::group_attachments::{Change as GroupChange, Copy as GroupCopy, FileRecord, State as GroupState};
-use kilogram_state::local_save::{LocalSaveError, SaveDestination};
+use kilogram_state::local_save::{self, ExportObservation, LocalSaveError, SaveDestination};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -59,6 +59,7 @@ pub(super) struct Files {
     pending: Vec<Pending>,
     outcomes: std::collections::VecDeque<(Id, &'static str)>,
     copies_in_io: std::collections::BTreeMap<Id, Arc<AtomicBool>>,
+    readers: std::collections::BTreeMap<Id, Weak<()>>,
     groups_in_io: std::collections::BTreeMap<Id, Arc<AtomicBool>>,
     group_imports: std::collections::BTreeMap<Id, Id>,
 }
@@ -79,7 +80,12 @@ enum Pending {
     Export {
         id: Id,
         cancel: Arc<AtomicBool>,
+        created: oneshot::Receiver<mpsc::SyncSender<bool>>,
         result: oneshot::Receiver<Result<()>>,
+    },
+    CheckExport {
+        id: Id,
+        result: oneshot::Receiver<Result<ExportInspection>>,
     },
     Remove {
         object: Id,
@@ -134,6 +140,7 @@ impl Files {
             pending: Vec::new(),
             outcomes: std::collections::VecDeque::new(),
             copies_in_io: std::collections::BTreeMap::new(),
+            readers: std::collections::BTreeMap::new(),
             groups_in_io: std::collections::BTreeMap::new(),
             group_imports: std::collections::BTreeMap::new(),
         })
@@ -167,10 +174,17 @@ enum Completion {
         Result<kilogram_protocol::attachments_v1::FileDescriptor1>,
     ),
     Export(Id, Result<()>),
+    CheckExport(Id, Result<ExportInspection>),
     Remove(Id, u64, Result<()>),
     GroupOpen(Id, GroupFileScope, Result<ImportSource>),
     GroupImport(Id, Audience, Result<GroupFileDescriptor>),
     GroupRemove(Id, u64, Result<()>),
+}
+
+struct ExportInspection {
+    observation: ExportObservation,
+    discarded: bool,
+    discard_error: Option<LocalSaveError>,
 }
 
 fn take_result<T>(rx: &mut oneshot::Receiver<Result<T>>) -> Option<Result<T>> {
@@ -191,7 +205,8 @@ fn export_primary(error: &LocalSaveError) -> ExportIssue {
         LocalSaveError::Io {
             operation: "publish the file",
             ..
-        } => ExportIssue::Unknown,
+        }
+        | LocalSaveError::PublicationInterrupted => ExportIssue::Unknown,
         _ => ExportIssue::Refused,
     }
 }
@@ -237,16 +252,26 @@ fn export_result(result: &Result<()>) -> Export {
 
 fn export_status(result: &Export) -> &'static str {
     match result {
-        Export::Pending => "writing",
+        Export::Pending | Export::TrackedPending(_) => "writing",
         Export::Saved => "saved",
         Export::Refused => "failed",
-        Export::Conflict => "conflict",
+        Export::Conflict | Export::TrackedConflict(_) => "conflict",
         Export::Cancelled => "cancelled",
         Export::Unknown
         | Export::WithCleanup {
             primary: ExportIssue::Unknown,
             ..
         } => "unknown",
+        Export::Recovery { observation, issue, cleanup, .. } => match observation {
+            ExportObservation::Unchecked if *cleanup && *issue != ExportIssue::Unknown => "cleanup",
+            ExportObservation::Unchecked => "unknown",
+            ExportObservation::Present => "content-present",
+            ExportObservation::Missing => "destination-missing",
+            ExportObservation::Different => "content-different",
+            ExportObservation::TemporaryOnly => "temporary-only",
+            ExportObservation::BothPaths => "both-paths",
+            ExportObservation::Unavailable => "check-unavailable",
+        },
         Export::WithCleanup { .. } => "cleanup",
     }
 }
@@ -352,6 +377,17 @@ impl Owner2 {
         let Some(files) = self.files.as_mut() else {
             return false;
         };
+        if let Some((id, reply)) = files.pending.iter_mut().find_map(|task| {
+            if let Pending::Export { id, created, .. } = task {
+                created.try_recv().ok().map(|reply| (*id, reply))
+            } else {
+                None
+            }
+        }) {
+            let committed = self.change_file(Change::ExportTemporaryCreated { id }).is_ok();
+            let _ = reply.send(committed);
+            return true;
+        }
         let Some((index, done)) = files
             .pending
             .iter_mut()
@@ -373,6 +409,9 @@ impl Owner2 {
                         .map(|result| Completion::Import(*context, *id, *proof, *permission, result)),
                     Pending::Export { id, result, .. } => {
                         take_result(result).map(|result| Completion::Export(*id, result))
+                    }
+                    Pending::CheckExport { id, result } => {
+                        take_result(result).map(|result| Completion::CheckExport(*id, result))
                     }
                     Pending::Remove {
                         object,
@@ -431,6 +470,14 @@ impl Owner2 {
             Completion::Export(id, result) => {
                 let outcome = export_result(&result);
                 let status = export_status(&outcome);
+                if outcome == Export::Saved
+                    && hooks::file_fixture("withhold-export-result", &id, "export").unwrap_or(false)
+                {
+                    if let Some(files) = self.files.as_mut() {
+                        files.record(id, "unknown");
+                    }
+                    return true;
+                }
                 (
                     id,
                     Ok(self
@@ -441,15 +488,34 @@ impl Owner2 {
                         .map_or("unknown", |()| status)),
                 )
             }
+            Completion::CheckExport(id, result) => (
+                id,
+                result.and_then(|inspection| {
+                    let discard_failed = inspection.discard_error.is_some();
+                    let os_error = match inspection.discard_error {
+                        Some(LocalSaveError::Io { source, .. }) => source.raw_os_error(),
+                        _ => None,
+                    };
+                    self.change_file(Change::ExportObserved {
+                        id,
+                        observation: inspection.observation,
+                        discarded: inspection.discarded,
+                        discard_failed,
+                        discard_error: os_error,
+                    })?;
+                    Ok("checked")
+                }),
+            ),
             Completion::Remove(object, revision, result) => (
                 object,
-                result.and_then(|()| {
+                if result.is_err() { Ok("remove-cleanup") } else { (|| {
                     self.change_file(Change::Removed { object, revision })?;
                     if let Some(files) = self.files.as_mut() {
                         files.copies_in_io.remove(&object);
+                        files.readers.remove(&object);
                     }
                     Ok("removed")
-                }),
+                })() },
             ),
             Completion::GroupOpen(id, _, _) if stopping => (id, Ok("cancelled")),
             Completion::GroupOpen(id, scope, result) => (
@@ -471,6 +537,7 @@ impl Owner2 {
                     .map(|()| {
                         if let Some(files) = self.files.as_mut() {
                             files.copies_in_io.remove(&object);
+                            files.readers.remove(&object);
                         }
                         "removed"
                     }),
@@ -595,6 +662,7 @@ impl Owner2 {
     pub(super) fn retire_group_file(&mut self, group: Id, object: Id, revision: u64) -> Result<()> {
         let copy = self.group_copy(group, object)?;
         ensure!(copy.revision == revision, "Локальная копия изменилась");
+        ensure!(!self.file_has_reader(object), "Файл ещё читается. Повторите удаление после передачи");
         let files = self.files.as_ref().context("File worker")?;
         ensure!(!files.pending.iter().any(|job| matches!(job, Pending::GroupRemove { object: old, .. } if *old == object)),
             "Удаление файла уже выполняется");
@@ -774,9 +842,26 @@ impl Owner2 {
             .clone())
     }
 
+    pub(super) fn file_read_lease(&mut self, object: Id) -> Result<Arc<()>> {
+        let files = self.files.as_mut().context("File worker")?;
+        let reader = files.readers.entry(object).or_default();
+        if let Some(lease) = reader.upgrade() {
+            return Ok(lease);
+        }
+        let lease = Arc::new(());
+        *reader = Arc::downgrade(&lease);
+        Ok(lease)
+    }
+
+    pub(super) fn file_has_reader(&self, object: Id) -> bool {
+        self.files.as_ref().and_then(|files| files.readers.get(&object))
+            .is_some_and(|reader| reader.strong_count() != 0)
+    }
+
     pub(super) fn retire_file(&mut self, c: u8, object: Id, revision: u64) -> Result<()> {
         let copy = self.file_copy(c, object)?;
         ensure!(copy.revision == revision, "Local copy changed");
+        ensure!(!self.file_has_reader(object), "Файл ещё читается. Повторите удаление после передачи");
         let files = self.files.as_ref().context("File worker")?;
         ensure!(
             !files
@@ -821,6 +906,7 @@ impl Owner2 {
         event: Id,
         path: String,
         replace: bool,
+        conflict: Option<Id>,
     ) -> Result<Id> {
         let copy = self
             .copy_for_event(c, event)?
@@ -835,7 +921,7 @@ impl Owner2 {
             .context("File history row unavailable")?;
         let context = self.snapshot(c)?.head.context;
         let descriptor = row.event(context)?.descriptor;
-        self.start_file_export(id, copy.object, copy.revision, descriptor, path, replace, None)
+        self.start_file_export(id, copy.object, copy.revision, descriptor, path, replace, conflict)
     }
 
     pub(super) fn export_group_file(
@@ -853,12 +939,15 @@ impl Owner2 {
         descriptor: kilogram_protocol::attachments_v1::BlobDescriptor<S>, path: String, replace: bool, conflict: Option<Id>,
     ) -> Result<Id> {
         self.file_io()?;
-        let reserve = if let Some(conflict) = conflict {
-            Change::BeginGroupReplace { object, revision, id, conflict, destination: path.clone() }
-        } else {
-            Change::BeginExport { object, revision, id, destination: path.clone(), replace }
-        };
-        self.change_file(reserve)?;
+        self.change_file(Change::BeginTrackedExport {
+            object, id, destination: path.clone(), replace, conflict,
+            content: ExportContent {
+                revision,
+                size: descriptor.metadata.size(),
+                digest: descriptor.plaintext_digest,
+                owned_temporary: false,
+            },
+        })?;
         let destination = if replace {
             SaveDestination::ConfirmedReplace(path.into())
         } else {
@@ -866,10 +955,39 @@ impl Owner2 {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
+        let (created_tx, created) = oneshot::channel();
         let submission = self.file_io()?.submit(move |store, stop| {
-            Ok(store.export(object, &descriptor, destination, || {
+            let cancelled = || {
                 stop.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire)
-            })?)
+            };
+            let result = store.export_recorded(object, &descriptor, destination, id, || {
+                let (reply, result) = mpsc::sync_channel(1);
+                created_tx.send(reply).map_err(|_| std::io::Error::other("Export owner stopped"))?;
+                let deadline = Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    if cancelled() || Instant::now() >= deadline {
+                        return Err(std::io::Error::other("Export reservation unavailable"));
+                    }
+                    match result.recv_timeout(std::time::Duration::from_millis(20)) {
+                        Ok(true) => return Ok(()),
+                        Err(mpsc::RecvTimeoutError::Timeout) => (),
+                        _ => return Err(std::io::Error::other("Export reservation refused")),
+                    }
+                }
+            }, || {
+                hooks::hold_file_export("hold-export-before-publish", &id, &cancelled)?;
+                if hooks::file_fixture("fail-export-before-publish", &id, "export")
+                    .map_err(std::io::Error::other)?
+                {
+                    return Err(std::io::Error::other("Controlled refusal before publication"));
+                }
+                Ok(!hooks::file_fixture("retain-export-temp", &id, "export")
+                    .map_err(std::io::Error::other)?)
+            }, &cancelled);
+            if result.is_ok() {
+                let _ = hooks::hold_file_export("hold-export-after-publish", &id, &cancelled);
+            }
+            result.map_err(Into::into)
         });
         let result = match submission {
             Ok(result) => result,
@@ -885,7 +1003,7 @@ impl Owner2 {
             .as_mut()
             .context("File worker")?
             .pending
-            .push(Pending::Export { id, result, cancel });
+            .push(Pending::Export { id, result, cancel, created });
         Ok(id)
     }
 
@@ -893,10 +1011,11 @@ impl Owner2 {
         let Some(result) = self.repository.group_export(group, id)? else {
             return Ok(("absent", false));
         };
-        if result == Export::Pending && self.file_outcome(id) == Some("unknown") {
+        if result.pending() && self.file_outcome(id) == Some("unknown") {
             return Ok(("unknown", false));
         }
-        Ok((export_status(&result), result != Export::Pending && !result.requires_review()))
+        Ok((export_status(&result), !result.pending() && !result.requires_review()
+            && !matches!(result, Export::TrackedConflict(_))))
     }
 
     pub(super) fn file_export_status(&self, c: u8, id: Id) -> Result<(&'static str, bool)> {
@@ -908,16 +1027,50 @@ impl Owner2 {
             .repository
             .export_result(id)?
             .context("Missing export receipt")?;
-        if result == Export::Pending && self.file_outcome(id) == Some("unknown") {
+        if result.pending() && self.file_outcome(id) == Some("unknown") {
             return Ok(("unknown", false));
         }
         Ok((
             export_status(&result),
-            result != Export::Pending && !result.requires_review(),
+            !result.pending() && !result.requires_review() && !matches!(result, Export::TrackedConflict(_)),
         ))
     }
 
+    pub(super) fn check_file_export(&mut self, id: Id, discard: bool) -> Result<()> {
+        let operation = self.repository.export_operation(id)?.context("Запись сохранения недоступна")?;
+        let files = self.files.as_ref().context("File worker")?;
+        ensure!(!files.pending.iter().any(|job| matches!(job, Pending::Export { id: active, .. } | Pending::CheckExport { id: active, .. } if *active == id)),
+            "Операция с файлом ещё выполняется");
+        let (content, last) = match operation.result {
+            Export::Recovery { content, observation, .. } => (content, observation),
+            Export::TrackedPending(content) if self.file_outcome(id) == Some("unknown") =>
+                (content, ExportObservation::Unchecked),
+            _ => anyhow::bail!("Эту запись можно проверить только вручную"),
+        };
+        ensure!(!discard || (content.owned_temporary
+            && matches!(last, ExportObservation::TemporaryOnly | ExportObservation::BothPaths)),
+            "Сначала проверьте наличие временного файла");
+        let path = PathBuf::from(operation.destination);
+        let result = self.file_io()?.submit(move |_, _| {
+            let (discarded, discard_error) = if discard {
+                match local_save::discard_export_temporary(&path, id) {
+                    Ok(()) => (true, None),
+                    Err(error) => (false, Some(error)),
+                }
+            } else {
+                (false, None)
+            };
+            let observation = local_save::observe_export(&path, id, content.size, blake3::Hash::from_bytes(content.digest));
+            Ok(ExportInspection { observation, discarded, discard_error })
+        })?;
+        self.files.as_mut().context("File worker")?.pending.push(Pending::CheckExport { id, result });
+        Ok(())
+    }
+
     pub(super) fn acknowledge_file_export(&mut self, c: u8, id: Id, manual: bool) -> Result<()> {
+        if self.repository.attachment_export_context(id)? == Some(c) {
+            self.settle_export_review(id, manual)?;
+        }
         self.change_file(Change::AcknowledgeExport {
             context: c,
             id,
@@ -925,11 +1078,36 @@ impl Owner2 {
         })
     }
 
+    pub(super) fn acknowledge_group_export(&mut self, group: Id, id: Id, manual: bool) -> Result<()> {
+        if self.repository.group_export(group, id)?.is_some() {
+            self.settle_export_review(id, manual)?;
+        }
+        self.change_file(Change::AcknowledgeGroupExport { group, id, manual })
+    }
+
+    fn settle_export_review(&mut self, id: Id, manual: bool) -> Result<()> {
+        if !manual {
+            return Ok(());
+        }
+        ensure!(self.files.as_ref().is_none_or(|files| !files.pending.iter()
+            .any(|job| matches!(job, Pending::CheckExport { id: active, .. } if *active == id))),
+            "Проверка сохранения ещё выполняется");
+        if matches!(self.repository.export_result(id)?, Some(Export::TrackedPending(_))) {
+            ensure!(self.file_outcome(id) == Some("unknown"), "Сохранение ещё выполняется");
+            self.change_file(Change::FinishExport { id, result: Export::Unknown })?;
+        }
+        Ok(())
+    }
+
     pub(super) fn cancel_file_export(&self, c: u8, id: Id) -> Result<()> {
         ensure!(
             self.repository.attachment_export_context(id)? == Some(c),
             "Save selection changed"
         );
+        self.cancel_export(id)
+    }
+
+    pub(super) fn cancel_export(&self, id: Id) -> Result<()> {
         let files = self.files.as_ref().context("File worker")?;
         if let Some(Pending::Export { cancel, .. }) = files
             .pending
@@ -1008,7 +1186,8 @@ impl Owner2 {
             .into_iter()
             .filter(|copy| copy.context == c)
         {
-            let mut item = json!({"object":hex(&copy.object),"attachment":hex(&copy.attachment),"revision":copy.revision,"size":copy.size});
+            let mut item = json!({"object":hex(&copy.object),"attachment":hex(&copy.attachment),"revision":copy.revision,"size":copy.size,
+                "verification_reported":copy.verification_reported});
             match copy.state {
                 State::Importing => {
                     item["state"] = json!(self.file_outcome(copy.object).unwrap_or("interrupted"));
@@ -1075,14 +1254,38 @@ impl Owner2 {
             }
             records.push(item);
         }
-        let exports = self.repository.unresolved_exports(c)?.into_iter().map(|review| {
-            let (temporary_name, os_error, cleanup) = match &review.result {
-                Export::WithCleanup { temporary_name, os_error, .. } => (temporary_name.as_deref(), *os_error, true),
-                _ => (None, None, false),
-            };
-            json!({"id":hex(&review.id),"destination":review.destination,"state":export_status(&review.result),"cleanup":cleanup,"temporary_name":temporary_name,"os_error":os_error,"orphaned":review.orphaned})
-        }).collect::<Vec<_>>();
+        let exports = self.repository.unresolved_exports(c)?.into_iter()
+            .filter(|review| review.result.requires_review() || self.file_outcome(review.id) == Some("unknown"))
+            .map(|review|
+            self.export_review_view(review)
+        ).collect::<Vec<_>>();
         Ok(json!({"supported":supported,"records":records,"exports":exports}))
+    }
+
+    pub(super) fn export_review_view(&self, review: db::ExportReview) -> serde_json::Value {
+        use serde_json::json;
+        let (temporary_name, os_error, cleanup, can_check, can_discard) = match &review.result {
+            Export::WithCleanup { temporary_name, os_error, .. } =>
+                (temporary_name.clone(), *os_error, true, false, false),
+            Export::Recovery { content, observation, cleanup, os_error, .. } =>
+                (Some(local_save::export_temporary_name(review.id)), *os_error, *cleanup, true,
+                    content.owned_temporary && matches!(observation, ExportObservation::BothPaths | ExportObservation::TemporaryOnly)),
+            Export::TrackedPending(_) if self.file_outcome(review.id) == Some("unknown") =>
+                (None, None, false, true, false),
+            _ => (None, None, false, false, false),
+        };
+        let state = if review.result.pending() && can_check { "unknown" } else { export_status(&review.result) };
+        let result = match &review.result {
+            Export::TrackedPending(_) if can_check => json!("Unknown"),
+            Export::TrackedPending(_) => json!("Pending"),
+            Export::TrackedConflict(_) => json!("Conflict"),
+            Export::Recovery { .. } => json!("Unknown"),
+            other => json!(other),
+        };
+        json!({"id":hex(&review.id),"destination":review.destination,"state":state,
+            "cleanup":cleanup,"temporary_name":temporary_name,"os_error":os_error,
+            "orphaned":review.orphaned,"can_check":can_check,"can_discard":can_discard,
+            "result":result})
     }
 
     pub(super) fn copy_for_event(

@@ -898,8 +898,14 @@ impl AccountDesktopApp {
         }
         if let Some(files) = files {
             snapshot["file_action"] = json!(files.action);
+            snapshot["file_action_id"] = json!(files.action_id);
             snapshot["files"] = json!(files.records.iter().map(|card|json!({"object":card.object,"attachment":card.attachment,
-                "revision":card.revision,"name":card.name,"size":card.size,"state":card.state,"event":card.event,"chunks":card.chunks})).collect::<Vec<_>>());
+                "revision":card.revision,"name":card.name,"size":card.size,"state":card.state,"event":card.event,
+                "chunks":card.chunks,"verification_reported":card.verification_reported})).collect::<Vec<_>>());
+            snapshot["file_exports"] = json!(files.exports.iter().map(|export|json!({
+                "id":export.id,"state":export.state,"cleanup":export.cleanup,
+                "can_check":export.can_check,"can_discard":export.can_discard
+            })).collect::<Vec<_>>());
         }
         snapshot["group_selection"] = json!(self.groups.selected);
         snapshot["groups"] = json!(self.handle.as_ref().and_then(AppHandle::groups));

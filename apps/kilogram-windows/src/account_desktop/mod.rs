@@ -1295,6 +1295,9 @@ impl AccountDesktopApp {
                                     let can_download = !can_save && row.incoming && file_view.as_ref().is_some_and(|view| view.supported);
                                     if let Some(message) = match state {
                                         Some("peer-verified") => Some("Собеседник подтвердил проверку файла"),
+                                        Some("verified") if card.is_some_and(|card| card.verification_reported) =>
+                                            Some("Файл проверен. Подтверждение принято отправителем"),
+                                        Some("verified") => Some("Файл проверен. Подтверждение ещё отправляется"),
                                         Some("unavailable") => Some("У собеседника сейчас нет доступной копии"),
                                         Some("storage-error") => Some("Не удалось записать часть файла. Проверьте свободное место перед продолжением."),
                                         Some("storage-cleanup") => Some("Запись прервана, неполная часть осталась. После устранения ошибки скачивание можно продолжить."),

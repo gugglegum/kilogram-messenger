@@ -272,13 +272,15 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         catalogue.check_group_copies(&self.group_file_catalogue()?.0)
     }
 
-    pub(super) fn prepare_group_export(&mut self, object: Id, revision: u64) -> Result<()> {
+    pub(super) fn prepare_group_export(&mut self, object: Id, revision: u64) -> Result<u64> {
         let mut catalogue = self.group_file_catalogue()?;
         let copy = exact(&mut catalogue, object, revision)?;
         if !matches!(copy.state, State::Sent(_) | State::Verified { .. }) {
             return Err(Error::Conflict);
         }
-        self.put(catalogue_key()?, &encode(&catalogue)?, 0, true)
+        let size = copy.size;
+        self.put(catalogue_key()?, &encode(&catalogue)?, 0, true)?;
+        Ok(size)
     }
 
     pub(super) fn group_export_owner(&mut self, object: Id) -> Result<Option<Id>> {
