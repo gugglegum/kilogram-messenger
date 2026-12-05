@@ -46,7 +46,7 @@ if($groupLicensePin){
         [IO.File]::Copy($notice,(Join-Path $kit "licenses/$name"),$false)
     }
     $groupNotices=Join-Path $PSScriptRoot 'peer-chat-group-notices/THIRD-PARTY-NOTICES.md'
-    if((Get-FileHash -LiteralPath $groupNotices).Hash.ToLowerInvariant() -cne 'c28a33f03bc774ddd8ff3a83d79d98e98e6cb4fa926497f09e2c81d841482d46'){throw 'Group dependency source notice changed'}
+    if((Get-FileHash -LiteralPath $groupNotices).Hash.ToLowerInvariant() -cne '68d5c3997a546e0b9041324ae1e1a8681e10f4db57556096f046b56f00ecdeb4'){throw 'Dependency source notice changed'}
     [IO.File]::Copy($groupNotices,(Join-Path $kit 'licenses/THIRD-PARTY-NOTICES.md'),$false)
 }
 $files=[ordered]@{};foreach($file in @(Get-ChildItem -LiteralPath $kit -File -Recurse|Sort-Object FullName)){$files[$file.FullName.Substring($kit.Length+1).Replace('\','/')]=(Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()}

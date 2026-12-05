@@ -60,7 +60,7 @@ postcard = { version = "1.1", features = ["alloc"] }
 qrcode = { version = "0.14.1", default-features = false, features = ["image"] }
 redb = "4.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
-rqrr = { version = "0.10.1", default-features = false, features = ["img"] }
+rqrr = { version = "0.11.0", default-features = false, features = ["img"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 sha2 = "0.10.9"
