@@ -13,6 +13,9 @@ pub(super) trait SendRuntime {
         None
     }
     fn check_send(&mut self, slot: u8) -> IpcResult<()>;
+    fn check_new_send(&mut self, slot: u8, request: [u8; 16]) -> Result<(), &'static str> {
+        check_new_request(self, slot, request)
+    }
     fn lookup(&mut self, slot: u8, request: [u8; 16]) -> IpcResult<Option<RequestStatus2>>;
     fn send(&mut self, slot: u8, request: [u8; 16], text: &str) -> IpcResult<SendReceipt2>;
 }
@@ -112,6 +115,12 @@ pub struct Projection {
     pub item: Option<Arc<Submitted>>,
     pub event: Option<[u8; 32]>,
     pub draft_clear_pending: bool,
+}
+impl Projection {
+    pub fn has_unsettled_original(&self) -> bool {
+        self.busy || self.item.is_some() && self.event.is_none()
+            || matches!(self.progress, Progress::Conflict | Progress::StorageBlocked)
+    }
 }
 impl Default for Projection {
     fn default() -> Self {
@@ -385,19 +394,17 @@ impl Recovery {
                 return Err("pending_request");
             }
         }
+        if let RequestOperation::Send(text) = operation {
+            runtime.check_new_send(slot, request)?;
+            self.prepare_and_dispatch(runtime, slot, request, text, capture);
+            return self.request_report();
+        }
         let status = lookup_request(runtime, slot, request)?;
         if status.is_none() && lookup_request(runtime, 1 - slot, request)?.is_some() {
             return Err("context_conflict");
         }
         match operation {
-            RequestOperation::Send(text) => {
-                if status.is_some() {
-                    return Err("request_known");
-                }
-                runtime.check_send(slot).map_err(|_| "send_unavailable")?;
-                self.prepare_and_dispatch(runtime, slot, request, text, capture);
-                self.request_report()
-            }
+            RequestOperation::Send(_) => unreachable!("new sends returned after local preparation"),
             RequestOperation::Retry if status.is_none() => Err("unknown_request"),
             RequestOperation::Status | RequestOperation::Retry => {
                 let report = RequestReport::from_status(status);
@@ -496,6 +503,18 @@ impl Recovery {
 
     pub(super) fn refresh(&mut self, runtime: &mut impl SendRuntime) {
         self.reconcile(runtime, false);
+    }
+
+    pub(super) fn refresh_for_display(&mut self, runtime: &mut impl SendRuntime) {
+        // A healthy published empty slot suppresses idle presenter reads only.
+        // Send, Retry and request readback still inspect the protected operation.
+        if matches!(self.progress, Progress::Empty | Progress::DraftRejected | Progress::Materialized | Progress::Delivered)
+            && !self.busy
+            && matches!(&self.store, Ok(IntentBackend::Account(store)) if store.idle_for_display())
+        {
+            return;
+        }
+        self.refresh(runtime);
     }
 
     pub(super) fn retry(&mut self, runtime: &mut impl SendRuntime) {
@@ -686,4 +705,16 @@ fn lookup_request(
     runtime
         .lookup(slot, request)
         .map_err(|_| "status_unavailable")
+}
+
+pub(super) fn check_new_request(
+    runtime: &mut (impl SendRuntime + ?Sized), slot: u8, request: [u8; 16],
+) -> Result<(), &'static str> {
+    if runtime.lookup(slot, request).map_err(|_| "status_unavailable")?.is_some() {
+        return Err("request_known");
+    }
+    if runtime.lookup(1 - slot, request).map_err(|_| "status_unavailable")?.is_some() {
+        return Err("context_conflict");
+    }
+    runtime.check_send(slot).map_err(|_| "send_unavailable")
 }

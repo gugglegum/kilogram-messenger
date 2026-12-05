@@ -90,7 +90,7 @@ impl Stats {
 struct State {
     enabled: bool,
     stats: Stats,
-    seen: BTreeSet<(u64, u8, Id)>,
+    seen: BTreeSet<(u64, u16, Id)>,
 }
 thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());}
 
@@ -121,7 +121,7 @@ pub(super) fn new_work() -> u64 {
         }
     })
 }
-pub(super) fn get(work: u64, slot: u8, key: Id) {
+pub(super) fn get(work: u64, slot: u16, key: Id) {
     if work == 0 {
         return;
     }

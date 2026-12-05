@@ -42,6 +42,7 @@ impl Drop for StorageRow {
 pub(super) struct WorkingMls {
     provider: OpenMlsRustCrypto,
     id: group::Id,
+    room_identity: Option<super::scoped_rooms::RoomIdentity>,
 }
 
 impl WorkingMls {
@@ -60,6 +61,7 @@ impl WorkingMls {
         Self {
             provider: OpenMlsRustCrypto::default(),
             id,
+            room_identity: None,
         }
     }
 
@@ -68,9 +70,11 @@ impl WorkingMls {
             !bytes.is_empty() && bytes.len() <= group::SNAPSHOT_LIMIT,
             "MLS snapshot capacity"
         );
-        let mut snapshot: Snapshot = postcard::from_bytes(bytes)?;
+        let scoped = super::scoped_rooms::split(bytes)?;
+        let raw = scoped.as_ref().map_or(bytes, |(_, encoded)| encoded.as_slice());
+        let mut snapshot: Snapshot = postcard::from_bytes(raw)?;
         let canonical = Zeroizing::new(group::encode(&snapshot, group::SNAPSHOT_LIMIT)?);
-        ensure!(canonical.as_slice() == bytes, "MLS snapshot encoding");
+        ensure!(canonical.as_slice() == raw, "MLS snapshot encoding");
         ensure!(
             snapshot.format == SNAPSHOT_FORMAT
                 && snapshot.storage_version == openmls_traits::storage::CURRENT_VERSION
@@ -83,7 +87,8 @@ impl WorkingMls {
                     .is_lt()),
             "MLS snapshot scope"
         );
-        let workspace = Self::empty(id);
+        let mut workspace = Self::empty(id);
+        workspace.room_identity = scoped.map(|(identity, _)| identity);
         workspace
             .provider
             .storage()
@@ -102,6 +107,20 @@ impl WorkingMls {
                     }),
             );
         Ok(workspace)
+    }
+
+    pub(super) fn set_scoped_identity(&mut self, identity: super::scoped_rooms::RoomIdentity) -> Result<()> {
+        ensure!(identity.local().data.group == self.id && self.room_identity.is_none(), "Scoped MLS identity target changed");
+        self.room_identity = Some(identity);
+        Ok(())
+    }
+
+    pub(super) fn scoped_identity(&self) -> Option<&super::scoped_rooms::RoomIdentity> {
+        self.room_identity.as_ref()
+    }
+
+    pub(super) fn scoped_identity_mut(&mut self) -> Option<&mut super::scoped_rooms::RoomIdentity> {
+        self.room_identity.as_mut()
     }
 
     pub fn snapshot(&self) -> Result<Zeroizing<Vec<u8>>> {
@@ -133,7 +152,7 @@ impl WorkingMls {
             })
             .collect::<Result<_, _>>()?;
         rows.sort_unstable_by(|a, b| a.key.iter().cmp(b.key.iter()));
-        Ok(Zeroizing::new(group::encode(
+        let raw = Zeroizing::new(group::encode(
             &Snapshot {
                 format: SNAPSHOT_FORMAT,
                 storage_version: openmls_traits::storage::CURRENT_VERSION,
@@ -141,7 +160,12 @@ impl WorkingMls {
                 rows: group::Limited::new(rows)?,
             },
             group::SNAPSHOT_LIMIT,
-        )?))
+        )?);
+        if let Some(identity) = &self.room_identity {
+            super::scoped_rooms::combine(identity, &raw)
+        } else {
+            Ok(raw)
+        }
     }
 
     fn group(&self) -> Result<MlsGroup> {
@@ -397,7 +421,7 @@ impl WorkingMls {
             "MLS Commit scope"
         );
         match transition.change {
-            group::Change::Add { .. } => {
+            group::Change::Add { .. } | group::Change::ScopedAdd { .. } => {
                 ensure!(staged.queued_proposals().count() == 1 && staged.add_proposals().count() == 1, "Expected MLS Add")
             }
             group::Change::Remove { .. } => ensure!(

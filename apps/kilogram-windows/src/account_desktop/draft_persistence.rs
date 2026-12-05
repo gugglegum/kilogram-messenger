@@ -32,7 +32,7 @@ impl AccountDesktopApp {
             let draft = if key == kilogram_first_dialog::composer::UNBOUND {
                 &mut self.unbound
             } else {
-                if !self.drafts.contains_key(&key) && self.drafts.len() >= 8 {
+                if !self.drafts.contains_key(&key) && self.drafts.len() >= snapshot.context_capacity {
                     continue;
                 }
                 self.drafts.entry(key.clone()).or_default()
@@ -43,9 +43,38 @@ impl AccountDesktopApp {
                 .as_ref()
                 .is_some_and(|c| slot.binding.as_ref() != Some(c))
             {
-                draft.save_problem =
-                    Some("Сохранена другая привязка переписки; текст не перенесён".into());
-                continue;
+                let scoped_successor = draft.context.as_ref().zip(slot.binding.as_ref()).is_some_and(|(old, next)| {
+                    old.same_conversation(next) && self.view.as_ref().is_some_and(|view| {
+                        view.contacts.iter().flat_map(|contact| &contact.conversations)
+                            .any(|conversation| conversation.scoped && conversation.choice.draft_binding() == *next)
+                    })
+                }) && draft.reference.as_ref().is_none_or(|reference| {
+                    let old = reference.stamp(draft.revision);
+                    old.store == slot.stamp.store && old.slot != slot.stamp.slot
+                });
+                if !scoped_successor {
+                    draft.save_problem =
+                        Some("Сохранена другая привязка переписки; текст не перенесён".into());
+                    continue;
+                }
+                let Ok(reference) = handle.draft_reference(slot) else { continue; };
+                if draft.revision == 0 || draft.acknowledged == Some(draft.revision) {
+                    draft.text = Zeroizing::new(slot.text.clone());
+                    draft.revision = slot.stamp.revision;
+                    draft.acknowledged = Some(draft.revision);
+                    draft.queued = Some(draft.revision);
+                } else {
+                    let Some(next) = draft.revision.max(slot.stamp.revision).checked_add(1) else {
+                        draft.save_problem = Some("Счётчик черновика исчерпан".into());
+                        continue;
+                    };
+                    draft.revision = next;
+                    draft.acknowledged = None;
+                    draft.queued = None;
+                }
+                draft.context = slot.binding.clone();
+                draft.reference = Some(reference);
+                draft.save_problem = None;
             }
             if draft.reference.is_none() {
                 if draft.revision != 0

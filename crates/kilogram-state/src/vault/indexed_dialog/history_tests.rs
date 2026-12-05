@@ -958,7 +958,7 @@ fn history_corrupt_expected_payload_never_becomes_empty_or_initialized() -> Test
         };
         let address = store
             .crypto
-            .address(key.slot()? as u8, b"value", &key.bytes)?;
+            .address(key.slot()? as u16, b"value", &key.bytes)?;
         let tx = store.vault.database.begin_write()?;
         {
             let mut table = tx.open_table(VALUES)?;

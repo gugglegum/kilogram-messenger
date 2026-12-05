@@ -19,6 +19,8 @@ const PLAIN_CAP: usize = 512 * 1024;
 const FILE_CAP: usize = 576 * 1024;
 const BODY_CAP: usize = kilogram_protocol::ordered_dialog_v2::MAX_TEXT;
 const GROUP_BODY_CAP: usize = kilogram_protocol::groups_v1::MAX_TEXT;
+const LEGACY_DIRECT_DRAFTS: usize = 8;
+const SCOPED_DIRECT_DRAFTS: usize = 16;
 const GROUP_DRAFT_LIMIT: usize = 4;
 
 pub(crate) fn token() -> Result<[u8; 16]> {
@@ -44,6 +46,15 @@ pub struct ContextBinding {
     pub peer_certificate: String,
 }
 impl ContextBinding {
+    /// The local draft follows the same authenticated scoped conversation across a device change.
+    pub fn same_conversation(&self, other: &Self) -> bool {
+        self.account == other.account
+            && self.incarnation == other.incarnation
+            && self.relationship == other.relationship
+            && self.context == other.context
+            && self.peer_account == other.peer_account
+    }
+
     fn validate(&self) -> Result<()> {
         for id in [
             &self.account,
@@ -230,11 +241,15 @@ impl Drop for GroupIntent {
     fn drop(&mut self) { self.text.zeroize(); }
 }
 impl Document {
+    fn direct_draft_limit(&self) -> usize {
+        if self.version == 2 { SCOPED_DIRECT_DRAFTS } else { LEGACY_DIRECT_DRAFTS }
+    }
+
     fn validate(&self, binding: &ProfileBinding, descriptor: &Descriptor) -> Result<()> {
         binding.validate()?;
         descriptor.validate()?;
         ensure!(
-            self.version == 1
+            matches!(self.version, 1 | 2)
                 && self.binding == *binding
                 && self.epoch == descriptor.epoch
                 && self.sources == descriptor.sources
@@ -243,7 +258,8 @@ impl Document {
             "Composer document binding"
         );
         ensure!(
-            self.slots.len() <= 9 && self.originals.len() <= 4 && self.slots.contains_key(UNBOUND),
+            self.slots.len() <= self.direct_draft_limit() + 1
+                && self.originals.len() <= 4 && self.slots.contains_key(UNBOUND),
             "Composer capacity"
         );
         for (key, s) in &self.slots {
@@ -321,6 +337,9 @@ pub struct Snapshot {
     pub loading: bool,
     pub observation: u64,
     pub generation: u64,
+    /// Conversation slots in the active protected layout, excluding the unbound slot.
+    pub context_capacity: usize,
+    pub(crate) original_relationships: Vec<String>,
     pub slots: Vec<Slot>,
     pub groups: Vec<GroupDraft>,
     pub revisions: Vec<EditSlot>,
@@ -395,4 +414,9 @@ pub(crate) struct AccountIntentView {
     pub handle: Handle,
     pub relationship: String,
     pub binding: send_intent::Binding,
+}
+impl AccountIntentView {
+    pub(crate) fn idle_for_display(&self) -> bool {
+        self.handle.idle_relationship(&self.relationship)
+    }
 }

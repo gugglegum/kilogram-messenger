@@ -20,6 +20,15 @@ fn directory_binding(
 ) -> Result<()> {
     if let Some(reference) = s.context_ref {
         ensure!(reference.context == s.head.context, "directory context pin");
+        if db::scoped_context_index(s.context_ordinal).is_some() {
+            // Scoped directory addresses are authenticated independently of
+            // the old contact; current() checks the separate scoped pins.
+            ensure!(
+                peers.iter().all(|credential| credential.scoped_grant().is_some()),
+                "Scoped directory credential mode"
+            );
+            return Ok(());
+        }
         let pin = s
             .directory_peer
             .as_ref()
@@ -56,10 +65,19 @@ pub(super) fn current(s: &db::RuntimeSnapshot, wall: u64) -> Result<Current2> {
     };
     let mut peers = Vec::with_capacity(2);
     for i in 0..2 {
-        peers.push(wire::RootVerifiedCredential::from_parts(
-            DeviceCertificate::decode_and_verify(&certificates[i])?,
-            AccountAuthoritySnapshot::decode_and_verify(snapshots[i])?,
-        )?);
+        if db::scoped_context_index(s.context_ordinal).is_some() {
+            let credential = wire::ParsedCredentialBundle::parse(&s.spec.credentials[i])?.verify_root()?;
+            ensure!(
+                credential.scoped_grant().is_some() && credential.authority().encode()? == *snapshots[i],
+                "Scoped grant and pinned authority must match"
+            );
+            peers.push(credential);
+        } else {
+            peers.push(wire::RootVerifiedCredential::from_parts(
+                DeviceCertificate::decode_and_verify(&certificates[i])?,
+                AccountAuthoritySnapshot::decode_and_verify(snapshots[i])?,
+            )?);
+        }
     }
     let peers: [wire::RootVerifiedCredential; 2] = peers
         .try_into()

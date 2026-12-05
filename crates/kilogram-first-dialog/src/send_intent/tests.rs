@@ -120,14 +120,15 @@ fn store(home: &Path) -> Store {
     Store {
         home: home.to_owned(),
         binding: Binding {
-            setup: "11".repeat(32),
-            invitation: "22".repeat(32),
+            setup: Some("11".repeat(32)),
+            invitation: Some("22".repeat(32)),
             account: "33".repeat(32),
             device: "44".repeat(32),
             claim: "55".repeat(32),
             peer_account: "66".repeat(32),
             peer_device: "77".repeat(32),
             contexts: ["88".repeat(32), "99".repeat(32)],
+            scoped: None,
         },
         fault: std::cell::Cell::default(),
         after_publish: None,
@@ -169,8 +170,8 @@ fn cs33a_dpapi_binding_caps_and_staging() -> Result<()> {
     for i in 0..8 {
         let mut wrong = store(&home);
         match i {
-            0 => wrong.binding.setup = "00".repeat(32),
-            1 => wrong.binding.invitation = "00".repeat(32),
+            0 => wrong.binding.setup = Some("00".repeat(32)),
+            1 => wrong.binding.invitation = Some("00".repeat(32)),
             2 => wrong.binding.account = "00".repeat(32),
             3 => wrong.binding.device = "00".repeat(32),
             4 => wrong.binding.claim = "00".repeat(32),

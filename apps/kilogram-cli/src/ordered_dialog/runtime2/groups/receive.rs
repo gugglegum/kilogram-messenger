@@ -13,17 +13,26 @@ impl Owner2 {
         if matches!(record.phase, Phase::Conflict | Phase::Retiring) {
             return Ok(None);
         }
-        let expired_invite = record
+        let expired_legacy_invite = record
             .pending
             .as_ref()
             .is_some_and(|pending| pending.offer.data.expires <= wall);
+        let expired_scoped_invite = if let Some(incoming) = self.scoped_incoming(record)? {
+            incoming.offer.data.expires <= wall
+        } else {
+            self.scoped_room_for(record)?.as_ref().and_then(|state| state.pending())
+                .is_some_and(|pending| pending.offer.data.expires <= wall)
+        };
+        let expired_scoped_bind = record.phase == Phase::Active && self.scoped_room_for(record)?
+            .as_ref().and_then(|state| state.pending_bind()).is_some_and(|pending| pending.expires <= wall);
+        let expired_invite = expired_legacy_invite || expired_scoped_invite;
         let expired: Vec<_> = record
             .debts
             .iter()
             .filter(|debt| debt.expires <= wall)
             .copied()
             .collect();
-        if expired.is_empty() && !expired_invite {
+        if expired.is_empty() && !expired_invite && !expired_scoped_bind {
             return Ok(None);
         }
         let recorded = self.repository.account_profile()?.wall_high_water;
@@ -42,6 +51,13 @@ impl Owner2 {
                 next.apply.record.pending = None;
             }
         }
+        if next.apply.record.phase == Phase::Active && (expired_scoped_invite || expired_scoped_bind) {
+            let mut work = self.group_protect(record.id())?;
+            let identity = work.scoped_identity_mut().context("Scoped room control snapshot")?;
+            if expired_scoped_invite { identity.set_pending(None); }
+            if expired_scoped_bind { identity.set_bind(None); }
+            next.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
+        }
         self.save_group(next)?;
         Ok(Some(
             self.repository
@@ -54,11 +70,30 @@ impl Owner2 {
         &mut self,
         link: &Link2,
     ) -> Result<Option<Packet>> {
-        let target = self.group_link(link)?;
-        if self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+        let (snapshot, authority) = self.group_link_authority(link)?;
+        let target = peer(&authority.peers[usize::from(1 - snapshot.head.role)]);
+        if self.leases[context_index(link.c)].as_ref().is_some_and(|lease| {
             super::super::group_transfer::supports_channels(&lease.connection)
         }) {
-            self.check_channel_link(link)?;
+            self.check_channel_claims(link, &snapshot, &authority)?;
+        }
+        let turn = self.group_cursor[context_index(link.c)];
+        if turn % 4 == 0 {
+            let control = if turn / 4 % 2 == 0 {
+                match self.scoped_disclosure_packet(link.c, target)? {
+                    Some(packet) => Some(packet),
+                    None => self.scoped_pending_packet(link.c, target, snapshot.context_ref)?,
+                }
+            } else {
+                match self.scoped_pending_packet(link.c, target, snapshot.context_ref)? {
+                    Some(packet) => Some(packet),
+                    None => self.scoped_disclosure_packet(link.c, target)?,
+                }
+            };
+            if let Some(control) = control {
+                self.group_cursor[context_index(link.c)] = turn.wrapping_add(1);
+                return Ok(Some(control));
+            }
         }
         self.group_outgoing_for(link.c, target)
     }
@@ -70,21 +105,25 @@ impl Owner2 {
         if records.is_empty() {
             return Ok(None);
         }
-        let starting = &mut self.group_cursor[usize::from(context)];
+        let starting = &mut self.group_cursor[context_index(context)];
         *starting = starting.wrapping_add(1);
         let hint_turn = *starting % 8 == 0;
-        let file_protocol = self.leases[usize::from(context)].as_ref().is_some_and(|lease| {
+        let file_protocol = self.leases[context_index(context)].as_ref().is_some_and(|lease| {
             super::super::group_transfer::supports_group_files(&lease.connection)
         });
-        let channel_protocol = self.leases[usize::from(context)].as_ref().is_some_and(|lease| {
+        let channel_protocol = self.leases[context_index(context)].as_ref().is_some_and(|lease| {
             super::super::group_transfer::supports_channels(&lease.connection)
         });
-        let revisions_protocol = self.leases[usize::from(context)].as_ref().is_some_and(|lease| {
+        let revisions_protocol = self.leases[context_index(context)].as_ref().is_some_and(|lease| {
             super::super::group_transfer::supports_revisions(&lease.connection)
         });
         let offset = (if hint_turn { *starting / 8 } else { *starting }) % records.len();
         records.rotate_left(offset);
         for record in records {
+            if let Some((_, notice)) = self.scoped_removed_on(&record, context, None, wall)? {
+                return Ok(Some(notice));
+            }
+            let Some(target) = self.room_peer_on(&record, context, target)? else { continue };
             if record.kind()? == Kind::Channel && !channel_protocol {
                 continue;
             }
@@ -174,8 +213,28 @@ impl Owner2 {
         link: &Link2,
         packet: Packet,
     ) -> Result<Option<Packet>> {
-        let from = self.group_link(link)?;
-        let revision_protocol = self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+        let direct_peer = self.group_link(link)?;
+        if let Payload::ScopedControl { control } = &packet.data.payload {
+            return self.receive_scope_control(link, direct_peer, &packet, control);
+        }
+        if let Payload::ScopedDisclosure { control } = &packet.data.payload {
+            self.receive_scope_disclosure(link, direct_peer, &packet, control)?;
+            return Ok(None);
+        }
+        let from = if let Some(record) = self.repository.group_record(packet.data.group)? {
+            let removal = if let Payload::Receipt { wire_id, .. } = &packet.data.payload {
+                self.scoped_removed_on(&record, link.c, Some(*wire_id), now()?)?
+            } else {
+                None
+            };
+            if let Some((removed, _)) = removal { removed } else {
+                self.room_peer_on(&record, link.c, direct_peer)?.context("Missing confirmed room carrier")?
+            }
+        } else {
+            ensure!(db::scoped_context_index(link.c).is_none(), "A scoped room invite requires confirmed private admission");
+            direct_peer
+        };
+        let revision_protocol = self.leases[context_index(link.c)].as_ref().is_some_and(|lease| {
             super::super::group_transfer::supports_revisions(&lease.connection)
         });
         let location = db::revisions::Location::Group(packet.data.group);
@@ -192,7 +251,7 @@ impl Owner2 {
         }
         if self.packet_kind(&packet)? == Kind::Channel {
             ensure!(
-                self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+                self.leases[context_index(link.c)].as_ref().is_some_and(|lease| {
                     super::super::group_transfer::supports_channels(&lease.connection)
                 }),
                 "Channel frame requires a channel link"
@@ -206,7 +265,7 @@ impl Owner2 {
             }
         }
         if matches!(&packet.data.payload, Payload::File { .. } | Payload::Text { .. }) {
-            let file_protocol = self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+            let file_protocol = self.leases[context_index(link.c)].as_ref().is_some_and(|lease| {
                 super::super::group_transfer::supports_group_files(&lease.connection)
             });
             if matches!(&packet.data.payload, Payload::File { .. }) {
@@ -232,7 +291,8 @@ impl Owner2 {
     }
 
     fn group_ingest_from(&mut self, from: Peer, packet: Packet) -> Result<Option<Packet>> {
-        let own = self.group_self()?;
+        let prior = self.repository.group_record(packet.data.group)?;
+        let own = if let Some(record) = &prior { self.group_self_for(record)? } else { self.group_self()? };
         let kind = self.packet_kind(&packet)?;
         packet.verify(from.device, kind.frame(), group::MAX_CONTROL)?;
         let wire_id = group::frame_id(&packet)?;
@@ -460,6 +520,8 @@ impl Owner2 {
                 let mut event = None;
                 let mut delivery = Delivery::Stored;
                 match other {
+                    Payload::ScopedControl { .. } | Payload::ScopedDisclosure { .. } =>
+                        anyhow::bail!("A private scoped control packet requires a selected Direct link"),
                     Payload::Readiness { invitation } => {
                         self.check_offer(id, head, &invitation)?;
                         let record = &mut next.apply.record;
@@ -575,7 +637,7 @@ impl Owner2 {
                                     }),
                             "Welcome invitation binding"
                         );
-                        self.check_transition(kind, id, from, &transition)?;
+                        self.check_transition(kind, false, id, from, &transition)?;
                         let actual: BTreeSet<_> =
                             body.roster.iter().map(|member| member.data.peer).collect();
                         ensure!(
@@ -593,7 +655,7 @@ impl Owner2 {
                     Payload::Advance(transition) | Payload::RelayAdvance(transition) => {
                         let creator = next.apply.record.genesis.data.creator;
                         ensure!(transition.data.parent == head, "Group Commit route");
-                        self.check_transition(kind, id, creator, &transition)?;
+                        self.check_transition(kind, Kind::genesis_mode(&next.apply.record.genesis)?.1, id, creator, &transition)?;
                         let body = &transition.data;
                         let record = &next.apply.record;
                         if from != creator {
@@ -619,7 +681,10 @@ impl Owner2 {
                                 return Ok(None);
                             }
                             if active {
-                                let work = self.group_protect(id)?;
+                                let mut work = self.group_protect(id)?;
+                                if let Some(identity) = work.scoped_identity_mut() {
+                                    identity.apply_transition(kind, creator, body)?;
+                                }
                                 work.advance(creator, body)?;
                                 next.apply.secrets =
                                     SecretChange::Replace(work.snapshot()?.to_vec());
@@ -631,6 +696,10 @@ impl Owner2 {
                                         .is_some_and(|local| body.roster.contains(local)),
                                     "Leaving member needs a removal witness"
                                 );
+                                if let Some(mut identity) = self.scoped_room_for(&next.apply.record)? {
+                                    identity.apply_transition(kind, creator, body)?;
+                                    next.apply.secrets = SecretChange::Replace(super::super::scoped_rooms::store_terminal(identity)?);
+                                }
                             }
                             self.install_group_epoch(&mut next, body)?;
                             self.retain_group_transition(&mut next, transition)?;
@@ -960,7 +1029,7 @@ impl Owner2 {
         ensure!(decision.parent() == parent, "Group decision parent");
         match &decision {
             group::Decision::Commit(transition) => {
-                self.check_transition(kind, record.id(), creator, transition)?;
+                self.check_transition(kind, Kind::genesis_mode(&record.genesis)?.1, record.id(), creator, transition)?;
             }
             group::Decision::Close(close) => {
                 close.verify(creator.device, kind.terminal(), group::MAX_CONTROL)?;
@@ -1070,9 +1139,10 @@ impl Owner2 {
         Ok(())
     }
 
-    fn check_transition(
+    pub(super) fn check_transition(
         &self,
         kind: Kind,
+        scoped: bool,
         id: Id,
         creator: Peer,
         transition: &Signed<group::Transition>,
@@ -1089,6 +1159,15 @@ impl Owner2 {
         self.check_group_roster(kind, id, creator, &value.previous_roster)?;
         self.check_group_roster(kind, id, creator, &value.roster)?;
         check_roster_delta(&value.previous_roster, value)?;
+        match &value.change {
+            group::Change::Add { .. } => ensure!(!scoped, "Scoped Add requires a signed scoped grant"),
+            group::Change::ScopedAdd { member, proof, .. } => {
+                ensure!(scoped && proof.leaf().data.id == *member && value.roster.contains(proof.leaf()),
+                    "Scoped Add proof does not match the admitted leaf");
+                proof.verify(kind, id, creator)?;
+            }
+            _ => {}
+        }
         WorkingMls::check_commit_frame(value)
     }
 
@@ -1166,7 +1245,23 @@ impl Owner2 {
             offer.head == current.head && offer.expires > now()?,
             "Group invitation expired"
         );
+        let invitation = offer.id;
+        let (leaf, package) = (leaf.clone(), package.clone());
+        let work = self.group_protect(current.id())?;
+        let invited = leaf.data.peer;
+        let welcome = self.apply_invited_member(change, &work, invitation, &leaf, &package, None)?;
+        change.queue(welcome, &[invited], None, true)?;
+        change.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
+        Ok(())
+    }
+
+    pub(super) fn apply_invited_member(
+        &mut self, change: &mut Change, work: &WorkingMls, invitation: Id,
+        leaf: &Signed<group::Leaf>, package: &[u8], proof: Option<&group::scoped::ScopedLeafProof>,
+    ) -> Result<Packet> {
+        let current = &change.apply.record;
         let id = current.id();
+        let kind = current.kind()?;
         let local = current
             .local
             .as_ref()
@@ -1178,12 +1273,17 @@ impl Owner2 {
             .map(|leaf| leaf.data.peer)
             .filter(|p| *p != creator)
             .collect();
-        let work = self.group_protect(id)?;
         let (head, commit, welcome) = work.add(local, leaf, package)?;
         let mut roster = current.roster.clone();
         roster.push(leaf.clone())?;
+        let add = if let Some(proof) = proof {
+            ensure!(proof.leaf() == leaf, "Scoped Add proof does not match the candidate");
+            group::Change::ScopedAdd { invitation, member: leaf.data.id, proof: Box::new(proof.clone()) }
+        } else {
+            group::Change::Add { invitation, member: leaf.data.id }
+        };
         let transition = Signed::new(
-            &self.device,
+            &self.group_signer(id)?,
             kind.transition(),
             group::Transition {
                 group: id,
@@ -1192,10 +1292,7 @@ impl Owner2 {
                 roster,
                 previous_roster: current.roster.clone(),
                 commit: group::Limited::new(commit)?,
-                change: group::Change::Add {
-                    invitation: offer.id,
-                    member: leaf.data.id,
-                },
+                change: add,
             },
             group::MAX_CONTROL,
         )?;
@@ -1221,10 +1318,8 @@ impl Owner2 {
             },
         )?;
         self.install_group_epoch(change, &transition.data)?;
-        change.queue(welcome, &[invited], None, true)?;
         self.retain_group_transition(change, transition)?;
-        change.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
-        Ok(())
+        Ok(welcome)
     }
 
     pub(super) fn install_group_epoch(&self, change: &mut Change, next: &group::Transition) -> Result<()> {
@@ -1276,7 +1371,7 @@ impl Owner2 {
         Ok(())
     }
 
-    fn finish_group_epoch(change: &mut Change, next: Head) {
+    pub(super) fn finish_group_epoch(change: &mut Change, next: Head) {
         let record = &mut change.apply.record;
         change.apply.abandoned = std::mem::take(&mut record.gaps).into_vec();
         for seen in record
@@ -1343,9 +1438,9 @@ impl Owner2 {
         ensure!(record.phase == Phase::Active, "Group is not active");
         let mut change = Change::edit(record)?;
         let creator = change.apply.record.genesis.data.creator;
-        if creator == self.group_self()? {
+        if creator == self.group_self_for(&change.apply.record)? {
             let closure = Signed::new(
-                &self.device,
+                &self.group_signer(id)?,
                 change.apply.record.kind()?.terminal(),
                 group::Closure {
                     group: id,
@@ -1433,7 +1528,7 @@ impl Owner2 {
     ) -> Result<()> {
         let record = self.group_record_exact(id, head)?;
         ensure!(
-            record.phase == Phase::Active && record.genesis.data.creator == self.group_self()?,
+            record.phase == Phase::Active && record.genesis.data.creator == self.group_self_for(&record)?,
             "Only the current group creator can remove a member"
         );
         let mut change = Change::edit(record)?;
@@ -1460,11 +1555,11 @@ impl Owner2 {
             .filter(|leaf| leaf.data.id != local.data.id)
             .map(|leaf| leaf.data.peer)
             .collect();
-        let work = self.group_protect(id)?;
+        let mut work = self.group_protect(id)?;
         let (head, commit) = work.remove(local, member)?;
         let digest = group::digest(b"commit-bytes", &commit);
         let transition = Signed::new(
-            &self.device,
+            &self.group_signer(id)?,
             current.kind()?.transition(),
             group::Transition {
                 group: id,
@@ -1477,6 +1572,10 @@ impl Owner2 {
             },
             group::MAX_CONTROL,
         )?;
+        if let Some(identity) = work.scoped_identity_mut() {
+            identity.retain_removal_route(current, member, now()?)?;
+            identity.apply_transition(current.kind()?, current.genesis.data.creator, &transition.data)?;
+        }
         let previous = current.head;
         self.seal_channel_epoch(change, &group::Decision::Commit(transition.clone()))?;
         self.install_group_epoch(change, &transition.data)?;
@@ -1509,13 +1608,19 @@ impl Owner2 {
     }
 
     fn end_group(&self, next: &mut Change, phase: Phase) -> Result<()> {
+        let identity = self.scoped_room_for(&next.apply.record)?
+            .filter(|_| matches!(next.apply.record.phase, Phase::Active | Phase::Left | Phase::Closed));
         let debts = std::mem::take(&mut next.apply.record.debts).into_vec();
         for debt in debts {
             self.finish_group_delivery(next, debt, Delivery::EpochChanged)?;
         }
         next.apply.record.phase = phase;
         next.apply.record.pending = None;
-        next.apply.secrets = SecretChange::Remove;
+        next.apply.secrets = if let Some(identity) = identity {
+            SecretChange::Replace(super::super::scoped_rooms::store_terminal(identity)?)
+        } else {
+            SecretChange::Remove
+        };
         Ok(())
     }
 
@@ -1567,7 +1672,7 @@ impl Owner2 {
 
 fn continues(transition: &group::Transition, peer: Peer) -> bool {
     transition.roster.iter().any(|leaf| leaf.data.peer == peer
-        && !matches!(transition.change, group::Change::Add { member, .. } if member == leaf.data.id))
+        && transition.change.added().is_none_or(|(_, member)| member != leaf.data.id))
 }
 
 fn decision_continues(decision: &group::Decision, peer: Peer) -> bool {
@@ -1632,7 +1737,7 @@ fn decision_head(decision: &group::Decision) -> Result<Head> {
 
 fn check_roster_delta(before: &group::Roster, transition: &group::Transition) -> Result<()> {
     match transition.change {
-        group::Change::Add { invitation, member } => {
+        group::Change::Add { invitation, member } | group::Change::ScopedAdd { invitation, member, .. } => {
             let added = transition
                 .roster
                 .iter()

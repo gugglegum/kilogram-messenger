@@ -51,6 +51,92 @@ fn join_readers(workers: Vec<std::thread::JoinHandle<()>>) -> Result<()> {
     Ok(())
 }
 
+async fn run_scoped_recovery(
+    host: &Host,
+    port: &Port,
+    request: String,
+    operation: crate::peer_app::ScopedRecoveryOperation,
+    passphrase: Zeroizing<String>,
+) -> Result<()> {
+    use super::super::desktop::ScopedRecoveryStatus;
+    use crate::ordered_dialog::runtime2::scoped_recovery::protect_request;
+    let id = kilogram_runtime_ipc::ordered2::id(&request)?;
+    let seal = protect_request(&host.doc, id, &operation, passphrase)?;
+    let mut result = host.client.command(json!({"op":"scoped-recovery","request":request,
+        "action":operation,"sealed":artifact::hex(&seal)})).await;
+    let initial_problem = result.as_ref().err().map(ToString::to_string);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    port.scoped_recovery(ScopedRecoveryStatus { state: "pending".into(), revision: None, problem: None, scopes: Vec::new() });
+    loop {
+        if let Ok(value) = result.as_ref() {
+            let status: ScopedRecoveryStatus = serde_json::from_value(value.clone())?;
+            if status.state != "pending" {
+                let mut status = status;
+                if status.state == "unknown" && status.problem.is_none() {
+                    status.problem = initial_problem;
+                }
+                port.scoped_recovery(status);
+                return Ok(());
+            }
+        }
+        if host.ui.stop.load(Ordering::Acquire) || tokio::time::Instant::now() >= deadline {
+            port.scoped_recovery(ScopedRecoveryStatus { state: "unknown".into(), revision: None,
+                problem: result.err().map(|error| error.to_string()), scopes: Vec::new() });
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        result = host.client.command(json!({"op":"scoped-recovery-status","request":request})).await;
+    }
+}
+
+fn run_scoped_disclosure(
+    host: &Host,
+    port: &Port,
+    selected: Option<std::sync::Arc<super::super::decision::selection::Target>>,
+    action: super::super::desktop::ScopedDisclosureAction,
+) -> Result<()> {
+    use super::super::desktop::{ScopedDisclosureAction as Action, ScopedDisclosureView};
+    let target = selected.as_ref().context("Выберите получателя")?;
+    let (contact, slot) = display::scoped_selection(host, Some(target))?.context("Выберите контекстную переписку")?;
+    ensure!(slot == 0 && host.ui.prompts.selection.is_current(target), "Показанный получатель изменился");
+    let context = contact.contexts[slot].clone();
+    let destination = json!({"relationship":contact.relationship,"context":context});
+    let clear_preview = matches!(action, Action::Send { .. });
+    let mut preview = None;
+    match action {
+        Action::Refresh => {}
+        Action::Preview(choices) => {
+            let mut request = [0; 16];
+            getrandom::fill(&mut request).map_err(|_| anyhow::anyhow!("Идентификатор раскрытия недоступен"))?;
+            let value = host.client.blocking(json!({"op":"scoped-disclosure-capture","target":destination,
+                "choices":choices.map(|choice|choice.selector),"request":artifact::hex(&request)}))?;
+            preview = Some(serde_json::from_value(value)?);
+        }
+        Action::Send { choices, capture } => {
+            let view = port.scoped_disclosure_snapshot()
+                .context("Проверьте показанные удостоверения")?;
+            ensure!(view.context == context && view.generation == target.generation && view.preview.as_ref() == Some(&capture),
+                "Показанные удостоверения изменились");
+            host.client.blocking(json!({"op":"scoped-disclosure-send","target":destination,
+                "choices":choices.map(|choice| choice.selector),"captured":capture}))?;
+        }
+        Action::Confirm(offer) => {
+            let view = port.scoped_disclosure_snapshot().context("Показанное предложение изменилось")?;
+            ensure!(view.context == context && view.generation == target.generation
+                && view.received.as_ref().is_some_and(|entry| entry.id == offer && !entry.expired),
+                "Показанное предложение изменилось");
+            host.client.blocking(json!({"op":"scoped-disclosure-confirm","target":destination,"offer":offer}))?;
+        }
+    }
+    let mut view: ScopedDisclosureView = serde_json::from_value(host.client.blocking(
+        json!({"op":"scoped-disclosure-view","target":destination}))?)?;
+    view.context = context;
+    view.generation = target.generation;
+    view.preview = preview;
+    port.scoped_disclosure(view, clear_preview);
+    Ok(())
+}
+
 fn spawn_readers(
     stop: &AtomicBool,
     mut spawn: impl FnMut(usize) -> std::io::Result<std::thread::JoinHandle<()>>,
@@ -149,8 +235,11 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
     let mut auto_selected = false;
     let mut renewal_initialized = BTreeSet::new();
     let mut next_renewal = tokio::time::Instant::now();
+    let mut recovery_request = None::<String>;
+    let mut next_recovery_check = tokio::time::Instant::now();
     let result:Result<()>=async {
-        let initial=host.client.command(json!({"op":"catalogue"})).await?;
+        let for_display = host.clone();
+        let initial = tokio::task::spawn_blocking(move || for_display.catalogue_for_display()).await??;
         known=display::choices(&initial)?;
         host.ui.prompts.selection.choices(known.clone())?;
         port.catalogue(&host.ui,&initial,false);
@@ -164,6 +253,23 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
                 else if !send{port.complete(action,None);}
             }
             if host.ui.stop.load(Ordering::Acquire){return Ok(())}
+            const RECOVERY_KEY: &str = "scoped-recovery";
+            if let Some(request) = recovery_request.as_ref()
+                && tokio::time::Instant::now() >= next_recovery_check
+                && busy.insert(RECOVERY_KEY.into())
+            {
+                next_recovery_check = tokio::time::Instant::now() + Duration::from_secs(2);
+                let worker = host.clone();
+                let observe = port.clone();
+                let request = request.clone();
+                jobs.spawn(async move {
+                    use super::super::desktop::ScopedRecoveryStatus;
+                    let result = worker.client.command(json!({"op":"scoped-recovery-status","request":request})).await;
+                    let status = result.ok().and_then(|value| serde_json::from_value::<ScopedRecoveryStatus>(value).ok());
+                    observe.refresh_scoped_recovery(status);
+                    (RECOVERY_KEY.to_owned(), None, true, Ok(()))
+                });
+            }
             let catalogue=host.ui.account_status.lock().map_err(|_|anyhow::anyhow!("Account status"))?.clone();
             if let Some(catalogue)=catalogue {
                 let updated=display::choices(&catalogue)?;
@@ -171,13 +277,24 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
                     host.ui.prompts.selection.choices(updated.clone())?;known=updated;
                     catalogue_generation=catalogue["generation"].as_u64();
                     port.catalogue(&host.ui,&catalogue,false);
-                    if !auto_selected && !port.explicit_unbound() && let Some(choice)=host.ui.prompts.selection.listed().into_iter().find(|c|!c.label.ends_with("/2")) {
-                        let change=host.ui.prompts.selection.begin_choice(&choice,||host.ui.prompts.clear())?;
-                        display::publish(&host,&change,&known)?;auto_selected=true;
+                    let selection = &host.ui.prompts.selection;
+                    let preferred = port.preferred_conversation();
+                    if !auto_selected && preferred.is_none() && !port.explicit_unbound()
+                        && let Some(choice) = selection.listed().into_iter().find(|c| !c.label.ends_with("/2"))
+                        && let Some(change) = selection.begin_default_choice(&choice, || host.ui.prompts.clear())?
+                    {
+                        auto_selected = display::publish(&host, &change, &known).is_ok();
                     }
-                    if host.ui.prompts.selection.offered().is_none() && let Some(wanted)=port.preferred_contact()
-                        && let Some(choice)=host.ui.prompts.selection.listed().into_iter().find(|c|!c.label.ends_with("/2") && artifact::hex(&c.binding.context.relationship)==wanted){
-                        let change=host.ui.prompts.selection.begin_choice(&choice,||host.ui.prompts.clear())?;display::publish(&host,&change,&known)?;
+                    if let Some((relationship, context)) = preferred
+                        && let Some(choice) = selection.listed().into_iter().find(|choice| {
+                            artifact::hex(&choice.binding.context.relationship) == relationship
+                                && context.as_ref().map_or_else(|| !choice.label.ends_with("/2"), |wanted|
+                                    artifact::hex(&choice.binding.context.context) == *wanted)
+                        })
+                        && let Some(change) = selection.begin_default_choice(&choice, || host.ui.prompts.clear())?
+                    {
+                        // A newer explicit gesture can win after we capture the default.
+                        let _ = display::publish(&host, &change, &known);
                     }
                 }
             }
@@ -212,6 +329,87 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
                 port.complete(input.action,result.err().map(|e|e.to_string()));continue;
             }
             let action=input.action;
+            if matches!(input.intent, Intent::ScopedDisclosure(_)) {
+                let key = String::from("scoped-disclosure");
+                if !busy.insert(key.clone()) {
+                    port.complete(action, Some("Текущая проверка удостоверений ещё выполняется".into()));
+                    continue;
+                }
+                let Intent::ScopedDisclosure(command) = input.intent else { unreachable!() };
+                let worker = host.clone();
+                let observe = port.clone();
+                let selected = input.target;
+                jobs.spawn(async move {
+                    let result = tokio::task::spawn_blocking(move ||
+                        run_scoped_disclosure(&worker, &observe, selected, command)
+                    ).await.map_err(anyhow::Error::from).and_then(|result| result);
+                    (key, action, false, result)
+                });
+                continue;
+            }
+            if matches!(input.intent, Intent::ScopedRecovery(..)) {
+                let key = RECOVERY_KEY.to_owned();
+                if !busy.insert(key.clone()) {
+                    port.complete(action, Some("Текущая проверка комплекта ещё выполняется".into()));
+                    continue;
+                }
+                let Intent::ScopedRecovery(operation, passphrase) = input.intent else { unreachable!() };
+                let worker = host.clone();
+                let observe = port.clone();
+                let request = artifact::id()?;
+                recovery_request = Some(request.clone());
+                next_recovery_check = tokio::time::Instant::now() + Duration::from_secs(2);
+                jobs.spawn(async move {
+                    let result = run_scoped_recovery(&worker, &observe, request, operation, passphrase).await;
+                    (key, action, false, result)
+                });
+                continue;
+            }
+            if matches!(input.intent, Intent::ScopedAdvance(_)) {
+                let key = String::from("scoped-device-advance");
+                if !busy.insert(key.clone()) {
+                    port.complete(action, Some("Смена устройства уже выполняется".into()));
+                    continue;
+                }
+                let Intent::ScopedAdvance(command) = input.intent else { unreachable!() };
+                let worker = host.clone();
+                let selected = input.target;
+                jobs.spawn(async move {
+                    use super::super::desktop::ScopedAdvanceAction as Action;
+                    let result = tokio::task::spawn_blocking(move || -> Result<()> {
+                        worker.ui.check_open()?;
+                        let selection = selected.as_ref().context("Выберите контекстную переписку")?;
+                        let (contact, slot) = display::scoped_selection(&worker, Some(selection))?
+                            .context("Контекстная переписка изменилась")?;
+                        ensure!(slot == 0 && worker.ui.prompts.selection.is_current(selection), "Показанная переписка изменилась");
+                        let target = ContextRef3 { relationship: contact.relationship, context: contact.contexts[slot].clone() };
+                        match command {
+                            Action::Start { invitation } => super::scoped_advance::start(&worker, target, invitation, false),
+                            Action::RenewPermission => super::scoped_advance::start(&worker, target, None, true),
+                            Action::Confirm { shown } => super::scoped_advance::confirm(&worker, target, &shown),
+                        }
+                    }).await.map_err(anyhow::Error::from).and_then(|result| result);
+                    (key, action, false, result)
+                });
+                continue;
+            }
+            if matches!(input.intent, Intent::ScopedInvite(_)) {
+                if !busy.insert("add".into()) {
+                    port.complete(action, Some("Текущее добавление ещё не завершено".into()));
+                    continue;
+                }
+                let Intent::ScopedInvite(command) = input.intent else { unreachable!() };
+                let receiver = host.clone();
+                jobs.spawn(async move {
+                    use super::super::desktop::ScopedInviteAction as Action;
+                    let result = tokio::task::spawn_blocking(move || match command {
+                        Action::Start { alias, displayed_name, invitation } => super::scoped_fresh::start(&receiver, alias, displayed_name, invitation),
+                        Action::Confirm { card, shown, displayed_name } => super::scoped_fresh::confirm(&receiver, &card, &shown, displayed_name),
+                    }).await.map_err(anyhow::Error::from).and_then(|result| result);
+                    (String::from("add"), action, false, result)
+                });
+                continue;
+            }
             if let Intent::Add{label,invitation}=&input.intent {
                 if busy.contains("add") || port.confirming.load(Ordering::Acquire){port.complete(action,Some("Текущее добавление ещё не завершено".into()));continue}
                 busy.insert("add".into());let h=host.clone();let label=label.clone();let invitation=invitation.clone();
@@ -239,6 +437,40 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
                     (key,action,false,result)
                 });continue;
             }
+            if matches!(input.intent, Intent::Message{..} | Intent::Request{..})
+                && host.scoped_enabled.load(Ordering::Acquire)
+            {
+                match display::observed_scoped_send(&host, input.target.as_ref()) {
+                    Ok(Some((contact,slot))) => {
+                        let id = contact.relationship.clone();
+                        if !busy.insert(id.clone()) {
+                            port.complete(action,Some("Действие этой переписки ещё выполняется".into()));
+                            continue;
+                        }
+                        let (request,operation) = match input.intent {
+                            Intent::Message{request} => (request,None),
+                            Intent::Request{request,retry} => (request,Some(
+                                if retry {RequestOperation::Retry} else {RequestOperation::Status}
+                            )),
+                            _ => unreachable!("checked direct request"),
+                        };
+                        let h = host.clone();
+                        jobs.spawn(async move {
+                            let result = display::send_scoped_message(
+                                &h,contact,slot,&input.text,request,operation,action,
+                            ).await;
+                            (id,action,true,result)
+                        });
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        port.send_problem(action,matches!(input.intent,Intent::Message{..}),error.to_string());
+                        port.complete(action,Some(error.to_string()));
+                        continue;
+                    }
+                }
+            }
             let Some((id,pair,slot))=bound_action(&host,&port,&input,&known,&busy) else {continue};
             busy.insert(id.clone());let h=host.clone();
             let send=matches!(input.intent,Intent::Message{..}|Intent::Request{..});
@@ -251,6 +483,19 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
                         let report=display::continuity(&h,&pair,Some(&input),true)?;
                         if h.ui.desktop.as_ref().is_some_and(|p|p.preferred_contact().as_ref()==Some(&preferred_id)) && let Some(prompt)=&report.prompt {super::super::continuity::show_prompt(&pair.local,&h.ui,prompt,&mut String::new())?;}
                         Ok(())
+                    }).await.map_err(anyhow::Error::from).and_then(|r|r),
+                    Intent::ScopedUpgrade(_) => tokio::task::spawn_blocking(move || -> Result<()> {
+                        use super::super::desktop::ScopedUpgradeAction as Action;
+                        let Intent::ScopedUpgrade(command) = input.intent else { unreachable!() };
+                        let target = input.target.as_ref().context("Выберите прежнюю переписку")?;
+                        ensure!(slot == 0 && h.ui.prompts.selection.is_current(target), "Показанная переписка изменилась");
+                        match command {
+                            Action::Start { name } => super::scoped_upgrade::begin(&h, &preferred_id, &pair, name),
+                            Action::Reply { shown, name } => super::scoped_upgrade::respond_to_offer(&h, &preferred_id, &pair, &shown, name),
+                            Action::Confirm { shown } => super::scoped_upgrade::confirm(&h, &preferred_id, &pair, &shown),
+                            Action::Seal { shown } => super::scoped_upgrade::seal(&h, &preferred_id, &pair, &shown),
+                            Action::Decline { shown } => super::scoped_upgrade::decline(&h, &preferred_id, &pair, &shown),
+                        }
                     }).await.map_err(anyhow::Error::from).and_then(|r|r),
                     _=>Err(anyhow::anyhow!("Неподдерживаемое типизированное действие")),
                 };

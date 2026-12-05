@@ -77,6 +77,7 @@ impl AppHandle {
         self.revoke_views()?;
         self.port.try_update(|s| {
             s.preferred_contact = None;
+            s.preferred_context = None;
             s.explicit_unbound = true;
             s.view.selected = None;
         })
@@ -147,7 +148,6 @@ impl AppHandle {
         )
     }
     pub fn flush_drafts(&self, writes: Vec<DraftWrite>) -> Result<Ticket> {
-        ensure!(writes.len() <= 9, "Draft flush capacity");
         let mut keys = std::collections::BTreeSet::new();
         for w in &writes {
             self.validate_draft(&w.reference)?;
@@ -246,11 +246,7 @@ impl AppHandle {
         text: &str,
     ) -> Result<Capture> {
         let stable = binding.draft_binding();
-        let state = self
-            .port
-            .state
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("Представление занято"))?;
+        let state = self.port.lock_send_presentation()?;
         let snapshot = state
             .view
             .composers

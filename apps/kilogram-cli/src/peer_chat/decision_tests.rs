@@ -152,6 +152,7 @@ fn local(setup: Setup, ui: &Ui) -> Result<Arc<Mutex<Local>>> {
             locators: None,
             address: None,
             renewal: None,
+            scoped: None,
         },
         changes: Arc::new(tokio::sync::Notify::new()),
         ui: ui.clone(),

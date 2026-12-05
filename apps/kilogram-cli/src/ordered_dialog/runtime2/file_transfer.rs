@@ -1,6 +1,6 @@
 use super::{admission::Link2, owner::Owner2, runtime::Handle2, *};
 use db::{AttachmentChange as Change, AttachmentCopy, AttachmentState as State};
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::endpoint::{Connection, ReadError, ReadExactError, RecvStream, SendStream};
 use kilogram_protocol::attachments_v1::{
     CHUNK_SIZE, FeatureKind, FileDescriptor1, FileFeatureProof1, FileFrameHeader as Header, MAX_FRAME,
     MAX_FRAME_HEADER, Part, PartRequest, PeerVerifiedAck1,
@@ -188,7 +188,14 @@ pub(super) async fn route(
             stream = connection.accept_bi() => {
                 let (send, mut receive) = stream?;
                 let mut lane = [0];
-                tokio::time::timeout(Duration::from_secs(1), receive.read_exact(&mut lane)).await??;
+                match tokio::time::timeout(Duration::from_secs(1), receive.read_exact(&mut lane)).await {
+                    Ok(Ok(())) => (),
+                    // Closing a stream before its lane byte leaves no frame to
+                    // dispatch. Drop that stream and keep the admitted link.
+                    Ok(Err(ReadExactError::FinishedEarly(0) | ReadExactError::ReadError(ReadError::Reset(_))))
+                    | Err(_) => continue,
+                    Ok(Err(error)) => return Err(error.into()),
+                }
                 match lane[0] {
                     0 => {
                         send.set_priority(0)?;
@@ -359,8 +366,11 @@ async fn download_io_result<T>(
 }
 
 pub(super) async fn pull(handle: &Handle2, connection: &Connection, link: &Link2) -> Result<()> {
+    const IDLE_RECHECK: Duration = Duration::from_millis(500);
     let mut previous = None;
     let mut previous_group = None;
+    let mut next_direct_probe = Instant::now();
+    let mut next_group_probe = next_direct_probe;
     let mut group_turn = false;
     loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -370,15 +380,28 @@ pub(super) async fn pull(handle: &Handle2, connection: &Connection, link: &Link2
         );
         if super::group_transfer::supports_group_files(connection) {
             group_turn = !group_turn;
-            if group_turn && group_parts::pull_one(handle, connection, link, &mut previous_group).await? {
-                continue;
+            let now = Instant::now();
+            // A known-empty direct lane can yield its turn to room traffic.
+            // When the direct poll is due, the ordinary alternation applies.
+            if (group_turn || now < next_direct_probe) && now >= next_group_probe {
+                match group_parts::pull_one(handle, connection, link, &mut previous_group).await? {
+                    Some(true) => continue,
+                    Some(false) => (),
+                    None => next_group_probe = Instant::now() + IDLE_RECHECK,
+                }
             }
+        }
+        if Instant::now() < next_direct_probe {
+            continue;
         }
         let owned = link.clone();
         let Some((io, transfer)) = handle
             .call_file(move |owner| owner.next_file_pull(&owned, previous))
             .await?
         else {
+            // Only empty polls back off. Work, failed attempts, and active
+            // transfers retain their existing per-part cadence and fences.
+            next_direct_probe = Instant::now() + IDLE_RECHECK;
             continue;
         };
         previous = Some(transfer.copy.object);

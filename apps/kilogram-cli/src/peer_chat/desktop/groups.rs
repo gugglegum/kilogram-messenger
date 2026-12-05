@@ -8,6 +8,8 @@ pub struct GroupsView {
     pub supported: bool,
     #[serde(default)]
     pub channels: bool,
+    #[serde(default)]
+    pub scoped: bool,
     pub groups: Vec<GroupCard>,
     #[serde(default)]
     pub resources: serde_json::Value,
@@ -26,6 +28,12 @@ pub struct GroupCard {
     pub revision: u64,
     pub creator: GroupIdentity,
     pub is_creator: bool,
+    #[serde(default)]
+    pub scoped: bool,
+    #[serde(default)]
+    pub scoped_candidate: Option<String>,
+    #[serde(default)]
+    pub scoped_binding: Option<GroupScopedBinding>,
     #[serde(default)]
     pub channel_audience: Option<kilogram_protocol::channels_v1::Audience>,
     #[serde(default)]
@@ -67,6 +75,13 @@ pub struct GroupIdentity {
     pub account: String,
     pub device: String,
     pub certificate: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct GroupScopedBinding {
+    pub request: String,
+    pub relationship: String,
+    pub member: GroupIdentity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -176,6 +191,9 @@ impl PresentedGroup {
 pub enum GroupAction {
     Invite(ChoiceRef),
     Join { accept: bool },
+    AcceptScopedCandidate(String),
+    ProposeScopedBinding { member: String, target: ChoiceRef },
+    ConfirmScopedBinding(String),
     Send(Stamp),
     CheckSend,
     ResumeSend,
@@ -238,6 +256,8 @@ fn closed_channel_personal_forward_rejects_stale_displayed_target() -> Result<()
         needs_decision: false,
         setup: ContactSetup::LocalReady,
         conversations: vec![ConversationView {
+            scoped: false,
+            previous: false,
             waiting_revisions: 0,
             unavailable_revisions: 0,
             choice: old.clone(),
@@ -273,6 +293,7 @@ pub(in crate::peer_chat) enum GroupCommand {
         title: String,
         request: [u8; 16],
         channel: bool,
+        scoped: bool,
     },
     Selected(PresentedGroup, GroupAction),
     Send(PresentedGroup, GroupIntent),
@@ -378,14 +399,18 @@ impl AppHandle {
     }
 
     pub fn create_group(&self, title: String) -> Result<()> {
-        self.create_group_or_channel(title, false)
+        self.create_group_or_channel(title, false, false)
     }
 
     pub fn create_channel(&self, title: String) -> Result<()> {
-        self.create_group_or_channel(title, true)
+        self.create_group_or_channel(title, true, false)
     }
 
-    fn create_group_or_channel(&self, title: String, channel: bool) -> Result<()> {
+    pub fn create_scoped_room(&self, title: String, channel: bool) -> Result<()> {
+        self.create_group_or_channel(title, channel, true)
+    }
+
+    fn create_group_or_channel(&self, title: String, channel: bool, scoped: bool) -> Result<()> {
         let mut request = [0; 16];
         getrandom::fill(&mut request)
             .map_err(|_| anyhow::anyhow!("Идентификатор группы недоступен"))?;
@@ -394,13 +419,15 @@ impl AppHandle {
             .groups
             .try_lock()
             .map_err(|_| anyhow::anyhow!("Группы обновляются"))?;
-        ensure!(state.view.supported && (!channel || state.view.channels), "Группа или канал недоступны");
+        ensure!(state.view.supported && (!channel || state.view.channels) && (!scoped || state.view.scoped),
+            "Группа или канал недоступны");
         let generation = state.generation;
         state.enqueue(GroupCommand::Create {
             generation,
             title,
             request,
             channel,
+            scoped,
         })
     }
 
@@ -414,7 +441,7 @@ impl AppHandle {
         } else {
             None
         };
-        if let GroupAction::Invite(choice) = &action {
+        if let GroupAction::Invite(choice) | GroupAction::ProposeScopedBinding { target: choice, .. } = &action {
             self.scope(&choice.scope)?;
             let state = self
                 .port
@@ -424,7 +451,8 @@ impl AppHandle {
             ensure!(
                 state.view.contacts.iter().any(|contact| contact
                     .conversations
-                    .first()
+                    .iter()
+                    .find(|current| current.scoped == shown.card.scoped && (!current.scoped || !current.previous))
                     .is_some_and(|current| current.choice.key() == choice.key()
                         && current.choice.generation() == choice.generation())),
                 "Собеседник изменился"
@@ -636,6 +664,7 @@ impl Port {
                     || state.view.groups != catalog.groups;
                 state.view.supported = catalog.supported;
                 state.view.channels = catalog.channels;
+                state.view.scoped = catalog.scoped;
                 state.view.groups = catalog.groups;
                 state.view.resources = catalog.resources;
                 let active: Vec<_> = state

@@ -228,14 +228,28 @@ impl<
         self.runtime_put(c, b"head", &head, HEAD_BYTES)
     }
 
-    fn runtime_queue_body(&mut self, c: u8, request: [u8; 16], body: HistoryBody) -> Result<()> {
+    fn runtime_queue_body(&mut self, c: u8, role: u8, request: [u8; 16], body: HistoryBody) -> Result<()> {
         let context = self.root.context_id(c)?;
         let digest = body.digest(context)?;
+        let incarnation = self.root.scoped_incarnation(c)?;
+        let device_revision = incarnation.map(|_| self.scoped_profile(c)
+            .map(|profile| profile.enrollment.authority_revision)).transpose()?;
+        let binding = history::GlobalRequestBinding {
+            context,
+            incarnation,
+            device_revision,
+            kind: body.kind(),
+            digest,
+        };
         let global = if self.root.layout.is_contacts() {
             let mut key = Key::request(c, request)?;
             key.namespace = Namespace::GlobalRequest;
             if let Some(raw) = self.get(key)? {
-                if history::decode_global_request(&raw)? != (context, body.kind(), digest) {
+                let old = history::decode_global_request(&raw)?;
+                let initial_scoped_compatibility = old.device_revision.is_none()
+                    && old.incarnation.is_some() && self.scoped_active_boundary(c)?.is_none()
+                    && history::GlobalRequestBinding { device_revision: None, ..binding } == old;
+                if old != binding && !initial_scoped_compatibility {
                     return Err(Error::Conflict);
                 }
             }
@@ -252,14 +266,18 @@ impl<
         if let Some((_, old)) = self.runtime_request(c, request)? {
             return if old == body { Ok(()) } else { Err(Error::Conflict) };
         }
+        if binding.incarnation.is_some() {
+            let queue_slot = Key::ordinal(c, Namespace::Queue, 0)?.slot()?;
+            let needed = self.root.roots[queue_slot].count.checked_add(1)
+                .ok_or(Error::Bound("scoped author sequence"))?;
+            self.scoped_profile(c)?.next_author_sequence.checked_add(needed)
+                .ok_or(Error::Bound("scoped author sequence"))?;
+        }
+        if self.legacy_originals_closed_for_scoped(c, role)? {
+            return Err(Error::PolicyRejected("legacy contact originals closed"));
+        }
         if let Some(key) = global {
-            let mut value = match &body {
-                HistoryBody::File(_) | HistoryBody::Revision(_) => vec![1, body.kind()],
-                HistoryBody::Text(_) => Vec::new(),
-            };
-            value.extend(context);
-            value.extend(digest);
-            self.put(key, &value, 0, false)?;
+            self.put(key, &binding.encode(), 0, false)?;
         }
         let operation = match body {
             HistoryBody::Text(text) => HistoryOperation::QueueAccept { request, text },
@@ -283,7 +301,7 @@ impl<
         self.runtime_put(c, b"head", &h, HEAD_BYTES)?;
         self.runtime_put_key(profile_key()?, p, PROFILE_BYTES)
     }
-    fn rt_selection_check(
+    pub(in crate::vault::indexed_dialog) fn rt_selection_check(
         &mut self,
         c: u8,
         selection: &RuntimeSelection,
@@ -315,7 +333,7 @@ impl<
         if let Some(pin) = &p.peer {
             if pin.account != spec.accounts[role]
                 || pin.certificate != cert
-                || (pin.revision == revision && pin.authority != authority)
+                || (pin.revision == revision && pin.authority.as_slice() != authority.as_ref())
             {
                 return Err(Error::Conflict);
             }
@@ -327,7 +345,7 @@ impl<
             account: spec.accounts[role],
             certificate: cert,
             revision,
-            authority: authority.to_vec(),
+            authority: authority.into_owned(),
         });
         Ok(())
     }
@@ -339,6 +357,19 @@ impl<
         op.bound()?;
         let p = self.runtime_profile()?;
         if let Some((c, f)) = op.context_fence() {
+            if !retry && self.scoped_authority_changed(c)? {
+                return Err(Error::PolicyRejected("scoped authority changed"));
+            }
+            // Readback and the remaining control exchange can continue. A
+            // staged successor has endorsed an exact, fully drained frontier.
+            if !retry && matches!(op, RuntimeOperation::Queue { .. }
+                | RuntimeOperation::QueueFile { .. } | RuntimeOperation::QueueRevision { .. }
+                | RuntimeOperation::RetireRevision { .. } | RuntimeOperation::Materialize { .. }
+                | RuntimeOperation::AcceptPending { .. } | RuntimeOperation::Drain { .. }
+                | RuntimeOperation::RenewConsent { .. }) && self.scoped_advance_pending(c)?
+            {
+                return Err(Error::PolicyRejected("scoped successor frontier staged"));
+            }
             let h = self.rt_head(c)?;
             let account_policy = if self.root.layout.is_contacts() {
                 Some(self.account_profile()?.policy_generation)
@@ -841,7 +872,8 @@ impl<
                     {
                         return Err(Error::Conflict);
                     }
-                    self.history2_apply(
+                    if !self.bind_scoped_epoch_session(c, first.scope.epoch, &selection.proof, &first.scope.session_id)? {
+                        self.history2_apply(
                         c,
                         HistoryProtocol2Operation::Init {
                             init: HistoryInit {
@@ -857,7 +889,8 @@ impl<
                                 },
                             },
                         },
-                    )?;
+                        )?;
+                    }
                 } else if h.role != 0
                     || steps.len() != 1
                     || first.role != 1
@@ -867,6 +900,7 @@ impl<
                 }
                 for (index, step) in steps.iter().enumerate() {
                     let e = read_event2(&step.row.source)?;
+                    let position = self.runtime_position(c, e.role, 0)?;
                     if e.n != 0
                         || e.role
                             != if steps.len() == 2 {
@@ -874,7 +908,7 @@ impl<
                             } else {
                                 first.role
                             }
-                        || self.get(history::lane(c, e.role, 0)?)?.is_some()
+                        || self.get(history::lane(c, e.role, position)?)?.is_some()
                     {
                         return Err(Error::Conflict);
                     }
@@ -932,7 +966,7 @@ impl<
                 if h.phase != 3 || h.blocked.is_some() {
                     return Err(Error::PolicyRejected("NeedHandshake/Blocked"));
                 }
-                self.runtime_queue_body(c, request, HistoryBody::Text(text))?;
+                self.runtime_queue_body(c, h.role, request, HistoryBody::Text(text))?;
             }
             RuntimeOperation::QueueFile { request, attachment, .. } => {
                 Self::rt_active(&h)?;
@@ -940,7 +974,7 @@ impl<
                     return Err(Error::UnsupportedRuntimeProfile);
                 }
                 self.consume_file_draft(c, request, &attachment)?;
-                self.runtime_queue_body(c, request, HistoryBody::File(attachment))?;
+                self.runtime_queue_body(c, h.role, request, HistoryBody::File(attachment))?;
             }
             RuntimeOperation::QueueRevision { revision, .. } => {
                 Self::rt_active(&h)?;
@@ -950,7 +984,7 @@ impl<
                     self.reserve_direct_revision(c, &intent)?;
                     self.require_revisions(super::revisions::Location::Contact(c), [0; 32])?;
                 }
-                self.runtime_queue_body(c, intent.request, HistoryBody::Revision(revision))?;
+                self.runtime_queue_body(c, h.role, intent.request, HistoryBody::Revision(revision))?;
             }
             RuntimeOperation::RetireRevision { request, sequence, .. } => {
                 Self::rt_active(&h)?;
@@ -967,6 +1001,9 @@ impl<
                     let e = read_event2(&row.source)?;
                     if e.n == 0 || !is_user_event(e.kind) || e.role != role {
                         return Err(Error::Conflict);
+                    }
+                    if !sending {
+                        self.check_retained_legacy_event(c, h.role, &e)?;
                     }
                     if e.role == h.role {
                         if e.sequence != p.next_author_sequence {
@@ -1020,6 +1057,7 @@ impl<
                 ..
             } => {
                 Self::rt_active(&h)?;
+                self.check_retained_legacy_event(c, h.role, &read_event2(&source)?)?;
                 let before = self.root.roots.clone();
                 self.history2_apply(
                     c,
@@ -1055,6 +1093,14 @@ impl<
                 let before = self.root.ledger.clone();
                 let request =
                     postcard::to_allocvec(&repair).map_err(|_| Error::Bound("repair evidence"))?;
+                let repair = match repair {
+                    HistoryRepair::Grant { id, start, end } => HistoryRepair::Grant {
+                        id,
+                        start: self.runtime_position(c, 1 - h.role, start)?,
+                        end: self.runtime_position(c, 1 - h.role, end)?,
+                    },
+                    other => other,
+                };
                 self.history_apply(c, HistoryOperation::RepairCredit(repair))?;
                 if self.root.ledger == before {
                     return Ok(());

@@ -38,14 +38,14 @@ struct Entry {
 }
 #[derive(Default)]
 pub(super) struct VerifiedValues {
-    entries: BTreeMap<(u8, Id), Entry>,
+    entries: BTreeMap<(u16, Id), Entry>,
     bytes: usize,
 }
 impl VerifiedValues {
-    pub fn stamp(&self, scope: u8, key: Id) -> Option<(Summary, Option<Version>)> {
+    pub fn stamp(&self, scope: u16, key: Id) -> Option<(Summary, Option<Version>)> {
         self.entries.get(&(scope, key)).map(|e| (e.root, e.version))
     }
-    pub fn copy(&mut self, scope: u8, key: Id, root: Summary) -> Result<Option<Vec<u8>>> {
+    pub fn copy(&mut self, scope: u16, key: Id, root: Summary) -> Result<Option<Vec<u8>>> {
         let entry = self
             .entries
             .get_mut(&(scope, key))
@@ -53,14 +53,14 @@ impl VerifiedValues {
         entry.root = root;
         Ok(entry.plain.as_ref().map(|p| p.to_vec()))
     }
-    pub fn remove(&mut self, scope: u8, key: Id) {
+    pub fn remove(&mut self, scope: u16, key: Id) {
         if let Some(entry) = self.entries.remove(&(scope, key)) {
             self.bytes -= entry.plain.as_ref().map_or(0, |p| p.capacity());
         }
     }
     pub fn insert(
         &mut self,
-        scope: u8,
+        scope: u16,
         key: Id,
         root: Summary,
         version: Option<Version>,

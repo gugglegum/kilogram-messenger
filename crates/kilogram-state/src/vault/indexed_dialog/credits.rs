@@ -134,6 +134,10 @@ pub(super) struct Ledger {
     grant: Option<Grant>,
 }
 impl Ledger {
+    pub(super) fn pending_status(&self) -> (u64, bool) {
+        (self.pending, self.head.is_some())
+    }
+
     pub(super) fn mixed_admit7(
         &mut self,
         ordinal: u64,
@@ -313,12 +317,15 @@ impl Ledger {
     fn grant_bytes(&self) -> u64 {
         self.grant.as_ref().map_or(0, |g| g.count() * FRAME_CREDIT)
     }
-    pub fn check(&self, used: u64, reserved: u64) -> Result<()> {
-        let protected = self
-            .repair_free
+    pub(super) fn protected(&self) -> Result<u64> {
+        self.repair_free
             .checked_add(self.grant_bytes())
             .and_then(|v| v.checked_add(if self.head.is_none() { TEMP_CREDIT } else { 0 }))
-            .ok_or(Error::Bound("protected credits"))?;
+            .ok_or(Error::Bound("protected credits"))
+    }
+
+    pub fn check(&self, used: u64, reserved: u64) -> Result<()> {
+        let protected = self.protected()?;
         let total = used
             .checked_add(reserved)
             .and_then(|v| v.checked_add(protected))
@@ -596,7 +603,7 @@ fn cost<
     } else if !event_seen || !projection {
         return Err(Error::Bound("source+projection required"));
     }
-    w.settled[usize::from(c)] = true;
+    w.settled[usize::from(Key::hash(c, Namespace::Credit, [0; 32])?.quota_owner())] = true;
     Ok(total)
 }
 fn write_queue_ticket<
@@ -911,7 +918,7 @@ pub(super) fn apply<
             let s = old.slot()?;
             let leaf = w
                 .tree
-                .find(s as u8, w.root.roots[s], old.bytes)?
+                .find(s as u16, w.root.roots[s], old.bytes)?
                 .ok_or(Error::Integrity("debt"))?;
             let tree::Body::Leaf { reserved, .. } = leaf.body else {
                 return Err(Error::Integrity("debt leaf"));
@@ -961,7 +968,7 @@ pub(super) fn apply<
             let s = k.slot()?;
             let leaf = w
                 .tree
-                .find(s as u8, w.root.roots[s], k.bytes)?
+                .find(s as u16, w.root.roots[s], k.bytes)?
                 .ok_or(Error::Integrity("pending slot"))?;
             let tree::Body::Leaf {
                 reserved,
@@ -979,7 +986,7 @@ pub(super) fn apply<
                 )
                 .ok_or(Error::Bound("pending capture cost"))?;
             let reserved = reserved.checked_sub(consumed).ok_or(Error::Quota)?;
-            w.settled[usize::from(c)] = true;
+            w.settled[usize::from(k.quota_owner())] = true;
             w.put(k, &raw, reserved, true)?;
         }
     }

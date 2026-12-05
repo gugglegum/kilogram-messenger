@@ -246,7 +246,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         }
         let leaves = self
             .tree
-            .range(slot as u8, self.root.roots[slot], [0; 32], 66)?;
+            .range(slot as u16, self.root.roots[slot], [0; 32], 66)?;
         let mut ordinary = 0;
         let mut head_ordinal = None;
         let mut repair = 0_u64;

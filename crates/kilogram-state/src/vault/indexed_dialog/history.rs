@@ -615,21 +615,33 @@ impl<
         c: u8,
         request: [u8; 16],
     ) -> Result<Option<(HistoryRequestOutcome, HistoryBody)>> {
+        let context = self.root.context_id(c)?;
+        let request_key = Key::request(c, request)?;
+        let global = if self.root.layout.is_contacts() {
+            let mut key = request_key;
+            key.namespace = Namespace::GlobalRequest;
+            self.hget(key)?.as_deref().map(decode_global_request).transpose()?
+        } else {
+            None
+        };
+        if let Some(binding) = global {
+            if binding.context != context || binding.incarnation != self.root.scoped_incarnation(c)?
+                || binding.kind == scoped_contacts::PAIR_REQUEST_KIND
+            {
+                return Err(Error::Conflict);
+            }
+        } else if self.hget(request_key)?.is_none() {
+            // A confirmed card can open its primary lane while the standby is
+            // still negotiating its first epoch. Absence of both indexes is
+            // already authenticated and needs no history view.
+            return Ok(None);
+        }
         let (_, heads) = self.history_view(c)?;
         let value = self.history_request_record(c, request, &heads.view)?;
-        if self.root.layout.is_contacts() {
-            let mut key = Key::request(c, request)?;
-            key.namespace = Namespace::GlobalRequest;
-            if let Some(global) = self.hget(key)? {
-                let (context, kind, digest) = decode_global_request(&global)?;
-                if context != self.root.context_id(c)? {
-                    return Err(Error::Conflict);
-                }
-                if value.as_ref().is_none_or(|(record, _)| kind != record.kind || digest != record.body_hash)
-                {
-                    return Err(Error::Integrity("global/context request correspondence"));
-                }
-            }
+        if let Some(binding) = global
+            && value.as_ref().is_none_or(|(record, _)| binding.kind != record.kind || binding.digest != record.body_hash)
+        {
+            return Err(Error::Integrity("global/context request correspondence"));
         }
         Ok(value).map(|value| {
             value.map(|(record, body)| {
@@ -645,19 +657,58 @@ impl<
     }
 }
 
-pub(super) fn decode_global_request(raw: &[u8]) -> Result<(Id, u8, Id)> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct GlobalRequestBinding {
+    pub context: Id,
+    pub incarnation: Option<Id>,
+    pub device_revision: Option<u64>,
+    pub kind: u8,
+    pub digest: Id,
+}
+
+impl GlobalRequestBinding {
+    pub fn encode(self) -> Vec<u8> {
+        let mut bytes = match (self.incarnation, self.device_revision) {
+            (Some(_), Some(_)) => vec![3, self.kind],
+            (Some(_), None) => vec![2, self.kind],
+            (None, _) if self.kind == 3 => Vec::new(),
+            (None, _) => vec![1, self.kind],
+        };
+        bytes.extend(self.context);
+        if let Some(incarnation) = self.incarnation {
+            bytes.extend(incarnation);
+            if let Some(revision) = self.device_revision {
+                bytes.extend(revision.to_be_bytes());
+            }
+        }
+        bytes.extend(self.digest);
+        bytes
+    }
+}
+
+pub(super) fn decode_global_request(raw: &[u8]) -> Result<GlobalRequestBinding> {
     let mut reader = Reader::new(raw);
-    let kind = if raw.len() == 64 {
-        3
-    } else if reader.byte()? == 1 {
-        let kind = reader.byte()?;
-        if matches!(kind, kilogram_protocol::attachments_v1::FILE_KIND | kilogram_protocol::revisions_v1::DIRECT_KIND) { kind }
-        else { return Err(Error::Integrity("global request kind")); }
+    let (version, kind) = if raw.len() == 64 {
+        (0, 3)
     } else {
-        return Err(Error::Integrity("global request version"));
+        let version = reader.byte()?;
+        let kind = reader.byte()?;
+        if !matches!(version, 1..=3)
+            || !(matches!(kind, kilogram_protocol::attachments_v1::FILE_KIND | kilogram_protocol::revisions_v1::DIRECT_KIND)
+                || version >= 2 && kind == 3
+                || version == 2 && kind == scoped_contacts::PAIR_REQUEST_KIND)
+        {
+            return Err(Error::Integrity("global request version/kind"));
+        }
+        (version, kind)
     };
     let context = reader.id()?;
+    let incarnation = if version >= 2 { Some(reader.id()?) } else { None };
+    let device_revision = if version == 3 { Some(reader.u64()?) } else { None };
+    if device_revision == Some(0) {
+        return Err(Error::Integrity("global request scoped device revision"));
+    }
     let digest = reader.id()?;
     reader.end()?;
-    Ok((context, kind, digest))
+    Ok(GlobalRequestBinding { context, incarnation, device_revision, kind, digest })
 }

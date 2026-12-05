@@ -424,7 +424,7 @@ impl Owner2 {
                         revision: 1,
                         file,
                     })?;
-                    self.transport_changes[usize::from(context)].send_replace(());
+                    self.transport_changes[context_index(context)].send_replace(());
                     Ok("ready")
                 }),
             ),
@@ -1188,7 +1188,7 @@ impl Owner2 {
             "File link expired"
         );
         let (snapshot, current) = self.require(link.c, true)?;
-        let lease = self.leases[usize::from(link.c)]
+        let lease = self.leases[context_index(link.c)]
             .as_ref()
             .context("File link lease")?;
         ensure!(
@@ -1215,7 +1215,7 @@ impl Owner2 {
 
     pub(super) fn check_group_feature_link(&self, link: &Link2) -> Result<()> {
         ensure!(link.c % 2 == 0 && self.repository.group_files_ready()
-            && self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+            && self.leases[context_index(link.c)].as_ref().is_some_and(|lease| {
                 super::group_transfer::supports_group_files(&lease.connection)
             }), "Group files require a Ready primary context and negotiated ALPN");
         Ok(())
@@ -1223,7 +1223,7 @@ impl Owner2 {
 
     pub(super) fn group_file_lease_claims(&self, link: &Link2) -> Result<FeatureClaims> {
         self.check_group_feature_link(link)?;
-        let context = usize::from(link.c);
+        let context = context_index(link.c);
         self.leases[context]
             .as_ref()
             .filter(|lease| lease.generation == link.generation && lease.binding == link.binding)
@@ -1263,8 +1263,12 @@ impl Owner2 {
 
     pub(super) fn check_channel_link(&mut self, link: &Link2) -> Result<()> {
         let (snapshot, current) = self.file_link(link)?;
-        let claims = self.channel_claims[usize::from(link.c)].context("No channel proof on this lease")?;
-        ensure!(claims == group_feature_claims(&snapshot, &current, link.binding)?
+        self.check_channel_claims(link, &snapshot, &current)
+    }
+
+    pub(super) fn check_channel_claims(&self, link: &Link2, snapshot: &db::RuntimeSnapshot, current: &policy::Current2) -> Result<()> {
+        let claims = self.channel_claims[context_index(link.c)].context("No channel proof on this lease")?;
+        ensure!(claims == group_feature_claims(snapshot, current, link.binding)?
             && claims.valid_at(now()?), "Channel lease claims changed");
         Ok(())
     }
@@ -1274,7 +1278,7 @@ impl Owner2 {
         self.require_channel_protocol(link)?;
         let claims = group_feature_claims(&snapshot, &current, link.binding)?;
         let mut proof = FileFeatureProof1::offer_kind(claims, FeatureKind::Channel);
-        proof.sign(usize::from(snapshot.head.role), &self.device)?;
+        proof.sign(usize::from(snapshot.head.role), self.context_device(snapshot.context_ordinal)?)?;
         Ok(proof)
     }
 
@@ -1288,19 +1292,19 @@ impl Owner2 {
         let signers = current.peers.each_ref().map(|peer| peer.certificate().device_id());
         let remote = usize::from(1 - snapshot.head.role);
         proof.verify_signer(remote, signers[remote])?;
-        proof.sign(usize::from(snapshot.head.role), &self.device)?;
+        proof.sign(usize::from(snapshot.head.role), self.context_device(snapshot.context_ordinal)?)?;
         proof.verify(signers)?;
         let bytes = proof.encode()?;
         if self.repository.channel_feature(link.c)?.as_deref() != Some(bytes.as_slice()) {
             self.change_file(Change::SaveChannelFeature { context: link.c, proof: bytes })?;
         }
-        self.channel_claims[usize::from(link.c)] = Some(expected);
+        self.channel_claims[context_index(link.c)] = Some(expected);
         Ok(proof)
     }
 
     fn require_channel_protocol(&self, link: &Link2) -> Result<()> {
         ensure!(link.c % 2 == 0 && self.repository.channels_layout()?.upgrade.is_some()
-            && self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+            && self.leases[context_index(link.c)].as_ref().is_some_and(|lease| {
                 super::group_transfer::supports_channels(&lease.connection)
             }), "Channels require a Ready primary context and negotiated ALPN");
         Ok(())
@@ -1319,7 +1323,7 @@ impl Owner2 {
 
     fn revision_link_claims(&mut self, link: &Link2) -> Result<(db::RuntimeSnapshot, policy::Current2, FeatureClaims)> {
         ensure!(self.repository.revisions_layout()?.upgrade.is_some()
-            && self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+            && self.leases[context_index(link.c)].as_ref().is_some_and(|lease| {
                 super::group_transfer::supports_revisions(&lease.connection)
             }), "Message revisions require Ready and the negotiated ALPN");
         let (snapshot, current) = self.file_link(link)?;
@@ -1331,7 +1335,7 @@ impl Owner2 {
     pub(super) fn offer_revision_support(&mut self, link: &Link2) -> Result<FileFeatureProof1> {
         let (snapshot, _, claims) = self.revision_link_claims(link)?;
         let mut proof = FileFeatureProof1::offer_kind(claims, FeatureKind::Revision);
-        proof.sign(usize::from(snapshot.head.role), &self.device)?;
+        proof.sign(usize::from(snapshot.head.role), self.context_device(snapshot.context_ordinal)?)?;
         Ok(proof)
     }
 
@@ -1341,7 +1345,7 @@ impl Owner2 {
         let signers = current.peers.each_ref().map(|peer| peer.certificate().device_id());
         let remote = usize::from(1 - snapshot.head.role);
         proof.verify_signer(remote, signers[remote])?;
-        proof.sign(usize::from(snapshot.head.role), &self.device)?;
+        proof.sign(usize::from(snapshot.head.role), self.context_device(snapshot.context_ordinal)?)?;
         proof.verify(signers)?;
         let bytes = proof.encode()?;
         if self.repository.revision_feature(link.c)?.as_deref() != Some(bytes.as_slice()) {
@@ -1360,7 +1364,7 @@ impl Owner2 {
             feature_claims(&snapshot, &current, link.binding)?
         };
         let mut proof = FileFeatureProof1::offer_for(claims, group);
-        proof.sign(usize::from(snapshot.head.role), &self.device)?;
+        proof.sign(usize::from(snapshot.head.role), self.context_device(snapshot.context_ordinal)?)?;
         Ok(proof)
     }
 
@@ -1390,14 +1394,14 @@ impl Owner2 {
             usize::from(1 - snapshot.head.role),
             signers[usize::from(1 - snapshot.head.role)],
         )?;
-        proof.sign(usize::from(snapshot.head.role), &self.device)?;
+        proof.sign(usize::from(snapshot.head.role), self.context_device(snapshot.context_ordinal)?)?;
         let id = proof.verify(signers)?;
         let proof_bytes = proof.encode()?;
         if group {
             if self.repository.group_file_feature(link.c)?.as_deref() != Some(proof_bytes.as_slice()) {
                 self.change_file(Change::SaveGroupFeature { context: link.c, proof: proof_bytes })?;
             }
-            self.group_file_claims[usize::from(link.c)] = Some(expected);
+            self.group_file_claims[context_index(link.c)] = Some(expected);
         } else {
             self.change_file(Change::SaveFeature { context: link.c, id, proof: proof_bytes })?;
         }

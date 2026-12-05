@@ -140,19 +140,20 @@ impl Owner2 {
                 && connection.remote_id().as_bytes() == &peer.fields().endpoint,
             "actual TLS locator endpoint"
         );
-        if let Some(old) = &self.admissions[usize::from(c)] {
+        self.require_mixed_turn(c)?;
+        if let Some(old) = &self.admissions[context_index(c)] {
             ensure!(
                 old.connection.close_reason().is_some() || Instant::now() >= old.deadline,
                 "context authenticating"
             );
         }
-        if let Some(old) = &self.leases[usize::from(c)] {
+        if let Some(old) = &self.leases[context_index(c)] {
             ensure!(
                 old.connection.close_reason().is_some() || Instant::now() >= old.deadline,
                 "context already admitted"
             );
         }
-        if let Some(old) = self.leases[usize::from(c)].take() {
+        if let Some(old) = self.leases[context_index(c)].take() {
             old.invalidate();
         }
         let generation = self.next_connection;
@@ -184,13 +185,13 @@ impl Owner2 {
             body,
             binding,
             request.unwrap_or(shared_admin::random()?),
-            &self.device,
+            self.context_device(c)?,
         )?;
         let permit = self.admission_permit(c, expected, deadline, &connection)?;
         let deadline = permit.as_ref().map_or(deadline, AdmissionPermit2::deadline);
         let mut hellos = [None, None];
         hellos[usize::from(s.head.role)] = Some(hello.clone());
-        self.admissions[usize::from(c)] = Some(Admission2 {
+        self.admissions[context_index(c)] = Some(Admission2 {
             connection,
             binding,
             generation,
@@ -204,7 +205,7 @@ impl Owner2 {
         Ok((generation, hello, permit))
     }
     fn admission(&self, c: u8, generation: u64) -> Result<&Admission2> {
-        let pending = self.admissions[usize::from(c)]
+        let pending = self.admissions[context_index(c)]
             .as_ref()
             .context("admission missing")?;
         ensure!(
@@ -235,10 +236,10 @@ impl Owner2 {
         );
         ensure!(frame.body().kind() == wire::FrameKind::Hello, "Hello first");
         let f = frame.body().value().fields(12)?;
-        let credential = super::super::handshake::Credentials::decode(f[7].bytes()?)?;
+        let credential = wire::ParsedCredentialBundle::parse(f[7].bytes()?)?.verify_root()?;
         frame
             .clone()
-            .verify(p.binding, credential.cert.device_id())?;
+            .verify(p.binding, credential.certificate().device_id())?;
         let own = wire::ParsedRuntimeLocator2::parse(
             s.spec.own_locator.as_deref().context("own locator")?,
         )?;
@@ -254,14 +255,14 @@ impl Owner2 {
                 && f[9].fixed::<32>()? == current.consent.reference()
                 && f[10].fixed::<32>()? == peer.id()
                 && wire::Origin::parse(&f[11])? == wire::Origin::Fresh
-                && credential.raw == current.peers[usize::from(1 - s.head.role)].raw(),
+                && credential.raw() == current.peers[usize::from(1 - s.head.role)].raw(),
             "Hello scope/pins/current permission"
         );
         ensure!(
             p.hellos[usize::from(1 - s.head.role)].is_none(),
             "duplicate Hello round"
         );
-        let p = self.admissions[usize::from(c)]
+        let p = self.admissions[context_index(c)]
             .as_mut()
             .context("admission")?;
         p.hellos[usize::from(1 - s.head.role)] = Some(frame);
@@ -287,13 +288,25 @@ impl Owner2 {
         let permit = self.admission_permit(c, expected, deadline, connection)?;
         ensure!(frame.body().kind() == wire::FrameKind::Hello, "Hello first");
         let f = frame.body().value().fields(12)?;
-        let credential = super::super::handshake::Credentials::decode(f[7].bytes()?)?;
+        let peer = usize::from(1 - s.head.role);
         ensure!(
             f[0].fixed::<32>()? == s.head.context
-                && f[1].uint()? == u64::from(1 - s.head.role)
-                && credential.cert_ref()? == s.spec.certs[usize::from(1 - s.head.role)],
-            "Hello certificate/context pin"
+                && f[1].uint()? == u64::from(1 - s.head.role),
+            "Hello context/role pin"
         );
+        let raw = f[7].bytes()?;
+        if db::scoped_context_index(c).is_some() {
+            let credential = wire::ParsedCredentialBundle::parse(raw)?.verify_root()?;
+            ensure!(credential.scoped_grant().is_some() && raw == s.spec.credentials[peer],
+                "Scoped Hello requires the exact installed grant");
+            frame.clone().verify(binding, credential.certificate().device_id())?;
+            if let Some(permit) = permit {
+                permit.check()?;
+            }
+            return Ok(());
+        }
+        let credential = super::super::handshake::Credentials::decode(raw)?;
+        ensure!(credential.cert_ref()? == s.spec.certs[peer], "Hello certificate pin");
         frame.clone().verify(binding, credential.cert.device_id())?;
         // Retain a valid newer Root revocation even if this context is busy or blocked.
         self.import_observed_authority(credential.authority.encode()?, c, permit)?;
@@ -347,9 +360,9 @@ impl Owner2 {
             )?,
             p.binding,
             request,
-            &self.device,
+            self.context_device(c)?,
         )?;
-        self.admissions[usize::from(c)]
+        self.admissions[context_index(c)]
             .as_mut()
             .context("admission")?
             .proofs[usize::from(s.head.role)] = Some(frame.clone());
@@ -381,7 +394,7 @@ impl Owner2 {
                     .clone(),
             "Proof transcript/certificates"
         );
-        self.admissions[usize::from(c)]
+        self.admissions[context_index(c)]
             .as_mut()
             .context("admission")?
             .proofs[usize::from(1 - s.head.role)] = Some(frame);
@@ -412,7 +425,7 @@ impl Owner2 {
             body,
             p.binding,
             request.unwrap_or(shared_admin::random()?),
-            &self.device,
+            self.context_device(c)?,
         )?)
     }
     pub(super) fn accept_admitted(
@@ -443,8 +456,10 @@ impl Owner2 {
             s.spec.peer_locator.as_deref().context("peer locator")?,
         )?;
         let wall = now()?;
+        let lifetime = hooks::load()?.lease_seconds.unwrap_or(300);
+        let lifetime = if self.mixed_standby(c) { lifetime.min(12) } else { lifetime };
         let mut expires = wall
-            .checked_add(hooks::load()?.lease_seconds.unwrap_or(300))
+            .checked_add(lifetime)
             .context("lease expiry")?
             .min(current.consent.interval().1)
             .min(own.fields().expires);
@@ -505,8 +520,9 @@ impl Owner2 {
         });
         timing::event(timing::Event::Admitted, c, generation);
         timing::event(timing::Event::SelectedPath, c, path_kind);
-        self.admissions[usize::from(c)] = None;
-        self.leases[usize::from(c)] = Some(lease);
+        self.admissions[context_index(c)] = None;
+        self.leases[context_index(c)] = Some(lease);
+        self.note_mixed_lease(c);
         self.stats.admissions += 1;
         eprintln!(
             "od2_admitted context={} binding={} generation={generation}",

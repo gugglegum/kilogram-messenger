@@ -927,7 +927,7 @@ fn a3_s3_a02_resolver_inputs_missing_roles_and_integrity() -> TestResult {
 fn corrupt_cipher(store: &mut IndexedDialogVault, key: Key, remove: bool) -> TestResult<()> {
     let address = store
         .crypto
-        .address(key.slot()? as u8, b"value", &key.bytes)?;
+        .address(key.slot()? as u16, b"value", &key.bytes)?;
     let tx = store.vault.database.begin_write()?;
     {
         let mut table = tx.open_table(VALUES)?;

@@ -51,6 +51,13 @@ pub(super) fn register(host: &Host, catalogue: &Value) -> Result<()> {
         .collect();
     // A local draft-store failure has its own projection. It does not erase the
     // authenticated catalogue/history or downgrade a global IPC failure.
-    let _local_outcome = host.composer()?.register(bindings);
+    let composer = host.composer()?;
+    let scoped_contexts = display::scoped_contacts(catalogue)?
+        .into_iter().flat_map(|contact| contact.contexts).collect::<std::collections::BTreeSet<_>>();
+    let _local_outcome = if !scoped_contexts.is_empty() {
+        composer.register_scoped(bindings, scoped_contexts)
+    } else {
+        composer.register(bindings)
+    };
     Ok(())
 }

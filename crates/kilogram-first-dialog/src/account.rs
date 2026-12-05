@@ -22,7 +22,7 @@ mod bridge;
 mod tests;
 pub use bridge::RuntimePairStore;
 mod messaging;
-pub use messaging::AccountMessenger;
+pub use messaging::{AccountMessenger, ScopedDirectContact};
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairRecord {
@@ -133,6 +133,8 @@ pub struct Header {
     pub channels: Option<GroupHeader>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revisions: Option<GroupHeader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_identity: Option<GroupHeader>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -159,7 +161,7 @@ pub struct Profile {
 }
 impl Profile {
     pub fn supports_header_version(version: u64) -> bool {
-        (2..=8).contains(&version)
+        (2..=9).contains(&version)
     }
 
     pub fn acquire(home: &Path) -> Result<Self> {
@@ -201,6 +203,7 @@ impl Profile {
                 group_files: None,
                 channels: None,
                 revisions: None,
+                scoped_identity: None,
             };
             model::write(&file, &serde_json::to_vec_pretty(&header)?, false)?;
             header
@@ -245,6 +248,7 @@ impl Profile {
             group_files: None,
             channels: None,
             revisions: None,
+            scoped_identity: None,
         };
         Self::validate(&setup.home, &header)?;
         // Same retained file object; the v2 fence PRECEDES the DB conversion.
@@ -307,7 +311,7 @@ impl Profile {
                 "Channels predecessor"
             );
         }
-        ensure!((h.version == 8) == h.revisions.is_some(), "Account revisions version fence");
+        ensure!((h.version >= 8) == h.revisions.is_some(), "Account revisions version fence");
         if let Some(revisions) = &h.revisions {
             artifact::canonical_id(&revisions.source_digest)?;
             artifact::canonical_id(&revisions.token)?;
@@ -316,6 +320,17 @@ impl Profile {
                     channels.ready && channels.source_generation < revisions.source_generation
                 }),
                 "Message revisions predecessor"
+            );
+        }
+        ensure!((h.version == 9) == h.scoped_identity.is_some(), "Account scoped identity version fence");
+        if let Some(scoped) = &h.scoped_identity {
+            artifact::canonical_id(&scoped.source_digest)?;
+            artifact::canonical_id(&scoped.token)?;
+            ensure!(
+                h.revisions.as_ref().is_some_and(|revisions| {
+                    revisions.ready && revisions.source_generation < scoped.source_generation
+                }),
+                "Scoped identity predecessor"
             );
         }
         artifact::canonical_id(&h.local_id)?;
@@ -459,6 +474,31 @@ impl Profile {
         let mut ready = pending.clone();
         ready.ready = true;
         next.revisions = Some(ready);
+        self.persist(next)
+    }
+
+    pub fn begin_scoped_identity(&mut self, source_generation: u64, source_digest: String) -> Result<GroupHeader> {
+        ensure!(
+            self.header.version == 8 && self.header.revisions.as_ref().is_some_and(|revisions| revisions.ready),
+            "Scoped identity predecessor"
+        );
+        let pending = GroupHeader { source_generation, source_digest, token: artifact::id()?, ready: false };
+        let mut next = self.header.clone();
+        next.version = 9;
+        next.scoped_identity = Some(pending.clone());
+        self.persist(next)?;
+        Ok(pending)
+    }
+
+    pub fn finish_scoped_identity(&mut self, pending: &GroupHeader) -> Result<()> {
+        ensure!(
+            !pending.ready && self.header.scoped_identity.as_ref() == Some(pending),
+            "Scoped identity initialization changed"
+        );
+        let mut next = self.header.clone();
+        let mut ready = pending.clone();
+        ready.ready = true;
+        next.scoped_identity = Some(ready);
         self.persist(next)
     }
     pub fn persist(&mut self, next: Header) -> Result<()> {

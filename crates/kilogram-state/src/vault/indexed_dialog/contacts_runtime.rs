@@ -110,6 +110,33 @@ pub enum AccountOperation {
         cancel: bool,
     },
     InitializeRevisions(groups::GroupsUpgrade),
+    InitializeScopedIdentity(groups::GroupsUpgrade),
+    PrepareScopedPair(Box<ScopedPairPrepare>, ScopedPairKeys),
+    RecordScopedCutover {
+        card: Id,
+        slot: u8,
+        decision: ScopedCutoverDecision,
+        wall: u64,
+    },
+    InstallScopedPair(Box<ScopedPairInstall>),
+    PinScopedAuthority {
+        target: contacts::ContextRef,
+        raw: Vec<u8>,
+    },
+    RetireScopedCutover {
+        target: contacts::ContextRef,
+        intent: Id,
+    },
+    ScopedDisclosure(Box<ScopedDisclosureChange>),
+    StageScopedAdvance(Box<ScopedAdvanceStage>),
+    ActivateScopedAdvance { target: contacts::ContextRef, request: [u8; 16], wall: u64 },
+    RenewScopedPermission(Box<ScopedPermissionRenewal>),
+    ReserveScopedRecovery { revision: u64 },
+    ReconcileScopedAdvance { stage: Box<ScopedAdvanceStage>, wall: u64 },
+    #[cfg(all(feature = "verification-scoped-fixture", debug_assertions))]
+    ScopedCounterFixture { context: u8, expected: u64 },
+    #[cfg(all(feature = "verification-scoped-fixture", debug_assertions))]
+    ScopedQuotaFixture { context: u8, reserve: bool },
 }
 #[derive(Clone, Serialize)]
 pub enum RelationshipTransition {
@@ -189,6 +216,114 @@ impl RuntimeAccountProfile {
     }
 }
 impl RuntimeRepository {
+    pub fn scoped_pair_keys(&self, c: u8) -> Result<ScopedPairKeys> {
+        self.read_groups(|work| work.scoped_pair_keys(c))
+    }
+
+    pub fn pending_scoped_advance(&self, target: contacts::ContextRef) -> Result<Option<ScopedAdvanceStage>> {
+        self.read_groups(|work| work.read_scoped_advance_stage(target))
+    }
+
+    pub fn scoped_advance_ready_stage(&self, target: contacts::ContextRef, request: [u8; 16], wall: u64)
+        -> Result<Option<ScopedAdvanceStage>>
+    {
+        self.read_groups(|work| Ok(work.check_scoped_activation(target, request, wall)?.map(|(_, stage)| stage)))
+    }
+
+    pub fn scoped_advance_basis(&self, target: contacts::ContextRef) -> Result<ScopedAdvanceBasis> {
+        self.read_groups(|work| work.scoped_advance_basis(target))
+    }
+
+    pub fn scoped_permission_basis(&self, target: contacts::ContextRef) -> Result<ScopedAdvanceBasis> {
+        self.read_groups(|work| work.scoped_permission_basis(target))
+    }
+
+    pub fn scoped_advance_outcome(&self, target: contacts::ContextRef) -> Result<Option<[u8; 16]>> {
+        let context = self.resolve_context(target)?.ordinal();
+        self.read_groups(|work| Ok(work.scoped_active_boundary(context)?
+            .map(|epoch| epoch.authorization.claim().request)))
+    }
+
+    pub fn scoped_pairs(&self) -> Result<Vec<super::ScopedPairSummary>> {
+        if self.store.root.layout != RootLayout::RuntimeScoped14 {
+            return Ok(Vec::new());
+        }
+        self.read_groups(|work| work.scoped_pairs())
+    }
+
+    pub fn retired_scoped_cutover(&self, target: contacts::ContextRef) -> Result<Option<super::ScopedRetiredCutover>> {
+        if self.store.root.layout != RootLayout::RuntimeScoped14 {
+            return Ok(None);
+        }
+        self.read_groups(|work| work.retired_cutover(target))
+    }
+
+    pub fn scoped_recovery_companion(&self) -> Result<crate::ScopedRecoveryCompanion> {
+        self.read_groups(|work| work.scoped_recovery_companion())
+    }
+
+    pub fn scoped_author_evidence(
+        &self,
+        c: u8,
+        role: u8,
+        sequence: u64,
+    ) -> Result<Option<kilogram_protocol::ordered_dialog_v2::ScopedDirectAuthor>> {
+        self.read_groups(|work| work.read_scoped_author(c, role, sequence))
+    }
+
+    #[cfg(all(feature = "verification-scoped-fixture", debug_assertions))]
+    pub fn verification_scoped_counter(&mut self, context: u8, expected: u64) -> Result<()> {
+        let id = history_types::hash_parts(b"scoped counter fixture", &[&[context], &expected.to_be_bytes()]);
+        self.account_commit(self.generation(), id, AccountOperation::ScopedCounterFixture { context, expected },
+            &mut || Ok(()))?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "verification-scoped-fixture", debug_assertions))]
+    pub fn verification_scoped_quota(&mut self, context: u8, reserve: bool) -> Result<()> {
+        let generation = self.generation();
+        let id = history_types::hash_parts(b"scoped quota fixture", &[&[context, u8::from(reserve)], &generation.to_be_bytes()]);
+        self.account_commit(generation, id, AccountOperation::ScopedQuotaFixture { context, reserve }, &mut || Ok(()))?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "verification-scoped-fixture", debug_assertions))]
+    pub fn verification_scoped_author(&self, context: u8, event: &[u8]) -> Result<()> {
+        self.read_groups(|work| {
+            let (key, evidence) = work.scoped_author(context, event)?.ok_or(Error::OwnerMismatch)?;
+            let value = postcard::to_allocvec(&evidence).map_err(|_| Error::Bound("scoped author evidence"))?;
+            work.check_scoped_author_write(key, &value)
+        })
+    }
+
+    pub fn legacy_originals_closed(&self, c: u8, role: u8) -> Result<bool> {
+        if self.store.root.layout != RootLayout::RuntimeScoped14
+            || scoped_contacts::ScopedSlot::from_tag(c).is_some()
+        {
+            return Ok(false);
+        }
+        self.read_groups(|work| work.legacy_originals_closed_for_scoped(c, role))
+    }
+
+    pub fn scoped_cutover_read(&self, target: contacts::ContextRef) -> Result<Option<super::ScopedCutoverRead>> {
+        if self.store.root.layout != RootLayout::RuntimeScoped14 {
+            self.resolve_context(target)?;
+            return Ok(None);
+        }
+        self.read_groups(|work| work.scoped_cutover_read(target))
+    }
+
+    pub fn scoped_cutover_signer(&self, target: contacts::ContextRef, intent: Id) -> Result<kilogram_identity::DeviceIdentity> {
+        self.read_groups(|work| work.cutover_signing_key(target, intent))
+    }
+
+    pub fn scoped_install_deadline(&self, install: &ScopedPairInstall) -> Result<Option<u64>> {
+        self.read_groups(|work| {
+            let (_, original) = work.scoped_install_candidate(install)?;
+            Ok(original.cutover.is_none().then_some(original.intent.expires))
+        })
+    }
+
     pub fn attachment_layout(&mut self) -> Result<AttachmentLayout> {
         self.account_profile()?;
         let root = &self.store.root;
@@ -221,8 +356,33 @@ impl RuntimeRepository {
             .map(|c| self.store.root.context_id(c as u8))
             .collect()
     }
+
+    pub fn registered_context_slots(&self) -> Result<Vec<u8>> {
+        let legacy = self.context_ids()?;
+        let mut slots: Vec<_> = (0..legacy.len() as u8).collect();
+        if let Some(directory) = self.store.root.contacts.as_ref().and_then(|r| r.scoped.as_ref()) {
+            self.read_groups(|work| {
+                for slot in directory.slots() {
+                    if work.scoped_ready(slot.tag())? {
+                        slots.push(slot.tag());
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(slots)
+    }
+
+    pub fn context_slot_for_wire(&self, wire: Id) -> Result<u8> {
+        self.registered_context_slots()?.into_iter().find(|c| {
+            self.store.root.context_id(*c).is_ok_and(|context| context == wire)
+        }).ok_or(Error::OwnerMismatch)
+    }
     pub fn relationship_ready(&self, c: u8) -> Result<bool> {
         self.store.root.context_id(c)?;
+        if scoped_contacts::ScopedSlot::from_tag(c).is_some() {
+            return self.read_groups(|work| work.scoped_ready(c));
+        }
         Ok(self.store.root.contacts.as_ref().is_none_or(|root| {
             root.directory
                 .relationships
@@ -232,6 +392,9 @@ impl RuntimeRepository {
     }
     pub fn profile_for_context(&mut self, c: u8) -> Result<RuntimeProfile> {
         self.store.root.context_id(c)?;
+        if scoped_contacts::ScopedSlot::from_tag(c).is_some() {
+            return self.read_groups(|work| work.scoped_profile(c));
+        }
         if self.is_contacts() {
             self.account_profile()?.projection(c)
         } else {
@@ -312,13 +475,15 @@ impl RuntimeRepository {
         if self.store.poisoned {
             return Err(Error::ReopenRequired);
         }
-        self.store
+        let directory = self.store
             .root
             .contacts
             .as_ref()
-            .ok_or(Error::UnsupportedRuntimeProfile)?
-            .directory
-            .resolve(reference)
+            .ok_or(Error::UnsupportedRuntimeProfile)?;
+        let Some(slot) = directory.scoped.as_ref().and_then(|scoped| scoped.resolve(reference)) else {
+            return directory.directory.resolve(reference);
+        };
+        Ok(contacts::ResolvedContext::scoped(reference, slot.tag()))
     }
     pub fn contact_snapshot(&mut self, reference: contacts::ContextRef) -> Result<RuntimeSnapshot> {
         let c = self.resolve_context(reference)?.ordinal();
@@ -428,7 +593,7 @@ impl<
         profile.check(&self.root)?;
         Ok(profile)
     }
-    fn save_account(&mut self, p: &RuntimeAccountProfile) -> Result<()> {
+    pub(super) fn save_account(&mut self, p: &RuntimeAccountProfile) -> Result<()> {
         p.check(&self.root)?;
         let raw = runtime2::packed(p, ACCOUNT_BYTES)?;
         self.put(
@@ -439,10 +604,39 @@ impl<
         )?;
         Ok(())
     }
+
+    #[cfg(all(feature = "verification-scoped-fixture", debug_assertions))]
+    fn scoped_quota_fixture(&mut self, context: u8, reserve: bool) -> Result<()> {
+        let slot = scoped_contacts::ScopedSlot::from_tag(context).ok_or(Error::OwnerMismatch)?;
+        let key = runtime2::key(context, b"verification-scoped-quota")?;
+        if !reserve { return self.remove(key).map(|_| ()); }
+        if self.get(key)?.is_some() { return Err(Error::Conflict); }
+        let logical = slot.ordinal() as usize;
+        let (used, reserved) = self.root.all_totals()?;
+        let scoped = self.root.ledger(context)?;
+        let remaining = scoped.quota.checked_sub(used[logical])
+            .and_then(|bytes| bytes.checked_sub(reserved[logical]))
+            .and_then(|bytes| bytes.checked_sub(scoped.protected().ok()?))
+            .ok_or(Error::Quota)?;
+        let shared = if logical < self.root.context_count() {
+            let contacts = self.root.contacts.as_ref().ok_or(Error::OwnerMismatch)?;
+            self.root.ledger(slot.ordinal())?.protected()?.checked_add(contacts.upgrade_reserve.get(logical).copied().unwrap_or(0))
+                .ok_or(Error::Quota)?
+        } else { 0 };
+        let charge = remaining.checked_sub(shared).and_then(|bytes| bytes.checked_sub(16 * 1024)).ok_or(Error::Quota)?;
+        self.put(key, &[1], charge, false)
+    }
     pub(super) fn runtime_projection(&mut self, c: u8) -> Result<RuntimeProfile> {
+        if scoped_contacts::ScopedSlot::from_tag(c).is_some() {
+            return self.scoped_profile(c);
+        }
         self.account_profile()?.projection(c)
     }
     pub(super) fn save_projection(&mut self, p: &RuntimeProfile) -> Result<()> {
+        let c = self.runtime_scope.ok_or(Error::Bound("runtime projection scope"))?;
+        if scoped_contacts::ScopedSlot::from_tag(c).is_some() {
+            return self.save_scoped_profile(c, p);
+        }
         let mut account = self.account_profile()?;
         if p.account != account.account
             || p.incarnation != account.incarnation
@@ -450,9 +644,6 @@ impl<
         {
             return Err(Error::OwnerMismatch);
         }
-        let c = self
-            .runtime_scope
-            .ok_or(Error::Bound("runtime projection scope"))?;
         let pair = usize::from(c) / 2;
         let relation = account
             .directory
@@ -553,6 +744,22 @@ impl<
         Ok(())
     }
     pub(super) fn account_check(&mut self, op: &AccountOperation, retry: bool) -> Result<()> {
+        if let AccountOperation::InitializeScopedIdentity(upgrade) = op {
+            let contacts = self.root.contacts.as_ref().ok_or(Error::UnsupportedRuntimeProfile)?;
+            let valid = if retry {
+                self.root.layout == RootLayout::RuntimeScoped14
+                    && contacts.scoped_upgrade.as_ref() == Some(upgrade)
+            } else {
+                self.root.layout == RootLayout::RuntimeRevisions13
+                    && upgrade.source_generation == self.root.generation
+                    && upgrade.source_digest == *blake3::hash(&self.root.encode()).as_bytes()
+                    && upgrade.token != [0; 32]
+            };
+            if !valid {
+                return Err(Error::Conflict);
+            }
+            return Ok(());
+        }
         if let AccountOperation::InitializeAttachments(upgrade) = op {
             self.account_profile()?;
             let contacts = self.root.contacts.as_ref().ok_or(Error::UnsupportedRuntimeProfile)?;
@@ -574,7 +781,43 @@ impl<
             return Ok(());
         }
         match op {
-            AccountOperation::InitializeAttachments(_) => Err(Error::Conflict),
+            AccountOperation::InitializeAttachments(_) | AccountOperation::InitializeScopedIdentity(_) => Err(Error::Conflict),
+            AccountOperation::PrepareScopedPair(candidate, keys) => self.check_scoped_prepare(candidate, keys),
+            AccountOperation::RecordScopedCutover { card, slot, decision, wall } => {
+                self.check_scoped_decision(*card, *slot, decision, *wall)
+            }
+            AccountOperation::InstallScopedPair(install) => self.check_scoped_install(install),
+            AccountOperation::PinScopedAuthority { target, raw } => {
+                self.check_scoped_authority(*target, raw).map(|_| ())
+            }
+            AccountOperation::RetireScopedCutover { target, intent } => {
+                self.check_retire_cutover(*target, *intent).map(|_| ())
+            }
+            AccountOperation::ScopedDisclosure(change) => self.check_scoped_disclosure(change).map(|_| ()),
+            AccountOperation::StageScopedAdvance(stage) => self.check_scoped_advance(stage, stage.wall).map(|_| ()),
+            AccountOperation::ReconcileScopedAdvance { stage, wall } => {
+                if *wall < stage.authorization.claim().expires { return Err(Error::Conflict); }
+                self.check_scoped_advance(stage, *wall).map(|_| ())
+            }
+            #[cfg(all(feature = "verification-scoped-fixture", debug_assertions))]
+            AccountOperation::ScopedCounterFixture { context, expected } => {
+                if expected >= &(u64::MAX - 1) || self.scoped_profile(*context)?.next_author_sequence != *expected {
+                    return Err(Error::Conflict);
+                }
+                Ok(())
+            }
+            #[cfg(all(feature = "verification-scoped-fixture", debug_assertions))]
+            AccountOperation::ScopedQuotaFixture { context, .. } => self.scoped_profile(*context).map(|_| ()),
+            AccountOperation::RenewScopedPermission(renewal) => self.check_scoped_permission_renewal(renewal).map(|_| ()),
+            AccountOperation::ReserveScopedRecovery { revision } => {
+                if self.scoped_recovery_revision()?.checked_add(1) != Some(*revision) {
+                    return Err(Error::StaleGeneration);
+                }
+                Ok(())
+            }
+            AccountOperation::ActivateScopedAdvance { target, request, wall } => {
+                self.check_scoped_activation(*target, *request, *wall).map(|_| ())
+            }
             AccountOperation::InitializeGroups(upgrade) => {
                 if self.root.layout != RootLayout::RuntimeAttachments9
                     || upgrade.source_generation != self.root.generation
@@ -752,7 +995,11 @@ impl<
                     };
                 }
                 let mut next = p.directory;
-                next.append(relationship.clone())
+                next.append(relationship.clone())?;
+                if let Some(scoped) = self.root.contacts.as_ref().and_then(|root| root.scoped.as_ref()) {
+                    scoped.validate(&next).map_err(|_| Error::PolicyRejected("contact slots are already occupied"))?;
+                }
+                Ok(())
             }
             AccountOperation::SaveRelationship {
                 relationship,
@@ -864,6 +1111,32 @@ impl<
                 self.root.layout = RootLayout::RuntimeRevisions13;
                 Ok(())
             }
+            AccountOperation::InitializeScopedIdentity(upgrade) => {
+                let contacts = self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?;
+                contacts.scoped_upgrade = Some(upgrade);
+                contacts.scoped = Some(Box::default());
+                self.root.layout = RootLayout::RuntimeScoped14;
+                self.refresh_crypto()
+            }
+            AccountOperation::PrepareScopedPair(candidate, keys) => self.apply_scoped_prepare(&candidate, &keys),
+            AccountOperation::RecordScopedCutover { slot, decision, .. } => self.apply_scoped_decision(slot, &decision),
+            AccountOperation::InstallScopedPair(install) => self.apply_scoped_install(*install),
+            AccountOperation::PinScopedAuthority { target, raw } => self.apply_scoped_authority(target, &raw),
+            AccountOperation::RetireScopedCutover { target, intent } => self.apply_retire_cutover(target, intent),
+            AccountOperation::ScopedDisclosure(change) => self.apply_scoped_disclosure(&change),
+            AccountOperation::StageScopedAdvance(stage) => self.apply_scoped_advance_stage(&stage, stage.wall),
+            AccountOperation::ReconcileScopedAdvance { stage, wall } => self.apply_scoped_advance_stage(&stage, wall),
+            #[cfg(all(feature = "verification-scoped-fixture", debug_assertions))]
+            AccountOperation::ScopedCounterFixture { context, .. } => {
+                let mut profile = self.scoped_profile(context)?;
+                profile.next_author_sequence = u64::MAX - 1;
+                self.save_scoped_profile(context, &profile)
+            }
+            #[cfg(all(feature = "verification-scoped-fixture", debug_assertions))]
+            AccountOperation::ScopedQuotaFixture { context, reserve } => self.scoped_quota_fixture(context, reserve),
+            AccountOperation::RenewScopedPermission(renewal) => self.apply_scoped_permission_renewal(&renewal),
+            AccountOperation::ReserveScopedRecovery { .. } => self.advance_scoped_metadata(),
+            AccountOperation::ActivateScopedAdvance { target, request, wall } => self.activate_scoped_advance(target, request, wall),
             AccountOperation::Groups(operation) => self.group_apply(*operation),
             AccountOperation::Channel { group, channel, file } => {
                 self.apply_channel(*group, *channel)?;
@@ -1063,17 +1336,8 @@ impl<
             }
         }
     }
-    fn refresh_crypto(&mut self) -> Result<()> {
-        let extension = self
-            .root
-            .contacts
-            .as_ref()
-            .ok_or(Error::UnsupportedRuntimeProfile)?;
-        self.crypto = self
-            .crypto
-            .clone()
-            .with_contacts(extension.directory.clone(), extension.legacy_origin)?;
-        self.crypto.contexts = self.root.contexts;
+    pub(super) fn refresh_crypto(&mut self) -> Result<()> {
+        self.crypto = self.crypto.rebind(&self.root)?;
         self.tree.crypto = self.crypto.clone();
         self.verified_values = verified_values::VerifiedValues::default();
         self.tree.clear_read_proofs();

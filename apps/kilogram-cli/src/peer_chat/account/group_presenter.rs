@@ -33,12 +33,14 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
                 }
             };
             let result = match action {
-                GroupCommand::Create { title, request, channel, .. } => host
+                GroupCommand::Create { title, request, channel, scoped, .. } => host
                     .client
-                    .command(json!({
-                        "op":if channel { "channel-create" } else { "group-create" },
-                        "title":title,"request":artifact::hex(&request),
-                    }))
+                    .command(if scoped {
+                        json!({"op":"scoped-room-create","title":title,"request":artifact::hex(&request),"channel":channel})
+                    } else {
+                        json!({"op":if channel { "channel-create" } else { "group-create" },
+                            "title":title,"request":artifact::hex(&request)})
+                    })
                     .await
                     .map(|_| if channel { "Канал создан" } else { "Группа создана" }.to_owned()),
                 GroupCommand::Selected(shown, GroupAction::Older(cursor)) => {
@@ -196,6 +198,24 @@ async fn apply(
                     "Приглашение отклонено"
                 },
             )
+        }
+        GroupAction::AcceptScopedCandidate(candidate) => {
+            ensure!(card.scoped && card.is_creator && card.scoped_candidate.as_ref() == Some(&candidate),
+                "Ответ на приглашение изменился");
+            raw["candidate"] = json!(candidate);
+            ("scoped-room-accept", "Состав комнаты обновлён")
+        }
+        GroupAction::ProposeScopedBinding { member, target } => {
+            ensure!(card.scoped && card.members.iter().any(|entry| entry.id == member && !entry.local),
+                "Участник комнаты изменился");
+            raw["member"] = json!(member);
+            raw["target"] = json!({"relationship":target.relationship_key(),"context":target.key()});
+            ("scoped-room-bind", "Запрос подтверждения отправлен")
+        }
+        GroupAction::ConfirmScopedBinding(request) => {
+            ensure!(card.scoped_binding.as_ref().is_some_and(|pending| pending.request == request), "Предложение связи изменилось");
+            raw["request"] = json!(request);
+            ("scoped-room-confirm-bind", "Связь с участником подтверждена")
         }
         GroupAction::Leave => ("group-leave", "Выход сохранён"),
         GroupAction::Remove(member) => {

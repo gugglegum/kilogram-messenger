@@ -1,7 +1,7 @@
 use super::*;
 use kilogram_identity::{
     AccountAuthoritySnapshot, ConversationMembershipSnapshot, DeviceCapability, DeviceCertificate,
-    verify_device_authorization_with_snapshot,
+    ScopedGrant, VerifiedScopedGrant, verify_device_authorization_with_snapshot,
 };
 
 #[derive(Clone)]
@@ -9,17 +9,36 @@ pub struct ParsedCredentialBundle {
     raw: Vec<u8>,
     cert: Vec<u8>,
     authority: Vec<u8>,
+    scoped: Option<VerifiedScopedGrant>,
 }
 impl ParsedCredentialBundle {
     pub fn parse(raw: &[u8]) -> Result<Self> {
         let v = decode2(raw, WireLimit2::Auth)?;
-        let f = v.fields(3)?;
-        require(f[0].uint()? == 1, "credential version")?;
-        Ok(Self {
-            raw: raw.to_vec(),
-            cert: f[1].bytes()?.to_vec(),
-            authority: f[2].bytes()?.to_vec(),
-        })
+        let fields = v.list()?;
+        let version = fields.first().ok_or(Error::Invalid("credential version"))?.uint()?;
+        match version {
+            1 => {
+                let f = v.fields(3)?;
+                Ok(Self {
+                    raw: raw.to_vec(),
+                    cert: f[1].bytes()?.to_vec(),
+                    authority: f[2].bytes()?.to_vec(),
+                    scoped: None,
+                })
+            }
+            2 => {
+                let f = v.fields(2)?;
+                let grant = ScopedGrant::decode(f[1].bytes()?)?;
+                let (certificate, authority) = grant.active_credential()?;
+                Ok(Self {
+                    raw: raw.to_vec(),
+                    cert: certificate.encode()?,
+                    authority: authority.encode()?,
+                    scoped: Some(grant),
+                })
+            }
+            _ => Err(Error::Invalid("credential version")),
+        }
     }
     pub fn reference(&self) -> Id {
         hash(b"", &self.raw)
@@ -63,6 +82,15 @@ pub struct RootVerifiedCredential {
     pub(crate) authority: AccountAuthoritySnapshot,
 }
 impl RootVerifiedCredential {
+    pub fn from_scoped(grant: &VerifiedScopedGrant) -> Result<Self> {
+        ParsedCredentialBundle::parse(&encode(&a([u(2), b(grant.encode()?)]), MAX_AUTH)?)?
+            .verify_root()
+    }
+
+    pub fn scoped_grant(&self) -> Option<&VerifiedScopedGrant> {
+        self.parsed.scoped.as_ref()
+    }
+
     pub fn from_parts(
         cert: DeviceCertificate,
         authority: AccountAuthoritySnapshot,
@@ -92,12 +120,23 @@ impl RootVerifiedCredential {
 pub fn verify_membership(c: Id, peers: &[RootVerifiedCredential; 2], raw: &[u8]) -> Result<()> {
     WireLimit2::Membership.check_len(raw.len())?;
     let m = ConversationMembershipSnapshot::decode_and_verify(raw)?;
+    let order = match (peers[0].scoped_grant(), peers[1].scoped_grant()) {
+        (None, None) => peers[0].cert.device_id().as_bytes() < peers[1].cert.device_id().as_bytes(),
+        (Some(first), Some(second)) => {
+            let first = first.floor();
+            let second = second.floor();
+            first.scope.purpose == super::ScopedPurpose::Direct
+                && first.scope == second.scope
+                && first.authority.as_bytes() < second.authority.as_bytes()
+        }
+        _ => false,
+    };
     require(
         m.encode()? == raw
             && m.conversation_id().as_bytes() == &c
             && m.owner_account_id() == peers[0].cert.account_id()
             && m.members().len() == 2
-            && peers[0].cert.device_id().as_bytes() < peers[1].cert.device_id().as_bytes()
+            && order
             && peers[0].cert.account_id() != peers[1].cert.account_id(),
         "membership/role scope",
     )?;

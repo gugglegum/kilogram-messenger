@@ -1167,6 +1167,34 @@ mod verification {
             assert_eq!(work.unavailable_total(sources[0])?, 2);
             Ok(())
         })?;
+        let predecessor = repository.scoped_identity_layout()?;
+        let token = [35; 32];
+        let scoped = groups::GroupsUpgrade {
+            source_generation: predecessor.generation,
+            source_digest: predecessor.digest,
+            token,
+        };
+        assert!(matches!(repository.account_commit(
+            predecessor.generation, token, AccountOperation::InitializeScopedIdentity(scoped.clone()),
+            &mut || Err(Error::PolicyRejected("fixture before scoped migration commit")),
+        ), Err(Error::PolicyRejected("fixture before scoped migration commit"))));
+        assert!(repository.scoped_identity_layout()?.upgrade.is_none());
+        repository.account_commit(
+            predecessor.generation, token, AccountOperation::InitializeScopedIdentity(scoped.clone()),
+            &mut || Ok(()),
+        )?;
+        drop(repository);
+        let mut repository = RuntimeRepository::open(StateDirectoryLock::acquire(dir.path())?, owner, config)?;
+        assert_eq!(repository.scoped_identity_layout()?.upgrade, Some(scoped.clone()));
+        assert!(repository.account_commit(
+            predecessor.generation, token, AccountOperation::InitializeScopedIdentity(scoped),
+            &mut || Ok(()),
+        )?.duplicate);
+        repository.read_groups(|work| {
+            assert_eq!(work.waiting_total()?, wire::MAX_ACCOUNT_WAITING);
+            assert_eq!(&work.waiting_revisions(remaining)?[..], &[[102; 32]]);
+            Ok(())
+        })?;
         println!("MESSAGE_REVISIONS_WAITING scope=8 account=32 direct_and_mls_keys=true gated_abort_reopen=true released_slot_admits_new_event=true terminal_event_never_readmitted=true");
         Ok(())
     }

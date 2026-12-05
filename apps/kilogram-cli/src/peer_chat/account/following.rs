@@ -9,34 +9,65 @@ struct Position {
     failed: bool,
     role: Option<u64>,
     pending: Option<(String, Vec<Value>)>,
+    path: Option<PathBuf>,
+    idle_probe_after: Option<std::time::Instant>,
 }
 pub(super) fn run(host: Arc<Host>) -> Result<()> {
+    // The account runs this reader on its blocking worker. Reuse its runtime
+    // for IPC instead of creating a thread and runtime for each history poll.
+    let runtime = tokio::runtime::Handle::current();
+    let command = |request| runtime.block_on(host.client.command(request));
     let mut positions = BTreeMap::<String, Position>::new();
+    let mut scoped = Vec::new();
     let mut next_status = std::time::Instant::now();
     while !host.ui.stop.load(Ordering::Acquire) {
         if std::time::Instant::now() >= next_status {
             let refresh = (|| -> Result<()> {
-                let mut value = host.catalogue()?;
+                let mut value = host.catalogue_for_display()?;
+                scoped = super::display::scoped_contacts(&value)?;
                 super::composers::register(&host, &value)?;
-                let mut samples = BTreeMap::new();
-                for (id, pair) in host.snapshot()? {
-                    let mut statuses = Vec::new();
-                    for slot in 0..2 {
-                        let target = host.target(&id, slot, &pair)?;
-                        statuses.push(
-                            host.client
-                                .blocking(json!({"op":"context-status","target":target}))?,
-                        );
-                        samples.insert(pair.contexts[slot].clone(), std::time::Instant::now());
+                let pairs = host.snapshot()?;
+                let targets = pairs.iter().map(|(id, pair)| (id, &pair.contexts))
+                    .chain(scoped.iter().map(|contact| (&contact.relationship, &contact.contexts)))
+                    .flat_map(|(id, contexts)| contexts.iter().map(|context| ContextRef3 {
+                        relationship: id.clone(), context: context.clone(),
+                    })).collect::<Vec<_>>();
+                let sampled_at = std::time::Instant::now();
+                let mut statuses = BTreeMap::new();
+                for targets in targets.chunks(4) {
+                    let reply = command(json!({"op":"context-statuses","targets":targets}))?;
+                    let rows = reply.as_array().context("Context status batch")?;
+                    ensure!(rows.len() == targets.len(), "Context status batch length");
+                    for (target, row) in targets.iter().zip(rows) {
+                        ensure!(row["installed"] == false || row["context"] == target.context,
+                            "Context status batch target");
+                        statuses.insert(target.context.clone(), row.clone());
+                    }
+                }
+                let samples = statuses.keys().map(|key| (key.clone(), sampled_at)).collect();
+                let mut upgrades = Vec::new();
+                let scoped_available = host.scoped_enabled.load(Ordering::Acquire);
+                for (id, pair) in pairs {
+                    if scoped_available && let Ok(Some(upgrade)) = super::scoped_upgrade::project(&host, &id, &pair) {
+                        upgrades.push(upgrade);
                     }
                     if let Some(entry) = value["pairs"]
                         .as_array_mut()
                         .and_then(|v| v.iter_mut().find(|r| r["relationship"] == id))
                     {
-                        entry["status"] = json!(statuses);
+                        entry["status"] = json!(pair.contexts.each_ref().map(|c| &statuses[c]));
+                    }
+                }
+                for contact in &scoped {
+                    if let Some(entry) = value["scoped_pairs"].as_array_mut()
+                        .and_then(|rows| rows.iter_mut().find(|row| row["relationship"] == contact.relationship))
+                    {
+                        entry["status"] = json!(contact.contexts.each_ref().map(|c| &statuses[c]));
                     }
                 }
                 value["observed_at"] = json!(consent::now()?);
+                value["scoped_available"] = json!(scoped_available);
+                value["scoped_upgrades"] = json!(upgrades);
                 value["control_network_ready"] = json!(
                     host.endpoint
                         .lock()
@@ -45,6 +76,14 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                 );
                 if let Some(port) = &host.ui.desktop {
                     port.observed_catalogue(&host.ui, &value, samples);
+                    if let Ok(advance) = super::scoped_advance::project(&host) {
+                        port.scoped_advance(advance.map(|record| super::super::desktop::ScopedAdvanceView {
+                            relationship: record.target.relationship, context: record.target.context,
+                            confirmation: record.confirmation, former: record.former, successor: record.successor,
+                            status: record.status, can_start: record.can_start, link: record.link,
+                            renew_permission: record.renew_permission,
+                        }));
+                    }
                 }
                 *host
                     .ui
@@ -61,9 +100,9 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
             next_status = std::time::Instant::now() + Duration::from_secs(1);
         }
         let pairs = host.snapshot()?;
-        positions.retain(|context, _| pairs.iter().any(|(_, p)| p.contexts.contains(context)));
-        for (id, pair) in pairs {
-            let (contexts, home) = (pair.contexts.clone(), pair.home.clone());
+        let mut streams = Vec::new();
+        let mut legacy_pending = std::collections::BTreeSet::new();
+        for (id, pair) in &pairs {
             if let Ok(mut messenger) = pair.messenger.try_lock() {
                 if messenger.is_none()
                     && let Ok(l) = pair.local.try_lock()
@@ -78,12 +117,47 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                     )?);
                 }
                 if let Some(messenger) = messenger.as_mut() {
-                    messenger.refresh();
+                    messenger.refresh_for_display();
                     if let Some(port) = &host.ui.desktop {
-                        port.pending(&host.ui, &id, messenger.projection());
+                        let projection = messenger.projection();
+                        if projection.item.is_some() {
+                            legacy_pending.insert(id.as_str());
+                        }
+                        port.pending(&host.ui, id, projection);
                     }
                 }
             }
+            streams.push((id.clone(), pair.contexts.clone(), pair.home.clone(), pair.label.clone()));
+        }
+        for contact in &scoped {
+            let id = &contact.relationship;
+            let slot = host.scoped_messenger_slot(id)?;
+            if let Ok(mut state) = slot.try_lock()
+                && let Ok(messenger) = host.scoped_messenger_for(&mut state, contact)
+            {
+                messenger.refresh_for_display();
+                if let Some(port) = &host.ui.desktop && !legacy_pending.contains(id.as_str()) {
+                    port.pending(&host.ui, id, messenger.projection());
+                }
+            }
+            let label = pairs.iter().find(|(rel,_)| rel == id).map_or_else(
+                || format!("Контакт {}", &contact.peer_authority[..8]),
+                |(_, pair)| pair.label.clone(),
+            );
+            streams.push((id.clone(), contact.contexts.clone(), host.doc.home.clone(), label));
+        }
+        positions.retain(|context, _| streams.iter().any(|(_, contexts, _, _)| contexts.contains(context)));
+        let foreground = host.ui.prompts.selection.capture()
+            .map(|target| artifact::hex(&target.binding.context.context));
+        if !scoped.is_empty() && let Some(active) = &foreground {
+            streams.sort_by_key(|(_, contexts, _, _)| !contexts.contains(active));
+            if let Some((_, contexts, _, _)) = streams.first_mut()
+                && &contexts[1] == active
+            {
+                contexts.swap(0, 1);
+            }
+        }
+        for (id, contexts, home, label) in streams {
             for context in contexts {
                 let path = home.join(format!("peer-history-{context}.cursor"));
                 let position=positions.entry(context.clone()).or_insert_with(|| {
@@ -92,7 +166,14 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                         Err(_)=>{host.ui.emit("history_gap","Позиция показа повреждена. История сохранена; /history — проверить её.",json!({"relationship":id,"context":context}));Position{failed:true,..Position::default()}}
                     }}else{Position::default()}
                 });
+                position.path = Some(path.clone());
                 if position.failed || host.ui.stop.load(Ordering::Acquire) {
+                    continue;
+                }
+                let background = !scoped.is_empty() && foreground.as_ref().is_some_and(|active| active != &context);
+                if background && position.pending.is_none()
+                    && position.idle_probe_after.is_some_and(|after| std::time::Instant::now() < after)
+                {
                     continue;
                 }
                 let target = ContextRef3 {
@@ -120,37 +201,28 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                         port.observer_checkpointed(&context);
                     }
                     if position.role.is_none() {
-                        let s = host
-                            .client
-                            .blocking(json!({"op":"context-status","target":target}))?;
+                        let s = command(json!({"op":"context-status","target":target}))?;
                         if s["installed"] != true {
                             return Ok(());
                         }
                         position.role = s["role"].as_u64();
                         ensure!(position.role.is_some(), "History role");
                     }
-                    if let Some(cursor) = &position.cursor {
-                        let completed = HistoryCursor2::from_checkpoint(cursor)?;
-                        if completed.completed() {
-                            let next = host.client.blocking(
-                                json!({"op":"history-position","target":target,"completed":cursor}),
-                            )?;
-                            if next["next"] == next["frontiers"] {
-                                return Ok(());
-                            }
-                            position.cursor = Some(
-                                next["cursor"]
-                                    .as_str()
-                                    .context("History position cursor")?
-                                    .into(),
-                            );
-                        }
-                    }
                     // A fixed page per context per turn; C cannot consume all
                     // display work ahead of B's newly arrived messages.
-                    let page = host.client.blocking(
-                        json!({"op":"history","target":target,"cursor":position.cursor,"limit":8,"projected":host.ui.desktop.is_some()}),
-                    )?;
+                    let completed = position.cursor.as_deref().map(HistoryCursor2::from_checkpoint)
+                        .transpose()?.is_some_and(|cursor| cursor.completed());
+                    let projected = host.ui.desktop.is_some();
+                    let page = command(if completed {
+                        json!({"op":"history-follow","target":target,"completed":position.cursor,"projected":projected})
+                    } else {
+                        json!({"op":"history","target":target,"cursor":position.cursor,"limit":8,"projected":projected})
+                    })?;
+                    if completed && page.is_null() {
+                        position.idle_probe_after = Some(std::time::Instant::now() + Duration::from_millis(300));
+                        return Ok(());
+                    }
+                    position.idle_probe_after = None;
                     let cursor = page["cursor"].as_str().context("History checkpoint")?;
                     let _checked = HistoryCursor2::from_checkpoint(cursor)?;
                     ensure!(
@@ -176,9 +248,9 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                             if row["role"].as_u64() != position.role && row["kind"] != "revision" {
                                 let mut projection = row.clone();
                                 projection["relationship"] = json!(id);
-                                projection["label"] = json!(pair.label);
+                                projection["label"] = json!(label);
                                 projection["context"] = json!(context);
-                                ensure!(host.ui.emitted("message", &format!("{}: {}", pair.label, display::history_text(row)), projection), "History output unconfirmed");
+                                ensure!(host.ui.emitted("message", &format!("{}: {}", label, display::history_text(row)), projection), "History output unconfirmed");
                             }
                         }
                     }
@@ -196,7 +268,10 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                 }
             }
         }
-        for _ in 0..10 {
+        // The displayed conversation can use a shorter read interval. The
+        // per-context idle deadline still limits polls of caught-up background lanes.
+        let pause_ticks = if !scoped.is_empty() && foreground.is_some() { 5 } else { 10 };
+        for _ in 0..pause_ticks {
             if host.ui.stop.load(Ordering::Acquire) {
                 break;
             }
@@ -206,18 +281,13 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
     // Drain only GUI-applied batches, using their already verified exact cursor.
     // Enqueued/unapplied batches deliberately replay after a future reopen.
     if let Some(port) = &host.ui.desktop {
-        for (_, pair) in host.snapshot()? {
-            for context in &pair.contexts {
-                if let Some(position) = positions.get(context)
-                    && let Some((cursor, rows)) = &position.pending
-                    && port.observer_applied(context, rows, cursor)
-                {
-                    atomic(
-                        &pair.home.join(format!("peer-history-{context}.cursor")),
-                        cursor.as_bytes(),
-                    )?;
-                    port.observer_checkpointed(context);
-                }
+        for (context, position) in &positions {
+            if let Some((cursor, rows)) = &position.pending
+                && let Some(path) = &position.path
+                && port.observer_applied(context, rows, cursor)
+            {
+                atomic(path, cursor.as_bytes())?;
+                port.observer_checkpointed(context);
             }
         }
     }

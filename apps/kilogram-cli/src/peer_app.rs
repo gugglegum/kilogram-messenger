@@ -7,7 +7,11 @@ pub use crate::peer_chat::desktop::{
     SendState, SendUpdate, TargetOffer,
     GroupAction, GroupCard, GroupDelivery, GroupExport, GroupFile, GroupFileAction, GroupIdentity, GroupImport, GroupInvitation, GroupMember, GroupPage, GroupPhase, GroupRoute, GroupRow, GroupsView, PresentedGroup,
     MessageVersion, RevisionAction, RevisionSelection, VersionPage,
+    ScopedUpgradeAction, ScopedUpgradeView, ScopedInviteAction, ScopedInviteView, ScopedLink, ScopedRecoveryStatus,
+    ScopedAdvanceAction, ScopedAdvanceView,
+    ScopedDisclosureAction, ScopedDisclosureChoice, ScopedDisclosureEntry, ScopedDisclosureView,
 };
+pub use crate::ordered_dialog::runtime2::scoped_recovery::Operation as ScopedRecoveryOperation;
 use anyhow::{Result, ensure};
 pub use kilogram_protocol::groups_v1::Delivery as GroupDeliveryState;
 pub use kilogram_state::indexed_dialog::revisions::HistoryDisposition;

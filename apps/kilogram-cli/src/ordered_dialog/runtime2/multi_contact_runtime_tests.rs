@@ -621,6 +621,10 @@ async fn multi_contact_signed_three_account_transport_keeps_history_requests_and
     result.and(closed)
 }
 
+#[cfg(windows)]
+#[path = "scoped_runtime_tests.rs"]
+mod scoped_runtime_tests;
+
 fn empty_account_doc(
     home: &std::path::Path,
     bind: std::net::SocketAddr,

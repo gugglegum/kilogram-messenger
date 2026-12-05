@@ -1,5 +1,6 @@
 use super::super::decision::selection::{Binding, Target};
 use super::*;
+use kilogram_first_dialog::account::ScopedDirectContact;
 use kilogram_first_dialog::send_recovery::RequestOperation;
 
 fn id(s: &str) -> Result<[u8; 32]> {
@@ -427,13 +428,21 @@ pub(super) fn choices(catalogue: &Value) -> Result<BTreeMap<String, Binding>> {
     let account = id(catalogue["account"].as_str().context("Account")?)?;
     let incarnation = id(catalogue["incarnation"].as_str().context("Incarnation")?)?;
     let mut choices = BTreeMap::new();
-    for pair in catalogue["pairs"].as_array().context("Catalogue")? {
+    let pairs = catalogue["pairs"].as_array().context("Catalogue")?;
+    let scoped = scoped_contacts(catalogue)?;
+    for pair in pairs {
         if pair["peer"].is_null() {
             continue;
         }
         let peer = &pair["peer"];
         let label = pair["label"].as_str().context("Label")?;
-        let rel = id(pair["relationship"].as_str().context("Relationship")?)?;
+        let relationship = pair["relationship"].as_str().context("Relationship")?;
+        let rel = id(relationship)?;
+        let label = if scoped.iter().any(|contact| contact.relationship == relationship) {
+            format!("{label}/прежняя")
+        } else {
+            label.to_owned()
+        };
         for (slot, ctx) in pair["contexts"]
             .as_array()
             .context("Contexts")?
@@ -452,7 +461,7 @@ pub(super) fn choices(catalogue: &Value) -> Result<BTreeMap<String, Binding>> {
                 peer_certificate: id(peer["certificate"].as_str().context("Peer certificate")?)?,
             };
             let name = if slot == 0 {
-                label.into()
+                label.clone()
             } else {
                 format!("{label}/2")
             };
@@ -462,7 +471,85 @@ pub(super) fn choices(catalogue: &Value) -> Result<BTreeMap<String, Binding>> {
             );
         }
     }
+    for contact in scoped {
+        let fallback = format!("Контакт {}", &contact.peer_authority[..8]);
+        let label = pairs.iter().find(|pair| pair["relationship"] == contact.relationship)
+            .and_then(|pair| pair["label"].as_str())
+            .or_else(|| catalogue["scoped_pairs"].as_array()?.iter().find(|pair| pair["relationship"] == contact.relationship)?["label"].as_str())
+            .unwrap_or(&fallback);
+        for (slot, context) in contact.contexts.iter().enumerate() {
+            let binding = Binding {
+                account, incarnation,
+                context: kilogram_state::indexed_dialog::contacts::ContextRef {
+                    relationship: id(&contact.relationship)?, context: id(context)?,
+                },
+                peer_account: id(&contact.peer_authority)?, peer_device: id(&contact.peer_device)?,
+                peer_certificate: id(&contact.peer_certificate)?,
+            };
+            let name = if slot == 0 { label.to_owned() } else { format!("{label}/2") };
+            ensure!(choices.insert(name, binding).is_none(), "Ambiguous scoped conversation label");
+        }
+    }
     Ok(choices)
+}
+
+pub(super) fn scoped_contacts(catalogue: &Value) -> Result<Vec<ScopedDirectContact>> {
+    let Some(rows) = catalogue["scoped_pairs"].as_array() else { return Ok(Vec::new()); };
+    rows.iter().filter(|row| row["ready"] == true).map(|row| {
+        let field = |key| -> Result<String> {
+            let value = row[key].as_str().context("Scoped contact address")?;
+            id(value)?;
+            Ok(value.to_owned())
+        };
+        let contexts: [String; 2] = serde_json::from_value(row["contexts"].clone())?;
+        ensure!(contexts[0] != contexts[1], "Scoped contact contexts");
+        id(&contexts[0])?;
+        id(&contexts[1])?;
+        Ok(ScopedDirectContact {
+            relationship: field("relationship")?, scope: field("scope")?,
+            incarnation: field("incarnation")?, contexts, peer_authority: field("peer")?,
+            peer_device: field("peer_device")?, peer_certificate: field("peer_certificate")?,
+        })
+    }).collect()
+}
+
+pub(super) fn scoped_selection(
+    host: &Host, target: Option<&Arc<Target>>,
+) -> Result<Option<(ScopedDirectContact, usize)>> {
+    if !host.scoped_enabled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let Some(target) = target else { return Ok(None); };
+    let catalogue = host.catalogue()?;
+    scoped_target(host, target, &catalogue)
+}
+
+pub(super) fn observed_scoped_send(
+    host: &Host, target: Option<&Arc<Target>>,
+) -> Result<Option<(ScopedDirectContact, usize)>> {
+    let Some(target) = target else { return Ok(None); };
+    let status = host.ui.account_status.lock().map_err(|_| anyhow::anyhow!("Account status"))?;
+    let Some(catalogue) = status.as_ref() else { return Ok(None); };
+    // The view locates the captured conversation. The Owner compares its
+    // exact peer certificate at queue admission and enforces current policy.
+    scoped_target(host, target, catalogue)
+}
+
+fn scoped_target(host: &Host, target: &Arc<Target>, catalogue: &Value) -> Result<Option<(ScopedDirectContact, usize)>> {
+    let binding = &target.binding;
+    for contact in scoped_contacts(catalogue)? {
+        if id(&contact.relationship)? != binding.context.relationship {
+            continue;
+        }
+        let Some(slot) = contact.contexts.iter().position(|context| id(context).ok() == Some(binding.context.context)) else { continue; };
+        ensure!(host.ui.prompts.selection.is_current(target)
+            && id(&contact.peer_authority)? == binding.peer_account
+            && id(&contact.peer_device)? == binding.peer_device
+            && id(&contact.peer_certificate)? == binding.peer_certificate,
+            "Контекстная переписка изменилась");
+        return Ok(Some((contact, slot)));
+    }
+    Ok(None)
 }
 pub(super) fn publish(
     host: &Host,
@@ -689,6 +776,30 @@ pub(super) async fn send_message(
     action: Option<u64>,
 ) -> Result<()> {
     let target = host.target(&rel, slot, &pair)?;
+    send_to(host, target, MessageEndpoint::Legacy(pair), slot, text, original, operation, action).await
+}
+
+enum MessageEndpoint {
+    Legacy(Arc<Pair>),
+    Scoped(ScopedDirectContact),
+}
+
+pub(super) async fn send_scoped_message(
+    host: &Arc<Host>, contact: ScopedDirectContact, slot: usize,
+    text: &str, request: [u8; 16], operation: Option<RequestOperation>, action: Option<u64>,
+) -> Result<()> {
+    let target = ContextRef3 {
+        relationship: contact.relationship.clone(),
+        context: contact.contexts.get(slot).context("Scoped conversation slot")?.clone(),
+    };
+    send_to(host, target, MessageEndpoint::Scoped(contact), slot, text, Some(request), operation, action).await
+}
+
+async fn send_to(
+    host: &Arc<Host>, target: ContextRef3, endpoint: MessageEndpoint, slot: usize,
+    text: &str, original: Option<[u8; 16]>, operation: Option<RequestOperation>, action: Option<u64>,
+) -> Result<()> {
+    let rel = target.relationship.clone();
     let request = if let Some(request) = original {
         request
     } else {
@@ -710,7 +821,7 @@ pub(super) async fn send_message(
     let report = tokio::task::spawn_blocking(move || -> Result<_> {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
-            let result = pair.with_messenger(&h, &relationship, |m| {
+            let send = |m: &mut AccountMessenger| {
                 let operation = match &operation {
                     RequestOperation::Send(text) => RequestOperation::Send(text.clone()),
                     RequestOperation::Status => RequestOperation::Status,
@@ -728,7 +839,11 @@ pub(super) async fn send_message(
                         m.request_captured(slot as u8, request, operation, captured_draft.clone())
                     },
                 )
-            })?;
+            };
+            let result = match &endpoint {
+                MessageEndpoint::Legacy(pair) => pair.with_messenger(&h, &relationship, send)?,
+                MessageEndpoint::Scoped(contact) => h.with_scoped_messenger(contact, send)?,
+            };
             if matches!(result, Err("pending_request")) && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;

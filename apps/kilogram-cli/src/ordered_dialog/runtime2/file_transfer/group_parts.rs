@@ -107,21 +107,21 @@ pub(super) async fn pull_one(
     connection: &Connection,
     link: &Link2,
     previous: &mut Option<Id>,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let owned = link.clone();
     let cursor = *previous;
     let Some((io, plan)) = handle
         .call_file(move |owner| owner.next_group_part(&owned, cursor))
         .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     *previous = Some(plan.copy.object);
     let permit = tokio::time::timeout_at(deadline(link), handle.file_pull.acquire()).await??;
     let result =
         tokio::time::timeout_at(deadline(link), run_pull(handle, connection, link, io, plan)).await;
     drop(permit);
-    Ok(matches!(result, Ok(Ok(()))))
+    Ok(Some(matches!(result, Ok(Ok(())))))
 }
 
 async fn run_pull(
@@ -303,8 +303,7 @@ impl Owner2 {
             device: *credential.certificate().device_id().as_bytes(),
             certificate: credential.cert_ref(),
         };
-        let owner = identity(&policy.peers[local]);
-        let remote = identity(&policy.peers[1 - local]);
+        let direct_peer = identity(&policy.peers[1 - local]);
         let record = self
             .repository
             .group_record(request.scope.group)?
@@ -313,6 +312,8 @@ impl Owner2 {
             record.phase == db::groups::Phase::Active && record.head == request.current,
             "Group part head changed"
         );
+        let owner = self.group_self_for(&record)?;
+        let remote = self.room_peer_on(&record, link.c, direct_peer)?.context("Missing confirmed file carrier")?;
         let (author, receiver) = if serve {
             (owner, remote)
         } else {
@@ -322,7 +323,7 @@ impl Owner2 {
         ensure!(
             if is_channel {
                 request.scope.is_channel() && author == record.genesis.data.creator
-                    && self.leases[usize::from(link.c)].as_ref().is_some_and(|lease| {
+                    && self.leases[context_index(link.c)].as_ref().is_some_and(|lease| {
                         super::super::group_transfer::supports_channels(&lease.connection)
                     })
             } else {
@@ -445,9 +446,6 @@ impl Owner2 {
             copies.rotate_left(offset);
         }
         for copy in copies {
-            if !claims.certificates.contains(&copy.scope.author.peer.certificate) {
-                continue;
-            }
             let (event, part) = match &copy.state {
                 State::Download(row) if !row.paused && row.problem.is_none() => (
                     row.event,
@@ -465,6 +463,8 @@ impl Owner2 {
             let Some(record) = self.repository.group_record(copy.scope.group)? else {
                 continue;
             };
+            if !kilogram_protocol::channels_v1::Kind::genesis_mode(&record.genesis)?.1
+                && !claims.certificates.contains(&copy.scope.author.peer.certificate) { continue; }
             let Some(local) = &record.local else {
                 continue;
             };
@@ -503,7 +503,7 @@ impl Owner2 {
                         size: copy.size,
                         plaintext: descriptor.plaintext_digest,
                     }
-                    .sign(&self.device)?,
+                    .sign(&self.group_signer(copy.scope.group)?)?,
                 ),
             };
             let signals = Signals {

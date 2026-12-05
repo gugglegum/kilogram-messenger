@@ -1,4 +1,22 @@
 use super::*;
+
+fn import_scoped_locators(owner: &mut super::super::owner::Owner2, card: Id, contexts: [Id; 2], locators: [String; 2]) -> Result<()> {
+    let decode = |index: usize| -> Result<_> {
+        let context = owner.repository.resolve_context(db::contacts::ContextRef {
+            relationship: card, context: contexts[index],
+        })?.ordinal();
+        ensure!(db::scoped_context_index(context).is_some(), "Expected scoped locator lane");
+        Ok((context, kilogram_first_dialog::artifact::unhex(&locators[index], 8192)?))
+    };
+    let locators = [decode(0)?, decode(1)?];
+    for (context, raw) in &locators {
+        owner.validate_peer_locator(*context, raw)?;
+    }
+    for (context, raw) in locators {
+        owner.import_locator(context, raw)?;
+    }
+    Ok(())
+}
 use kilogram_first_dialog::{
     account::{Migration, Profile},
     model::Record,
@@ -20,6 +38,62 @@ enum Command {
     InitializeChannels { token: String },
     RevisionsLayout,
     InitializeRevisions { token: String },
+    ScopedIdentityLayout,
+    InitializeScopedIdentity { token: String },
+    PrepareScopedPair {
+        generation: u64,
+        operation: String,
+        preparation: db::ScopedPairPrepare,
+        sealed: String,
+    },
+    InstallScopedPair {
+        generation: u64,
+        operation: String,
+        install: db::ScopedPairInstall,
+    },
+    ScopedCutoverStatus { target: ContextRef3 },
+    ScopedCutoverDecide { target: ContextRef3, intent: String, decline: bool },
+    ScopedCutoverImport { target: ContextRef3, intent: String, decision: db::ScopedCutoverDecision },
+    ScopedCutoverRetire { target: ContextRef3, intent: String },
+    ScopedCutoverLocators { target: ContextRef3, intent: String, locators: [String; 2] },
+    ScopedDirectLocators { relationship: String, scope: String, locators: [String; 2] },
+    ScopedAdvanceOffer {
+        target: ContextRef3, request: String, counterpart: Option<wire::ScopedPairOffer>,
+        #[serde(default)] renew_permission: bool,
+    },
+    ScopedAdvanceInspect { target: ContextRef3, counterpart: wire::ScopedPairOffer },
+    ScopedAdvanceScope { target: ContextRef3 },
+    ScopedAdvanceApprove {
+        target: ContextRef3,
+        prepared: super::super::owner_scoped::advance::PreparedAdvanceOffer,
+        counterpart: wire::ScopedPairOffer,
+        displayed: String,
+    },
+    ScopedAdvanceRound {
+        target: ContextRef3,
+        draft: super::super::owner_scoped::advance::AdvanceDraftBasis,
+        endpoints: [String; 2],
+        binding: String,
+        locators: [String; 2],
+        own: super::super::owner_scoped::advance::AdvanceRound,
+        remote: super::super::owner_scoped::advance::AdvanceRound,
+        protected: String,
+        continuation: Option<super::super::owner_scoped::advance::AdvanceReady>,
+    },
+    ScopedAdvanceReady { target: ContextRef3, request: String },
+    ScopedAdvancePacket {
+        target: ContextRef3,
+        offer: wire::ScopedPairOffer,
+        prepared: Option<super::super::owner_scoped::advance::PreparedAdvanceOffer>,
+        completed: Option<super::super::owner_scoped::advance::CompletedPermission>,
+        continuation: Option<super::super::owner_scoped::advance::CompletedPermission>,
+        ticket: String, sender: String, recipient: String, content: String,
+    },
+    ScopedAdvanceFinish { target: ContextRef3, request: String, peer: super::super::owner_scoped::advance::AdvanceReady },
+    ScopedAdvanceRenewPermission { target: ContextRef3, draft: super::super::owner_scoped::advance::AdvanceDraftBasis },
+    ScopedAdvanceStatus { target: ContextRef3, request: String },
+    ScopedRecovery { request: String, action: super::super::scoped_recovery::Operation, sealed: String },
+    ScopedRecoveryStatus { request: String },
     ChannelCreate { request: String, title: String },
     ChannelPublish {
         group: String, audience: kilogram_protocol::channels_v1::Audience,
@@ -40,8 +114,16 @@ enum Command {
     GroupRevisionTarget { group: String, head: kilogram_protocol::groups_v1::Head, event: String },
     GroupRevisionAudit { group: String, event: String },
     GroupCreate { request: String, title: String },
+    ScopedRoomCreate { request: String, title: String, channel: bool },
     GroupInvite { group: String, head: kilogram_protocol::groups_v1::Head, target: ContextRef3 },
     GroupJoin { group: String, head: kilogram_protocol::groups_v1::Head, invitation: String, accept: bool },
+    ScopedRoomAccept { group: String, head: kilogram_protocol::groups_v1::Head, candidate: String },
+    ScopedRoomBind { group: String, head: kilogram_protocol::groups_v1::Head, member: String, target: ContextRef3 },
+    ScopedRoomConfirmBind { group: String, head: kilogram_protocol::groups_v1::Head, request: String },
+    ScopedDisclosureView { target: ContextRef3 },
+    ScopedDisclosureCapture { target: ContextRef3, choices: [super::super::scoped_disclosure::Selector; 2], request: String },
+    ScopedDisclosureSend { target: ContextRef3, choices: [super::super::scoped_disclosure::Selector; 2], captured: wire::ScopedLinkIntent },
+    ScopedDisclosureConfirm { target: ContextRef3, offer: String },
     GroupSend { group: String, head: kilogram_protocol::groups_v1::Head, request: String, text: String },
     GroupRequest { group: String, head: kilogram_protocol::groups_v1::Head, request: String, text: String },
     GroupLeave { group: String, head: kilogram_protocol::groups_v1::Head },
@@ -113,11 +195,16 @@ enum Command {
     ContextStatus {
         target: ContextRef3,
     },
+    ContextStatuses {
+        targets: Vec<ContextRef3>,
+    },
     Send {
         target: ContextRef3,
         request: String,
         text: String,
+        captured_peer: Option<String>,
     },
+    ScopedSendCheck { target: ContextRef3, captured_peer: String, request: Option<String> },
     Request {
         target: ContextRef3,
         request: String,
@@ -137,6 +224,11 @@ enum Command {
         target: ContextRef3,
         completed: Option<String>,
     },
+    HistoryFollow {
+        target: ContextRef3,
+        completed: String,
+        projected: bool,
+    },
     HistoryPoint {
         target: ContextRef3,
         event: String,
@@ -149,6 +241,10 @@ enum Command {
         raw: String,
     },
     ImportAuthority {
+        raw: String,
+    },
+    ImportScopedAuthority {
+        target: ContextRef3,
         raw: String,
     },
     Continuity {
@@ -265,7 +361,7 @@ fn commit_pair(
         owner.needs_reopen = true;
     }
     result?;
-    owner.enabled = (0..owner.repository.context_ids()?.len() as u8).collect();
+    owner.refresh_registered_contexts()?;
     owner.catalogue_changes.send_replace(());
     Ok(json!({"generation":owner.repository.generation(),"operation":operation}))
 }
@@ -342,7 +438,7 @@ fn status(owner: &mut owner::Owner2, c: u8) -> Result<Json> {
     } else {
         false
     };
-    let path = owner.leases[usize::from(c)]
+    let path = owner.leases[context_index(c)]
         .as_ref()
         .filter(|_| connected)
         .and_then(|lease| {
@@ -359,10 +455,14 @@ fn status(owner: &mut owner::Owner2, c: u8) -> Result<Json> {
         });
     let permission = wire::ParsedConsent2::parse(&s.spec.consent)?;
     let (not_before, expires) = permission.interval();
+    let legacy_retained = owner.repository.legacy_originals_closed(c, s.head.role)?;
+    let accepts_originals = current.is_ok() && !legacy_retained && !s.scoped_advance_pending;
     let (waiting_revisions, unavailable_revisions) = owner.repository.revision_counts(db::revisions::Location::Contact(c))?;
     Ok(
         json!({"installed":true,"history_ready":history_ready,"context":hex(&s.head.context),"role":s.head.role,"active":s.head.active,"phase":s.head.phase,
         "connected":connected,"permission_current":current.is_ok(),"permission_error":current.err().map(|e|format!("{e:#}")),
+        "identity_mode":if db::scoped_context_index(c).is_some() { "scoped" } else { "legacy" },
+        "accepts_originals":accepts_originals,"legacy_retained":legacy_retained,
         "counts":counts,"selected_route":path,"native_generation":s.head.native_generation,
         "waiting_revisions":waiting_revisions,"unavailable_revisions":unavailable_revisions,
         "consent":hex(&permission.reference()),"not_before":not_before,"expires":expires,"generation":s.head.generation}),
@@ -531,6 +631,128 @@ fn execute(
             }
             group_layout_json(owner.repository.revisions_layout()?)
         }
+        Command::ScopedIdentityLayout => group_layout_json(owner.repository.scoped_identity_layout()?),
+        Command::InitializeScopedIdentity { token } => {
+            ensure!(!owner.account_network_requested, "Scoped identity conversion at account startup only");
+            let header = Profile::read_header(&doc.home)?.scoped_identity.context("Missing scoped identity initialization")?;
+            ensure!(!header.ready && header.token == token, "Exact scoped identity initialization token");
+            let upgrade = groups_upgrade(&header)?;
+            if owner.repository.scoped_identity_layout()?.upgrade.as_ref() != Some(&upgrade) {
+                commit_pair(owner, &token, Some(header.source_generation), db::AccountOperation::InitializeScopedIdentity(upgrade))?;
+            }
+            group_layout_json(owner.repository.scoped_identity_layout()?)
+        }
+        Command::ScopedCutoverStatus { target } => {
+            let target = reference(&target)?;
+            let Some(status) = owner.repository.scoped_cutover_read(target)? else {
+                if let Some(terminal) = owner.repository.retired_scoped_cutover(target)? {
+                    return Ok(json!({
+                        "state":"refused", "intent":hex(&terminal.intent.digest()?),
+                        "contexts":terminal.intent.scoped_wire.map(|wire| hex(&wire)),
+                        "local":terminal.local, "peer":terminal.peer,
+                    }));
+                }
+                return Ok(json!({"state":"absent"}));
+            };
+            Ok(json!({
+                "state": if status.ready { "ready" } else { "prepared" },
+                "intent": hex(&status.intent.digest()?),
+                "contexts": status.intent.scoped_wire.map(|wire| hex(&wire)),
+                "local": status.local, "peer": status.peer,
+            }))
+        }
+        Command::PrepareScopedPair { generation, operation, preparation, sealed } => {
+            let sealed = kilogram_first_dialog::artifact::unhex(&sealed, 4096)?;
+            owner.prepare_scoped_pair(preparation, &sealed, generation, parse_id(&operation)?)?;
+            Ok(json!({"state":"prepared"}))
+        }
+        Command::InstallScopedPair { generation, operation, install } => {
+            owner.install_scoped_pair(install, generation, parse_id(&operation)?)?;
+            Ok(json!({"state":"ready"}))
+        }
+        Command::ScopedCutoverDecide { target, intent, decline } => {
+            let decision = owner.decide_scoped_cutover(reference(&target)?, parse_id(&intent)?, decline)?;
+            Ok(json!({"decision":decision}))
+        }
+        Command::ScopedCutoverImport { target, intent, decision } => {
+            owner.import_peer_scoped_cutover(reference(&target)?, parse_id(&intent)?, decision)?;
+            Ok(json!({"imported":true}))
+        }
+        Command::ScopedCutoverRetire { target, intent } => {
+            owner.retire_scoped_cutover(reference(&target)?, parse_id(&intent)?)?;
+            Ok(json!({"state":"refused"}))
+        }
+        Command::ScopedCutoverLocators { target, intent, locators } => {
+            let target = reference(&target)?;
+            let current = owner.repository.scoped_cutover_read(target)?.context("No scoped cutover")?;
+            ensure!(current.ready && current.intent.digest()? == parse_id(&intent)?, "Scoped locator cutover changed");
+            import_scoped_locators(owner, target.relationship, current.intent.scoped_wire, locators)?;
+            Ok(json!({"imported":true}))
+        }
+        Command::ScopedDirectLocators { relationship, scope, locators } => {
+            let card = parse_id(&relationship)?;
+            let scope = parse_id(&scope)?;
+            let pair = owner.repository.scoped_pairs()?.into_iter().find(|pair| {
+                pair.ready && pair.address.card == card && pair.address.scope.id == scope
+            }).context("Scoped locator relationship changed")?;
+            import_scoped_locators(owner, card, pair.address.wire, locators)?;
+            Ok(json!({"imported":true}))
+        }
+        Command::ScopedAdvanceOffer { target, request, counterpart, renew_permission } => {
+            let prepared = owner.prepare_advance_offer(&doc.public.account_root_dir, reference(&target)?,
+                group_request_id(&request)?, counterpart, renew_permission)?;
+            Ok(serde_json::to_value(prepared)?)
+        }
+        Command::ScopedAdvanceInspect { target, counterpart } => {
+            let (devices, role) = owner.inspect_advance_offer(reference(&target)?, &counterpart)?;
+            Ok(json!({"devices":devices.map(|device|hex(&device)),"role":role}))
+        }
+        Command::ScopedAdvanceScope { target } => {
+            let basis = owner.repository.scoped_permission_basis(reference(&target)?)?;
+            Ok(json!({"scope":hex(&basis.scope.id)}))
+        }
+        Command::ScopedAdvanceApprove { target, prepared, counterpart, displayed } => {
+            let approval = owner.approve_advance_offer(&doc.public.account_root_dir, reference(&target)?,
+                &prepared, &counterpart, parse_id(&displayed)?)?;
+            Ok(serde_json::to_value(approval)?)
+        }
+        Command::ScopedAdvanceRound { target, draft, endpoints, binding, locators, own, remote, protected, continuation } => {
+            let [a, b] = endpoints.each_ref().map(|value| parse_id(value));
+            let [first, second] = locators.each_ref().map(|value| parse_id(value));
+            let protected = zeroize::Zeroizing::new(kilogram_first_dialog::artifact::unhex(&protected, 96 * 1024)?);
+            let result = owner.advance_round(&doc.public.account_root_dir, reference(&target)?, &draft,
+                [a?, b?], parse_id(&binding)?, [first?, second?], own, &remote, &protected, continuation.as_ref())?;
+            Ok(json!({"own":result.own,"protected":hex(&result.protected),"staged":result.staged}))
+        }
+        Command::ScopedAdvanceReady { target, request } => {
+            Ok(serde_json::to_value(owner.scope_advance_ready(reference(&target)?, group_request_id(&request)?)?)?)
+        }
+        Command::ScopedAdvancePacket { target, offer, prepared, completed, continuation, ticket, sender, recipient, content } => {
+            let proof = owner.scope_advance_packet(reference(&target)?, &offer, prepared.as_ref(), completed.as_ref(), continuation.as_ref(), parse_id(&ticket)?,
+                parse_id(&sender)?, parse_id(&recipient)?, parse_id(&content)?)?;
+            Ok(serde_json::to_value(proof)?)
+        }
+        Command::ScopedAdvanceFinish { target, request, peer } => {
+            owner.scope_advance_finish(reference(&target)?, group_request_id(&request)?, peer)?;
+            Ok(json!({"state":"changed"}))
+        }
+        Command::ScopedAdvanceRenewPermission { target, draft } => {
+            owner.renew_scoped_permission(reference(&target)?, &draft)?;
+            Ok(json!({"state":"renewed"}))
+        }
+        Command::ScopedAdvanceStatus { target, request } => {
+            let target = reference(&target)?;
+            let request = group_request_id(&request)?;
+            let changed = owner.repository.scoped_advance_outcome(target)? == Some(request);
+            let staged = !changed && owner.repository.pending_scoped_advance(target)?
+                .is_some_and(|stage| stage.authorization.claim().request == request);
+            Ok(json!({"state": if changed { "changed" } else if staged { "staged" } else { "absent" }}))
+        }
+        Command::ScopedRecovery { request, action, sealed } => {
+            let sealed = kilogram_first_dialog::artifact::unhex(&sealed, 8192)?;
+            owner.begin_scoped_recovery(doc, parse_id(&request)?, action, &sealed)
+        }
+        Command::ScopedRecoveryStatus { request } => owner.scoped_recovery_status(parse_id(&request)?),
         Command::Groups => owner.group_view(),
         Command::GroupHistory { group, before } => owner.group_page(parse_id(&group)?, before.as_deref().map(parse_id).transpose()?),
         Command::GroupRevision { group, head, revision } => {
@@ -560,6 +782,12 @@ fn execute(
             let group = owner.create_group(group_request_id(&request)?, title)?;
             Ok(json!({"group":hex(&group)}))
         }
+        Command::ScopedRoomCreate { request, title, channel } => {
+            use kilogram_protocol::channels_v1::Kind;
+            let kind = if channel { Kind::Channel } else { Kind::Group };
+            let group = owner.create_scoped_room(&doc.public.account_root_dir, group_request_id(&request)?, title, kind)?;
+            Ok(json!({"group":hex(&group)}))
+        }
         Command::ChannelCreate { request, title } => {
             let id = owner.create_channel(group_request_id(&request)?, title)?;
             Ok(json!({"group":hex(&id)}))
@@ -582,7 +810,39 @@ fn execute(
             Ok(json!({"accepted":true}))
         }
         Command::GroupJoin { group, head, invitation, accept } => {
-            owner.join_group(parse_id(&group)?, head, parse_id(&invitation)?, accept)?;
+            owner.join_room(&doc.public.account_root_dir, parse_id(&group)?, head, parse_id(&invitation)?, accept)?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::ScopedRoomAccept { group, head, candidate } => {
+            owner.accept_scoped_room_candidate(parse_id(&group)?, head, parse_id(&candidate)?)?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::ScopedRoomBind { group, head, member, target } => {
+            let context = resolve(owner, &target)?;
+            owner.propose_scoped_bind(parse_id(&group)?, head, parse_id(&member)?, context)?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::ScopedRoomConfirmBind { group, head, request } => {
+            owner.confirm_scoped_bind(parse_id(&group)?, head, group_request_id(&request)?)?;
+            Ok(json!({"accepted":true}))
+        }
+        Command::ScopedDisclosureView { target } => {
+            let context = owner.repository.resolve_context(db::contacts::ContextRef { relationship: parse_id(&target.relationship)?, context: parse_id(&target.context)? })?;
+            ensure!(db::scoped_context_index(context.ordinal()).is_some(), "Контекстная переписка изменилась");
+            owner.disclosure_view(context.reference())
+        }
+        Command::ScopedDisclosureCapture { target, choices, request } => {
+            let c = resolve(owner, &target)?;
+            Ok(serde_json::to_value(owner.capture_disclosure(c, &choices, group_request_id(&request)?)?)?)
+        }
+        Command::ScopedDisclosureSend { target, choices, captured } => {
+            let c = resolve(owner, &target)?;
+            let offer = owner.send_disclosure(c, &choices, captured)?;
+            Ok(json!({"offer":hex(&offer)}))
+        }
+        Command::ScopedDisclosureConfirm { target, offer } => {
+            let c = resolve(owner, &target)?;
+            owner.confirm_disclosure(c, parse_id(&offer)?)?;
             Ok(json!({"accepted":true}))
         }
         Command::GroupSend { group, head, request, text } => {
@@ -678,6 +938,11 @@ fn execute(
         }
         Command::NetworkStart => {
             let profile = Profile::read_header(&doc.home)?;
+            match (profile.scoped_identity.as_ref(), owner.repository.scoped_identity_layout().ok().and_then(|layout| layout.upgrade)) {
+                (Some(scoped), Some(marker)) => ensure!(scoped.ready && groups_upgrade(scoped)? == marker, "Scoped identity profile has not reached Ready"),
+                (None, None) => (),
+                _ => anyhow::bail!("Scoped identity profile/DB fence mismatch"),
+            }
             match (profile.revisions.as_ref(), owner.repository.revisions_layout().ok().and_then(|layout| layout.upgrade)) {
                 (Some(revisions), Some(marker)) => ensure!(revisions.ready && groups_upgrade(revisions)? == marker, "Message revisions profile has not reached Ready"),
                 (None, None) => (),
@@ -721,10 +986,17 @@ fn execute(
                     "active":r.active,"irreversible":r.irreversible,"retired":r.retired,"approved":pair.approved,
                     "metadata_hash":metadata_hash(&bytes),"metadata_length":bytes.len()}));
             }
+            let scoped = owner.repository.scoped_pairs()?.into_iter().map(|pair| json!({
+                "relationship": hex(&pair.address.card), "contexts": pair.address.wire.map(|wire| hex(&wire)),
+                "scope": hex(&pair.address.scope.id), "incarnation":hex(&pair.address.scope.incarnation),
+                "ready":pair.ready, "authority_changed":pair.authority_changed,
+                "own":hex(&pair.local_authority), "peer":hex(&pair.peer_authority),
+                "peer_device":hex(&pair.peer_device), "peer_certificate":hex(&pair.peer_certificate),
+            })).collect::<Vec<_>>();
             Ok(
                 json!({"version":3,"pid":std::process::id(),"instance":hex(&instance),"account":hex(&p.account),"incarnation":hex(&p.incarnation),
                 "claim":hex(&p.claim),"device":hex(&p.enrollment.device),"certificate":hex(&wire::hash(b"",&p.enrollment.certificate)),
-                "generation":owner.repository.generation(),"pairs":pairs,"network_ready":owner.endpoint.is_some(),"network_requested":owner.account_network_requested,"network_waiting":owner.account_network_waiting,"resources":owner.resources.snapshot(),"window":owner.window.account_snapshot()}),
+                "generation":owner.repository.generation(),"pairs":pairs,"scoped_pairs":scoped,"network_ready":owner.endpoint.is_some(),"network_requested":owner.account_network_requested,"network_waiting":owner.account_network_waiting,"resources":owner.resources.snapshot(),"window":owner.window.account_snapshot()}),
             )
         }
         Command::Metadata {
@@ -955,17 +1227,53 @@ fn execute(
             let c = resolve(owner, &target)?;
             status(owner, c)
         }
+        Command::ContextStatuses { targets } => {
+            ensure!((1..=4).contains(&targets.len()), "Context status batch cap");
+            let mut rows = Vec::with_capacity(targets.len());
+            for target in targets {
+                let context = resolve(owner, &target)?;
+                rows.push(status(owner, context)?);
+            }
+            Ok(json!(rows))
+        }
+        Command::ScopedSendCheck { target, captured_peer, request } => {
+            let c = resolve(owner, &target)?;
+            ensure!(db::scoped_context_index(c).is_some(), "Expected a scoped conversation");
+            if let Some(request) = request {
+                let request = group_request_id(&request)?;
+                if owner.repository.request(c, request)?.is_some() {
+                    return Ok(json!("request_known"));
+                }
+                if owner.repository.request(c ^ 1, request)?.is_some() {
+                    return Ok(json!("context_conflict"));
+                }
+            }
+            let captured_peer = parse_id(&captured_peer)?;
+            let (snapshot, _) = owner.require(c, false)?;
+            ensure!(
+                !snapshot.scoped_advance_pending
+                    && snapshot.profile.peer.as_ref().is_some_and(|peer| peer.certificate == captured_peer),
+                "ScopedCapturedPeerChanged"
+            );
+            Ok(json!(true))
+        }
         Command::Send {
             target,
             request,
             text,
+            captured_peer,
         } => {
             let c = resolve(owner, &target)?;
+            ensure!(
+                db::scoped_context_index(c).is_some() == captured_peer.is_some(),
+                "Scoped send needs the captured peer binding"
+            );
             let bytes = kilogram_first_dialog::artifact::unhex(&request, 16)?;
             let id = bytes
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("Request ID"))?;
-            let receipt = owner.queue(c, id, text)?;
+            let captured_peer = captured_peer.as_deref().map(parse_id).transpose()?;
+            let receipt = owner.queue_with_binding(c, id, text, captured_peer)?;
             Ok(
                 json!({"queue_sequence":receipt.queue_sequence,"event_id":receipt.event.map(|id|hex(&id)),"accepted":true,"target":target}),
             )
@@ -1038,6 +1346,16 @@ fn execute(
                 json!({"context":hex(&position.context),"view":hex(&position.view),"frontiers":position.frontiers,"next":position.next,"cursor":position.cursor.to_base64()}),
             )
         }
+        Command::HistoryFollow { target, completed, projected } => {
+            let context = resolve(owner, &target)?;
+            let completed = db::HistoryCursor::from_base64(&completed)?;
+            let position = owner.repository.history_position(context, Some(&completed))?;
+            if position.next == position.frontiers {
+                return Ok(Json::Null);
+            }
+            let projected = projected && owner.repository.revisions_layout()?.upgrade.is_some();
+            history_response(owner, context, &target, Some(&position.cursor), 8, projected)
+        }
         Command::ExportLocator { target } => {
             let c = resolve(owner, &target)?;
             let (endpoint, address) = owner.endpoint.clone().context("LocatorUnavailable")?;
@@ -1051,6 +1369,11 @@ fn execute(
         }
         Command::ImportAuthority { raw } => {
             owner.import_authority(kilogram_first_dialog::artifact::unhex(&raw, 16 * 1024)?)?;
+            Ok(json!({"imported":true}))
+        }
+        Command::ImportScopedAuthority { target, raw } => {
+            owner.import_scoped_authority(reference(&target)?,
+                kilogram_first_dialog::artifact::unhex(&raw, 1024)?)?;
             Ok(json!({"imported":true}))
         }
         Command::Continuity {

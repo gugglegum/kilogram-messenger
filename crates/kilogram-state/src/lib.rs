@@ -18,6 +18,11 @@ pub mod verification_lock;
 
 pub use key_provider::{VaultKeyLoadOutcome, VaultKeyProtection};
 pub use key_recovery::{VaultKeyRecoveryExport, VaultKeyRecoveryImport, VaultRecoveryWitness};
+pub use key_recovery::{
+    SCOPED_BUNDLE_CAP, ScopedRecoveryFiles, ScopedRecoveryKitError, VerifiedScopedRecovery,
+    ScopedRecoveryCompanion, ScopedRecoveryDescriptor, ScopedRecoveryPeerPin,
+    ScopedRecoveryTransition,
+};
 pub use vault::indexed_dialog;
 pub use vault::{
     DeviceIdentityStateRepository, EncryptedStateVault, STATE_VAULT_FILE, STATE_VAULT_KEY_FILE,

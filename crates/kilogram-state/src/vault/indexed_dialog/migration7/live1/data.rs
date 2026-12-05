@@ -21,7 +21,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         let slot = k.slot()?;
         let leaf = self
             .tree
-            .find(slot as u8, self.root.roots[slot], k.bytes)?
+            .find(slot as u16, self.root.roots[slot], k.bytes)?
             .ok_or(Error::Integrity("required L1 ticket leaf"))?;
         if let tree::Body::Leaf { reserved, .. } = leaf.body {
             Ok(reserved)

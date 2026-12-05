@@ -3,7 +3,7 @@ use kilogram_protocol::attachments_v1::{FILE_KIND, FileEvent1, FileScope};
 use kilogram_protocol::revisions_v1 as revisions;
 use kilogram_ratchet::ordered_v2::{self as guard, Seen, SeenObservation};
 use native::Native2;
-use owner::{Owner2, Purpose2};
+use owner::{Owner2, Purpose2, ScopedTextTurn};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
@@ -246,7 +246,7 @@ impl Owner2 {
                 .encrypt(&plain)?
         };
         hooks::after_native_trial(c, self.trial_number())?;
-        let event = wire::sign_event(core, &packet, &self.device)?;
+        let event = wire::sign_event(core, &packet, self.context_device(c)?)?;
         eprintln!(
             "od2_packet_header context={c} encrypt=1 n={} g={} index={} id={}",
             n,
@@ -379,6 +379,16 @@ impl Owner2 {
         request: [u8; 16],
         text: String,
     ) -> Result<db::HistoryRequestOutcome> {
+        self.queue_with_binding(c, request, text, None)
+    }
+
+    pub(super) fn queue_with_binding(
+        &mut self,
+        c: u8,
+        request: [u8; 16],
+        text: String,
+        captured_peer: Option<Id>,
+    ) -> Result<db::HistoryRequestOutcome> {
         let _timing = timing::span(timing::Metric::QueueOperation);
         ensure!(text.len() <= wire::MAX_TEXT, "Text cap");
         ensure!(self.repository.installed(c)?, "NeedHandshake");
@@ -391,6 +401,12 @@ impl Owner2 {
         }
         ensure!(self.enabled.contains(&c), "context is paused");
         ensure!(s.head.phase == 3, "NeedHandshake");
+        if let Some(peer) = captured_peer {
+            ensure!(
+                s.profile.peer.as_ref().is_some_and(|current| current.certificate == peer),
+                "ScopedCapturedPeerChanged"
+            );
+        }
         self.current(&s, now()?)?;
         self.commit(
             &s,
@@ -403,6 +419,9 @@ impl Owner2 {
             Purpose2::Local,
             (0, 0),
         )?;
+        if db::scoped_context_index(c).is_some() {
+            self.scoped_text_turn = Some(ScopedTextTurn::Send(c));
+        }
         Ok(self
             .repository
             .request(c, request)?
@@ -411,7 +430,7 @@ impl Owner2 {
     }
     pub(super) fn materialize(&mut self, c: u8) -> Result<bool> {
         let _timing = timing::span(timing::Metric::MaterializeTurn);
-        ensure!(usize::from(c) < MAX_CONTEXTS, "context slot");
+        ensure!(context_index(c) < MAX_CONTEXTS, "context slot");
         // Root counters are authenticated, generation-coherent and checked for
         // poison. An empty turn has no trial/dispatch needing policy authority.
         if self.repository.counts(c)?.queued == 0 {
@@ -449,6 +468,10 @@ impl Owner2 {
             }
         }
         let count = items.len();
+        if db::scoped_context_index(c).is_some() {
+            s.profile.next_author_sequence.checked_add(count as u64)
+                .context("Scoped author sequence exhausted")?;
+        }
         let Ok(_permit) = self.window.reserve(c, count) else {
             return Ok(false);
         };
@@ -456,9 +479,9 @@ impl Owner2 {
         let mut trial = self.native(c, &s)?;
         ensure!(self.trial_view.is_none(), "nested native batch");
         self.trial_view = Some(TrialView2::new(c));
-        self.stats.ram_refs[usize::from(c)] = count;
-        self.stats.max_ram_refs[usize::from(c)] =
-            self.stats.max_ram_refs[usize::from(c)].max(count);
+        self.stats.ram_refs[context_index(c)] = count;
+        self.stats.max_ram_refs[context_index(c)] =
+            self.stats.max_ram_refs[context_index(c)].max(count);
         let result = (|| -> Result<bool> {
             let mut rows = Vec::with_capacity(count);
             let mut ids = Vec::with_capacity(count);
@@ -488,7 +511,7 @@ impl Owner2 {
                 .native_generation
                 .checked_add(1)
                 .context("native generation")?;
-            let after = trial.seal(&s.profile, &target, &self.encryption)?;
+            let after = trial.seal(&s.profile, &target, self.context_encryption(c)?)?;
             self.stats.max_native_bytes = self.stats.max_native_bytes.max(after.len());
             let hash = wire::hash(b"", &after);
             self.commit(
@@ -511,7 +534,7 @@ impl Owner2 {
             Ok(true)
         })();
         self.trial_view = None;
-        self.stats.ram_refs[usize::from(c)] = 0;
+        self.stats.ram_refs[context_index(c)] = 0;
         result
     }
     pub(super) fn credential(
@@ -561,7 +584,7 @@ impl Owner2 {
         let selected = self.selected(&s)?;
         let event = wire::ParsedEvent2::parse(&raw)?;
         if event.core().kind == revisions::DIRECT_KIND {
-            ensure!(self.leases[usize::from(c)].as_ref().is_some_and(|lease| {
+            ensure!(self.leases[context_index(c)].as_ref().is_some_and(|lease| {
                 super::group_transfer::supports_revisions(&lease.connection)
             }), "Revision requires its negotiated ALPN");
             self.current_revision_support(&s, &current)?;
@@ -615,11 +638,14 @@ impl Owner2 {
             Purpose2::Peer,
             (0, 0),
         )?;
+        if event.core().kind == 3 && db::scoped_context_index(c).is_some() {
+            self.scoped_text_turn = Some(ScopedTextTurn::Receive(c));
+        }
         let pending = self.repository.repair_state(c)?;
-        self.stats.max_pending[usize::from(c)] =
-            self.stats.max_pending[usize::from(c)].max(pending.pending);
+        self.stats.max_pending[context_index(c)] =
+            self.stats.max_pending[context_index(c)].max(pending.pending);
         if head {
-            self.stats.head_repairs[usize::from(c)] += 1;
+            self.stats.head_repairs[context_index(c)] += 1;
             eprintln!(
                 "od2_funded_head context={c} ordinary_pending={} ordinal={} id={}",
                 pending.pending,
@@ -631,9 +657,9 @@ impl Owner2 {
     }
     pub(super) fn drain(&mut self, c: u8) -> Result<bool> {
         let _timing = timing::span(timing::Metric::DrainTurn);
-        ensure!(usize::from(c) < MAX_CONTEXTS, "context slot");
-        let credits = self.repository.credits()?;
-        if credits.pending[usize::from(c)] == 0 && !credits.head_in_use[usize::from(c)] {
+        ensure!(context_index(c) < MAX_CONTEXTS, "context slot");
+        let (pending, head) = self.repository.pending_status(c)?;
+        if pending == 0 && !head {
             return Ok(false);
         }
         let _active_timing = timing::span(timing::Metric::DrainActive);
@@ -720,7 +746,7 @@ impl Owner2 {
                         receiver_cert: own.cert_ref(),
                         receiver_auth: own.reference(),
                     },
-                    &self.device,
+                    self.context_device(c)?,
                 )?;
                 receipt.clone().verify(&verified, &selected, own)?;
                 let (text, attachment, revision) = match body {
@@ -748,7 +774,7 @@ impl Owner2 {
                 .native_generation
                 .checked_add(1)
                 .context("native generation")?;
-            let after = private.seal(&s.profile, &target, &self.encryption)?;
+            let after = private.seal(&s.profile, &target, self.context_encryption(c)?)?;
             self.stats.max_native_bytes = self.stats.max_native_bytes.max(after.len());
             let hash = wire::hash(b"", &after);
             self.commit(
@@ -805,7 +831,7 @@ impl Owner2 {
             Purpose2::Peer,
             (0, 0),
         )?;
-        if let Some(lease) = self.leases[usize::from(c)].take() {
+        if let Some(lease) = self.leases[context_index(c)].take() {
             lease.invalidate();
         }
         Ok(())

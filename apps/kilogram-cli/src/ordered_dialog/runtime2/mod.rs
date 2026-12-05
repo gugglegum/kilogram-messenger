@@ -7,7 +7,20 @@ use anyhow::{Context, Result, ensure};
 use kilogram_protocol::ordered_dialog_v2 as wire;
 use kilogram_state::indexed_dialog as db;
 use wire::{Id, Value, a, b, opt, u};
-const MAX_CONTEXTS: usize = db::contacts::MAX_CONTEXTS;
+const MAX_CONTEXTS: usize = 2 * db::contacts::MAX_CONTEXTS;
+fn context_index(context: u8) -> usize {
+    if let Some(scoped) = db::scoped_context_index(context) {
+        db::contacts::MAX_CONTEXTS + scoped
+    } else if usize::from(context) < db::contacts::MAX_CONTEXTS {
+        usize::from(context)
+    } else {
+        MAX_CONTEXTS
+    }
+}
+
+fn logical_context_index(context: u8) -> usize {
+    db::scoped_context_index(context).unwrap_or(usize::from(context))
+}
 pub mod admin;
 pub mod account;
 mod admission;
@@ -32,6 +45,10 @@ mod lan_runtime;
 mod native;
 mod network;
 pub mod owner;
+pub(crate) mod owner_scoped;
+pub(crate) mod scoped_recovery;
+mod scoped_rooms;
+pub(crate) mod scoped_disclosure;
 mod policy;
 mod public_import;
 mod resources;
@@ -53,6 +70,10 @@ pub fn now() -> Result<u64> {
         .duration_since(std::time::UNIX_EPOCH)
         .context("ClockBlocked")?
         .as_secs())
+}
+
+pub(crate) fn scoped_advance_held(phase: &str) -> Result<bool> {
+    Ok(hooks::load()?.scoped_advance_hold.as_deref() == Some(phase))
 }
 fn auth(xs: &[&wire::RootVerifiedCredential]) -> Vec<db::HistoryAuth> {
     xs.iter()

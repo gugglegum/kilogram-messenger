@@ -33,7 +33,7 @@ struct Shared {
 }
 enum Action {
     Reconcile,
-    Register(Vec<ContextBinding>),
+    Register(Vec<ContextBinding>, Option<BTreeSet<String>>),
     Load(String),
     Prepare {
         relationship: String,
@@ -140,6 +140,8 @@ impl Service {
                 loading: true,
                 observation: 0,
                 generation: 0,
+                context_capacity: LEGACY_DIRECT_DRAFTS,
+                original_relationships: vec![],
                 slots: vec![],
                 groups: vec![],
                 revisions: vec![],
@@ -273,7 +275,13 @@ impl Handle {
         Ok(Ticket { receiver })
     }
     pub fn begin_flush(&self, expected: Vec<(Option<ContextBinding>, Stamp)>) -> Result<Ticket> {
-        ensure!(expected.len() <= 9, "Draft flush capacity");
+        let snapshot = self
+            .shared
+            .snapshot
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Черновики заняты; повторите сохранение"))?;
+        ensure!(expected.len() <= snapshot.context_capacity + 1, "Draft flush capacity");
+        drop(snapshot);
         self.begin(Action::Flush(expected))
     }
     /// One render-safe admission of the complete close/save-now snapshot. No
@@ -281,9 +289,8 @@ impl Handle {
     /// Backpressure refuses BEFORE modifying the desired mailbox; a successful
     /// ticket still requires the ordinary worker's protected flush/readback.
     pub fn begin_flush_edits(&self, edits: Vec<Edit>) -> Result<Ticket> {
-        ensure!(edits.len() <= 9, "Draft flush capacity");
         let mut keys = BTreeSet::new();
-        {
+        let capacity = {
             let snapshot = self
                 .shared
                 .snapshot
@@ -293,6 +300,8 @@ impl Handle {
                 snapshot.available,
                 "Черновики недоступны; сохранение не подтверждено"
             );
+            let capacity = snapshot.context_capacity + 1;
+            ensure!(edits.len() <= capacity, "Draft flush capacity");
             for edit in &edits {
                 ensure!(
                     edit.text.len() <= BODY_CAP && keys.insert(edit.key().to_owned()),
@@ -306,14 +315,15 @@ impl Handle {
                     "Draft binding/epoch changed"
                 );
             }
-        }
+            capacity
+        };
         let mut mailbox = self
             .shared
             .mailbox
             .try_lock()
             .map_err(|_| anyhow::anyhow!("Сохранение занято; текст пока только в окне"))?;
         keys.extend(mailbox.edits.keys().cloned());
-        ensure!(keys.len() <= 9, "Draft mailbox capacity");
+        ensure!(keys.len() <= capacity, "Draft mailbox capacity");
         for edit in &edits {
             if let Some(prior) = mailbox.edits.get(edit.key()) {
                 ensure!(
@@ -375,6 +385,13 @@ impl Handle {
     }
     pub fn snapshot(&self) -> Option<Snapshot> {
         self.shared.snapshot.lock().ok().map(|s| s.clone())
+    }
+
+    pub(super) fn idle_relationship(&self, relationship: &str) -> bool {
+        self.shared.snapshot.try_lock().is_ok_and(|snapshot| {
+            snapshot.available && !snapshot.loading && snapshot.problem.is_none()
+                && !snapshot.original_relationships.iter().any(|original| original == relationship)
+        })
     }
     pub fn initialize_groups(&self, migration: String) -> Result<()> {
         self.call(Action::InitializeGroups(migration)).map(|_| ())
@@ -438,7 +455,7 @@ impl Handle {
             text,
         };
         let key = edit.key().to_owned();
-        {
+        let capacity = {
             let snapshot = self
                 .shared
                 .snapshot
@@ -451,14 +468,15 @@ impl Handle {
                     && slot.stamp.slot == stamp.slot,
                 "Draft binding/epoch changed"
             );
-        }
+            snapshot.context_capacity + 1
+        };
         let mut m = self
             .shared
             .mailbox
             .try_lock()
             .map_err(|_| anyhow::anyhow!("Сохранение занято; текст пока только в окне"))?;
         ensure!(
-            m.edits.contains_key(&key) || m.edits.len() < 9,
+            m.edits.contains_key(&key) || m.edits.len() < capacity,
             "Draft mailbox capacity"
         );
         if let Some(prior) = m.edits.get(&key) {
@@ -478,7 +496,11 @@ impl Handle {
         Ok(())
     }
     pub fn register(&self, bindings: Vec<ContextBinding>) -> Result<()> {
-        self.call(Action::Register(bindings)).map(|_| ())
+        self.call(Action::Register(bindings, None)).map(|_| ())
+    }
+
+    pub fn register_scoped(&self, bindings: Vec<ContextBinding>, scoped_contexts: BTreeSet<String>) -> Result<()> {
+        self.call(Action::Register(bindings, Some(scoped_contexts))).map(|_| ())
     }
     pub fn flush(&self) -> Result<()> {
         self.call(Action::Flush(vec![])).map(|_| ())
@@ -559,6 +581,8 @@ fn publish(
             loading: false,
             observation: 0,
             generation: w.doc.generation,
+            context_capacity: w.doc.direct_draft_limit(),
+            original_relationships: w.doc.originals.keys().cloned().collect(),
             slots: w.doc.slots.values().cloned().collect(),
             groups: w.doc.groups.iter().flat_map(|groups| groups.slots.values().cloned()).collect(),
             revisions: w.doc.revisions.iter().flat_map(|revisions| revisions.slots.values().cloned()).collect(),
@@ -569,6 +593,8 @@ fn publish(
             loading: false,
             observation: 0,
             generation: 0,
+            context_capacity: LEGACY_DIRECT_DRAFTS,
+            original_relationships: vec![],
             slots: vec![],
             groups: vec![],
             revisions: vec![],
@@ -859,9 +885,15 @@ fn run(
                 }
                 Ok(Reply::Intent(w.doc.originals.get(&rel).cloned()))
             }
-            Action::Register(bindings) => {
-                ensure!(bindings.len() <= 8, "Draft context capacity");
+            Action::Register(bindings, scoped) => {
+                if scoped.is_some() {
+                    let header = crate::account::Profile::read_header(&w.doc.binding.home)?;
+                    ensure!(header.scoped_identity.as_ref().is_some_and(|marker| marker.ready),
+                        "Scoped draft layout is not Ready");
+                }
                 w.update(|doc| {
+                    if scoped.is_some() { doc.version = 2; }
+                    ensure!(bindings.len() <= doc.direct_draft_limit(), "Draft context capacity");
                     for binding in bindings {
                         binding.validate()?;
                         ensure!(
@@ -869,14 +901,25 @@ fn run(
                                 && binding.incarnation == doc.binding.incarnation,
                             "Draft context owner"
                         );
-                        if let Some(old) = doc.slots.get(&binding.context) {
-                            ensure!(
-                                old.binding.as_ref() == Some(&binding),
-                                "Dormant draft belongs to another peer/context"
-                            );
+                        if let Some(old) = doc.slots.get_mut(&binding.context) {
+                            if old.binding.as_ref() == Some(&binding) {
+                                continue;
+                            }
+                            let advances = scoped.as_ref().is_some_and(|contexts| contexts.contains(&binding.context))
+                                && old.binding.as_ref().is_some_and(|previous| previous.same_conversation(&binding));
+                            ensure!(advances, "Dormant draft belongs to another peer/context");
+                            let context = kilogram_runtime_ipc::ordered2::id(&binding.context)?;
+                            if doc.originals.values().any(|original| original.context == context) {
+                                // The original still owns the former binding and its stamp.
+                                continue;
+                            }
+                            old.stamp.revision = old.stamp.revision.checked_add(1).context("Draft revision exhausted")?;
+                            old.stamp.slot = token()?;
+                            old.binding = Some(binding);
+                            old.clear = None;
                             continue;
                         }
-                        ensure!(doc.slots.len() < 9, "Preserved draft capacity reached");
+                        ensure!(doc.slots.len() <= doc.direct_draft_limit(), "Preserved draft capacity reached");
                         doc.slots.insert(
                             binding.context.clone(),
                             Slot {

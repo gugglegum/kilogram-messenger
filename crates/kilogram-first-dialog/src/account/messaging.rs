@@ -19,9 +19,20 @@ pub struct AccountMessenger {
     runtime: ScopedRuntime,
     recovery: Recovery,
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScopedDirectContact {
+    pub relationship: String,
+    pub scope: String,
+    pub incarnation: String,
+    pub contexts: [String; 2],
+    pub peer_authority: String,
+    pub peer_device: String,
+    pub peer_certificate: String,
+}
 struct ScopedRuntime {
     client: Client3,
     targets: [ContextRef3; 2],
+    captured_peer: Option<String>,
 }
 fn unavailable(error: anyhow::Error) -> MessageError2 {
     if format!("{error:#}").contains("RequestIdConflict") {
@@ -43,15 +54,34 @@ impl ScopedRuntime {
 impl SendRuntime for ScopedRuntime {
     fn check_send(&mut self, slot: u8) -> std::result::Result<(), MessageError2> {
         let target = self.target(slot).map_err(|_| MessageError2::InvalidInput)?;
+        if let Some(peer) = &self.captured_peer {
+            let approved = self.command(json!({"op":"scoped-send-check","target":target,"captured_peer":peer}))?;
+            return if approved == true { Ok(()) } else { Err(MessageError2::Unavailable) };
+        }
         let status = self.command(json!({"op":"context-status","target":target}))?;
         if status["installed"] == true
             && status["active"] == true
             && status["phase"] == 3
             && status["permission_current"] == true
+            && status["accepts_originals"] != false
         {
             Ok(())
         } else {
             Err(MessageError2::Unavailable)
+        }
+    }
+    fn check_new_send(&mut self, slot: u8, request: [u8; 16]) -> Result<(), &'static str> {
+        let Some(peer) = &self.captured_peer else {
+            return crate::send_recovery::check_new_request(self, slot, request);
+        };
+        let target = self.target(slot).map_err(|_| "invalid_context")?;
+        let value = self.command(json!({"op":"scoped-send-check","target":target,
+            "captured_peer":peer,"request":artifact::hex(&request)})).map_err(|_| "send_unavailable")?;
+        match value.as_str() {
+            Some("request_known") => Err("request_known"),
+            Some("context_conflict") => Err("context_conflict"),
+            _ if value == true => Ok(()),
+            _ => Err("send_unavailable"),
         }
     }
     fn lookup(
@@ -97,7 +127,8 @@ impl SendRuntime for ScopedRuntime {
     ) -> std::result::Result<SendReceipt2, MessageError2> {
         let target = self.target(slot).map_err(|_| MessageError2::InvalidInput)?;
         let value = self.command(
-            json!({"op":"send","target":target,"request":artifact::hex(&request),"text":text}),
+            json!({"op":"send","target":target,"request":artifact::hex(&request),"text":text,
+                   "captured_peer":self.captured_peer}),
         )?;
         if value["accepted"] != true {
             return Err(MessageError2::InvalidReply);
@@ -118,6 +149,30 @@ impl SendRuntime for ScopedRuntime {
     }
 }
 impl AccountMessenger {
+    pub fn scoped(
+        contact: &ScopedDirectContact,
+        profile: &Profile3Document,
+        client: Client3,
+        composers: crate::composer::Handle,
+    ) -> Result<Self> {
+        profile.validate()?;
+        let binding = crate::send_intent::Binding::from_scoped(contact, profile)?;
+        let targets = contact.contexts.each_ref().map(|context| ContextRef3 {
+            relationship: contact.relationship.clone(), context: context.clone(),
+        });
+        for target in &targets {
+            target.validate()?;
+        }
+        let mut this = Self {
+            runtime: ScopedRuntime { client, targets, captured_peer: Some(contact.peer_certificate.clone()) },
+            recovery: Recovery::account(Ok(crate::composer::AccountIntentView {
+                handle: composers, relationship: contact.relationship.clone(), binding,
+            })),
+        };
+        this.recovery.refresh(&mut this.runtime);
+        Ok(this)
+    }
+
     pub fn new(
         setup: &Setup,
         relationship: &str,
@@ -162,6 +217,7 @@ impl AccountMessenger {
                 relationship: relationship.into(),
                 context: c.clone(),
             }),
+            captured_peer: None,
         };
         let mut this = Self {
             runtime,
@@ -181,6 +237,10 @@ impl AccountMessenger {
     }
     pub fn refresh(&mut self) {
         self.recovery.refresh(&mut self.runtime);
+    }
+
+    pub fn refresh_for_display(&mut self) {
+        self.recovery.refresh_for_display(&mut self.runtime);
     }
     pub fn request_captured(
         &mut self,

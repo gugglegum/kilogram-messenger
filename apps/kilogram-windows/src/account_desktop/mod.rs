@@ -34,6 +34,7 @@ macro_rules! qualify_widget {
 }
 mod files;
 mod groups;
+mod disclosure;
 mod revisions;
 mod draft_persistence;
 use draft_persistence::DraftAction;
@@ -289,6 +290,16 @@ pub(crate) struct AccountDesktopApp {
     ime: ime::Composition,
     navigation_epoch: u64,
     add_open: bool,
+    scope_invite_open: bool,
+    scope_alias: String,
+    scope_name: String,
+    scope_invitation: Zeroizing<String>,
+    scope_device_invitation: Zeroizing<String>,
+    scope_recovery_open: bool,
+    disclosure: disclosure::Panel,
+    scope_recovery_package: String,
+    scope_recovery_witness: String,
+    scope_recovery_passphrase: Zeroizing<String>,
     add_label: String,
     add_invite: Zeroizing<String>,
     decision_open: bool,
@@ -413,6 +424,16 @@ impl AccountDesktopApp {
             ime: ime::Composition::default(),
             navigation_epoch: 0,
             add_open: false,
+            scope_invite_open: false,
+            scope_alias: String::new(),
+            scope_name: String::new(),
+            scope_invitation: Zeroizing::new(String::new()),
+            scope_device_invitation: Zeroizing::new(String::new()),
+            scope_recovery_open: false,
+            disclosure: disclosure::Panel::default(),
+            scope_recovery_package: String::new(),
+            scope_recovery_witness: String::new(),
+            scope_recovery_passphrase: Zeroizing::new(String::new()),
             add_label: String::new(),
             add_invite: Zeroizing::new(String::new()),
             decision_open: false,
@@ -503,6 +524,9 @@ impl AccountDesktopApp {
                     }
                 }
                 for receipt in &view.receipts {
+                    if receipt.completed {
+                        self.disclosure.completed(receipt.id);
+                    }
                     if !receipt.completed {
                         continue;
                     }
@@ -526,6 +550,8 @@ impl AccountDesktopApp {
                     }
                 }
                 for pending in &view.pending {
+                    let capacity = view.composers.as_ref().map_or(8, |snapshot| snapshot.context_capacity);
+                    let adopt = self.pending.len() < capacity;
                     Self::observe_send(
                         &mut self.pending,
                         &mut self.drafts,
@@ -533,7 +559,7 @@ impl AccountDesktopApp {
                         &pending.state,
                         None,
                         pending.draft_clear_pending,
-                        true,
+                        adopt,
                     );
                 }
                 let active = view.selected.as_ref().map(TargetOffer::key);
@@ -570,7 +596,7 @@ impl AccountDesktopApp {
         let key = reference.context_key();
         // A stored predecessor or a late action receipt is not the current
         // draft's operation. On reopen only an empty slot adopts a projection.
-        if adopt && !pending.contains_key(&key) && pending.len() < 8 {
+        if adopt && !pending.contains_key(&key) {
             pending.insert(
                 key.clone(),
                 SendPresentation::new(reference.clone(), state.clone()),
@@ -713,6 +739,16 @@ impl AccountDesktopApp {
                 if view.contacts.len() >= 4 {
                     ui.small("В этой версии — до4 контактов");
                 }
+                if view.scoped_available {
+                    let invite = ui.add_enabled(!self.closing && (view.contacts.len() < 4 || !view.scoped_invites.is_empty()),
+                        egui::Button::new("Контекстное приглашение"));
+                    qualify_widget!(self, "scope-invite-open", invite);
+                    if invite.clicked() {
+                        self.scope_invite_open = true;
+                        self.add_open = false;
+                        self.input_consumed = true;
+                    }
+                }
                 ui.separator();
                 if let Some(invitation) = &view.invitation {
                     ui.label(format!(
@@ -782,23 +818,28 @@ impl AccountDesktopApp {
                                 conversation.choice.clone(),
                             ));
                             if response.clicked() {
-                            self.groups.reset_selection();
+                                self.groups.reset_selection();
                                 if self.pointer_selected.as_ref() != Some(&key) {
                                     self.choose(&conversation.choice);
                                 }
                                 self.pointer_selected = None;
                             }
-                            if contact.conversations.len() > 1
-                                && (self
-                                    .history
-                                    .get(&contact.conversations[1].choice.key())
-                                    .is_some_and(|h| !h.rows.is_empty())
-                                    || contact.conversations[1].has_history)
-                            {
+                            let extra_conversations = contact.conversations.iter().enumerate()
+                                .skip(1)
+                                .filter(|(_, other)| {
+                                    conversation.scoped || other.has_history || self.history
+                                        .get(&other.choice.key()).is_some_and(|h| !h.rows.is_empty())
+                                })
+                                .collect::<Vec<_>>();
+                            if !extra_conversations.is_empty() {
                                 let extra = ui.collapsing(
-                                    "Дополнительная история",
+                                    if conversation.scoped {
+                                        "Другие переписки с контактом"
+                                    } else {
+                                        "Дополнительная история"
+                                    },
                                     |ui| {
-                                        let second = &contact.conversations[1];
+                                      for (index, second) in extra_conversations {
                                         let key = second.choice.key();
                                         let response = ui
                                             .push_id(
@@ -810,17 +851,22 @@ impl AccountDesktopApp {
                                                             && self
                                                                 .displayed_contacts
                                                                 .contains(&key),
-                                                        egui::Button::new(
-                                                            "Открыть вторую переписку",
-                                                        )
-                                                        .small(),
+                                                        egui::Button::new(if conversation.scoped {
+                                                            safe(second.choice.label())
+                                                        } else {
+                                                            "Открыть вторую переписку".into()
+                                                        }).small().selected(self.active.as_ref() == Some(&key)),
                                                     )
                                                 },
                                             )
                                             .inner;
                                         qualify_widget!(
                                             self,
-                                            format!("secondary:{}", contact.relationship),
+                                            if index == 1 {
+                                                format!("secondary:{}", contact.relationship)
+                                            } else {
+                                                format!("secondary:{}:{index}", contact.relationship)
+                                            },
                                             response
                                         );
                                         if ui.is_rect_visible(response.rect) {
@@ -832,11 +878,13 @@ impl AccountDesktopApp {
                                             second.choice.clone(),
                                         ));
                                         if response.clicked() {
+                                            self.groups.reset_selection();
                                             if self.pointer_selected.as_ref() != Some(&key) {
                                                 self.choose(&second.choice);
                                             }
                                             self.pointer_selected = None;
                                         }
+                                      }
                                     },
                                 );
                                 qualify_widget!(
@@ -964,9 +1012,173 @@ impl AccountDesktopApp {
                 self.group_sidebar(ui);
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.small("E2EE · сообщения на ваших устройствах");
+                    if view.scoped_available {
+                        let recovery = ui.add_enabled(!self.closing, egui::Button::new("Комплект идентичностей").small());
+                        qualify_widget!(self, "scope-recovery-open", recovery);
+                        if recovery.clicked() { self.scope_recovery_open = true; }
+                    }
                 });
             });
         self.contact_rects = rectangles;
+        self.scoped_invitation(ctx, view);
+        self.scoped_recovery(ctx, view);
+    }
+
+    fn scoped_recovery(&mut self, ctx: &egui::Context, view: &AccountView) {
+        let mut open = self.scope_recovery_open;
+        if !open || self.closing { return; }
+        let mut close = false;
+        egui::Window::new("Комплект контекстных идентичностей")
+            .id(egui::Id::new("scope-recovery"))
+            .open(&mut open).collapsible(false).show(ctx, |ui| {
+                ui.small("В комплект входят сведения об идентичностях. Для отправки нужны исходный Vault и авторизованное устройство.");
+                ui.small("Храните файл подтверждения отдельно от комплекта.");
+                let package = ui.text_edit_singleline(&mut self.scope_recovery_package);
+                qualify_widget!(self, "scope-recovery-package", package);
+                ui.small("Полный путь к файлу комплекта");
+                let witness = ui.text_edit_singleline(&mut self.scope_recovery_witness);
+                qualify_widget!(self, "scope-recovery-witness", witness);
+                ui.small("Полный путь к отдельному файлу подтверждения");
+                let pass = ui.add(egui::TextEdit::singleline(&mut *self.scope_recovery_passphrase)
+                    .password(true).hint_text("Пароль комплекта").char_limit(4096));
+                qualify_widget!(self, "scope-recovery-passphrase", pass);
+                let pending = view.scoped_recovery.as_ref().is_some_and(|job| job.state == "pending");
+                let package = PathBuf::from(&self.scope_recovery_package);
+                let witness = PathBuf::from(&self.scope_recovery_witness);
+                let enabled = self.handle.is_some() && !pending && package.is_absolute()
+                    && witness.is_absolute() && package != witness && self.scope_recovery_passphrase.len() >= 16;
+                let (save, check) = ui.horizontal(|ui| {
+                    let save = ui.add_enabled(enabled, egui::Button::new("Сохранить комплект"));
+                    qualify_widget!(self, "scope-recovery-save", save);
+                    let check = ui.add_enabled(enabled, egui::Button::new("Проверить комплект"));
+                    qualify_widget!(self, "scope-recovery-verify", check);
+                    (save.clicked(), check.clicked())
+                }).inner;
+                if (save || check) && let Some(handle) = &self.handle {
+                    let operation = if save { ScopedRecoveryOperation::Export { package, witness } }
+                        else { ScopedRecoveryOperation::Verify { package, witness } };
+                    if let Err(error) = handle.scoped_recovery(operation, self.scope_recovery_passphrase.clone()) {
+                        self.problem = Some(error.to_string());
+                    }
+                    self.scope_recovery_passphrase.zeroize();
+                }
+                if let Some(result) = &view.scoped_recovery {
+                    let message = match result.state.as_str() {
+                        "pending" => "Проверяю комплект…",
+                        "saved" => "Комплект и отдельное подтверждение сохранены",
+                        "verified" => "Комплект совпадает с текущими идентичностями и подтверждением",
+                        "historical" => "Идентичности или номер комплекта изменились. Сохраните и проверьте актуальный комплект.",
+                        "currentness_unconfirmed" => "Актуальность комплекта не подтверждена. Проверьте комплект ещё раз.",
+                        "failed" => "Комплект не прошёл проверку",
+                        "package_saved_witness_unconfirmed" => "Файл комплекта сохранён. Проверьте файл подтверждения отдельно.",
+                        _ => "Операция не подтверждена. Проверьте оба файла.",
+                    };
+                    let notice = ui.label(message);
+                    qualify_widget!(self, "scope-recovery-status", notice);
+                    if let Some(problem) = &result.problem { ui.small(safe(problem)); }
+                }
+                let dismiss = ui.button("Закрыть");
+                qualify_widget!(self, "scope-recovery-close", dismiss);
+                close = dismiss.clicked();
+            });
+        self.scope_recovery_open = open && !close;
+        if !self.scope_recovery_open { self.scope_recovery_passphrase.zeroize(); }
+    }
+
+    fn scoped_invitation(&mut self, ctx: &egui::Context, view: &AccountView) {
+        let mut open = self.scope_invite_open;
+        if !open || self.closing { return; }
+        let mut close = false;
+        let mut action = None;
+        egui::Window::new("Контекстное приглашение").id(egui::Id::new("scoped-contact-form"))
+            .open(&mut open).collapsible(false).resizable(true).show(ctx, |ui| {
+                ui.small("У этой переписки будет отдельный отпечаток. Ваш сетевой адрес может совпадать с другими переписками.");
+                if let Some(problem) = &view.scoped_problem {
+                    ui.colored_label(ui.visuals().warn_fg_color, safe(problem));
+                }
+                let enabled = self.handle.is_some() && view.scoped_problem.is_none();
+                for record in &view.scoped_invites {
+                    ui.push_id(&record.card, |ui| {
+                        ui.label(safe(&record.label));
+                        if record.expired {
+                            ui.small("Срок приглашения истёк");
+                            return;
+                        }
+                        if let Some(link) = view.scoped_link.as_ref().filter(|link| link.card == record.card && link.offer == record.offered) {
+                            let copy = ui.add_enabled(enabled && record.can_copy, egui::Button::new("Скопировать приглашение"));
+                            qualify_widget!(self, format!("scope-invite-copy:{}", record.card), copy);
+                            if copy.clicked() {
+                                #[cfg(debug_assertions)]
+                                let private_channel = self.qualification.as_ref().is_some_and(|q| {
+                                    q.copied(link.text.as_str()); true
+                                });
+                                #[cfg(not(debug_assertions))]
+                                let private_channel = false;
+                                invitation_clipboard(ui.ctx(), link.text.as_str(), private_channel);
+                            }
+                        }
+                        if let Some(name) = &record.peer_name {
+                            ui.label(format!("Имя собеседника · {}", safe(name)));
+                        }
+                        if let Some(peer) = &record.peer {
+                            ui.small("Отпечаток собеседника");
+                            ui.monospace(peer);
+                        }
+                        if let Some(own) = &record.own {
+                            ui.small("Ваш отпечаток для этой переписки");
+                            ui.monospace(own);
+                        }
+                        if record.waiting {
+                            ui.small("Приглашение подтверждено здесь. Ожидается подтверждение собеседника.");
+                        } else if let Some(shown) = &record.intent {
+                            let confirm = ui.add_enabled(enabled, egui::Button::new("Подтвердить отпечатки"));
+                            qualify_widget!(self, format!("scope-invite-confirm:{}", record.card), confirm);
+                            if confirm.clicked() {
+                                action = Some(ScopedInviteAction::Confirm { card: record.card.clone(), shown: shown.clone(), displayed_name: String::new() });
+                            }
+                        } else if record.peer_ready && !record.issuing {
+                            let name_field = ui.add(egui::TextEdit::singleline(&mut self.scope_name).hint_text("Имя для собеседника, если нужно").char_limit(64));
+                            qualify_widget!(self, "scope-invite-reply-name", name_field);
+                            let reply = ui.add_enabled(enabled, egui::Button::new("Продолжить с этим отпечатком"));
+                            qualify_widget!(self, format!("scope-invite-reply:{}", record.card), reply);
+                            if reply.clicked() {
+                                action = Some(ScopedInviteAction::Confirm { card: record.card.clone(), shown: record.offered.clone(), displayed_name: self.scope_name.clone() });
+                            }
+                        } else {
+                            ui.small("Ожидается ответ собеседника");
+                        }
+                    });
+                    ui.separator();
+                }
+                if view.contacts.len() < 4 && view.scoped_invites.iter().all(|record| record.expired) {
+                    let alias = ui.add(egui::TextEdit::singleline(&mut self.scope_alias).hint_text("Локальное имя контакта").char_limit(64));
+                    qualify_widget!(self, "scope-local-label", alias);
+                    let name = ui.add(egui::TextEdit::singleline(&mut self.scope_name).hint_text("Имя для собеседника, если нужно").char_limit(64));
+                    qualify_widget!(self, "scope-invite-name", name);
+                    let link = ui.add(egui::TextEdit::singleline(&mut *self.scope_invitation).hint_text("Полученная ссылка").char_limit(16 * 1024));
+                    qualify_widget!(self, "scope-invite-value", link);
+                    let allowed = enabled && !self.scope_alias.trim().is_empty();
+                    let created = ui.add_enabled(allowed && self.scope_invitation.is_empty(), egui::Button::new("Создать приглашение"));
+                    qualify_widget!(self, "scope-invite-create", created);
+                    let joined = ui.add_enabled(allowed && !self.scope_invitation.is_empty(), egui::Button::new("Проверить приглашение"));
+                    qualify_widget!(self, "scope-invite-join", joined);
+                    if created.clicked() || joined.clicked() {
+                        action = Some(ScopedInviteAction::Start { alias: self.scope_alias.clone(), displayed_name: self.scope_name.clone(),
+                            invitation: joined.clicked().then(|| self.scope_invitation.clone()) });
+                    }
+                }
+                let hide = ui.button("Закрыть");
+                qualify_widget!(self, "scope-invite-close", hide);
+                close = hide.clicked();
+            });
+        if let Some(command) = action && let Some(handle) = &self.handle {
+            match handle.scoped_invite(command) {
+                Ok(_) => { self.scope_invitation.zeroize(); self.scope_alias.clear(); }
+                Err(error) => self.problem = Some(error.to_string()),
+            }
+        }
+        self.scope_invite_open = open && !close;
+        if !self.scope_invite_open { self.scope_invitation.zeroize(); }
     }
     fn chat(&mut self, ctx: &egui::Context, view: &AccountView) {
         egui::CentralPanel::default().show(ctx,|ui|{
@@ -1012,13 +1224,25 @@ impl AccountDesktopApp {
             let context=conversation.choice.draft_binding();
             let draft_binding_matches=!self.drafts.get(&key).is_some_and(|d|d.context.as_ref().is_some_and(|old|*old!=context)||d.reference.as_ref().is_some_and(|r|!r.matches_choice(&conversation.choice)));
             ui.heading(safe(&contact.label));
+            if conversation.scoped {
+                let context_identity = ui.small(format!("Контекстная переписка · отпечаток {}", context.peer_account));
+                qualify_widget!(self,"scoped-fingerprint",context_identity);
+                if contact.conversations.first().is_some_and(|first| first.choice.key() == key) {
+                    self.disclosure_panel(ui, view, file_target.as_ref());
+                    self.scoped_advance(ui, view, contact, file_target.as_ref());
+                }
+            } else if conversation.previous {
+                ui.small("Прежняя переписка · история и ранее отправленные сообщения");
+            } else if view.scoped_available && contact.active && contact.approved && contact.conversations.first().is_some_and(|first| first.choice.key() == key) {
+                self.scoped_upgrade(ui, view, contact, file_target.as_ref());
+            }
             let setup = ui.label(contact.conversation_label(conversation, view.network_waiting));
             qualify_widget!(self,"setup-status",setup);
             if let Some(issue)=&view.network_issue{ui.colored_label(ui.visuals().warn_fg_color,safe(issue));}
             ui.small("История доступна локально. Доставка на устройство не означает прочтение.");
             if conversation.waiting_revisions > 0 { ui.small(format!("Редакции ожидают исходную версию · {}", conversation.waiting_revisions)); }
             if conversation.unavailable_revisions > 0 { ui.small(format!("Редакции сохранены отдельно. Исходная версия недоступна · {}", conversation.unavailable_revisions)); }
-            if conversation.installed && !conversation.permission_is_current() {
+            if conversation.installed && !conversation.permission_is_current() && !conversation.scoped {
                 ui.horizontal(|ui|{ui.label("Разрешение на отправку сейчас недоступно");let renew=ui.push_id(("renew",&key,self.gesture_target.as_ref().map(PresentedTarget::generation)),|ui|ui.button("Посмотреть новые условия")).inner;qualify_widget!(self,"renew",renew);if renew.clicked(){if let(Some(handle),Some(target))=(&self.handle,&self.gesture_target){match handle.renew(target){Ok(_)=>{self.decision_open=true;self.decision=None;self.gesture_decision=None;},Err(e)=>self.problem=Some(e.to_string())}}}});
             }
             let history=self.history.entry(key.clone()).or_default();
@@ -1158,10 +1382,13 @@ impl AccountDesktopApp {
                 ui.horizontal(|ui|{ui.label("Есть текст без адресата");let transfer=ui.push_id(("transfer-unbound",&key,self.unbound.revision,self.gesture_target.as_ref().map(PresentedTarget::generation)),|ui|ui.add_enabled(!self.close_prompt&&!self.closing&&self.draft_action.is_none()&&self.gesture_target.as_ref().is_some_and(|t|t.key()==key),egui::Button::new("Вставить этот черновик сюда"))).inner;qualify_widget!(self,"draft-transfer",transfer);if transfer.clicked(){self.start_transfer(&key);}});
             }
             let target_ready=self.gesture_target.as_ref().is_some_and(|t|t.key()==key) && !self.input_consumed && !self.closing && !self.close_prompt && !self.add_open && !self.help_open && self.problem.is_none() && !(self.decision_open && view.decision.is_some());
-            self.file_controls(ui, file_target.as_ref(), file_view.as_ref(), target_ready);
             let ready=conversation.installed && conversation.queue_ready && conversation.permission_is_current() && !view.network_waiting && !self.ime.waiting() && target_ready && self.draft_action.is_none() && self.pending.get(&key).is_none_or(|s|!s.blocks_new_message());
             if conversation.installed && conversation.permission_is_current() && !conversation.queue_ready {ui.small("Готовлю переписку к первой отправке. Текст остаётся в черновике.");}
-            if !self.drafts.contains_key(&key) && self.drafts.len() >= 8 {ui.colored_label(ui.visuals().warn_fg_color,"Сохранено восемь черновиков. Откройте прежние черновики и явно удалите ненужный; текст не удаляется автоматически.");return;}
+            let context_capacity = view.composers.as_ref().map_or(8, |snapshot| snapshot.context_capacity);
+            if !self.drafts.contains_key(&key) && self.drafts.len() >= context_capacity {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("Достигнут предел черновиков переписок: {context_capacity}."));
+                return;
+            }
             let draft=self.drafts.entry(key.clone()).or_default();
             draft.context=Some(context);
             draft.persistence_expected=view.composers.is_some();
@@ -1182,7 +1409,169 @@ impl AccountDesktopApp {
             ui.small("Enter — отправить · Shift+Enter — новая строка");
             if save{self.save_current_draft(Some(&key));}if discard{self.discard_current_draft(Some(&key));}
             if enter || clicked{self.send();}
+            // Attachment availability changes independently of a text gesture.
+            // Keep the composer and its buttons above the attachment panel.
+            self.file_controls(ui, file_target.as_ref(), file_view.as_ref(), target_ready && !self.input_consumed);
         });
+    }
+
+    fn scoped_advance(&mut self, ui: &mut egui::Ui, view: &AccountView, contact: &ContactView, target: Option<&PresentedTarget>) {
+        let current = view.scoped_advance.as_ref().filter(|record| record.relationship == contact.relationship
+            && target.is_some_and(|target| target.key() == record.context));
+        let panel = ui.collapsing("Устройство и разрешение", |ui| {
+            let enabled = target.is_some() && self.handle.is_some() && !self.closing && !self.close_prompt;
+            if let Some(record) = current {
+                let renewal = record.renew_permission;
+                let status = match record.status {
+                    "complete" if renewal => "Новое разрешение сохранено. Идёт подключение.",
+                    "confirm" if renewal => "Сверьте отпечаток текущего устройства и подтвердите новое разрешение.",
+                    "complete" => "Устройство обновлено. Идёт подключение новой сессии.",
+                    "renew-after-advance" => "Смена устройства завершена. Для отправки нужно новое разрешение.",
+                    "reconciling" => "Завершаю ранее подтверждённую смену устройства. История доступна.",
+                    "waiting-routes" => "Смена устройства сохранена. Ожидаю обновления маршрута собеседника.",
+                    "expired" => "Срок подтверждения истёк. Прежняя история доступна.",
+                    "staged" => "Ожидаю подтверждение готовности от собеседника.",
+                    "preparing" => "Обе стороны готовят новую сессию.",
+                    "confirm" => "Сверьте отпечатки перед подтверждением.",
+                    _ => "Ожидаю ответ собеседника.",
+                };
+                let status = ui.label(status);
+                qualify_widget!(self, "scope-device-status", status);
+                if let Some(former) = &record.former {
+                    ui.small(if renewal { "Текущее устройство" } else { "Прежнее устройство" });
+                    ui.monospace(former);
+                }
+                if !renewal && let Some(successor) = &record.successor {
+                    ui.small("Новое устройство");
+                    ui.monospace(successor);
+                }
+                if let Some(link) = &record.link {
+                    let copy = ui.add_enabled(enabled, egui::Button::new(if renewal {
+                        "Скопировать ссылку для нового разрешения"
+                    } else { "Скопировать ссылку смены устройства" }));
+                    qualify_widget!(self, "scope-device-copy", copy);
+                    if copy.clicked() {
+                        #[cfg(debug_assertions)]
+                        let private_channel = self.qualification.as_ref().is_some_and(|q| { q.copied(link.as_str()); true });
+                        #[cfg(not(debug_assertions))]
+                        let private_channel = false;
+                        invitation_clipboard(ui.ctx(), link.as_str(), private_channel);
+                    }
+                }
+                if let Some(shown) = &record.confirmation {
+                    ui.small("Новое разрешение действует семь дней с создания предложения.");
+                    let approve = ui.add_enabled(enabled, egui::Button::new(if renewal {
+                        "Подтвердить новое разрешение"
+                    } else { "Подтвердить новое устройство" }));
+                    qualify_widget!(self, "scope-device-confirm", approve);
+                    if approve.clicked() {
+                        return Some(ScopedAdvanceAction::Confirm { shown: shown.clone() });
+                    }
+                }
+            }
+            if current.is_some_and(|record| !record.can_start) { return None; }
+            if self.scope_device_invitation.trim().is_empty() {
+                let renew = ui.add_enabled(enabled, egui::Button::new("Запросить новое разрешение"));
+                qualify_widget!(self, "scope-device-renew", renew);
+                if renew.clicked() {
+                    return Some(ScopedAdvanceAction::RenewPermission);
+                }
+            }
+            ui.small("Прежняя история сохраняется. Смена устройства требует согласия собеседника.");
+            let invitation = ui.add_enabled(enabled,
+                egui::TextEdit::singleline(&mut *self.scope_device_invitation).id_salt(("scope-device-invitation", &contact.relationship))
+                    .hint_text("Ссылка от собеседника"));
+            qualify_widget!(self, "scope-device-invitation", invitation);
+            let provided = !self.scope_device_invitation.trim().is_empty();
+            let button = ui.add_enabled(enabled, egui::Button::new(if provided { "Проверить ссылку" } else { "Сменить устройство" }));
+            qualify_widget!(self, "scope-device-start", button);
+            button.clicked().then(|| ScopedAdvanceAction::Start { invitation: provided.then(|| self.scope_device_invitation.clone()) })
+        });
+        qualify_widget!(self, "scope-device-panel", panel.header_response);
+        if let Some(action) = panel.body_returned.flatten()
+            && let (Some(handle), Some(target)) = (&self.handle, target)
+        {
+            match handle.scoped_advance(target, action) {
+                Ok(_) => self.scope_device_invitation.clear(),
+                Err(error) => self.problem = Some(error.to_string()),
+            }
+        }
+    }
+
+    fn scoped_upgrade(&mut self, ui: &mut egui::Ui, view: &AccountView, contact: &ContactView, target: Option<&PresentedTarget>) {
+        let current = view.scoped_upgrades.iter().find(|v| v.card == contact.relationship);
+        let panel = ui.collapsing("Перейти на контекстную идентичность", |ui| {
+            ui.small("Обе стороны подтверждают новые отпечатки. Прежняя переписка и файлы останутся на карточке контакта.");
+            ui.small("Сеть по-прежнему может связать переписки по общему адресу и времени соединения.");
+            let enabled = target.is_some() && self.handle.is_some() && !self.closing && !self.close_prompt;
+            let mut action = None;
+            if let Some(record) = current {
+                if record.expired {
+                    ui.label("Срок предложения истёк");
+                } else if record.reply_needed {
+                    ui.label("Собеседник предложил перейти на контекстную идентичность.");
+                } else if record.displayed.is_none() {
+                    ui.label("Ожидается ответ собеседника");
+                }
+                if let Some(name) = &record.peer_name {
+                    ui.label(format!("Имя в новой переписке · {}", safe(name)));
+                }
+                if let (Some(own), Some(peer)) = (&record.own, &record.peer) {
+                    egui::Grid::new("upgrade-fingerprints").show(ui, |ui| {
+                        ui.label("Ваш прежний отпечаток"); ui.monospace(&record.old_own); ui.end_row();
+                        ui.label("Прежний отпечаток собеседника"); ui.monospace(&record.old_peer); ui.end_row();
+                        ui.label("Ваш новый отпечаток"); ui.monospace(own); ui.end_row();
+                        ui.label("Новый отпечаток собеседника"); ui.monospace(peer); ui.end_row();
+                    });
+                    if let Some(shown) = &record.displayed && !record.waiting {
+                        let button = ui.add_enabled(enabled, egui::Button::new("Подтвердить отпечатки"));
+                        qualify_widget!(self, "scope-confirm", button);
+                        if button.clicked() { action = Some(ScopedUpgradeAction::Confirm { shown: shown.clone() }); }
+                    }
+                }
+                if record.waiting {
+                    ui.small("Отпечатки подтверждены на этом устройстве");
+                }
+                if record.may_seal {
+                    ui.small("Новые сообщения появятся в отдельной переписке после подтверждения перехода обеими сторонами.");
+                    let button = ui.add_enabled(enabled, egui::Button::new("Подтвердить переход"));
+                    qualify_widget!(self, "scope-seal", button);
+                    if button.clicked() { action = Some(ScopedUpgradeAction::Seal { shown: record.offer.clone() }); }
+                }
+                if record.may_decline {
+                    let button = ui.add_enabled(enabled, egui::Button::new("Отказаться от перехода"));
+                    qualify_widget!(self, "scope-decline", button);
+                    if button.clicked() { action = Some(ScopedUpgradeAction::Decline { shown: record.offer.clone() }); }
+                }
+            }
+            if current.is_none_or(|record| record.expired || record.reply_needed) {
+                let id = ui.make_persistent_id(("scoped-display-name", &contact.relationship));
+                let mut name = ui.data_mut(|data| data.get_temp::<String>(id).unwrap_or_default());
+                let name_field = ui.add_enabled(enabled, egui::TextEdit::singleline(&mut name)
+                    .hint_text("Имя для собеседника, если нужно").char_limit(64));
+                qualify_widget!(self, "scope-name", name_field);
+                ui.data_mut(|data| data.insert_temp(id, name.clone()));
+                let response = ui.add_enabled(enabled, egui::Button::new(if current.is_some_and(|v| v.reply_needed && !v.expired) {
+                    "Продолжить с этим собеседником"
+                } else {
+                    "Предложить переход"
+                }));
+                qualify_widget!(self, "scope-propose", response);
+                if response.clicked() {
+                    action = Some(if let Some(pending) = current.filter(|v| v.reply_needed && !v.expired) {
+                        ScopedUpgradeAction::Reply { shown: pending.offer.clone(), name }
+                    } else {
+                        ScopedUpgradeAction::Start { name }
+                    });
+                }
+            }
+            if let (Some(command), Some(target), Some(session)) = (action, target, self.handle.as_ref()) {
+                if let Err(error) = session.scoped_upgrade(target, command) {
+                    self.problem = Some(error.to_string());
+                }
+            }
+        });
+        qualify_widget!(self, "scope-transition", panel.header_response);
     }
     fn add_panel(&mut self, ctx: &egui::Context) {
         if !self.add_open {

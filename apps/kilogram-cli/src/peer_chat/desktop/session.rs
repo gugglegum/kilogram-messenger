@@ -310,6 +310,7 @@ impl AppHandle {
         self.scope(&choice.scope)?;
         self.port.try_update(|s| {
             s.preferred_contact = Some(choice.relationship_key());
+            s.preferred_context = Some(choice.key());
             s.explicit_unbound = false;
         })?;
         // The atomic barrier precedes locks and queue admission, including failure.
@@ -362,6 +363,7 @@ impl AppHandle {
             .checked_add(1)
             .context("View generation exhausted")?;
         state.preferred_contact = Some(contact.relationship.clone());
+        state.preferred_context = None;
         state.explicit_unbound = false;
         state.view.revision = revision;
         drop(state);
@@ -501,6 +503,74 @@ impl AppHandle {
             Some(target.offer.target.clone()),
             String::new(),
         )
+    }
+
+    pub fn scoped_upgrade(&self, target: &PresentedTarget, action: ScopedUpgradeAction) -> Result<u64> {
+        self.scope(&target.offer.scope)?;
+        ensure!(self.ui.prompts.selection.is_current(&target.offer.target), "Переписка изменилась");
+        self.submit(decision::Intent::ScopedUpgrade(action), Some(target.offer.target.clone()), String::new())
+    }
+
+    pub fn scoped_invite(&self, action: ScopedInviteAction) -> Result<u64> {
+        ensure!(self.view().is_some_and(|view| view.lifecycle == Lifecycle::Ready && view.scoped_available),
+            "Контекстные приглашения ещё недоступны");
+        self.submit(decision::Intent::ScopedInvite(action), None, String::new())
+    }
+
+    pub fn scoped_advance(&self, target: &PresentedTarget, action: ScopedAdvanceAction) -> Result<u64> {
+        self.scope(&target.offer.scope)?;
+        ensure!(self.ui.prompts.selection.is_current(&target.offer.target), "Переписка изменилась");
+        self.submit(decision::Intent::ScopedAdvance(action), Some(target.offer.target.clone()), String::new())
+    }
+
+    pub fn scoped_recovery(&self, operation: crate::peer_app::ScopedRecoveryOperation, passphrase: Zeroizing<String>) -> Result<u64> {
+        ensure!(self.view().is_some_and(|view| view.lifecycle == Lifecycle::Ready && view.scoped_available),
+            "Контекстная идентичность ещё недоступна");
+        self.submit(decision::Intent::ScopedRecovery(operation, passphrase), None, String::new())
+    }
+
+    pub fn disclosure_choices(&self) -> Result<Vec<ScopedDisclosureChoice>> {
+        use crate::ordered_dialog::runtime2::scoped_disclosure::Selector;
+        let view = self.view().context("Контакты обновляются")?;
+        let mut choices = Vec::new();
+        for contact in view.contacts {
+            let Some(current) = contact.conversations.first()
+                .filter(|entry| entry.scoped && entry.queue_ready && !entry.previous)
+            else { continue; };
+            choices.push(ScopedDisclosureChoice {
+                label: contact.label,
+                id: current.choice.key(),
+                scope: self.port.scope.clone(),
+                selector: Selector::Direct { target: current.choice.choice.binding.context },
+            });
+        }
+        if let Some(rooms) = self.groups() {
+            for room in rooms.groups.into_iter().filter(|entry| entry.scoped && entry.phase == GroupPhase::Active) {
+                let Some(member) = room.members.iter().find(|member| member.local) else { continue; };
+                choices.push(ScopedDisclosureChoice {
+                    label: room.title,
+                    id: room.id.clone(),
+                    scope: self.port.scope.clone(),
+                    selector: Selector::Room { room: kilogram_runtime_ipc::ordered2::id(&room.id)?,
+                        head: room.head, leaf: kilogram_runtime_ipc::ordered2::id(&member.id)? },
+                });
+            }
+        }
+        Ok(choices)
+    }
+
+    pub fn disclose_identity(&self, target: &PresentedTarget, action: ScopedDisclosureAction) -> Result<u64> {
+        self.scope(&target.offer.scope)?;
+        ensure!(self.ui.prompts.selection.is_current(&target.offer.target), "Переписка изменилась");
+        if let ScopedDisclosureAction::Preview(choices) | ScopedDisclosureAction::Send { choices, .. } = &action {
+            ensure!(choices[0].id != choices[1].id, "Выберите два разных удостоверения");
+            let current = self.disclosure_choices()?;
+            for choice in choices {
+                self.scope(&choice.scope)?;
+                ensure!(current.iter().any(|entry| entry.selector == choice.selector), "Выбранное удостоверение изменилось");
+            }
+        }
+        self.submit(decision::Intent::ScopedDisclosure(action), Some(target.offer.target.clone()), String::new())
     }
     pub fn inspect_send(&self, original: &SendRef, retry: bool) -> Result<u64> {
         self.scope(&original.scope)?;

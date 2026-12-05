@@ -55,6 +55,13 @@ macro_rules! read_work {
     }};
 }
 impl RuntimeRepository {
+    pub fn pending_status(&self, c: u8) -> Result<(u64, bool)> {
+        if self.store.poisoned {
+            return Err(Error::ReopenRequired);
+        }
+        Ok(self.store.root.ledger(c)?.pending_status())
+    }
+
     pub fn counts(&self, c: u8) -> Result<RuntimeCounts> {
         if self.store.poisoned {
             return Err(Error::ReopenRequired);
@@ -72,11 +79,25 @@ impl RuntimeRepository {
             receipts: [count(Namespace::ReceiptA)?, count(Namespace::ReceiptB)?],
         })
     }
-    pub fn repair_state(&self, c: u8) -> Result<RuntimeRepairState> {
+    pub fn repair_state(&mut self, c: u8) -> Result<RuntimeRepairState> {
         if self.store.poisoned {
             return Err(Error::ReopenRequired);
         }
-        Ok(self.store.root.ledger(c)?.runtime_state())
+        let mut state = self.store.root.ledger(c)?.runtime_state();
+        if scoped_contacts::ScopedSlot::from_tag(c).is_none() {
+            return Ok(state);
+        }
+        read_work!(self, w, {
+            let Some(epoch) = w.scoped_active_boundary(c)? else { return Ok(state); };
+            let base = epoch.position(1 - epoch.role, 0)?;
+            let relative = |ordinal: u64| ordinal.checked_sub(base)
+                .ok_or(Error::Integrity("scoped repair position"));
+            state.head = state.head.map(relative).transpose()?;
+            if let Some((id, start, end, available)) = state.grant {
+                state.grant = Some((id, relative(start)?, relative(end)?, available));
+            }
+            Ok(state)
+        })
     }
     pub fn installed(&mut self, c: u8) -> Result<bool> {
         Ok(self.store.get(key(c, b"spec")?)?.is_some())
@@ -136,7 +157,7 @@ impl RuntimeRepository {
             return Err(Error::Integrity("request owner binding"));
         }
         read_work!(self, w, {
-            let receipt = w.runtime_receipt(c, role, row.ordinal)?;
+            let receipt = w.runtime_receipt_at_position(c, role, row.ordinal)?;
             let debt = w.get(Key::ordinal(c, Namespace::Undelivered, row.ordinal)?)?;
             if receipt.is_some() == debt.is_some() {
                 return Err(Error::Integrity("request receipt/debt correspondence"));
@@ -183,7 +204,8 @@ impl RuntimeRepository {
     }
     pub fn source(&mut self, c: u8, role: u8, n: u64) -> Result<Option<RuntimeSource>> {
         read_work!(self, w, {
-            if w.get(history::lane(c, role, n)?)?.is_none() {
+            let position = w.runtime_position(c, role, n)?;
+            if w.get(history::lane(c, role, position)?)?.is_none() {
                 return Ok(None);
             }
             let (e, raw) = w.runtime_event(c, role, n)?;
@@ -226,12 +248,14 @@ impl RuntimeRepository {
             return Err(Error::Bound("debt page"));
         }
         let role = self.snapshot(c)?.head.role;
+        let position = read_work!(self, w, { w.runtime_position(c, role, first) })?;
+        let base = position.checked_sub(first).ok_or(Error::Integrity("runtime debt position"))?;
         let entries = self
             .store
-            .range(Key::ordinal(c, Namespace::Undelivered, first)?, limit)?;
+            .range(Key::ordinal(c, Namespace::Undelivered, position)?, limit)?;
         let mut out = Vec::with_capacity(entries.len());
         for (key, raw) in entries {
-            let n = key.ordinal_value()?;
+            let n = key.ordinal_value()?.checked_sub(base).ok_or(Error::Integrity("runtime debt ordinal"))?;
             let (id, _) = credits::history_ticket(&raw, 3)?;
             let source = self
                 .source(c, role, n)?
@@ -244,8 +268,10 @@ impl RuntimeRepository {
         Ok(out)
     }
     pub fn pending(&mut self, c: u8, n: u64) -> Result<Option<PendingView>> {
+        let role = 1 - self.snapshot(c)?.head.role;
         read_work!(self, w, {
-            let Some(raw) = w.get(Key::ordinal(c, Namespace::Pending, n)?)? else {
+            let position = w.runtime_position(c, role, n)?;
+            let Some(raw) = w.get(Key::ordinal(c, Namespace::Pending, position)?)? else {
                 return Ok(None);
             };
             let pending = credits::pending_view(&raw)?;

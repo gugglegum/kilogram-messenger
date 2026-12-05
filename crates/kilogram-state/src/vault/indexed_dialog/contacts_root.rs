@@ -10,6 +10,7 @@ const HEADER_GROUPS: &[u8; 11] = b"\x0aKGOD2AG\0\x00\x01";
 const HEADER_GROUP_FILES: &[u8; 11] = b"\x0bKGOD2GF\0\x00\x01";
 const HEADER_CHANNELS: &[u8; 11] = b"\x0cKGOD2CH\0\x00\x01";
 const HEADER_REVISIONS: &[u8; 11] = b"\x0dKGOD2RV\0\x00\x01";
+const HEADER_SCOPED: &[u8; 11] = b"\x0eKGOD2SI\0\x00\x01";
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct ContactsRoot {
@@ -26,6 +27,8 @@ pub(super) struct ContactsRoot {
     pub group_file_upgrade: Option<groups::GroupsUpgrade>,
     pub channel_upgrade: Option<groups::GroupsUpgrade>,
     pub revision_upgrade: Option<groups::GroupsUpgrade>,
+    pub scoped_upgrade: Option<groups::GroupsUpgrade>,
+    pub scoped: Option<Box<scoped_contacts::ScopedDirectory>>,
 }
 impl ContactsRoot {
     pub fn empty(context_quotas: [u64; 2]) -> Self {
@@ -41,6 +44,8 @@ impl ContactsRoot {
             group_file_upgrade: None,
             channel_upgrade: None,
             revision_upgrade: None,
+            scoped_upgrade: None,
+            scoped: None,
         }
     }
 }
@@ -55,13 +60,18 @@ impl Root {
         let per_context = (REPAIR_POOL + TEMP_CREDIT + 4 * 1024 * 1024)
             .checked_mul(2)
             .ok_or(Error::Bound("contact physical reserve"))?;
-        (self.context_count().saturating_sub(2) as u64)
+        let scoped = self.contacts.as_ref().and_then(|r| r.scoped.as_ref())
+            .map_or(0, |directory| directory.occupied_lanes());
+        (self.context_count().saturating_sub(2) as u64 + scoped)
             .checked_mul(per_context)
             .and_then(|n| n.checked_add(contacts::CATALOGUE_CAP as u64))
             .ok_or(Error::Bound("contact physical reserve"))
     }
     pub(super) fn peer_author(&self, c: u8) -> Result<u8> {
         self.context_id(c)?;
+        if scoped_contacts::ScopedSlot::from_tag(c).is_some() {
+            return Ok(1);
+        }
         Ok(if self.contacts.is_some() {
             1 + c / 2
         } else {
@@ -89,6 +99,13 @@ impl Root {
             .map_or(2, |c| c.directory.relationships.len() * 2)
     }
     pub(super) fn context_id(&self, c: u8) -> Result<Id> {
+        if let Some(slot) = scoped_contacts::ScopedSlot::from_tag(c) {
+            let pair = self.contacts.as_ref()
+                .and_then(|contacts| contacts.scoped.as_ref())
+                .ok_or(Error::UnsupportedRuntimeProfile)?
+                .pair(slot)?;
+            return Ok(pair.wire[slot.wire_slot()]);
+        }
         if let Some(contacts) = &self.contacts {
             return Ok(contacts.directory.context(c)?.reference().context);
         }
@@ -97,8 +114,35 @@ impl Root {
             .copied()
             .ok_or(Error::Bound("legacy context"))
     }
+
+    pub(super) fn scoped_incarnation(&self, c: u8) -> Result<Option<Id>> {
+        let Some(slot) = scoped_contacts::ScopedSlot::from_tag(c) else {
+            return Ok(None);
+        };
+        let directory = self.contacts.as_ref().and_then(|r| r.scoped.as_ref())
+            .ok_or(Error::UnsupportedRuntimeProfile)?;
+        Ok(Some(directory.pair(slot)?.scope.incarnation))
+    }
+
+    pub(super) fn contact_reference(&self, c: u8) -> Result<Option<contacts::ContextRef>> {
+        let Some(contacts) = &self.contacts else {
+            return Ok(None);
+        };
+        if let Some(slot) = scoped_contacts::ScopedSlot::from_tag(c) {
+            let pair = contacts.scoped.as_ref().ok_or(Error::OwnerMismatch)?.pair(slot)?;
+            return Ok(Some(contacts::ContextRef {
+                relationship: pair.card,
+                context: pair.wire[slot.wire_slot()],
+            }));
+        }
+        Ok(Some(contacts.directory.context(c)?.reference()))
+    }
     pub(super) fn context_base(&self, c: usize) -> Result<usize> {
-        self.context_id(u8::try_from(c).map_err(|_| Error::Bound("context"))?)?;
+        let tag = u8::try_from(c).map_err(|_| Error::Bound("context"))?;
+        self.context_id(tag)?;
+        if let Some(slot) = scoped_contacts::ScopedSlot::from_tag(tag) {
+            return Ok(types::CONTACT_ROOTS + usize::from(slot.ordinal()) * 24);
+        }
         Ok(if c < 2 {
             c * 24
         } else {
@@ -107,6 +151,11 @@ impl Root {
     }
     pub(super) fn ledger(&self, c: u8) -> Result<&credits::Ledger> {
         self.context_id(c)?;
+        if let Some(slot) = scoped_contacts::ScopedSlot::from_tag(c) {
+            return self.contacts.as_ref().and_then(|r| r.scoped.as_ref())
+                .and_then(|directory| directory.ledger(slot))
+                .ok_or(Error::Bound("scoped ledger"));
+        }
         if c < 2 {
             Ok(&self.ledger[usize::from(c)])
         } else {
@@ -118,6 +167,11 @@ impl Root {
     }
     pub(super) fn ledger_mut(&mut self, c: u8) -> Result<&mut credits::Ledger> {
         self.context_id(c)?;
+        if let Some(slot) = scoped_contacts::ScopedSlot::from_tag(c) {
+            return self.contacts.as_mut().and_then(|r| r.scoped.as_mut())
+                .and_then(|directory| directory.ledger_mut(slot))
+                .ok_or(Error::Bound("scoped ledger"));
+        }
         if c < 2 {
             Ok(&mut self.ledger[usize::from(c)])
         } else {
@@ -145,7 +199,9 @@ impl Root {
     pub(super) fn crypto(&self, master: &Id) -> Result<Crypto> {
         let crypto = Crypto::new(master, self.incarnation, self.contexts, self.account);
         if let Some(contacts) = &self.contacts {
-            crypto.with_contacts(contacts.directory.clone(), contacts.legacy_origin)
+            let mut crypto = crypto.with_contacts(contacts.directory.clone(), contacts.legacy_origin)?;
+            crypto.scoped = contacts.scoped.as_ref().map(|directory| directory.crypto_addresses());
+            Ok(crypto)
         } else {
             Ok(crypto)
         }
@@ -153,6 +209,7 @@ impl Root {
     pub(super) fn encode_contacts(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(16 * 1024));
         out.extend(match self.layout {
+            RootLayout::RuntimeScoped14 => HEADER_SCOPED,
             RootLayout::RuntimeRevisions13 => HEADER_REVISIONS,
             RootLayout::RuntimeChannels12 => HEADER_CHANNELS,
             RootLayout::RuntimeGroupFiles11 => HEADER_GROUP_FILES,
@@ -210,7 +267,11 @@ impl Root {
         out.extend((count as u16).to_be_bytes());
         for (slot, summary) in self.roots.iter().enumerate() {
             if *summary != Summary::default() {
-                out.push(slot as u8);
+                if self.layout == RootLayout::RuntimeScoped14 {
+                    out.extend((slot as u16).to_be_bytes());
+                } else {
+                    out.push(slot as u8);
+                }
                 summary.encode_contacts(&mut out);
             }
         }
@@ -245,6 +306,14 @@ impl Root {
             out.extend(upgrade.source_digest);
             out.extend(upgrade.token);
         }
+        if let Some(upgrade) = &contacts.scoped_upgrade {
+            out.extend(upgrade.source_generation.to_be_bytes());
+            out.extend(upgrade.source_digest);
+            out.extend(upgrade.token);
+        }
+        if let Some(scoped) = &contacts.scoped {
+            scoped.encode(&mut out);
+        }
         out
     }
     pub(super) fn decode_contacts(raw: &[u8]) -> Result<Self> {
@@ -256,6 +325,7 @@ impl Root {
             raw if raw == HEADER_GROUP_FILES => RootLayout::RuntimeGroupFiles11,
             raw if raw == HEADER_CHANNELS => RootLayout::RuntimeChannels12,
             raw if raw == HEADER_REVISIONS => RootLayout::RuntimeRevisions13,
+            raw if raw == HEADER_SCOPED => RootLayout::RuntimeScoped14,
             _ => return Err(Error::Integrity("contacts anchor version")),
         };
         let incarnation = r.id()?;
@@ -308,15 +378,17 @@ impl Root {
                 renewing,
             });
         }
+        let wide = layout == RootLayout::RuntimeScoped14;
+        let roots_limit = if wide { ROOTS } else { types::CONTACT_ROOTS };
         let count = usize::from(r.u16()?);
-        if count > ROOTS {
+        if count > roots_limit {
             return Err(Error::Integrity("contacts root count"));
         }
         let mut roots = empty_roots()?;
         let mut last = None;
         for _ in 0..count {
-            let slot = usize::from(r.byte()?);
-            if slot >= ROOTS || last.is_some_and(|last| slot <= last) {
+            let slot = if wide { usize::from(r.u16()?) } else { usize::from(r.byte()?) };
+            if slot >= roots_limit || last.is_some_and(|last| slot <= last) {
                 return Err(Error::Integrity("contacts root ordering"));
             }
             let summary = Summary::decode_contacts(&mut r)?;
@@ -395,6 +467,20 @@ impl Root {
         } else {
             None
         };
+        let (scoped_upgrade, scoped) = if wide {
+            let source_generation = r.u64()?;
+            if source_generation >= generation {
+                return Err(Error::Integrity("scoped anchor predecessor"));
+            }
+            let upgrade = groups::GroupsUpgrade {
+                source_generation,
+                source_digest: r.id()?,
+                token: r.id()?,
+            };
+            (Some(upgrade), Some(Box::new(scoped_contacts::ScopedDirectory::decode(&mut r)?)))
+        } else {
+            (None, None)
+        };
         r.end()?;
         let result = Self {
             layout,
@@ -421,6 +507,8 @@ impl Root {
                 group_file_upgrade,
                 channel_upgrade,
                 revision_upgrade,
+                scoped_upgrade,
+                scoped,
             })),
         };
         result.check_contacts()?;
@@ -481,6 +569,21 @@ impl Root {
             return Err(Error::Integrity("attachment anchor conversion witness"));
         }
         extension.directory.validate()?;
+        if (self.layout == RootLayout::RuntimeScoped14) != extension.scoped_upgrade.is_some()
+            || extension.scoped_upgrade.is_some() != extension.scoped.is_some()
+            || extension.scoped_upgrade.as_ref().is_some_and(|upgrade| {
+                upgrade.source_generation == 0 || upgrade.source_generation > self.generation
+                    || upgrade.source_digest == [0; 32] || upgrade.token == [0; 32]
+                    || extension.revision_upgrade.as_ref().is_none_or(|old| {
+                        old.source_generation >= upgrade.source_generation
+                    })
+            })
+        {
+            return Err(Error::Integrity("scoped anchor predecessor"));
+        }
+        if let Some(scoped) = &extension.scoped {
+            scoped.validate(&extension.directory)?;
+        }
         if extension
             .directory
             .relationships
@@ -533,6 +636,21 @@ impl Root {
             if summary.count == 0 && *summary != Summary::default() {
                 return Err(Error::Integrity("contacts empty root"));
             }
+            if slot >= types::CONTACT_ROOTS {
+                if *summary == Summary::default() {
+                    continue;
+                }
+                let (scoped, namespace) = scoped_contacts::tree_position(slot)?;
+                let directory = extension.scoped.as_ref().ok_or(Error::Integrity("scoped root in old layout"))?;
+                directory.pair(scoped)?;
+                if !matches!(namespace, 0..=16 | 20 | 21 | 33)
+                    || (0..types::OWNERS)
+                        .any(|c| c != usize::from(scoped.ordinal()) && (summary.used[c] != 0 || summary.reserved[c] != 0))
+                {
+                    return Err(Error::Integrity("scoped root namespace/owner"));
+                }
+                continue;
+            }
             let owner = if slot < 48 {
                 Some(slot / 24)
             } else if slot >= 64 {
@@ -572,13 +690,29 @@ impl Root {
                 return Err(Error::Integrity("contacts reserved account root"));
             } else if summary.used[ACCOUNT_OWNER] != 0
                 || summary.reserved[ACCOUNT_OWNER] != 0
-                || (n..ACCOUNT_OWNER).any(|c| summary.used[c] != 0 || summary.reserved[c] != 0)
+                || (n..ACCOUNT_OWNER).any(|c| {
+                    let scoped = slot == 59
+                        && scoped_contacts::ScopedSlot::from_ordinal(c as u8)
+                            .and_then(|s| extension.scoped.as_ref()?.ledger(s)).is_some();
+                    !scoped && (summary.used[c] != 0 || summary.reserved[c] != 0)
+                })
             {
                 return Err(Error::Integrity("contacts account index owner"));
             }
         }
         let (used, reserved) = self.all_totals()?;
         for c in 0..n {
+            let scoped = scoped_contacts::ScopedSlot::from_ordinal(c as u8)
+                .and_then(|slot| extension.scoped.as_ref()?.ledger(slot));
+            let scoped_protected = if let Some(scoped) = scoped {
+                if scoped.quota != extension.context_quotas[c % 2] {
+                    return Err(Error::Integrity("scoped contact quota binding"));
+                }
+                scoped.check(0, 0)?;
+                scoped.protected()?
+            } else {
+                0
+            };
             let upgrade = if c < 2 {
                 extension.upgrade_reserve[c]
             } else {
@@ -588,6 +722,7 @@ impl Root {
                 used[c],
                 reserved[c]
                     .checked_add(upgrade)
+                    .and_then(|bytes| bytes.checked_add(scoped_protected))
                     .ok_or(Error::Bound("upgrade reserve"))?,
             )?;
             let base = self.context_base(c)?;
@@ -611,6 +746,14 @@ impl Root {
             };
             if *ledger != credits::Ledger::migration_unfunded(0) {
                 return Err(Error::Integrity("unregistered contact credit"));
+            }
+            if let Some(scoped) = scoped_contacts::ScopedSlot::from_ordinal(c as u8)
+                .and_then(|slot| extension.scoped.as_ref()?.ledger(slot))
+            {
+                if scoped.quota != extension.context_quotas[c % 2] {
+                    return Err(Error::Integrity("scoped contact quota binding"));
+                }
+                scoped.check(used[c], reserved[c])?;
             }
         }
         let group_charge = self.roots[60..64].iter().try_fold(0u64, |total, root| {
@@ -639,8 +782,10 @@ impl Crypto {
         let mut next = self.clone();
         next.contexts = root.contexts;
         next.contacts = None;
+        next.scoped = None;
         if let Some(contacts) = &root.contacts {
             next = next.with_contacts(contacts.directory.clone(), contacts.legacy_origin)?;
+            next.scoped = contacts.scoped.as_ref().map(|directory| directory.crypto_addresses());
         }
         Ok(next)
     }

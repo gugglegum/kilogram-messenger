@@ -22,9 +22,17 @@ pub(super) fn selection(
     chosen: &db::RuntimeSelection,
     sid: Option<String>,
 ) -> Result<wire::StaticSelection2> {
+    selection_for_spec(&s.spec, chosen, sid)
+}
+
+pub(super) fn selection_for_spec(
+    spec: &db::RuntimeContextSpec,
+    chosen: &db::RuntimeSelection,
+    sid: Option<String>,
+) -> Result<wire::StaticSelection2> {
     let peers = pair_credentials(chosen)?;
     ensure!(
-        peers.iter().map(|c| c.cert_ref()).collect::<Vec<_>>() == s.spec.certs,
+        peers.iter().map(|c| c.cert_ref()).collect::<Vec<_>>() == spec.certs,
         "selected certificate pins"
     );
     let proof = wire::ParsedModeProof2::parse(&chosen.proof)?;
@@ -35,14 +43,14 @@ pub(super) fn selection(
     Ok(wire::StaticSelection2::new(
         proof.verify(&wire::SelectionEvidence2 {
             peers,
-            membership: s.spec.membership.clone(),
+            membership: spec.membership.clone(),
             initial_pair: Some(chosen.initial_pair.clone()),
             previous: None,
         })?,
         sid,
     )?)
 }
-fn proof(chosen: &mut db::RuntimeSelection, c: Id) -> Result<()> {
+pub(super) fn proof(chosen: &mut db::RuntimeSelection, c: Id) -> Result<()> {
     chosen.proof = wire::encode(
         &a([
             u(2),
@@ -55,6 +63,37 @@ fn proof(chosen: &mut db::RuntimeSelection, c: Id) -> Result<()> {
         wire::MAX_PROOF,
     )?;
     Ok(())
+}
+
+pub(super) fn prepare_native_offer(
+    context: Id,
+    certificates: [Id; 2],
+    transcript: Id,
+    device: &kilogram_identity::DeviceIdentity,
+) -> Result<(Native2, wire::ParsedControl2)> {
+    let (native, _) = Native2::fresh(false)?;
+    let body = wire::encode(&a([
+        b(context), b(certificates[0]), b(certificates[1]), b(transcript),
+        b(shared_admin::random::<32>()?), b(native.account.curve_key()), u(1), u(2),
+    ]), 1024)?;
+    Ok((native, wire::ParsedControl2::sign(1, &body, device)?))
+}
+
+pub(super) fn prepare_native_grant(
+    context: Id,
+    offer: Id,
+    transcript: Id,
+    device: &kilogram_identity::DeviceIdentity,
+) -> Result<(Native2, wire::ParsedControl2)> {
+    let (mut native, otk) = Native2::fresh(true)?;
+    let otk = otk.context("B OTK")?;
+    let body = wire::encode(&a([
+        b(context), b(offer), b(transcript), b(shared_admin::random::<32>()?),
+        b(native.account.curve_key()), b(otk), u(1), u(2),
+    ]), 1024)?;
+    let grant = wire::ParsedControl2::sign(2, &body, device)?;
+    native.reservation = Some((offer, grant.id(), otk, 0));
+    Ok((native, grant))
 }
 impl Owner2 {
     pub(super) fn restore_controls(&mut self, c: u8, s: &db::RuntimeSnapshot) -> Result<()> {
@@ -160,29 +199,12 @@ impl Owner2 {
         if s.head.phase > 0 {
             return Ok((s.selection.offer, s.selection.initial_pair));
         }
-        let lease = self.leases[usize::from(c)].as_ref().context("admission")?;
+        let lease = self.leases[context_index(c)].as_ref().context("admission")?;
         let pair = lease.pair.clone();
         let p = wire::decode(&pair, 192 * 1024)?;
         let t = p.fields(6)?[1].fixed::<32>()?;
-        let (private, _) = Native2::fresh(false)?;
+        let (private, offer) = prepare_native_offer(s.head.context, s.spec.certs, t, self.context_device(c)?)?;
         eprintln!("od2_account_constructor context={c} role=0");
-        let offer = wire::ParsedControl2::sign(
-            1,
-            &wire::encode(
-                &a([
-                    b(s.head.context),
-                    b(s.spec.certs[0]),
-                    b(s.spec.certs[1]),
-                    b(t),
-                    b(shared_admin::random::<32>()?),
-                    b(private.account.curve_key()),
-                    u(1),
-                    u(2),
-                ]),
-                1024,
-            )?,
-            &self.device,
-        )?;
         let chosen = db::RuntimeSelection {
             initial_pair: pair.clone(),
             selected_consent: s.spec.consent.clone(),
@@ -196,7 +218,7 @@ impl Owner2 {
             .native_generation
             .checked_add(1)
             .context("native generation")?;
-        let raw = private.seal(&s.profile, &target, &self.encryption)?;
+        let raw = private.seal(&s.profile, &target, self.context_encryption(c)?)?;
         let hash = wire::hash(b"", &raw);
         self.commit(
             &s,
@@ -263,26 +285,8 @@ impl Owner2 {
                 && o[3].fixed::<32>()? == t,
             "Offer scope/transcript"
         );
-        let (mut private, otk) = Native2::fresh(true)?;
-        let otk = otk.context("B OTK")?;
+        let (private, grant) = prepare_native_grant(s.head.context, offer.id(), t, self.context_device(c)?)?;
         eprintln!("od2_account_constructor context={c} role=1 reserved_one=true");
-        let grant = wire::ParsedControl2::sign(
-            2,
-            &wire::encode(
-                &a([
-                    b(s.head.context),
-                    b(offer.id()),
-                    b(t),
-                    b(shared_admin::random::<32>()?),
-                    b(private.account.curve_key()),
-                    b(otk),
-                    u(1),
-                    u(2),
-                ]),
-                1024,
-            )?,
-            &self.device,
-        )?;
         let mut chosen = db::RuntimeSelection {
             initial_pair: pair,
             selected_consent,
@@ -303,8 +307,7 @@ impl Owner2 {
             .native_generation
             .checked_add(1)
             .context("native generation")?;
-        private.reservation = Some((offer.id(), grant.id(), otk, 0));
-        let raw = private.seal(&s.profile, &target, &self.encryption)?;
+        let raw = private.seal(&s.profile, &target, self.context_encryption(c)?)?;
         let hash = wire::hash(b"", &raw);
         self.commit(
             &s,
@@ -365,7 +368,7 @@ impl Owner2 {
                 body: db::HistoryBody::Text(String::new()),
             },
         )?;
-        let after = private.seal(&s.profile, &target, &self.encryption)?;
+        let after = private.seal(&s.profile, &target, self.context_encryption(c)?)?;
         let hash = wire::hash(b"", &after);
         self.stats.max_native_bytes = self.stats.max_native_bytes.max(after.len());
         self.commit(
@@ -433,7 +436,7 @@ impl Owner2 {
             ensure!(r.3 == 0, "OTK already consumed");
             r.3 = 1;
         }
-        let after = private.seal(&s.profile, &target, &self.encryption)?;
+        let after = private.seal(&s.profile, &target, self.context_encryption(c)?)?;
         let mut steps = vec![db::RuntimeGenesisStep {
             row: db::HistoryReadable2 {
                 attachment: None,
@@ -468,7 +471,7 @@ impl Owner2 {
                     body: db::HistoryBody::Text(String::new()),
                 },
             )?;
-            let final_blob = private.seal(&s.profile, &target, &self.encryption)?;
+            let final_blob = private.seal(&s.profile, &target, self.context_encryption(c)?)?;
             self.stats.max_native_bytes = self.stats.max_native_bytes.max(final_blob.len());
             steps.push(db::RuntimeGenesisStep {
                 row,
@@ -527,7 +530,7 @@ impl Owner2 {
                 ]),
                 1024,
             )?,
-            &self.device,
+            self.context_device(c)?,
         )?;
         control.clone().verify_ready(
             &selected,

@@ -27,10 +27,14 @@ pub mod contacts;
 mod contacts_root;
 #[path = "indexed_dialog/contacts_runtime.rs"]
 mod contacts_runtime;
+mod scoped_contacts;
 pub mod groups;
 pub mod revisions;
 pub mod group_attachments;
 pub use contacts_runtime::*;
+pub use scoped_contacts::{ScopedCutoverDecision, ScopedCutoverRead, ScopedPairInstall, ScopedPairKeys, ScopedPairPrepare, ScopedPairSummary, ScopedRetiredCutover, scoped_context_at, scoped_context_index};
+pub use scoped_contacts::{DisclosureDirection, DisclosureOperation, ScopedDisclosure, ScopedDisclosureChange};
+pub use scoped_contacts::{ScopedAdvanceBasis, ScopedAdvanceLane, ScopedAdvanceStage, ScopedPermissionRenewal};
 #[path = "indexed_dialog/credits.rs"]
 mod credits;
 #[path = "indexed_dialog/history.rs"]
@@ -147,6 +151,7 @@ struct Crypto {
     contexts: [Id; 2],
     account: Id,
     contacts: Option<(contacts::Directory, bool)>,
+    scoped: Option<std::sync::Arc<[Option<scoped_contacts::ScopedPairAddress>; contacts::MAX_RELATIONSHIPS]>>,
 }
 impl std::ops::Deref for Crypto {
     type Target = CryptoKeys;
@@ -171,6 +176,7 @@ impl Crypto {
             contexts,
             account,
             contacts: None,
+            scoped: None,
         }
     }
     fn with_contacts(
@@ -190,7 +196,20 @@ impl Crypto {
         self.contacts = Some((directory, legacy_origin));
         Ok(self)
     }
-    fn scope(&self, scope: u8) -> Result<contacts::Scope> {
+    fn scope(&self, scope: u16) -> Result<contacts::Scope> {
+        if usize::from(scope) >= types::CONTACT_ROOTS {
+            let (slot, namespace) = scoped_contacts::tree_position(usize::from(scope))?;
+            let pair = self.scoped.as_ref().ok_or(Error::UnsupportedRuntimeProfile)?
+                .get(slot.logical_slot()).and_then(Option::as_ref).ok_or(Error::OwnerMismatch)?;
+            return Ok(contacts::Scope::ScopedContact {
+                pair: pair.scope.id,
+                pair_incarnation: pair.scope.incarnation,
+                wire: pair.wire[slot.wire_slot()],
+                namespace,
+            });
+        }
+        // Existing prefix encodings use their original one-byte slot.
+        let scope = u8::try_from(scope).map_err(|_| Error::Bound("legacy tree scope"))?;
         let Some((directory, legacy)) = &self.contacts else {
             return if scope < 64 {
                 Ok(contacts::Scope::Legacy(scope))
@@ -220,7 +239,7 @@ impl Crypto {
             }
         })
     }
-    fn aad(&self, scope: u8, kind: &[u8], address: Id) -> Result<Vec<u8>> {
+    fn aad(&self, scope: u16, kind: &[u8], address: Id) -> Result<Vec<u8>> {
         let mut aad = self
             .scope(scope)?
             .prefix(self.incarnation, self.account, self.contexts)?;
@@ -229,25 +248,25 @@ impl Crypto {
         aad.extend(address);
         Ok(aad)
     }
-    fn address(&self, scope: u8, kind: &[u8], key: &[u8]) -> Result<Id> {
+    fn address(&self, scope: u16, kind: &[u8], key: &[u8]) -> Result<Id> {
         let mut h = blake3::Hasher::new_keyed(&self.lookup);
         h.update(&self.aad(scope, kind, [0; 32])?);
         h.update(key);
         Ok(*h.finalize().as_bytes())
     }
-    fn hash(&self, scope: u8, kind: &[u8], bytes: &[u8]) -> Result<Id> {
+    fn hash(&self, scope: u16, kind: &[u8], bytes: &[u8]) -> Result<Id> {
         let mut h = blake3::Hasher::new_keyed(&self.integrity);
         h.update(&self.aad(scope, kind, [0; 32])?);
         h.update(bytes);
         Ok(*h.finalize().as_bytes())
     }
-    fn seal_node(&self, scope: u8, address: Id, plain: &[u8]) -> Result<Vec<u8>> {
+    fn seal_node(&self, scope: u16, address: Id, plain: &[u8]) -> Result<Vec<u8>> {
         profiled!(
             NodeSeal,
             seal(&self.node, &self.aad(scope, b"node", address)?, plain)
         )
     }
-    fn open_node(&self, scope: u8, address: Id, raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    fn open_node(&self, scope: u16, address: Id, raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         profiled!(
             NodeOpen,
             open(
@@ -304,6 +323,7 @@ enum RootLayout {
     RuntimeGroupFiles11,
     RuntimeChannels12,
     RuntimeRevisions13,
+    RuntimeScoped14,
 }
 impl RootLayout {
     fn is_contacts(self) -> bool {
@@ -323,11 +343,11 @@ impl RootLayout {
     }
 
     fn supports_channels(self) -> bool {
-        matches!(self, Self::RuntimeChannels12 | Self::RuntimeRevisions13)
+        matches!(self, Self::RuntimeChannels12) || self.supports_revisions()
     }
 
     fn supports_revisions(self) -> bool {
-        self == Self::RuntimeRevisions13
+        matches!(self, Self::RuntimeRevisions13 | Self::RuntimeScoped14)
     }
 }
 
@@ -357,7 +377,7 @@ impl Root {
             RootLayout::Component5 => out.push(5),
             RootLayout::Runtime6 => out.extend_from_slice(b"\x06KGOD2RT\0\x00\x01"),
             RootLayout::Migrated7 => out.extend_from_slice(b"\x07KGOD2MG\0\x00\x01"),
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 => return self.encode_contacts(),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 => return self.encode_contacts(),
         }
         for id in [
             self.incarnation,
@@ -385,7 +405,7 @@ impl Root {
         if raw.len() > 32 * 1024 {
             return Err(Error::Integrity("anchor cap"));
         }
-        if matches!(raw.first(), Some(8..=13)) {
+        if matches!(raw.first(), Some(8..=14)) {
             return Self::decode_contacts(raw);
         }
         let mut r = Reader::new(raw);
@@ -506,7 +526,7 @@ impl Root {
                     return Err(Error::Integrity("migrated root layout"));
                 }
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 => return Err(Error::UnsupportedRuntimeProfile),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 => return Err(Error::UnsupportedRuntimeProfile),
         }
         let (used, reserved) = self.totals()?;
         for c in 0..2 {
@@ -946,7 +966,7 @@ impl IndexedDialogVault {
         let mut w = Work::new(&nodes, &values, &self.crypto, self.root.clone());
         let leaves = w
             .tree
-            .range(slot as u8, self.root.roots[slot], first.bytes, limit)?;
+            .range(slot as u16, self.root.roots[slot], first.bytes, limit)?;
         let mut result = Vec::with_capacity(leaves.len());
         let mut bytes = 0usize;
         for leaf in leaves {
@@ -1060,7 +1080,7 @@ impl IndexedDialogVault {
             RootLayout::Runtime6 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 => {
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
             RootLayout::Migrated7 => {
@@ -1213,7 +1233,7 @@ impl IndexedDialogVault {
         }
         for (key, charge) in &w.new_charge {
             if *charge > 0
-                && w.settled[usize::from(key.context)]
+                && w.settled[usize::from(key.quota_owner())]
                 && !w.spent.contains(key)
                 && !matches!(
                     key.namespace,
@@ -1233,7 +1253,7 @@ impl IndexedDialogVault {
         // retain a separate 32 MiB arena while this single writer is in flight.
         let runtime_buffers = if matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13
+            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14
         ) {
             32 * 1024 * 1024
         } else {
@@ -1552,7 +1572,7 @@ impl<
     }
     fn get(&mut self, key: Key) -> Result<Option<Vec<u8>>> {
         #[cfg(test)]
-        profile::get(self.profile_work, key.slot()? as u8, key.bytes);
+        profile::get(self.profile_work, key.slot()? as u16, key.bytes);
         profiled!(ValueGet, self.get_verified(key))
     }
     fn check_key(&self, key: Key) -> Result<()> {
@@ -1569,7 +1589,9 @@ impl<
                 return Err(Error::Bound("account metadata layout"));
             }
         } else {
-            self.root.context_id(key.context)?;
+            if key.namespace != Namespace::GlobalRequest || !self.root.layout.is_contacts() {
+                self.root.context_id(key.context)?;
+            }
             if !self.root.layout.is_contacts()
                 && (key.slot()? >= types::LEGACY_ROOTS
                     || matches!(
@@ -1580,7 +1602,7 @@ impl<
                 return Err(Error::Bound("contacts key in legacy layout"));
             }
         }
-        self.crypto.scope(key.slot()? as u8)?;
+        self.crypto.scope(key.slot()? as u16)?;
         Ok(())
     }
     fn value_charge(&self, length: usize) -> u64 {
@@ -1595,7 +1617,7 @@ impl<
         {
             return Err(Error::Integrity("value cache scope"));
         }
-        let scope = slot as u8;
+        let scope = slot as u16;
         let root = self.root.roots[slot];
         let stamp = self.verified_values.stamp(scope, key.bytes);
         if let Some((proved_root, version)) = stamp
@@ -1628,7 +1650,7 @@ impl<
         else {
             return Err(Error::Integrity("value leaf"));
         };
-        let address = self.crypto.address(slot as u8, b"value", &key.bytes)?;
+        let address = self.crypto.address(slot as u16, b"value", &key.bytes)?;
         let raw = if let Some(value) = self.changed.get(&address) {
             value.clone().ok_or(Error::Integrity("removed value"))?
         } else {
@@ -1649,13 +1671,13 @@ impl<
             ValueOpen,
             open(
                 &self.crypto.value,
-                &self.crypto.aad(slot as u8, b"value", address)?,
+                &self.crypto.aad(slot as u16, b"value", address)?,
                 &raw,
                 MAX_VALUE + 41,
             )
         )?;
         if plain.len() as u64 != length
-            || profiled!(ValueCheck, self.crypto.hash(slot as u8, b"value", &plain))? != hash
+            || profiled!(ValueCheck, self.crypto.hash(slot as u16, b"value", &plain))? != hash
         {
             return Err(Error::Integrity("value digest/length"));
         }
@@ -1670,10 +1692,22 @@ impl<
         Ok(Some(result))
     }
     fn valid_global_scope(&self, namespace: Namespace, owner: u8, value: &[u8]) -> Result<bool> {
-        let context = self.root.context_id(owner)?;
         if namespace == Namespace::GlobalRequest && self.root.layout.supports_attachments() {
-            return Ok(history::decode_global_request(value)?.0 == context);
+            let binding = history::decode_global_request(value)?;
+            let context = if binding.incarnation.is_some() {
+                scoped_contacts::ScopedSlot::from_tag(owner)
+                    .or_else(|| scoped_contacts::ScopedSlot::from_ordinal(owner))
+                    .ok_or(Error::Integrity("scoped global request owner"))?.tag()
+            } else {
+                if scoped_contacts::ScopedSlot::from_tag(owner).is_some() {
+                    return Ok(false);
+                }
+                owner
+            };
+            return Ok(binding.context == self.root.context_id(context)?
+                && binding.incarnation == self.root.scoped_incarnation(context)?);
         }
+        let context = self.root.context_id(owner)?;
         Ok(value.len() == 64 && value[..32] == context)
     }
 
@@ -1685,7 +1719,7 @@ impl<
     ) -> Result<Option<Vec<u8>>> {
         let value = self
             .verified_values
-            .copy(key.slot()? as u8, key.bytes, root)?;
+            .copy(key.slot()? as u16, key.bytes, root)?;
         if let (Some(version), Some(value)) = (version, value.as_ref())
             && (key.namespace.author() || key.namespace == Namespace::GlobalRequest)
             && !self.valid_global_scope(key.namespace, version.owner, value)?
@@ -1776,7 +1810,7 @@ impl<
         if let Some(old) = self.get(key)? {
             let leaf = self
                 .tree
-                .find(slot as u8, self.root.roots[slot], key.bytes)?
+                .find(slot as u16, self.root.roots[slot], key.bytes)?
                 .ok_or(Error::Integrity("existing leaf"))?;
             let tree::Body::Leaf {
                 reserved: old_reserved,
@@ -1786,7 +1820,7 @@ impl<
             else {
                 return Err(Error::Integrity("leaf"));
             };
-            if key.namespace.global() && owner != key.context {
+            if key.namespace.global() && owner != key.quota_owner() {
                 return Err(Error::Conflict);
             }
             if old == value && old_reserved == reserved {
@@ -1803,7 +1837,7 @@ impl<
         }
         let old = self
             .tree
-            .find(slot as u8, self.root.roots[slot], key.bytes)?;
+            .find(slot as u16, self.root.roots[slot], key.bytes)?;
         let old_charge = old.as_ref().map_or(0, |n| match n.body {
             tree::Body::Leaf { charge, .. } => charge,
             _ => 0,
@@ -1811,9 +1845,9 @@ impl<
         let charge = self.value_charge(value.len());
         let mut leaf = tree::leaf(
             key.bytes,
-            self.crypto.hash(slot as u8, b"value", value)?,
+            self.crypto.hash(slot as u16, b"value", value)?,
             value.len() as u64,
-            key.context,
+            key.quota_owner(),
             reserved,
         );
         if let tree::Body::Leaf {
@@ -1825,20 +1859,20 @@ impl<
         }
         let baseline = *self.baseline_charge.entry(key).or_insert(old_charge);
         self.new_charge.insert(key, charge.saturating_sub(baseline));
-        let address = self.crypto.address(slot as u8, b"value", &key.bytes)?;
+        let address = self.crypto.address(slot as u16, b"value", &key.bytes)?;
         let encrypted = profiled!(
             ValueSeal,
             seal(
                 &self.crypto.value,
-                &self.crypto.aad(slot as u8, b"value", address)?,
+                &self.crypto.aad(slot as u16, b"value", address)?,
                 value,
             )
         )?;
         self.change_value(address, Some(encrypted))?;
         let version = verified_values::Version::of(&leaf)?;
-        self.root.roots[slot] = self.tree.put(slot as u8, self.root.roots[slot], leaf)?;
+        self.root.roots[slot] = self.tree.put(slot as u16, self.root.roots[slot], leaf)?;
         self.verified_values.insert(
-            slot as u8,
+            slot as u16,
             key.bytes,
             self.root.roots[slot],
             Some(version),
@@ -1853,7 +1887,7 @@ impl<
         let slot = key.slot()?;
         let leaf = self
             .tree
-            .find(slot as u8, self.root.roots[slot], key.bytes)?
+            .find(slot as u16, self.root.roots[slot], key.bytes)?
             .ok_or(Error::Integrity("removed leaf"))?;
         let tree::Body::Leaf { charge, .. } = leaf.body else {
             return Err(Error::Integrity("removed leaf kind"));
@@ -1862,10 +1896,10 @@ impl<
         self.new_charge.insert(key, 0);
         self.root.roots[slot] = self
             .tree
-            .remove(slot as u8, self.root.roots[slot], key.bytes)?;
-        self.change_value(self.crypto.address(slot as u8, b"value", &key.bytes)?, None)?;
+            .remove(slot as u16, self.root.roots[slot], key.bytes)?;
+        self.change_value(self.crypto.address(slot as u16, b"value", &key.bytes)?, None)?;
         self.verified_values
-            .insert(slot as u8, key.bytes, self.root.roots[slot], None, None);
+            .insert(slot as u16, key.bytes, self.root.roots[slot], None, None);
         Ok(())
     }
 }

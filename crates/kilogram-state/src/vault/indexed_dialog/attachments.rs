@@ -314,7 +314,9 @@ impl Catalogue {
                     )
                 };
                 if tracked {
-                    active[usize::from(copy.context) / 2] += 1;
+                    let lane = super::scoped_context_index(copy.context)
+                        .unwrap_or_else(|| usize::from(copy.context));
+                    *active.get_mut(lane / 2).ok_or(Error::OwnerMismatch)? += 1;
                 }
             }
             if active.iter().any(|total| *total > 2) {

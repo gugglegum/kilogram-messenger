@@ -30,6 +30,13 @@ pub(crate) const MAX_RECOVERY_PACKAGE_BYTES: usize = 64 * 1024;
 pub(crate) const MIN_RECOVERY_PASSPHRASE_BYTES: usize = 16;
 pub(crate) const MAX_RECOVERY_PASSPHRASE_BYTES: usize = 4096;
 const RECOVERY_AAD_DOMAIN: &[u8] = b"kilogram:vault-key-recovery-aad:v1\0";
+mod scoped;
+mod scoped_kit;
+pub use scoped::{
+    ScopedRecoveryCompanion, ScopedRecoveryDescriptor, ScopedRecoveryPeerPin,
+    ScopedRecoveryTransition,
+};
+pub use scoped_kit::{SCOPED_BUNDLE_CAP, ScopedRecoveryFiles, ScopedRecoveryKitError, VerifiedScopedRecovery};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VaultRecoveryWitness {
@@ -140,18 +147,8 @@ pub(crate) fn seal_recovery(
         snapshot_id: *report.snapshot_id(),
     };
     let encoded_plaintext = Zeroizing::new(postcard::to_allocvec(&plaintext)?);
-    let recovery_key = Zeroizing::new(derive_recovery_key(passphrase, &header)?);
-    let cipher = XChaCha20Poly1305::new((&*recovery_key).into());
     let aad = recovery_aad(&header)?;
-    let ciphertext = cipher
-        .encrypt(
-            XNonce::from_slice(&header.nonce),
-            Payload {
-                msg: encoded_plaintext.as_slice(),
-                aad: &aad,
-            },
-        )
-        .map_err(|_| StateError::VaultRecoveryAuthenticationFailed)?;
+    let ciphertext = encrypt_payload(passphrase, &header, &aad, &encoded_plaintext)?;
     let envelope = RecoveryEnvelope { header, ciphertext };
     let payload = postcard::to_allocvec(&envelope)?;
     let total_len = VAULT_RECOVERY_MAGIC.len() + payload.len();
@@ -187,21 +184,8 @@ pub(crate) fn open_recovery(path: &Path, passphrase: &[u8]) -> Result<OpenedReco
         .ok_or_else(|| invalid_package(path, "missing Kilogram recovery-package magic"))?;
     let mut envelope: RecoveryEnvelope =
         postcard::from_bytes(payload).map_err(|error| invalid_package(path, &error.to_string()))?;
-    validate_header(&envelope.header)?;
-    let recovery_key = Zeroizing::new(derive_recovery_key(passphrase, &envelope.header)?);
-    let cipher = XChaCha20Poly1305::new((&*recovery_key).into());
     let aad = recovery_aad(&envelope.header)?;
-    let plaintext = Zeroizing::new(
-        cipher
-            .decrypt(
-                XNonce::from_slice(&envelope.header.nonce),
-                Payload {
-                    msg: &envelope.ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| StateError::VaultRecoveryAuthenticationFailed)?,
-    );
+    let plaintext = decrypt_payload(passphrase, &envelope, &aad)?;
     envelope.zeroize();
     encoded.zeroize();
     let decoded: RecoveryPlaintext = postcard::from_bytes(plaintext.as_slice())
@@ -222,6 +206,34 @@ pub(crate) fn open_recovery(path: &Path, passphrase: &[u8]) -> Result<OpenedReco
         master_key,
         witness,
     })
+}
+
+fn encrypt_payload(
+    passphrase: &[u8],
+    header: &RecoveryHeader,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, StateError> {
+    let recovery_key = Zeroizing::new(derive_recovery_key(passphrase, header)?);
+    XChaCha20Poly1305::new((&*recovery_key).into())
+        .encrypt(XNonce::from_slice(&header.nonce), Payload { msg: plaintext, aad })
+        .map_err(|_| StateError::VaultRecoveryAuthenticationFailed)
+}
+
+fn decrypt_payload(
+    passphrase: &[u8],
+    envelope: &RecoveryEnvelope,
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, StateError> {
+    validate_header(&envelope.header)?;
+    let recovery_key = Zeroizing::new(derive_recovery_key(passphrase, &envelope.header)?);
+    XChaCha20Poly1305::new((&*recovery_key).into())
+        .decrypt(
+            XNonce::from_slice(&envelope.header.nonce),
+            Payload { msg: &envelope.ciphertext, aad },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| StateError::VaultRecoveryAuthenticationFailed)
 }
 
 pub(crate) fn completed_import(

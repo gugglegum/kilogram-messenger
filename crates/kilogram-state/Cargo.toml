@@ -12,6 +12,7 @@ publish = false
 verification-state-lock-adoption = ["dep:winapi-util"]
 # Used by the opt-in disposable Direct revision retirement test.
 verification-revision-fixture = []
+verification-scoped-fixture = []
 
 [dependencies]
 argon2.workspace = true
@@ -19,6 +20,7 @@ base64.workspace = true
 blake3.workspace = true
 chacha20poly1305 = "0.10"
 getrandom.workspace = true
+kilogram-identity = { path = "../kilogram-identity" }
 kilogram-protocol = { path = "../kilogram-protocol" }
 postcard.workspace = true
 redb.workspace = true
@@ -33,7 +35,6 @@ stellar-agent-windows-identity = "=0.1.0-alpha.6"
 winapi-util = { version = "=0.1.11", optional = true }
 
 [dev-dependencies]
-kilogram-identity = { path = "../kilogram-identity" }
 sha2.workspace = true
 tempfile.workspace = true
 

@@ -25,7 +25,7 @@ fn history_verified_cache_mutable_updates_negative_entries_and_stale_versions() 
         w.put(key, b"two", 17, true)?;
         assert_eq!(
             w.verified_values
-                .stamp(key.slot()? as u8, key.bytes)
+                .stamp(key.slot()? as u16, key.bytes)
                 .and_then(|(_, v)| v)
                 .map(|v| v.reserved),
             Some(17)
@@ -112,7 +112,7 @@ fn history_verified_cache_never_crosses_transactions_or_hides_new_access_corrupt
     assert_eq!(store.get(key)?, Some(b"verified".to_vec()));
     let address = store
         .crypto
-        .address(key.slot()? as u8, b"value", &key.bytes)?;
+        .address(key.slot()? as u16, b"value", &key.bytes)?;
     let tx = store.vault.database.begin_write()?;
     {
         let mut table = tx.open_table(VALUES)?;
@@ -160,7 +160,7 @@ fn history_deferred_nodes_publish_aead_and_bounded_reuse_checks_proof_versions()
         assert!(entries <= 512 && bytes <= 1024 * 1024);
     }
     let key = Key::hash(0, Namespace::Event, id(0))?;
-    let scope = key.slot()? as u8;
+    let scope = key.slot()? as u16;
     let root = w.root.roots[usize::from(scope)];
     w.tree.clear_read_proofs();
     w.tree.load(scope, ([0; 32], 0), root)?;
@@ -212,7 +212,7 @@ fn history_read_node_reuse_never_crosses_transaction_corruption_boundary() -> Te
         w.tree.enable_read_reuse();
         assert_eq!(w.get(key)?, Some(b"verified".to_vec()));
     }
-    let address = store.crypto.address(key.slot()? as u8, b"node", &[0; 34])?;
+    let address = store.crypto.address(key.slot()? as u16, b"node", &[0; 34])?;
     let tx = store.vault.database.begin_write()?;
     {
         let mut table = tx.open_table(NODES)?;

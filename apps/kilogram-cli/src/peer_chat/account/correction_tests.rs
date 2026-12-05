@@ -325,6 +325,9 @@ impl Fixture {
             policy: RoutePolicy::Auto,
             ui,
             helper_failed: AtomicBool::new(false),
+            scoped_enabled: AtomicBool::new(false),
+            scoped_new: Mutex::new(()),
+            scoped_messengers: Mutex::new(BTreeMap::new()),
             composers: Mutex::new(None),
         });
         let mut fixture = Self {
@@ -710,6 +713,7 @@ async fn multi_contact_correction_production_control_loop_reserves_incoming_prog
                     locators: None,
                     address: None,
                     renewal: None,
+                    scoped: None,
                 },
                 changes: fixture.host.changes.clone(),
                 ui: fixture.host.ui.clone(),
@@ -735,6 +739,7 @@ async fn multi_contact_correction_production_control_loop_reserves_incoming_prog
                         home: fixture.profile.home.clone(),
                         local: Arc::new(Mutex::new(local)),
                         messenger: Mutex::new(None),
+                        upgrade: Mutex::new(()),
                     }),
                 );
             let server = endpoint.clone();

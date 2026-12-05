@@ -510,6 +510,12 @@ impl RuntimeRepository {
         Ok(layout)
     }
 
+    pub fn scoped_identity_layout(&self) -> Result<Layout> {
+        let mut layout = self.revisions_layout()?;
+        layout.upgrade = self.store.root.contacts.as_ref().and_then(|r| r.scoped_upgrade.clone());
+        Ok(layout)
+    }
+
     pub(super) fn read_groups<T>(
         &self,
         read: impl FnOnce(
@@ -909,15 +915,15 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             return Err(Error::Bound("MLS provider snapshot"));
         }
         if matches!(record.phase, Phase::Left | Phase::Removed | Phase::Closed) {
+            let scoped = self.root.layout == RootLayout::RuntimeScoped14
+                && Kind::genesis_mode(&record.genesis).map_err(|_| Error::Integrity("scope genesis"))?.1;
+            let terminal_identity = |bytes: &[u8]| scoped
+                && bytes.starts_with(group::scoped::TERMINAL_IDENTITY_PREFIX);
             match operation.secrets {
                 SecretChange::Remove => (),
-                SecretChange::Keep
-                    if self
-                        .get(key(Namespace::GroupSecrets, record.id())?)?
-                        .is_none() =>
-                {
-                    ()
-                }
+                SecretChange::Keep if self.get(key(Namespace::GroupSecrets, record.id())?)?
+                    .is_none_or(|bytes| terminal_identity(bytes.as_ref())) => (),
+                SecretChange::Replace(ref bytes) if terminal_identity(bytes) => (),
                 _ => return Err(Error::Integrity("inactive group secrets")),
             }
         }

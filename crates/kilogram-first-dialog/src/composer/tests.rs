@@ -951,18 +951,36 @@ fn composer_retirement_cannot_erase_captured_original() -> Result<()> {
 }
 
 #[test]
-fn composer_close_batch_admits_all_nine_or_none_then_actual_dpapi_ack() -> Result<()> {
+fn composer_close_batch_legacy_protected_layout() -> Result<()> {
+    assert_composer_close_batch(LEGACY_DIRECT_DRAFTS, false)
+}
+
+#[test]
+fn composer_close_batch_scoped_protected_layout() -> Result<()> {
+    assert_composer_close_batch(SCOPED_DIRECT_DRAFTS, true)
+}
+
+fn assert_composer_close_batch(limit: usize, scoped: bool) -> Result<()> {
     let f = Fixture::new()?;
+    if scoped {
+        // The layout is provisioned for this focused storage fixture. The GUI
+        // test separately opens it through the real account migration.
+        f.writer()?.update(|doc| {
+            doc.version = 2;
+            Ok(())
+        })?;
+    }
     let mut service = f.service()?;
     let h = service.handle.clone();
     let mut bindings = vec![];
-    for n in 1..=8 {
+    for n in 1..=limit {
         let mut b = f.context.clone();
         b.context = format!("{n:064x}");
         bindings.push(b);
     }
     h.register(bindings)?;
     let snapshot = h.snapshot().context("Snapshot")?;
+    assert_eq!(snapshot.context_capacity, limit);
     let edits = || {
         snapshot
             .slots
@@ -1012,14 +1030,23 @@ fn composer_close_batch_admits_all_nine_or_none_then_actual_dpapi_ack() -> Resul
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     let actual = f.writer()?;
-    assert_eq!(actual.doc.slots.len(), 9);
+    assert_eq!(actual.doc.slots.len(), limit + 1);
     for slot in actual.doc.slots.values() {
         assert_eq!(slot.stamp.revision, 1);
         assert_eq!(slot.text, format!("latest-{}", slot.key()));
     }
     service.finish()?;
     assert!(service.joined);
-    Ok(())
+    let mut reopened = f.service()?;
+    reopened.handle.flush()?;
+    let restored = reopened.handle.snapshot().context("Reopened snapshot")?;
+    assert_eq!(restored.context_capacity, limit);
+    assert_eq!(restored.slots.len(), limit + 1);
+    for slot in &restored.slots {
+        assert_eq!(slot.stamp.revision, 1);
+        assert_eq!(slot.text, format!("latest-{}", slot.key()));
+    }
+    reopened.finish()
 }
 #[test]
 fn composer_service_coalesces_bounded_edits_and_transfers_two_slots_atomically() -> Result<()> {

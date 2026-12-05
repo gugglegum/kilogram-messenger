@@ -38,6 +38,7 @@ pub(super) struct Schedule2 {
     pub io_token: Option<String>,
     #[serde(default)]
     pub io_after: u64,
+    pub scoped_advance_hold: Option<String>,
 }
 fn path() -> Result<Option<PathBuf>> {
     let path = std::env::var_os("KILOGRAM_TEST_OD2_SCHEDULE");
@@ -80,7 +81,10 @@ pub(super) fn load() -> Result<Schedule2> {
                 .is_none_or(|n| (1..=4).contains(&n))
             && schedule
                 .lease_seconds
-                .is_none_or(|n| (1..=300).contains(&n)),
+                .is_none_or(|n| (1..=300).contains(&n))
+            && schedule.scoped_advance_hold.as_deref().is_none_or(|hold| {
+                matches!(hold, "before-activation" | "before-locators" | "after-activation-reply")
+            }),
         "verification control bounds"
     );
     Ok(schedule)
@@ -164,6 +168,68 @@ pub(super) async fn transport_barrier(c: u8, kind: wire::FrameKind, ids: &[Id]) 
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "verification-scoped-fixture"))]
+pub(super) mod scoped_receipts {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    static HOLD: Mutex<Option<(Id, Arc<Held>)>> = Mutex::new(None);
+
+    #[derive(Default)]
+    struct Held {
+        receipts: Mutex<Vec<Id>>,
+        released: tokio::sync::Notify,
+    }
+
+    pub(crate) struct Hold(Arc<Held>);
+
+    impl Hold {
+        pub(crate) fn new(epoch: Id) -> Self {
+            let held = Arc::new(Held::default());
+            let mut slot = HOLD.lock().expect("verification ACK hold lock");
+            assert!(slot.is_none(), "one scoped receipt hold is supported");
+            *slot = Some((epoch, held.clone()));
+            Self(held)
+        }
+
+        pub(crate) fn contains(&self, receipt: Id) -> bool {
+            self.0.receipts.lock().expect("verification receipt observation").contains(&receipt)
+        }
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            HOLD.lock().expect("verification ACK hold lock").take();
+            self.0.released.notify_waiters();
+        }
+    }
+
+    pub(in crate::ordered_dialog::runtime2) async fn before_write(frame: &wire::ParsedFrame2, ids: &[Id]) -> Result<()> {
+        if ids.is_empty() || frame.body().kind() != wire::FrameKind::AckBatch {
+            return Ok(());
+        }
+        let epoch = frame.body().value().fields(8)?[2].fixed::<32>()?;
+        let held = {
+            let slot = HOLD.lock().expect("verification ACK hold lock");
+            slot.as_ref().filter(|(expected, _)| *expected == epoch).map(|(_, held)| held.clone())
+        };
+        if let Some(held) = held {
+            let released = held.released.notified();
+            {
+                let slot = HOLD.lock().expect("verification ACK hold lock");
+                if !slot.as_ref().is_some_and(|(_, active)| Arc::ptr_eq(active, &held)) {
+                    return Ok(());
+                }
+                // Every retransmission of this bounded batch remains held.
+                let mut receipts = held.receipts.lock().expect("verification receipt observation");
+                *receipts = ids.to_vec();
+            }
+            released.await;
+        }
+        Ok(())
+    }
 }
 pub(crate) async fn group_presenter_barrier(
     name: &'static str,

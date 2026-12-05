@@ -267,7 +267,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                     let first = Key::ordinal(c, Namespace::Queue, start)?;
                     let leaves =
                         self.tree
-                            .range(slot as u8, self.root.roots[slot], first.bytes, 32)?;
+                            .range(slot as u16, self.root.roots[slot], first.bytes, 32)?;
                     for leaf in &leaves {
                         let k = Key {
                             context: c,

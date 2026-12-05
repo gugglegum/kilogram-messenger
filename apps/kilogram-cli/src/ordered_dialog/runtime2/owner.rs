@@ -11,7 +11,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Production uses the exact path verifier. A real loopback Endpoint in unit
@@ -216,11 +216,27 @@ pub(super) enum Purpose2 {
     DiscoveryLocator { expires: u64 },
     AutoLanPeerHint { deadline: Instant },
 }
+
+#[derive(Clone, Copy)]
+pub(super) enum ScopedTextTurn {
+    Send(u8),
+    Receive(u8),
+}
+impl ScopedTextTurn {
+    pub(super) fn context(self) -> u8 {
+        match self {
+            Self::Send(context) | Self::Receive(context) => context,
+        }
+    }
+}
+
 pub struct Owner2 {
     pub(super) diagnostics: Arc<super::diagnostics::Counters>,
     pub(super) repository: RepositorySlot,
     pub(super) device: DeviceIdentity,
     pub(super) encryption: DeviceEncryptionIdentity,
+    scoped_devices: [Option<(DeviceIdentity, DeviceEncryptionIdentity)>; MAX_CONTEXTS],
+    local_scope_authorized: bool,
     pub(super) leases: [Option<Lease2>; MAX_CONTEXTS],
     pub(super) group_file_claims: [Option<kilogram_protocol::attachments_v1::FeatureClaims>; MAX_CONTEXTS],
     pub(super) channel_claims: [Option<kilogram_protocol::attachments_v1::FeatureClaims>; MAX_CONTEXTS],
@@ -237,7 +253,7 @@ pub struct Owner2 {
     pub(super) endpoint: Option<(Id, EndpointAddr)>,
     pub(super) stats: Stats2,
     pub(super) next_connection: u64,
-    pub(super) admissions: [Option<admission::Admission2>; MAX_CONTEXTS],
+    pub(super) admissions: Box<[Option<admission::Admission2>]>,
     pub(super) window: Arc<window::RefWindow2>,
     pub(super) resources: Arc<resources::Resources2>,
     pub(super) transport_changes: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
@@ -245,11 +261,17 @@ pub struct Owner2 {
     pub(super) account_network_requested:bool,
     pub(super) account_network_waiting:bool,
     pub(super) files: Option<attachments::Files>,
+    pub(super) scoped_recovery: Option<scoped_recovery::Job>,
     pub(super) group_cursor: [usize; MAX_CONTEXTS],
+    pub(super) scoped_room_cursor: [usize; MAX_CONTEXTS],
+    pub(super) disclosure_cursor: [usize; MAX_CONTEXTS],
+    pub(super) scoped_text_turn: Option<ScopedTextTurn>,
+    standby_last_admitted: [Option<Instant>; MAX_CONTEXTS],
+    standby_free_since: [Option<Instant>; db::contacts::MAX_RELATIONSHIPS],
     pub(super) group_chain_unavailable: std::collections::BTreeSet<(Id, Id)>,
-    current_cache: [Option<(Id, policy::Current2)>; MAX_CONTEXTS],
-    selection_cache: [Option<(Id, wire::StaticSelection2)>; MAX_CONTEXTS],
-    native_cache: [Option<(Id, Native2)>; MAX_CONTEXTS],
+    current_cache: Box<[Option<(Id, policy::Current2)>]>,
+    selection_cache: Box<[Option<(Id, wire::StaticSelection2)>]>,
+    native_cache: Box<[Option<(Id, Native2)>]>,
     pub(super) credential_cache: std::collections::VecDeque<(Id, wire::RootVerifiedCredential)>,
     pub(super) needs_reopen: bool,
     pending_commit: Option<(Id, (u64, u64))>,
@@ -260,6 +282,10 @@ pub struct Owner2 {
     pub(super) clock_high_water: Arc<AtomicU64>,
     pub(super) stop: Arc<AtomicBool>,
 }
+fn empty_context_slots<T>() -> Box<[Option<T>]> {
+    (0..MAX_CONTEXTS).map(|_| None).collect()
+}
+
 impl Owner2 {
     pub fn new(
         mut repository: db::RuntimeRepository,
@@ -291,9 +317,12 @@ impl Owner2 {
                 && authority.revision() == material.enrollment.authority_revision,
             "saved authority binding"
         );
+        let local_scope_authorized = kilogram_identity::verify_device_authorization_with_snapshot(
+            cert.account_id(), &cert, &authority, &kilogram_identity::DeviceCapability::MESSAGING,
+        ).is_ok();
         if material.contacts {
             ensure!(
-                enabled == (0..material.contexts.len() as u8).collect::<Vec<_>>(),
+                enabled == repository.registered_context_slots()?,
                 "account owner must retain all registered contexts"
             );
         }
@@ -302,7 +331,11 @@ impl Owner2 {
                 && enabled.len() <= if material.contacts { MAX_CONTEXTS } else { 2 }
                 && enabled
                     .iter()
-                    .all(|c| usize::from(*c) < material.contexts.len())
+                    .all(|c| if material.contacts {
+                        context_index(*c) < MAX_CONTEXTS
+                    } else {
+                        usize::from(*c) < material.contexts.len()
+                    })
                 && enabled
                     .iter()
                     .copied()
@@ -331,6 +364,13 @@ impl Owner2 {
             window::RefWindow2::new(&enabled)
         };
         let clock_high_water = Arc::new(AtomicU64::new(material.wall_high_water));
+        let mut scoped_devices = std::array::from_fn(|_| None);
+        for &c in &enabled {
+            if db::scoped_context_index(c).is_some() {
+                let keys = repository.scoped_pair_keys(c)?;
+                scoped_devices[context_index(c)] = Some((keys.signing(), keys.encryption()));
+            }
+        }
         let mut owner = Self {
             repository: RepositorySlot {
                 inner: Some(repository),
@@ -338,6 +378,8 @@ impl Owner2 {
             },
             device,
             encryption,
+            scoped_devices,
+            local_scope_authorized,
             leases: std::array::from_fn(|_| None),
             group_file_claims: [None; MAX_CONTEXTS],
             channel_claims: [None; MAX_CONTEXTS],
@@ -347,8 +389,13 @@ impl Owner2 {
             endpoint: None,
             stats: Stats2::with_contexts(if material.contacts { MAX_CONTEXTS } else { 2 }),
             next_connection: 1,
-            admissions: std::array::from_fn(|_| None),
+            admissions: empty_context_slots(),
             group_cursor: [0; MAX_CONTEXTS],
+            scoped_room_cursor: [0; MAX_CONTEXTS],
+            disclosure_cursor: [0; MAX_CONTEXTS],
+            scoped_text_turn: None,
+            standby_last_admitted: [None; MAX_CONTEXTS],
+            standby_free_since: [None; db::contacts::MAX_RELATIONSHIPS],
             group_chain_unavailable: Default::default(),
             diagnostics: Arc::new(if material.contacts {
                 super::diagnostics::Counters::contacts(false)
@@ -372,10 +419,11 @@ impl Owner2 {
             catalogue_changes:tokio::sync::watch::channel(()).0,
             account_network_requested:false,
             files: None,
+            scoped_recovery: None,
             account_network_waiting:false,
-            current_cache: std::array::from_fn(|_| None),
-            selection_cache: std::array::from_fn(|_| None),
-            native_cache: std::array::from_fn(|_| None),
+            current_cache: empty_context_slots(),
+            selection_cache: empty_context_slots(),
+            native_cache: empty_context_slots(),
             credential_cache: std::collections::VecDeque::new(),
             needs_reopen: false,
             pending_commit: None,
@@ -410,6 +458,111 @@ impl Owner2 {
         ensure!(self.enabled.contains(&c), "context is paused");
         Ok(self.repository.snapshot(c)?)
     }
+
+    pub(super) fn context_device(&self, c: u8) -> Result<&DeviceIdentity> {
+        if db::scoped_context_index(c).is_none() {
+            return Ok(&self.device);
+        }
+        self.scoped_devices.get(context_index(c)).and_then(Option::as_ref)
+            .map(|pair| &pair.0).context("Scoped signing device not ready")
+    }
+
+    pub(super) fn context_encryption(&self, c: u8) -> Result<&DeviceEncryptionIdentity> {
+        if db::scoped_context_index(c).is_none() {
+            return Ok(&self.encryption);
+        }
+        self.scoped_devices.get(context_index(c)).and_then(Option::as_ref)
+            .map(|pair| &pair.1).context("Scoped encryption device not ready")
+    }
+
+    pub(super) fn refresh_registered_contexts(&mut self) -> Result<()> {
+        let next = self.repository.registered_context_slots()?;
+        for &c in &next {
+            if db::scoped_context_index(c).is_some() && self.scoped_devices[context_index(c)].is_none() {
+                let keys = self.repository.scoped_pair_keys(c)?;
+                self.scoped_devices[context_index(c)] = Some((keys.signing(), keys.encryption()));
+            }
+        }
+        for c in self.enabled.clone() {
+            if !next.contains(&c) {
+                self.invalidate_context(c);
+                self.scoped_devices[context_index(c)] = None;
+            }
+        }
+        // A newly activated scoped generation must be able to acquire the
+        // same two connection permits the old generation was using.
+        for &c in &next {
+            if let Some(old) = db::scoped_context_index(c).and_then(|index| u8::try_from(index).ok())
+                && !self.enabled.contains(&c) && self.enabled.contains(&old) {
+                self.invalidate_context(old);
+            }
+        }
+        self.enabled = next;
+        Ok(())
+    }
+
+    pub(super) fn reload_scoped_device(&mut self, context: u8) -> Result<()> {
+        let keys = self.repository.scoped_pair_keys(context)?;
+        let index = context_index(context);
+        self.invalidate_context(context);
+        self.scoped_devices[index] = Some((keys.signing(), keys.encryption()));
+        self.current_cache[index] = None;
+        self.selection_cache[index] = None;
+        self.native_cache[index] = None;
+        self.group_file_claims[index] = None;
+        self.channel_claims[index] = None;
+        self.exported[index] = None;
+        Ok(())
+    }
+
+    fn mixed_primary(&self, c: u8) -> Option<u8> {
+        let legacy = u8::try_from(logical_context_index(c) / 2 * 2).ok()?;
+        let scoped = db::scoped_context_at(legacy)?;
+        (self.enabled.contains(&legacy) && self.enabled.contains(&scoped)).then_some(scoped)
+    }
+
+    pub(super) fn mixed_standby(&self, c: u8) -> bool {
+        self.mixed_primary(c).is_some_and(|primary| primary != c)
+    }
+
+    pub(super) fn require_mixed_turn(&mut self, c: u8) -> Result<()> {
+        const FIRST_CHOICE_WINDOW: Duration = Duration::from_secs(2);
+        let Some(primary) = self.mixed_primary(c).filter(|primary| *primary != c) else { return Ok(()); };
+        let card = logical_context_index(c) / 2;
+        let now = Instant::now();
+        let standbys = self.enabled.iter().copied().filter(|&other| {
+            other != primary && logical_context_index(other) / 2 == card
+        });
+        for standby in standbys.clone() {
+            let index = context_index(standby);
+            let admitting = self.admissions[index].as_ref().is_some_and(|candidate| {
+                now < candidate.deadline && candidate.connection.close_reason().is_none()
+            });
+            let leased = self.leases[index].as_ref().is_some_and(|lease| {
+                now < lease.deadline && lease.valid.load(Ordering::Acquire) && lease.connection.close_reason().is_none()
+            });
+            ensure!(!admitting && !leased, "MixedCardStandbyTurnBusy");
+        }
+        // Give the least recently admitted context the first chance. Open
+        // the slot to one more context every two seconds of this free window.
+        let current_order = (self.standby_last_admitted[context_index(c)], c);
+        let rank = standbys
+            .filter(|&other| (self.standby_last_admitted[context_index(other)], other) < current_order)
+            .count();
+        let free_since = self.standby_free_since[card].get_or_insert(now);
+        ensure!(
+            now.saturating_duration_since(*free_since) >= FIRST_CHOICE_WINDOW * rank as u32,
+            "MixedCardStandbyFirstChoice"
+        );
+        Ok(())
+    }
+
+    pub(super) fn note_mixed_lease(&mut self, c: u8) {
+        if self.mixed_standby(c) {
+            self.standby_last_admitted[context_index(c)] = Some(Instant::now());
+            self.standby_free_since[logical_context_index(c) / 2] = None;
+        }
+    }
     pub(super) fn invalidate(&mut self) {
         let mask = self
             .leases
@@ -418,7 +571,7 @@ impl Owner2 {
             .filter(|(_, lease)| lease.is_some())
             .fold(0, |mask, (c, _)| mask | (1 << c));
         timing::event(timing::Event::InvalidateAll, 255, mask);
-        for c in 0..MAX_CONTEXTS as u8 {
+        for c in self.enabled.clone() {
             self.invalidate_context(c);
         }
     }
@@ -426,17 +579,17 @@ impl Owner2 {
         // A superseded Hello must release its socket/slot immediately. Its
         // transcript is already invalid; retaining it blocks a fresh attempt
         // until the obsolete admission's original network deadline.
-        if let Some(old) = self.admissions[usize::from(c)].take() {
+        if let Some(old) = self.admissions[context_index(c)].take() {
             timing::event(timing::Event::AdmissionCancelled, c, old.generation);
             old.connection.close(0u32.into(), b"policy/locator changed");
         }
-        if let Some(old) = self.leases[usize::from(c)].take() {
+        if let Some(old) = self.leases[context_index(c)].take() {
             timing::event(timing::Event::InvalidateContext, c, old.generation);
             old.invalidate();
         }
         // A wake hint, never permission: the next attempt re-reads all current
         // signed bindings. Also cancels TLS that has not reached begin_admission.
-        self.transport_changes[usize::from(c)].send_replace(());
+        self.transport_changes[context_index(c)].send_replace(());
     }
     pub(super) fn current(
         &mut self,
@@ -448,7 +601,12 @@ impl Owner2 {
             !hooks::load()?.authority_read_failure,
             "AuthorityReadFailure: verification provider unavailable"
         );
-        let c = usize::from(s.context_ordinal);
+        if db::scoped_context_index(s.context_ordinal).is_some() {
+            ensure!(self.local_scope_authorized, "LocalAccountDeviceNotAuthorized");
+            ensure!(!s.scoped_authority_changed, "ScopedAuthorityChanged");
+            ensure!(wall >= self.clock_high_water.load(Ordering::Acquire), "ClockBlocked");
+        }
+        let c = context_index(s.context_ordinal);
         let raw = postcard::to_allocvec(&(
             s.head.context,
             s.head.role,
@@ -475,7 +633,7 @@ impl Owner2 {
     }
     pub(super) fn selected(&mut self, s: &db::RuntimeSnapshot) -> Result<wire::StaticSelection2> {
         let _timing = timing::span(timing::Metric::Selected);
-        let c = usize::from(s.context_ordinal);
+        let c = context_index(s.context_ordinal);
         let raw = postcard::to_allocvec(&(
             &s.selection,
             &s.spec.credentials,
@@ -519,7 +677,7 @@ impl Owner2 {
             );
         }
         // Leases are indexed by immutable context slots, never by elected role.
-        let c = usize::from(s.context_ordinal);
+        let c = context_index(s.context_ordinal);
         let discovery_pair = if matches!(purpose, Purpose2::Peer) && self.auto_discovery() {
             self.pair_for(s, now()?)?.cloned()
         } else {
@@ -597,7 +755,8 @@ impl Owner2 {
             .flatten();
         let mut closed_pair = false;
         let committed_wall = op.captured_wall().unwrap_or(s.profile.wall_high_water);
-        let revision_gate = match &op {
+        let local_currentness_gate = (db::scoped_context_index(s.context_ordinal).is_some()
+            && !is_import) || match &op {
             db::RuntimeOperation::QueueRevision { .. } | db::RuntimeOperation::RetireRevision { .. } => true,
             db::RuntimeOperation::Materialize { rows, .. } | db::RuntimeOperation::Drain { rows, .. } => {
                 rows.iter().any(|row| row.revision.is_some())
@@ -609,7 +768,7 @@ impl Owner2 {
         let mut gate = || -> db::Result<()> {
             hooks::checkpoint(&format!("{name}.staged"),Some(c as u8),serde_json::json!({"root_generation":s.root_generation,"native_hash":s.head.native_hash.map(|id|hex(&id)),"native_generation":s.head.native_generation,"active":s.head.active}))
                 .map_err(|_|db::Error::PolicyRejected("verification gate controller"))?;
-            if revision_gate {
+            if local_currentness_gate {
                 if self.stop.load(Ordering::Acquire) {
                     return Err(db::Error::PolicyRejected("OwnerStopped"));
                 }
@@ -775,13 +934,26 @@ impl Owner2 {
                 p.connection.close(0u32.into(), b"repository recovery");
             }
         }
-        self.native_cache = std::array::from_fn(|_| None);
-        self.current_cache = std::array::from_fn(|_| None);
-        self.selection_cache = std::array::from_fn(|_| None);
+        self.native_cache.iter_mut().for_each(|slot| *slot = None);
+        self.current_cache.iter_mut().for_each(|slot| *slot = None);
+        self.selection_cache.iter_mut().for_each(|slot| *slot = None);
         self.credential_cache.clear();
         self.repository.reopen()?;
         if self.repository.is_contacts(){
-            self.enabled=(0..self.repository.context_ids()?.len() as u8).collect();
+            let material = self.repository.device_material()?;
+            let certificate = kilogram_identity::DeviceCertificate::decode_and_verify(
+                &material.enrollment.certificate,
+            )?;
+            let authority = kilogram_identity::AccountAuthoritySnapshot::decode_and_verify(
+                &material.enrollment.authority,
+            )?;
+            self.local_scope_authorized =
+                kilogram_identity::verify_device_authorization_with_snapshot(
+                    certificate.account_id(), &certificate, &authority,
+                    &kilogram_identity::DeviceCapability::MESSAGING,
+                ).is_ok();
+            self.scoped_devices.iter_mut().for_each(|slot| *slot = None);
+            self.refresh_registered_contexts()?;
             self.catalogue_changes.send_replace(());
         }
         self.clock_high_water
@@ -832,16 +1004,17 @@ impl Owner2 {
     pub(super) fn native(&mut self, c: u8, s: &db::RuntimeSnapshot) -> Result<Native2> {
         let _timing = timing::span(timing::Metric::NativeOpen);
         let cache_key = Self::native_cache_key(s)?;
-        if let Some((key, native)) = &self.native_cache[usize::from(c)]
+        if let Some((key, native)) = &self.native_cache[context_index(c)]
             && *key == cache_key
         {
             return Ok(native.fork());
         }
+        let persisted_native = self.repository.native(c)?.context("native missing")?;
         let native = Native2::open(
             &s.profile,
             &s.head,
-            &self.encryption,
-            &self.repository.native(c)?.context("native missing")?,
+            self.context_encryption(c)?,
+            &persisted_native,
         )?;
         let offer = wire::ParsedControl2::parse(&s.selection.offer)?;
         let curve = if s.head.role == 0 {
@@ -906,7 +1079,7 @@ impl Owner2 {
             }
         }
         let trial = native.fork();
-        self.native_cache[usize::from(c)] = Some((cache_key, native));
+        self.native_cache[context_index(c)] = Some((cache_key, native));
         Ok(trial)
     }
     fn native_cache_key(s: &db::RuntimeSnapshot) -> Result<Id> {
@@ -937,7 +1110,7 @@ impl Owner2 {
             s.head.native_hash == Some(hash),
             "accepted Native cache hash"
         );
-        self.native_cache[usize::from(c)] = Some((Self::native_cache_key(&s)?, native));
+        self.native_cache[context_index(c)] = Some((Self::native_cache_key(&s)?, native));
         Ok(())
     }
     pub(super) fn seen(
@@ -985,8 +1158,8 @@ impl Owner2 {
             Ok((s, current))
         })();
         if result.is_err()
-            && usize::from(c) < MAX_CONTEXTS
-            && let Some(lease) = self.leases[usize::from(c)].take()
+            && context_index(c) < MAX_CONTEXTS
+            && let Some(lease) = self.leases[context_index(c)].take()
         {
             lease.invalidate();
         }
@@ -997,7 +1170,7 @@ impl Owner2 {
         c: u8,
         s: &db::RuntimeSnapshot,
     ) -> Result<(u64, Option<SocketAddr>)> {
-        let lease = self.leases[usize::from(c)]
+        let lease = self.leases[context_index(c)]
             .as_ref()
             .context("NeedAdmission")?;
         let result = (|| {
@@ -1089,7 +1262,7 @@ impl Owner2 {
             not_before: wall,
             expires: wall.checked_add(3600).context("locator expiry")?,
         };
-        let locator = wire::ParsedRuntimeLocator2::sign(fields, &self.device)?;
+        let locator = wire::ParsedRuntimeLocator2::sign(fields, self.context_device(c)?)?;
         locator.verify(
             s.head.context,
             &current.peers[usize::from(s.head.role)],
@@ -1145,7 +1318,7 @@ impl Owner2 {
             self.invalidate_context(c);
         }
         self.endpoint = Some((instance, addr.clone()));
-        self.exported[usize::from(c)] = None;
+        self.exported[context_index(c)] = None;
         Ok(locator.raw().to_vec())
     }
     pub(super) fn locator_needs_rotation(
@@ -1179,7 +1352,7 @@ impl Owner2 {
             s.spec.own_locator.as_deref() == Some(raw),
             "stale locator export completion"
         );
-        self.exported[usize::from(c)] = Some(wire::hash(wire::DESCRIPTOR, raw));
+        self.exported[context_index(c)] = Some(wire::hash(wire::DESCRIPTOR, raw));
         Ok(())
     }
     pub fn export_locator(&mut self, c: u8, instance: Id, addr: &EndpointAddr) -> Result<Vec<u8>> {
@@ -1217,13 +1390,13 @@ impl Owner2 {
         ensure!(actual == signed, "locator addresses changed");
         Ok(raw)
     }
-    pub fn import_locator(&mut self, c: u8, raw: Vec<u8>) -> Result<()> {
+    pub(super) fn validate_peer_locator(&mut self, c: u8, raw: &[u8]) -> Result<(db::RuntimeSnapshot, wire::ParsedRuntimeLocator2, u64)> {
         ensure!(
             !self.auto_discovery(),
             "Single locator import requires the manual profile"
         );
         let (s, current) = self.require(c, false)?;
-        let loc = wire::ParsedRuntimeLocator2::parse(&raw)?;
+        let loc = wire::ParsedRuntimeLocator2::parse(raw)?;
         loc.verify(
             s.head.context,
             &current.peers[usize::from(1 - s.head.role)],
@@ -1234,6 +1407,10 @@ impl Owner2 {
         let wall = now()?;
         ensure!(f.not_before <= wall && wall < f.expires, "locator time");
         Self::check_peer_locator_revision(&s, &loc)?;
+        Ok((s, loc, wall))
+    }
+    pub fn import_locator(&mut self, c: u8, raw: Vec<u8>) -> Result<()> {
+        let (s, loc, wall) = self.validate_peer_locator(c, &raw)?;
         if s.spec.peer_locator.as_ref() == Some(&raw) {
             return Ok(());
         }
@@ -1285,6 +1462,34 @@ impl Owner2 {
     }
     pub fn import_authority(&mut self, raw: Vec<u8>) -> Result<()> {
         self.import_authority_with(raw, None)
+    }
+
+    pub(super) fn import_scoped_authority(&mut self, target: db::contacts::ContextRef, raw: Vec<u8>) -> Result<()> {
+        let c = self.repository.resolve_context(target)?.ordinal();
+        ensure!(db::scoped_context_index(c).is_some(), "Scoped authority requires a scoped contact");
+        let generation = self.repository.generation();
+        let stop = self.stop.clone();
+        let outcome = self.repository.account_commit(
+            generation,
+            shared_admin::random()?,
+            db::AccountOperation::PinScopedAuthority { target, raw },
+            &mut || {
+                if stop.load(Ordering::Acquire) {
+                    return Err(db::Error::PolicyRejected("OwnerStopped"));
+                }
+                Ok(())
+            },
+        );
+        if self.repository.requires_reopen() {
+            self.needs_reopen = true;
+            self.invalidate();
+        }
+        if !outcome?.duplicate {
+            self.invalidate_context(c & !1);
+            self.invalidate_context(c | 1);
+            self.catalogue_changes.send_replace(());
+        }
+        Ok(())
     }
     pub(super) fn import_observed_authority(
         &mut self,
@@ -1411,7 +1616,7 @@ impl Owner2 {
         if let Some((c, permit)) = &origin {
             permit.check_context(*c)?;
             if let Some(pair) = pair {
-                ensure!(usize::from(*c) / 2 == pair, "authority relationship scope");
+                ensure!(logical_context_index(*c) / 2 == pair, "authority relationship scope");
             }
         }
         let (revision, old) = if own {
@@ -1449,6 +1654,12 @@ impl Owner2 {
             return Ok(());
         }
         if own {
+            let cert = kilogram_identity::DeviceCertificate::decode_and_verify(
+                &profile.enrollment.certificate,
+            )?;
+            let authorized = kilogram_identity::verify_device_authorization_with_snapshot(
+                cert.account_id(), &cert, &next, &kilogram_identity::DeviceCapability::MESSAGING,
+            ).is_ok();
             let stopped = self.clock_high_water.clone();
             let mut gate = || {
                 if let Some((_, permit)) = &origin {
@@ -1473,6 +1684,7 @@ impl Owner2 {
                 },
                 &mut gate,
             )?;
+            self.local_scope_authorized = authorized;
             self.invalidate();
         } else {
             let pair = pair.context("authority relationship")?;

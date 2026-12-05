@@ -440,9 +440,38 @@ impl<
         self.proto_binding(c)?
             .ok_or(Error::Integrity("protocol2 binding absent"))
     }
+    fn proto_epoch_binding(
+        &mut self,
+        c: u8,
+        epoch: Option<scoped_contacts::EpochBoundary>,
+    ) -> Result<(StoredBinding, FreshFields)> {
+        let initial = self.proto_required(c)?;
+        let Some(epoch) = epoch else { return Ok(initial); };
+        let proof = read_fresh_binding2(&epoch.proof)?;
+        let binding = StoredBinding::new(
+            HistoryInit {
+                scope: HistoryScope {
+                    context: initial.0.c,
+                    dialog: proof.d,
+                    epoch: proof.e,
+                    session_id: epoch.session.ok_or(Error::Conflict)?,
+                },
+                own_role: epoch.role,
+            },
+            HistoryProtocol2Binding { proof: epoch.proof, author_slots: initial.0.slots },
+        );
+        let fields = binding.fields()?;
+        Ok((binding, fields))
+    }
+    fn proto_active(&mut self, c: u8) -> Result<(StoredBinding, FreshFields)> {
+        let epoch = self.scoped_active_boundary(c)?;
+        self.proto_epoch_binding(c, epoch)
+    }
     fn proto_source(&mut self, c: u8, id: Id, heads: &Heads) -> Result<EventFields> {
         let e = read_event2(&self.hrequired(Key::hash(c, Namespace::Event, id)?)?)?;
-        let candidate = self.history_candidate(c, e.role, e.n, &heads.view, heads.frontiers)?;
+        let ordinal = self.scoped_history_boundary(c, e.scope.epoch)?
+            .map_or(Ok(e.n), |epoch| epoch.position(e.role, e.n))?;
+        let candidate = self.history_candidate(c, e.role, ordinal, &heads.view, heads.frontiers)?;
         if candidate.row.id != id {
             return Err(Error::Integrity("protocol2 source Lane correspondence"));
         }
@@ -454,16 +483,40 @@ impl<
         role: u8,
         n: u64,
     ) -> Result<(EventFields, Vec<u8>)> {
+        let position = self.runtime_position(c, role, n)?;
+        let (source, raw) = self.runtime_event_at_position(c, role, position)?;
+        if source.n != n {
+            return Err(Error::Integrity("runtime source wire ordinal"));
+        }
+        Ok((source, raw))
+    }
+
+    pub(in crate::vault::indexed_dialog) fn runtime_position(
+        &mut self,
+        c: u8,
+        role: u8,
+        n: u64,
+    ) -> Result<u64> {
+        self.scoped_active_boundary(c)?.map_or(Ok(n), |epoch| epoch.position(role, n))
+    }
+
+    pub(in crate::vault::indexed_dialog) fn runtime_event_at_position(
+        &mut self,
+        c: u8,
+        role: u8,
+        position: u64,
+    ) -> Result<(EventFields, Vec<u8>)> {
         self.proto_required(c)?;
         let (identity, heads) = self.history_view(c)?;
         self.history_coherent(c, &identity, &heads)?;
         let id: Id = self
-            .hrequired(lane(c, role, n)?)?
+            .hrequired(lane(c, role, position)?)?
             .as_slice()
             .try_into()
             .map_err(|_| Error::Integrity("runtime source slot"))?;
         let e = self.proto_source(c, id, &heads)?;
-        if e.role != role || e.n != n {
+        if e.role != role || self.scoped_history_boundary(c, e.scope.epoch)?
+            .map_or(Ok(e.n), |epoch| epoch.position(role, e.n))? != position {
             return Err(Error::Integrity("runtime source role/ordinal"));
         }
         let raw = self.hrequired(Key::hash(c, Namespace::Event, id)?)?;
@@ -476,7 +529,20 @@ impl<
         self.proto_required(c)?;
         let (identity, heads) = self.history_view(c)?;
         self.history_coherent(c, &identity, &heads)?;
-        Ok((heads.frontiers, heads.tails))
+        let Some(epoch) = self.scoped_active_boundary(c)? else {
+            return Ok((heads.frontiers, heads.tails));
+        };
+        let mut next = [1; 2];
+        let mut tails = [None; 2];
+        for role in 0..2 {
+            let count = heads.frontiers[role].checked_sub(epoch.base[role])
+                .ok_or(Error::Integrity("scoped epoch frontier"))?;
+            if count > 0 {
+                next[role] = count;
+                tails[role] = heads.tails[role];
+            }
+        }
+        Ok((next, tails))
     }
     pub(in crate::vault::indexed_dialog) fn runtime_receipt(
         &mut self,
@@ -484,12 +550,22 @@ impl<
         role: u8,
         n: u64,
     ) -> Result<Option<Vec<u8>>> {
-        let (e, _) = self.runtime_event(c, role, n)?;
+        let position = self.runtime_position(c, role, n)?;
+        self.runtime_receipt_at_position(c, role, position)
+    }
+
+    pub(in crate::vault::indexed_dialog) fn runtime_receipt_at_position(
+        &mut self,
+        c: u8,
+        role: u8,
+        position: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let (e, _) = self.runtime_event_at_position(c, role, position)?;
         if !is_user_event(e.kind) {
             return Err(Error::Conflict);
         }
         let (_, heads) = self.history_view(c)?;
-        self.hget(wire_receipt_key(c, heads.view, role, n)?)?
+        self.hget(wire_receipt_key(c, heads.view, role, position)?)?
             .map(|value| receipt_raw(&value).map(ToOwned::to_owned))
             .transpose()
     }
@@ -579,7 +655,6 @@ impl<
             }
             Ok(())
         } else {
-            let (binding, proof) = self.proto_required(c)?;
             let (identity, heads) = self.history_view(c)?;
             self.history_coherent(c, &identity, &heads)?;
             match op {
@@ -599,11 +674,14 @@ impl<
                     }
                     let receipt = read_receipt2(raw)?;
                     let source = self.proto_source(c, receipt.event, &heads)?;
+                    let epoch = self.scoped_history_boundary(c, source.scope.epoch)?;
+                    let position = epoch.as_ref().map_or(Ok(receipt.n), |span| span.position(receipt.role, receipt.n))?;
+                    let (binding, proof) = self.proto_epoch_binding(c, epoch)?;
                     let map = inputs(auth)?;
                     used(&map, &[receipt.auth])?;
                     self.check_receipt(c, raw, &source, &binding, &proof, &map)?;
                     let stored =
-                        self.hrequired(wire_receipt_key(c, heads.view, receipt.role, receipt.n)?)?;
+                        self.hrequired(wire_receipt_key(c, heads.view, receipt.role, position)?)?;
                     if receipt_raw(&stored)? != raw {
                         return Err(Error::Integrity("protocol2 retry receipt"));
                     }
@@ -617,6 +695,7 @@ impl<
                     ..
                 } => {
                     let e = read_event2(source)?;
+                    let (binding, proof) = self.proto_active(c)?;
                     self.check_scope(&e, &binding, &proof)?;
                     let map = inputs(auth)?;
                     used(&map, &[e.author, *admission_author_ref])?;
@@ -629,7 +708,8 @@ impl<
                             &BTreeMap::new(),
                         )?;
                     }
-                    let raw = self.hrequired(Key::ordinal(c, Namespace::Pending, e.n)?)?;
+                    let position = self.runtime_position(c, e.role, e.n)?;
+                    let raw = self.hrequired(Key::ordinal(c, Namespace::Pending, position)?)?;
                     let pending = credits::pending_view(&raw)?;
                     if pending.event != e.id
                         || pending.body != *source
@@ -671,7 +751,9 @@ impl<
                 return Err(Error::Integrity("protocol2 retry source/projection/F"));
             }
             if let Some(raw) = &row.receiver_receipt {
-                let stored = self.hrequired(wire_receipt_key(c, heads.view, e.role, e.n)?)?;
+                let position = self.scoped_history_boundary(c, e.scope.epoch)?
+                    .map_or(Ok(e.n), |span| span.position(e.role, e.n))?;
+                let stored = self.hrequired(wire_receipt_key(c, heads.view, e.role, position)?)?;
                 if receipt_raw(&stored)? != raw {
                     return Err(Error::Integrity("protocol2 retry row receipt"));
                 }
@@ -750,10 +832,25 @@ impl<
         if !self.history2_bound_view(c)? {
             return Ok(());
         }
-        let (b, p) = self.proto_required(c)?;
         let e = read_event2(raw)?;
+        let (mut b, mut p) = self.proto_required(c)?;
+        let boundary = self.scoped_history_boundary(c, e.scope.epoch)?;
+        if let Some(epoch) = &boundary {
+            if epoch.role != b.role || epoch.session.as_deref() != Some(&e.scope.session_id) {
+                return Err(Error::Integrity("scoped epoch history source binding"));
+            }
+            b = StoredBinding::new(
+                HistoryInit { scope: e.scope.clone(), own_role: epoch.role },
+                HistoryProtocol2Binding { proof: epoch.proof.clone(), author_slots: b.slots },
+            );
+            p = b.fields()?;
+        }
         self.check_scope(&e, &b, &p)?;
         let mut expected = self.normalized(c, &e, binding.view, binding.parents.clone())?;
+        if let Some(epoch) = boundary {
+            expected.ordinal = epoch.position(e.role, e.n)?;
+            if e.n == 0 { expected.previous = Some(epoch.previous[usize::from(e.role)]); }
+        }
         expected.core_hash = hash_parts(
             b"kg:history2:core\0",
             &[&[2], core_span(raw, e.core_offset, e.core_len)?],
@@ -768,8 +865,8 @@ impl<
         self.resolve_auth(c, e.author, p.certs[usize::from(e.role)], &empty, &empty)?;
         let f = f_id(&self.hrequired(final_key(c, binding.view, id)?)?)?;
         self.resolve_auth(c, f, p.certs[usize::from(e.role)], &empty, &empty)?;
-        let marker = self.hget(receipt(c, e.role, e.n)?)?;
-        let wire = self.hget(wire_receipt_key(c, binding.view, e.role, e.n)?)?;
+        let marker = self.hget(receipt(c, e.role, expected.ordinal)?)?;
+        let wire = self.hget(wire_receipt_key(c, binding.view, e.role, expected.ordinal)?)?;
         if is_user_event(e.kind) && e.role != b.role {
             let captured = self.hrequired(Key::hash(c, Namespace::Admission, id)?)?;
             if captured.len() != 65 || captured[0] != 5 || captured[1..33] != e.author {
@@ -839,12 +936,17 @@ impl<
         let mut staged_auth = BTreeMap::new();
         let mut staged_events = BTreeMap::<Id, EventFields>::new();
         let mut staged_seen = BTreeMap::<(u8, Id), HistorySeenRecord>::new();
+        let epoch = self.scoped_active_boundary(c)?;
         let mut last: [Option<EventFields>; 2] = [None, None];
         for (role, entry) in last.iter_mut().enumerate() {
             if let Some(id) = heads.tails[role] {
+                if epoch.as_ref().is_some_and(|span| heads.frontiers[role] == span.base[role]) {
+                    continue;
+                }
                 let source = self.proto_source(c, id, &heads)?;
+                let position = epoch.as_ref().map_or(Ok(source.n), |span| span.position(source.role, source.n))?;
                 if source.role != role as u8
-                    || source.n.checked_add(1) != Some(heads.frontiers[role])
+                    || position.checked_add(1) != Some(heads.frontiers[role])
                 {
                     return Err(Error::Integrity("protocol2 tail/head correspondence"));
                 }
@@ -863,10 +965,20 @@ impl<
                 return Err(Error::Conflict);
             }
             let role = usize::from(e.role);
+            let position = epoch.as_ref().map_or(Ok(e.n), |span| span.position(e.role, e.n))?;
+            if let Some(span) = &epoch && e.n == 0 {
+                let prior = span.authorization.claim().frontier[usize::from(span.slot)][role];
+                if e.previous.is_some()
+                    || Some(e.sequence) != prior.sequence.checked_add(1)
+                    || heads.tails[role] != Some(prior.event)
+                {
+                    return Err(Error::Conflict);
+                }
+            }
             let map = inputs(&row.auth)?;
             let mut authority = vec![];
             if is_user_event(e.kind) && e.role != b.role {
-                let pending = self.hrequired(Key::ordinal(c, Namespace::Pending, e.n)?)?;
+                let pending = self.hrequired(Key::ordinal(c, Namespace::Pending, position)?)?;
                 if credits::pending_view(&pending)?.body != row.source {
                     return Err(Error::Conflict);
                 }
@@ -1000,7 +1112,7 @@ impl<
             let mut parents = vec![];
             for parent in &e.parents {
                 let (pr, pn) = if let Some(p) = staged_events.get(parent) {
-                    (p.role, p.n)
+                    (p.role, epoch.as_ref().map_or(Ok(p.n), |span| span.position(p.role, p.n))?)
                 } else {
                     let (p, _) = self
                         .history_projection(c, *parent, &heads.view)?
@@ -1036,10 +1148,14 @@ impl<
                 core_len: e.core_len,
                 kind: e.kind,
                 role: e.role,
-                ordinal: e.n,
+                ordinal: position,
                 sequence: e.sequence,
                 request: if e.n == 0 { [0; 16] } else { e.request },
-                previous: e.previous,
+                previous: if e.n == 0 {
+                    epoch.as_ref().map(|span| span.previous[role]).or(e.previous)
+                } else {
+                    e.previous
+                },
                 parents,
                 text: row.text,
                 extras,
@@ -1049,7 +1165,7 @@ impl<
             links.push((
                 e.id,
                 e.role,
-                e.n,
+                position,
                 row.readable_author_ref,
                 row.receiver_receipt,
             ));
@@ -1116,7 +1232,7 @@ impl<
             if !p.puts.contains_key(&fk) || !row.refs.contains(&fk) {
                 return Err(Error::Bound("missing F row link"));
             }
-            if row.role != b.role && row.ordinal > 0 {
+            if row.role != b.role && p.purpose == Purpose::Text {
                 let rk = wire_receipt_key(c, view, row.role, row.ordinal)?;
                 if !p.puts.contains_key(&rk) || !row.refs.contains(&rk) {
                     return Err(Error::Bound("missing receipt row link"));
@@ -1166,12 +1282,8 @@ impl<
                 .get(&identity_key(c)?)
                 .is_some_and(|x| identity.encode().is_ok_and(|bytes| bytes == *x)));
         }
-        let (b, fresh) = self.proto_required(c)?;
-        let view = Identity {
-            incarnation: self.root.incarnation,
-            init: b.init(),
-        }
-        .view_id()?;
+        let view = self.history_view(c)?.1.view;
+        let (b, fresh) = self.proto_active(c)?;
         if matches!(p.purpose, Purpose::Genesis | Purpose::Text) {
             for row in &p.rows {
                 if key == final_key(c, view, row.event)? {
@@ -1188,7 +1300,7 @@ impl<
                 }
                 if key == wire_receipt_key(c, view, row.role, row.ordinal)?
                     && row.role != b.role
-                    && row.ordinal > 0
+                    && p.purpose == Purpose::Text
                 {
                     let raw = p
                         .puts
@@ -1219,7 +1331,8 @@ impl<
         if p.purpose == Purpose::Ack {
             let raw = receipt_raw(value)?;
             let r = read_receipt2(raw)?;
-            if key != wire_receipt_key(c, view, b.role, r.n)? || r.role != b.role {
+            let position = self.runtime_position(c, r.role, r.n)?;
+            if key != wire_receipt_key(c, view, b.role, position)? || r.role != b.role {
                 return Ok(false);
             }
             let e = read_event2(&self.hrequired(Key::hash(c, Namespace::Event, r.event)?)?)?;
@@ -1267,7 +1380,7 @@ impl<
             p.put(binding_key(c)?, raw)?;
             return self.history_execute(p);
         }
-        let (b, fresh) = self.proto_required(c)?;
+        let (b, fresh) = self.proto_active(c)?;
         let (identity, heads) = self.history_view(c)?;
         match op {
             HistoryProtocol2Operation::Genesis { row, native } => {
@@ -1324,7 +1437,8 @@ impl<
                     &map,
                     &empty,
                 )?;
-                if let Some(old) = self.hget(Key::ordinal(c, Namespace::Pending, e.n)?)? {
+                let position = self.runtime_position(c, e.role, e.n)?;
+                if let Some(old) = self.hget(Key::ordinal(c, Namespace::Pending, position)?)? {
                     let pending = credits::pending_view(&old)?;
                     if pending.event != e.id
                         || pending.body != source
@@ -1335,9 +1449,9 @@ impl<
                     }
                     return Ok(());
                 }
-                if e.n < heads.frontiers[usize::from(e.role)] {
+                if position < heads.frontiers[usize::from(e.role)] {
                     let old =
-                        self.history_candidate(c, e.role, e.n, &heads.view, heads.frontiers)?;
+                        self.history_candidate(c, e.role, position, &heads.view, heads.frontiers)?;
                     let cap = self.hrequired(Key::hash(c, Namespace::Admission, e.id)?)?;
                     if old.row.id != e.id
                         || cap
@@ -1347,7 +1461,7 @@ impl<
                     }
                     return Ok(());
                 }
-                if head && e.n != heads.frontiers[usize::from(e.role)] {
+                if head && position != heads.frontiers[usize::from(e.role)] {
                     return Err(Error::Conflict);
                 }
                 let mut p = Plan::new(c, Purpose::Pending);
@@ -1356,7 +1470,7 @@ impl<
                 add_auth(&mut p, &admission)?;
                 p.credits.push(CreditAction::Pending {
                     context: c,
-                    ordinal: e.n,
+                    ordinal: position,
                     event: e.id,
                     body: source,
                     head,
@@ -1364,7 +1478,7 @@ impl<
                 });
                 p.credits.push(CreditAction::CapturePending {
                     context: c,
-                    ordinal: e.n,
+                    ordinal: position,
                     event: e.id,
                     original_auth: e.author,
                     admission_auth: admission_author_ref,
@@ -1385,31 +1499,32 @@ impl<
                 if r.role != b.role {
                     return Err(Error::Conflict);
                 }
+                let position = self.runtime_position(c, r.role, r.n)?;
                 let candidate =
-                    self.history_candidate(c, b.role, r.n, &heads.view, heads.frontiers)?;
+                    self.history_candidate(c, b.role, position, &heads.view, heads.frontiers)?;
                 let source = self.hrequired(Key::hash(c, Namespace::Event, candidate.row.id)?)?;
                 let e = read_event2(&source)?;
                 let receiver = self.check_receipt(c, &raw, &e, &b, &fresh, &map)?;
-                let wire_key = wire_receipt_key(c, heads.view, r.role, r.n)?;
+                let wire_key = wire_receipt_key(c, heads.view, r.role, position)?;
                 if let Some(old) = self.hget(wire_key)? {
                     if receipt_raw(&old)? != raw {
                         return Err(Error::Conflict);
                     }
                     return Ok(());
                 }
-                let debt = self.hrequired(Key::ordinal(c, Namespace::Undelivered, r.n)?)?;
+                let debt = self.hrequired(Key::ordinal(c, Namespace::Undelivered, position)?)?;
                 if credits::history_ticket(&debt, 3)?.0 != e.id {
                     return Err(Error::Conflict);
                 }
                 let mut p = Plan::new(c, Purpose::Ack);
                 p.protocol2 = true;
-                let marker = receipt(c, r.role, r.n)?;
+                let marker = receipt(c, r.role, position)?;
                 p.put(marker, e.id.to_vec())?;
                 p.put(wire_key, receipt_value(&raw))?;
                 let auth_key = add_auth(&mut p, &receiver)?;
                 p.credits.push(CreditAction::Acknowledge {
                     context: c,
-                    ordinal: r.n,
+                    ordinal: position,
                     event: e.id,
                     records: vec![marker, wire_key, auth_key],
                 });

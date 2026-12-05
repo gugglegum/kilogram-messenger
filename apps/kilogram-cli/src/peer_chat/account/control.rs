@@ -5,6 +5,7 @@ struct LocatorCache {
     imported: BTreeMap<String, String>,
     exported: BTreeMap<String, String>,
     issues: BTreeMap<String, Instant>,
+    scoped: Vec<(String, EndpointAddr)>,
 }
 impl LocatorCache {
     fn issue(&mut self, id: &str, boundary: &str, error: &anyhow::Error) {
@@ -21,13 +22,38 @@ impl LocatorCache {
 }
 
 fn refresh(host: &Host, endpoint: &Endpoint, cache: &mut LocatorCache) -> Result<()> {
+    match super::scoped_fresh::destinations(host) {
+        Ok(destinations) => cache.scoped = destinations,
+        Err(error) => cache.issue("scoped", "scope_catalogue", &error),
+    }
+    cache.scoped.retain(|(id, _)| !id.starts_with("device/"));
+    match super::scoped_advance::destination(host) {
+        Ok(Some((offer, address))) => cache.scoped.push((format!("device/{offer}"), address)),
+        Ok(None) => (),
+        Err(error) => cache.issue("scoped-device", "scope_advance_catalogue", &error),
+    }
     for (id, pair) in host.snapshot()? {
+        if host.scoped_enabled.load(Ordering::Acquire)
+            && let Err(error) = super::scoped_upgrade::progress(host, &id, &pair) {
+            cache.issue(&id, "scope_progress", &error);
+        }
         let Ok(mut l) = pair.local.try_lock() else {
             continue;
         };
         l.public.address = Some(endpoint.addr());
         if !l.ready {
             continue;
+        }
+        let scoped = match super::scoped_control::export(host, &id, &pair) {
+            Ok(notice) => notice,
+            Err(error) => {
+                cache.issue(&id, "scope_export", &error);
+                None
+            }
+        };
+        if l.public.scoped != scoped {
+            l.public.scoped = scoped;
+            host.changes.notify_one();
         }
         let setup = l.setup.as_ref().context("Scoped Setup")?;
         let raw: Result<Vec<_>> = setup
@@ -111,6 +137,19 @@ async fn incoming(
     let connection = timeout(Duration::from_secs(10), incoming).await??;
     let _close = ControlConnection(connection.clone());
     control_route(&connection, host.policy, &host.ui, "server").await?;
+    if connection.alpn() == super::scoped_upgrade::ALPN {
+        ensure!(host.scoped_enabled.load(Ordering::Acquire), "Контекстная идентичность недоступна");
+        return super::scoped_upgrade::serve(host, &connection).await;
+    }
+    if connection.alpn() == super::scoped_fresh::ALPN {
+        ensure!(host.scoped_enabled.load(Ordering::Acquire), "Контекстная идентичность недоступна");
+        return super::scoped_fresh::serve(host, &connection).await;
+    }
+    if connection.alpn() == super::scoped_advance::ALPN {
+        ensure!(host.scoped_enabled.load(Ordering::Acquire), "Контекстная идентичность недоступна");
+        return super::scoped_advance::serve(host, &connection).await;
+    }
+    ensure!(connection.alpn() == ALPN, "Control ALPN");
     let peer = connection.remote_id();
     let (mut send, mut recv) = timeout(Duration::from_secs(10), connection.accept_bi()).await??;
     let request: Request = serde_json::from_slice(&receive(&mut recv).await?)?;
@@ -120,7 +159,7 @@ async fn incoming(
         let mut selected = None;
         // Fixed four-entry scan: only a matching capability yields this pair's
         // Public. No catalogue or another pair is sent to the remote endpoint.
-        for (_, pair) in host.snapshot()? {
+        for (id, pair) in host.snapshot()? {
             let l = pair
                 .local
                 .lock()
@@ -129,10 +168,10 @@ async fn incoming(
             drop(l);
             if matches {
                 ensure!(selected.is_none(), "Ambiguous invitation capability");
-                selected = Some(pair);
+                selected = Some((id, pair));
             }
         }
-        let pair = selected.context("Invalid invitation capability")?;
+        let (id, pair) = selected.context("Invalid invitation capability")?;
         {
             let mut l = pair
                 .local
@@ -149,7 +188,7 @@ async fn incoming(
             l.public.address = Some(address);
         }
         if let Some(public) = request.public {
-            host.update(&pair, peer, public)
+            host.update(&id, &pair, peer, public)
         } else {
             Ok(pair
                 .local
@@ -167,6 +206,7 @@ async fn incoming(
 
 async fn outgoing(
     host: Arc<Host>,
+    id: &str,
     pair: Arc<Pair>,
     endpoint: Endpoint,
     discovery: Option<Arc<local_discovery::Shared>>,
@@ -199,14 +239,19 @@ async fn outgoing(
         .ui
         .network(exchange(
             &endpoint,
-            address,
-            token,
+            address.clone(),
+            token.clone(),
             Some(public),
             host.policy,
             &host.ui,
         ))
         .await?;
-    tokio::task::spawn_blocking(move || host.update(&pair, peer, public)).await??;
+    let id = id.to_owned();
+    let (to_update, updated_id, current_pair) = (host.clone(), id.clone(), pair.clone());
+    tokio::task::spawn_blocking(move || to_update.update(&updated_id, &current_pair, peer, public)).await??;
+    if host.scoped_enabled.load(Ordering::Acquire) {
+        super::scoped_upgrade::sync(host, id, pair, &endpoint, address, token).await?;
+    }
     Ok(())
 }
 
@@ -272,6 +317,10 @@ async fn run_open(host: Arc<Host>, network: account_network::HostNetwork) -> Res
         }
     };
     drop(network);
+    if host.scoped_enabled.load(Ordering::Acquire) {
+        endpoint.set_alpns(vec![ALPN.to_vec(), super::scoped_upgrade::ALPN.to_vec(),
+            super::scoped_fresh::ALPN.to_vec(), super::scoped_advance::ALPN.to_vec()]);
+    }
     *host
         .endpoint
         .lock()
@@ -303,36 +352,82 @@ async fn run_open(host: Arc<Host>, network: account_network::HostNetwork) -> Res
     let mut cache = LocatorCache::default();
     let mut last_refresh = Instant::now() - Duration::from_secs(2);
     let mut rotation = 0usize;
+    let mut scoped_rotation = 0usize;
+    let mut scoped_first = true;
     let mut last_error = None::<Instant>;
     let result=async {
         while !host.ui.stop.load(Ordering::Acquire) {
             let pairs=host.snapshot()?;
             // Confirmed cancellation can remove an unresolved invitation.
             // Per-window caches do not retain its obsolete context forever.
-            due.retain(|id,_|pairs.iter().any(|(current,_)|current==id));
+            due.retain(|id,_|pairs.iter().any(|(current,_)|current==id)
+                || cache.scoped.iter().any(|(current,_)|current==id));
             cache.imported.retain(|id,_|pairs.iter().any(|(current,_)|current==id));
             cache.exported.retain(|id,_|pairs.iter().any(|(current,_)|current==id));
             cache.issues.retain(|id,_|pairs.iter().any(|(current,_)|current==id));
-            if let Some(shared)=&shared {
-                let saved=pairs.iter().filter_map(|(_,p)|p.local.try_lock().ok()?.state.peer.as_ref()?.parse::<EndpointId>().ok()).collect::<std::collections::BTreeSet<_>>();
-                shared.expect_many(saved.into_iter().map(|id|(id,Some(host.changes.clone()))).collect())?;
-            }
             if last_refresh.elapsed()>=Duration::from_secs(1) {
                 let work=host.clone();let ep=endpoint.clone();
                 cache=tokio::task::spawn_blocking(move ||->Result<_>{refresh(&work,&ep,&mut cache)?;Ok(cache)}).await??;
                 last_refresh=Instant::now();
             }
+            if let Some(shared)=&shared {
+                let mut saved=pairs.iter().filter_map(|(_,p)|p.local.try_lock().ok()?.state.peer.as_ref()?.parse::<EndpointId>().ok()).collect::<std::collections::BTreeSet<_>>();
+                // A scoped contact can have no Legacy control record. Keep
+                // the one active device exchange eligible for the existing
+                // bounded rediscovery of its exact, pinned endpoint.
+                if saved.len() < 4
+                    && let Some((_, address)) = cache.scoped.iter().find(|(id, _)| id.starts_with("device/"))
+                {
+                    saved.insert(address.id);
+                }
+                shared.expect_many(saved.into_iter().map(|id|(id,Some(host.changes.clone()))).collect())?;
+            }
             // One bounded round-robin scheduling turn, shared with incoming
             // exchanges. Acquire before spawn; each relationship at most one.
-            for offset in 0..pairs.len() {
-                let (id,pair)=&pairs[(rotation+offset)%pairs.len()];
-                if running.contains(id)||due.get(id).is_some_and(|at|Instant::now()<*at){continue}
-                let Ok(permit)=host.permits.try_outgoing() else {break};
-                running.insert(id.clone());due.insert(id.clone(),Instant::now()+Duration::from_secs(1));
-                let (id,pair,host,endpoint,shared)=(id.clone(),pair.clone(),host.clone(),endpoint.clone(),shared.clone());
-                active.spawn(async move {let _permit=permit;let result=outgoing(host,pair,endpoint,shared).await;(Some(id),result)});
+            for use_scope in [scoped_first, !scoped_first] {
+                let ready = |id: &String| !running.contains(id) && due.get(id).is_none_or(|at| Instant::now() >= *at);
+                if use_scope {
+                    let Some(index) = (0..cache.scoped.len()).map(|offset| (scoped_rotation + offset) % cache.scoped.len())
+                        .find(|&index| ready(&cache.scoped[index].0)) else { continue };
+                    let Ok(permit) = host.permits.try_outgoing() else { break };
+                    let (id, address) = cache.scoped[index].clone();
+                    scoped_rotation = (index + 1) % cache.scoped.len();
+                    scoped_first = false;
+                    running.insert(id.clone());
+                    due.insert(id.clone(), Instant::now() + Duration::from_secs(1));
+                    let discovered = shared.as_ref().and_then(|lookup| lookup.address(address.id));
+                    let (host, endpoint) = (host.clone(), endpoint.clone());
+                    active.spawn(async move {
+                        let _permit = permit;
+                        let result = if let Some(offer) = id.strip_prefix("device/") {
+                            let address = match discovered {
+                                Some(current) => current.with_addrs(address.addrs.into_iter()
+                                    .filter(|item| matches!(item, iroh::TransportAddr::Relay(_)))),
+                                None => address,
+                            };
+                            super::scoped_advance::sync(host, endpoint, offer.to_owned(), address).await
+                        } else {
+                            super::scoped_fresh::sync(host, endpoint, id.clone(), address).await
+                        };
+                        (Some(id), result)
+                    });
+                } else {
+                    let Some(index) = (0..pairs.len()).map(|offset| (rotation + offset) % pairs.len())
+                        .find(|&index| ready(&pairs[index].0)) else { continue };
+                    let Ok(permit) = host.permits.try_outgoing() else { break };
+                    let (id, pair) = pairs[index].clone();
+                    rotation = (index + 1) % pairs.len();
+                    scoped_first = true;
+                    running.insert(id.clone());
+                    due.insert(id.clone(), Instant::now() + Duration::from_secs(1));
+                    let (host, endpoint, shared) = (host.clone(), endpoint.clone(), shared.clone());
+                    active.spawn(async move {
+                        let _permit = permit;
+                        let result = outgoing(host, &id, pair, endpoint, shared).await;
+                        (Some(id), result)
+                    });
+                }
             }
-            if !pairs.is_empty(){rotation=(rotation+1)%pairs.len();}
             tokio::select! {
                 done=active.join_next(),if !active.is_empty()=>{
                     if let Some(done)=done {

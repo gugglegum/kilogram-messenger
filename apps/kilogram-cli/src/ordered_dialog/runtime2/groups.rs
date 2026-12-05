@@ -14,6 +14,7 @@ mod view;
 mod files;
 mod channels;
 mod revisions;
+mod scoped;
 
 #[cfg_attr(test, derive(Clone))]
 struct PublicationGate {
@@ -205,6 +206,51 @@ impl Owner2 {
         Ok(own)
     }
 
+    fn scoped_room_identity(&self, id: Id) -> Result<Option<super::scoped_rooms::RoomIdentity>> {
+        let Some(record) = self.repository.group_record(id)? else { return Ok(None); };
+        self.scoped_room_for(&record)
+    }
+
+    pub(super) fn scoped_room_for(&self, record: &Record) -> Result<Option<super::scoped_rooms::RoomIdentity>> {
+        if !Kind::genesis_mode(&record.genesis)?.1 { return Ok(None); }
+        let id = record.id();
+        let Some(raw) = self.repository.group_secrets(id)? else {
+            ensure!(!matches!(record.phase, Phase::Active | Phase::Joining | Phase::Invited), "Scoped room identity is unavailable");
+            return Ok(None);
+        };
+        if record.phase == Phase::Invited && super::scoped_rooms::Incoming::load(&raw)?.is_some() {
+            return Ok(None);
+        }
+        if matches!(record.phase, Phase::Left | Phase::Removed | Phase::Closed | Phase::Retiring) {
+            return super::scoped_rooms::terminal(&raw);
+        }
+        let identity = super::scoped_rooms::split(&raw)?.context("Missing scoped room snapshot")?.0;
+        Ok(Some(identity))
+    }
+
+    pub(in crate::ordered_dialog::runtime2) fn group_self_for(&mut self, record: &Record) -> Result<Peer> {
+        let legacy = self.group_self()?;
+        let Some(scoped) = self.scoped_room_for(record)? else {
+            ensure!(!Kind::genesis_mode(&record.genesis)?.1, "Scoped room leaf awaits explicit confirmation");
+            return Ok(legacy);
+        };
+        let local = scoped.local();
+        ensure!(record.local.as_ref() == Some(local), "Scoped room local leaf changed");
+        if record.phase == Phase::Active {
+            scoped.verify_roster(record.kind()?, record.id(), record.genesis.data.creator, &record.roster)?;
+        }
+        Ok(local.data.peer)
+    }
+
+    pub(in crate::ordered_dialog::runtime2) fn group_signer(&self, id: Id) -> Result<kilogram_identity::DeviceIdentity> {
+        if let Some(scoped) = self.scoped_room_identity(id)? {
+            return scoped.signer();
+        }
+        ensure!(self.repository.group_record(id)?.map(|record| Kind::genesis_mode(&record.genesis))
+            .transpose()?.is_none_or(|(_, is_scoped)| !is_scoped), "Scoped room signing identity is unavailable");
+        Ok(kilogram_identity::DeviceIdentity::from_secret_bytes(self.device.secret_bytes()))
+    }
+
     fn group_contact(&mut self, c: u8, live: bool) -> Result<Peer> {
         ensure!(
             c % 2 == 0,
@@ -215,15 +261,20 @@ impl Owner2 {
     }
 
     pub(super) fn group_link(&mut self, link: &Link2) -> Result<Peer> {
+        let (snapshot, current) = self.group_link_authority(link)?;
+        Ok(peer(&current.peers[usize::from(1 - snapshot.head.role)]))
+    }
+
+    fn group_link_authority(&mut self, link: &Link2) -> Result<(db::RuntimeSnapshot, policy::Current2)> {
         let (snapshot, current) = self.file_link(link)?;
         ensure!(
             link.c % 2 == 0
-                && self.leases[usize::from(link.c)]
+                && self.leases[context_index(link.c)]
                     .as_ref()
                     .is_some_and(|lease| super::group_transfer::supports_groups(&lease.connection)),
             "Group link capability"
         );
-        Ok(peer(&current.peers[usize::from(1 - snapshot.head.role)]))
+        Ok((snapshot, current))
     }
 
     fn group_known(&mut self, expected: &[Peer]) -> Result<()> {
@@ -271,7 +322,58 @@ impl Owner2 {
 
     fn conversation_known(&mut self, record: &Record, expected: &[Peer]) -> Result<()> {
         let publisher = (record.kind()? == Kind::Channel).then_some(record.genesis.data.creator);
-        self.known_audience(expected, publisher).map(|_| ())
+        self.room_audience(record, expected, publisher).map(|_| ())
+    }
+
+    fn room_audience(&mut self, record: &Record, expected: &[Peer], publisher: Option<Peer>) -> Result<PublicationGate> {
+        let Some(identity) = self.scoped_room_for(record)? else { return self.known_audience(expected, publisher); };
+        let own = self.group_self_for(record)?;
+        ensure!(expected.contains(&own) && publisher.is_none_or(|peer| expected.contains(&peer)), "Scoped room audience excludes this device or publisher");
+        let account = self.repository.account_profile()?;
+        let mut not_before = account.wall_high_water;
+        let mut expires = u64::MAX;
+        for peer in expected.iter().filter(|candidate| **candidate != own && publisher.is_none_or(|p| p == own || p == **candidate)) {
+            let (reference, deadline) = identity.carrier(peer.device).context("Сначала подтвердите связь с участником комнаты")?;
+            let context = self.repository.resolve_context(reference)?.ordinal();
+            let (snapshot, current) = self.require(context, false)?;
+            ensure!(*peer == identity.carry(record, reference, current.peers.each_ref(), now()?)?, "Scoped room carrier changed");
+            if publisher.is_some() { self.current_channel_support(&snapshot, &current)?; }
+            let (start, end) = current.consent.interval();
+            not_before = not_before.max(start).max(snapshot.profile.wall_high_water);
+            expires = expires.min(end).min(deadline);
+        }
+        Ok(PublicationGate { generation: self.repository.generation(), not_before, expires })
+    }
+
+    pub(in crate::ordered_dialog::runtime2) fn room_peer_on(&mut self, record: &Record, context: u8, legacy_peer: Peer) -> Result<Option<Peer>> {
+        let is_scoped = Kind::genesis_mode(&record.genesis)?.1;
+        if is_scoped != db::scoped_context_index(context).is_some() {
+            return Ok(None);
+        }
+        if !is_scoped {
+            return Ok(Some(legacy_peer));
+        }
+        let Some(identity) = self.scoped_room_for(record)? else {
+            return Ok(None);
+        };
+        let (snapshot, current) = self.require(context, true)?;
+        let reference = snapshot.context_ref.context("Room carrier contact")?;
+        if !identity.carries(reference) { return Ok(None); }
+        Ok(Some(identity.carry(record, reference, current.peers.each_ref(), now()?)?))
+    }
+
+    fn room_context_for(&mut self, record: &Record, peer: Peer) -> Result<u8> {
+        if let Some(identity) = self.scoped_room_for(record)? {
+            let (reference, _) = identity.carrier(peer.device).context("Связь с участником комнаты требует подтверждения")?;
+            let context = self.repository.resolve_context(reference)?.ordinal();
+            let (_, current) = self.require(context, false)?;
+            ensure!(identity.carry(record, reference, current.peers.each_ref(), now()?)? == peer, "Room carrier member changed");
+            return Ok(context);
+        }
+        let account = self.repository.account_profile()?;
+        let index = account.directory.relationships.iter().position(|relation| relation.peer.as_ref()
+            .is_some_and(|pin| pin.account == peer.account)).context("Сначала подтвердите личный контакт с участником")?;
+        Ok((index * 2) as u8)
     }
 
     pub(super) fn group_record_exact(&self, id: Id, head: Head) -> Result<Record> {
@@ -438,7 +540,7 @@ impl Owner2 {
     fn group_packet(&self, id: Id, head: Head, target: Id, payload: Payload) -> Result<Packet> {
         let kind = self.repository.group_record(id)?.map_or(Ok(Kind::Group), |record| record.kind())?;
         Ok(Signed::new(
-            &self.device,
+            &self.group_signer(id)?,
             kind.frame(),
             Message {
                 group: id,
@@ -461,14 +563,48 @@ impl Owner2 {
 
     fn create_conversation(&mut self, request: group::RequestId, title: String, kind: Kind) -> Result<Id> {
         let own = self.group_self()?;
-        let (id_domain, genesis_domain) = match kind {
-            Kind::Group => (b"create-id".as_slice(), group::GENESIS),
-            Kind::Channel => (b"channels/1/create-id".as_slice(), channel::GENESIS),
+        let id_domain = match kind {
+            Kind::Group => b"create-id".as_slice(),
+            Kind::Channel => b"channels/1/create-id".as_slice(),
         };
         let id = group::digest(
             id_domain,
             &[own.device.as_slice(), request.as_slice()].concat(),
         );
+        self.create_room_core(id, title, kind, own, None)
+    }
+
+    pub(super) fn create_scoped_room(
+        &mut self, root_dir: &std::path::Path,
+        request: group::RequestId, title: String, kind: Kind,
+    ) -> Result<Id> {
+        ensure!(request != [0; 16] && self.repository.scoped_identity_layout()?.upgrade.is_some(), "Контекстные комнаты недоступны");
+        ensure!(kind != Kind::Channel || self.repository.channels_layout()?.upgrade.is_some(), "Каналы недоступны");
+        self.group_self()?;
+        let profile = self.repository.account_profile()?;
+        let role = [u8::from(kind == Kind::Channel)];
+        let id = group::digest(b"scoped-room/create/1", &[profile.claim.as_slice(), request.as_slice(), &role].concat());
+        if let Some(record) = self.repository.group_record(id)? {
+            ensure!(record.phase != Phase::Retiring && record.genesis.data.title == title
+                && record.kind()? == kind && self.scoped_room_identity(id)?.is_some(), "Идентификатор создания уже использован");
+            return Ok(id);
+        }
+        let cert = kilogram_identity::DeviceCertificate::decode_and_verify(&profile.enrollment.certificate)?;
+        let root = kilogram_identity::AccountRootState::load(root_dir)?;
+        ensure!(root.account_id().as_bytes() == &profile.account && cert.device_id() == self.device.device_id(), "Scoped room profile changed");
+        let device = super::owner_scoped::LocalScopedDevice::issue(&root, &cert, wire::ScopedIdentityScope {
+            purpose: match kind { Kind::Group => wire::ScopedPurpose::Group, Kind::Channel => wire::ScopedPurpose::Channel },
+            id,
+            incarnation: shared_admin::random()?,
+        })?;
+        let own = group::scoped::peer(device.grant())?;
+        self.create_room_core(id, title, kind, own, Some(device))
+    }
+
+    fn create_room_core(
+        &mut self, id: Id, title: String, kind: Kind, own: Peer,
+        scoped: Option<super::owner_scoped::LocalScopedDevice>,
+    ) -> Result<Id> {
         if let Some(record) = self.repository.group_record(id)? {
             ensure!(
                 record.phase != Phase::Retiring && record.genesis.data.title == title,
@@ -485,8 +621,13 @@ impl Owner2 {
             !title.is_empty() && title.len() <= 120 && !title.chars().any(char::is_control),
             "Название группы должно содержать от 1 до 120 байт"
         );
+        let creates_scoped = scoped.is_some();
+        let room_keys = scoped.as_ref().map(super::owner_scoped::LocalScopedDevice::room_keys).transpose()?;
+        let signer = room_keys.as_ref().map(super::scoped_rooms::LocalKeys::signer).unwrap_or_else(||
+            kilogram_identity::DeviceIdentity::from_secret_bytes(self.device.secret_bytes()));
+        let genesis_domain = kind.genesis(creates_scoped);
         let genesis = Signed::new(
-            &self.device,
+            &signer,
             genesis_domain,
             group::Genesis {
                 group: id,
@@ -495,14 +636,25 @@ impl Owner2 {
             },
             1024,
         )?;
-        let work = WorkingMls::empty(id);
-        let local = work.create_leaf_in(&self.device, own, shared_admin::random()?, [0; 32], kind.leaf(true))?;
+        let mut work = WorkingMls::empty(id);
+        let member = if let Some(ref scoped) = scoped { scoped.grant().floor().scope.incarnation } else { shared_admin::random()? };
+        let local = work.create_leaf_in(&signer, own, member, [0; 32], kind.leaf(true))?;
+        if let (Some(device), Some(keys)) = (scoped, room_keys) {
+            let proof = group::scoped::ScopedLeafProof::from_grant(kind, own, local.clone(), device.grant())?;
+            work.set_scoped_identity(super::scoped_rooms::RoomIdentity::singleton(proof, keys)?)?;
+        }
         let head = work.create(&local)?;
         let mut record = fresh(genesis, head);
         record.roster.push(local.clone())?;
         record.local = Some(local);
         record.phase = Phase::Active;
         let mut change = Change::new(record);
+        if creates_scoped {
+            let wall = now()?;
+            change.publication_gate = Some(PublicationGate {
+                generation: self.repository.generation(), not_before: wall, expires: u64::MAX,
+            });
+        }
         if kind == Kind::Channel {
             change.channel.state = Some(channels::initial_channel(&change.apply.record)?);
         }
@@ -513,6 +665,9 @@ impl Owner2 {
 
     pub(super) fn invite_group(&mut self, id: Id, head: Head, selected: u8) -> Result<()> {
         let record = self.group_record_exact(id, head)?;
+        if Kind::genesis_mode(&record.genesis)?.1 {
+            return self.invite_scoped_room(record, selected);
+        }
         let own = self.group_self()?;
         ensure!(
             record.phase == Phase::Active
@@ -581,6 +736,17 @@ impl Owner2 {
             change.queue(packet, &[member], None, true)?;
         }
         self.save_group(change)
+    }
+
+    pub(super) fn join_room(
+        &mut self, root_dir: &std::path::Path,
+        id: Id, head: Head, invitation: Id, accept: bool,
+    ) -> Result<()> {
+        let record = self.group_record_exact(id, head)?;
+        if Kind::genesis_mode(&record.genesis)?.1 {
+            return self.join_scoped_room(root_dir, record, invitation, accept);
+        }
+        self.join_group(id, head, invitation, accept)
     }
 
     pub(super) fn join_group(
@@ -692,7 +858,7 @@ impl Owner2 {
                 < 64,
             "Групповая очередь заполнена"
         );
-        let identity = self.group_self()?;
+        let identity = self.group_self_for(&record)?;
         let own = record
             .local
             .as_ref()
@@ -706,7 +872,7 @@ impl Owner2 {
             .map(|leaf| leaf.data.peer)
             .collect();
         let roster: Vec<_> = record.roster.iter().map(|leaf| leaf.data.peer).collect();
-        self.group_known(&roster).map_err(|error| {
+        let gate = self.room_audience(&record, &roster, None).map_err(|error| {
             anyhow::anyhow!("Групповая отправка требует действующих разрешений: {error:#}")
         })?;
         let work = self.group_protect(id)?;
@@ -727,7 +893,7 @@ impl Owner2 {
                 .collect(),
         )?;
         let event = Signed::new(
-            &self.device,
+            &self.group_signer(id)?,
             group::EVENT,
             group::Event {
                 group: id,
@@ -752,7 +918,9 @@ impl Owner2 {
                 ciphertext,
             },
         )?;
+        let scoped = Kind::genesis_mode(&record.genesis)?.1;
         let mut next = Change::edit(record)?;
+        if scoped { next.publication_gate = Some(gate); }
         let event = Application::Text(event);
         let height = self
             .group_event_height(id, event.header())?

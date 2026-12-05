@@ -28,6 +28,45 @@ fn ready() -> Result<(Ui, decision::Ingress)> {
     ui.prompts.selection.publish(&change, |_| true)?;
     Ok((ui, ingress))
 }
+
+#[test]
+fn four_cards_show_both_generations_with_a_bounded_selection_list() -> Result<()> {
+    let (ui, _) = Ui::channel(true);
+    let mut choices = BTreeMap::new();
+    for card in 0..4_u8 {
+        for lane in 0..4_u8 {
+            let mut choice = binding(10 + 4 * card + lane);
+            choice.context.relationship = [50 + card; 32];
+            choices.insert(format!("{card}/{lane}"), choice);
+        }
+    }
+    ui.prompts.selection.choices(choices.clone())?;
+    assert_eq!(ui.prompts.selection.try_listed()?.len(), 16);
+    choices.insert("overflow".into(), binding(70));
+    assert!(ui.prompts.selection.choices(choices).is_err());
+    assert_eq!(ui.prompts.selection.try_listed()?.len(), 16);
+    Ok(())
+}
+
+#[test]
+fn a_default_cannot_replace_an_explicitly_chosen_previous_context() -> Result<()> {
+    let (ui, _) = ready()?;
+    let primary = binding(10);
+    let mut previous = primary.clone();
+    previous.context.context = [21; 32];
+    let selection = &ui.prompts.selection;
+    selection.choices(BTreeMap::from([
+        ("B".into(), primary), ("B/прежняя".into(), previous.clone()),
+    ]))?;
+    let choices = selection.listed();
+    let previous_choice = choices.iter().find(|choice| choice.binding == previous).context("Previous choice")?;
+    let default_choice = choices.iter().find(|choice| choice.label == "B").context("Default choice")?;
+    let selected = selection.begin_choice(previous_choice, || {})?;
+    assert!(selection.begin_default_choice(default_choice, || {})?.is_none());
+    assert_eq!(selection.publish(&selected, |_| true)?.binding, previous);
+    assert!(selection.begin_default_choice(default_choice, || {})?.is_none());
+    Ok(())
+}
 #[test]
 fn multi_contact_legacy_selector_uses_ingress_displayed_pair_not_a_later_selection()->Result<()> {
     let (ui,ingress)=Ui::channel(true);

@@ -1,8 +1,11 @@
 //! The displayed recipient is captured at INPUT INGRESS, never at dequeue.
 use super::super::*;
-use kilogram_state::indexed_dialog::contacts::ContextRef;
+use kilogram_state::indexed_dialog::contacts::{ContextRef, MAX_RELATIONSHIPS};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
+
+// Current and previous conversations can each own two display choices per card.
+pub(in crate::peer_chat) const MAX_DISPLAY_CHOICES: usize = 4 * MAX_RELATIONSHIPS;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::peer_chat) struct Binding {
@@ -120,8 +123,33 @@ impl Selection {
             desired: valid.then(|| choice.binding.clone()),
         })
     }
+    #[cfg(test)]
     pub fn offered(&self) -> Option<Arc<Target>> {
         self.try_offered().ok().flatten()
+    }
+    pub fn begin_default_choice(&self, choice: &Choice, revoke: impl FnOnce()) -> Result<Option<Change>> {
+        ensure!(!self.stopped.load(Ordering::Acquire), UserClosed);
+        let mut display = self.display.lock().map_err(|_| anyhow::anyhow!("Selection unavailable"))?;
+        let prior = self.barrier.load(Ordering::Acquire);
+        if display.closed || display.pending != 0 && display.pending == prior
+            || display.current.as_ref().is_some_and(|target| target.generation == prior)
+            || !Arc::ptr_eq(&display.origin, &choice.origin) || display.choices_generation != choice.generation
+            || display.choices.get(&choice.label) != Some(&choice.binding)
+        {
+            return Ok(None);
+        }
+        let generation = prior.checked_add(1).context("Selection generation exhausted")?;
+        if self.barrier.compare_exchange(prior, generation, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Ok(None);
+        }
+        display.current = None;
+        display.pending = generation;
+        let change = Change { origin: display.origin.clone(), generation, choices: display.choices_generation,
+            desired: Some(choice.binding.clone()) };
+        self.visible.store(0, Ordering::Release);
+        drop(display);
+        revoke();
+        Ok(Some(change))
     }
     pub fn try_offered(&self) -> Result<Option<Arc<Target>>> {
         if self.stopped.load(Ordering::Acquire) {
@@ -171,7 +199,7 @@ impl Selection {
             .map_err(|_| anyhow::anyhow!("Selection generation exhausted"))
     }
     pub fn choices(&self, choices: BTreeMap<String, Binding>) -> Result<()> {
-        ensure!(choices.len() <= 8, "Conversation display capacity");
+        ensure!(choices.len() <= MAX_DISPLAY_CHOICES, "Conversation display capacity");
         for (name, b) in &choices {
             ensure!(
                 !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control),

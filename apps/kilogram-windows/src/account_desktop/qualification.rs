@@ -880,6 +880,22 @@ impl AccountDesktopApp {
         if let (Some(base), Some(extra)) = (snapshot.as_object_mut(), extension.as_object()) {
             base.extend(extra.clone());
         }
+        snapshot["scoped_upgrades"] = json!(view.scoped_upgrades);
+        snapshot["scoped_invites"] = json!(view.scoped_invites);
+        snapshot["scoped_advance"] = json!(view.scoped_advance);
+        snapshot["scoped_recovery"] = json!(view.scoped_recovery);
+        snapshot["scoped_disclosure"] = json!(view.scoped_disclosure);
+        snapshot["composer_context_capacity"] = json!(view.composers.as_ref().map(|drafts| drafts.context_capacity));
+        if let Some(contacts) = snapshot["contacts"].as_array_mut() {
+            for (record, contact) in contacts.iter_mut().zip(&view.contacts) {
+                if let Some(lanes) = record["contexts"].as_array_mut() {
+                    for (data, conversation) in lanes.iter_mut().zip(&contact.conversations) {
+                        data["scoped"] = json!(conversation.scoped);
+                        data["previous"] = json!(conversation.previous);
+                    }
+                }
+            }
+        }
         if let Some(files) = files {
             snapshot["file_action"] = json!(files.action);
             snapshot["files"] = json!(files.records.iter().map(|card|json!({"object":card.object,"attachment":card.attachment,

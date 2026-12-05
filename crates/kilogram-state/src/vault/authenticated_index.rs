@@ -150,7 +150,7 @@ impl Node {
             body,
         })
     }
-    fn summary(&self, crypto: &Crypto, scope: u8) -> Result<Summary> {
+    fn summary(&self, crypto: &Crypto, scope: u16) -> Result<Summary> {
         let mut s = Summary {
             digest: crypto.hash(scope, b"node", &self.encode())?,
             ..Summary::default()
@@ -195,11 +195,11 @@ pub(super) struct Tree<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>>
     // Only a short history read enables this fixed FIFO. Full candidate proofs
     // still clear; a reused node must match scope and the expected proof version.
     read_reuse: bool,
-    reused: BTreeMap<Id, (u8, Node, Summary)>,
+    reused: BTreeMap<Id, (u16, Node, Summary)>,
     reuse_fifo: VecDeque<Id>,
     // Trusted new nodes already live in decoded. The changed map reserves their
     // exact envelope lengths; only final versions are sealed before publication.
-    pending_scopes: BTreeMap<Id, u8>,
+    pending_scopes: BTreeMap<Id, u16>,
     pub reads: u64,
     pub plan_bytes: usize,
 }
@@ -220,7 +220,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         (self.reused.len() + 11) * 3 * (std::mem::size_of::<(Id, (u8, Node, Summary))>() + 128)
             + self.reuse_fifo.capacity() * 32
     }
-    fn reuse(&mut self, address: Id, scope: u8, node: Node, summary: Summary) {
+    fn reuse(&mut self, address: Id, scope: u16, node: Node, summary: Summary) {
         if !self.read_reuse || self.reused.contains_key(&address) {
             return;
         }
@@ -272,7 +272,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         result.plan_bytes = self.plan_bytes;
         result
     }
-    fn address(&self, scope: u8, p: Id, bits: u16) -> Result<Id> {
+    fn address(&self, scope: u16, p: Id, bits: u16) -> Result<Id> {
         let mut bytes = Vec::with_capacity(34);
         bytes.extend(bits.to_be_bytes());
         bytes.extend(p);
@@ -285,7 +285,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             NODE_CAP
         }
     }
-    pub fn load(&mut self, scope: u8, entrance: (Id, u16), expected: Summary) -> Result<Node> {
+    pub fn load(&mut self, scope: u16, entrance: (Id, u16), expected: Summary) -> Result<Node> {
         if expected.count == 0 {
             return Err(Error::Integrity("empty expected node"));
         }
@@ -378,7 +378,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         self.changed.insert(address, value);
         Ok(())
     }
-    fn store(&mut self, scope: u8, entrance: (Id, u16), node: Node) -> Result<Summary> {
+    fn store(&mut self, scope: u16, entrance: (Id, u16), node: Node) -> Result<Summary> {
         let summary = node.summary(&self.crypto, scope)?;
         let address = self.address(scope, entrance.0, entrance.1)?;
         let envelope_len = node.encode().len() + 41;
@@ -411,10 +411,10 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         }
         Ok(())
     }
-    pub fn find(&mut self, scope: u8, root: Summary, key: Id) -> Result<Option<Node>> {
+    pub fn find(&mut self, scope: u16, root: Summary, key: Id) -> Result<Option<Node>> {
         profiled!(TreeFind, self.find_inner(scope, root, key))
     }
-    fn find_inner(&mut self, scope: u8, root: Summary, key: Id) -> Result<Option<Node>> {
+    fn find_inner(&mut self, scope: u16, root: Summary, key: Id) -> Result<Option<Node>> {
         let mut cursor = (([0; 32], 0), root);
         while cursor.1.count != 0 {
             let n = self.load(scope, cursor.0, cursor.1)?;
@@ -434,12 +434,12 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         }
         Ok(None)
     }
-    pub fn put(&mut self, scope: u8, root: Summary, leaf: Node) -> Result<Summary> {
+    pub fn put(&mut self, scope: u16, root: Summary, leaf: Node) -> Result<Summary> {
         self.insert(scope, ([0; 32], 0), root, leaf, 0)
     }
     fn insert(
         &mut self,
-        scope: u8,
+        scope: u16,
         ent: (Id, u16),
         summary: Summary,
         leaf: Node,
@@ -503,12 +503,12 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         old.body = Body::Branch { left, right };
         self.store(scope, ent, old)
     }
-    pub fn remove(&mut self, scope: u8, root: Summary, key: Id) -> Result<Summary> {
+    pub fn remove(&mut self, scope: u16, root: Summary, key: Id) -> Result<Summary> {
         self.delete(scope, ([0; 32], 0), root, key, 0)
     }
     fn delete(
         &mut self,
-        scope: u8,
+        scope: u16,
         ent: (Id, u16),
         summary: Summary,
         key: Id,
@@ -557,7 +557,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
     }
     pub fn range(
         &mut self,
-        scope: u8,
+        scope: u16,
         root: Summary,
         start: Id,
         limit: usize,

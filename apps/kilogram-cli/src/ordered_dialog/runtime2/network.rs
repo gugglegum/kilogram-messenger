@@ -190,11 +190,7 @@ impl Owner2 {
         Ok((out, records))
     }
     pub(super) fn slot(&mut self, id: Id) -> Result<u8> {
-        let contexts = self.repository.context_ids()?;
-        Ok(contexts
-            .iter()
-            .position(|c| *c == id)
-            .context("unknown context")? as u8)
+        self.repository.context_slot_for_wire(id).context("unknown context")
     }
     pub(super) fn verify_frame(&mut self, link: &Link2, frame: &wire::ParsedFrame2) -> Result<()> {
         let _timing = timing::span(timing::Metric::VerifyFrame);
@@ -214,7 +210,7 @@ impl Owner2 {
                 == s.head.context,
             "frame context pin"
         );
-        let lease = self.leases[usize::from(link.c)].as_ref().context("lease")?;
+        let lease = self.leases[context_index(link.c)].as_ref().context("lease")?;
         ensure!(
             lease.generation == link.generation && lease.binding == link.binding,
             "connection generation changed"
@@ -237,13 +233,13 @@ impl Owner2 {
     ) -> Result<Dispatch2> {
         let _timing = timing::span(timing::Metric::FrameSign);
         let (_, _) = self.require(link.c, true)?;
-        let lease = self.leases[usize::from(link.c)].as_ref().context("lease")?;
+        let lease = self.leases[context_index(link.c)].as_ref().context("lease")?;
         ensure!(
             lease.generation == link.generation && lease.binding == link.binding,
             "stale dispatch generation"
         );
         let body = wire::FrameBody2::parse(kind, &wire::encode(&body, wire::MAX_WIRE - 4)?)?;
-        let frame = wire::ParsedFrame2::sign(body, link.binding, request, &self.device)?;
+        let frame = wire::ParsedFrame2::sign(body, link.binding, request, self.context_device(link.c)?)?;
         let peer = wire::ParsedRuntimeLocator2::parse(
             self.repository
                 .snapshot(link.c)?
@@ -301,7 +297,7 @@ impl Owner2 {
                 u(if repair.head.is_none() { 64 * 1024 } else { 0 }),
                 u(16),
                 u(wire::MAX_WIRE as u64),
-                u(self.leases[usize::from(c)]
+                u(self.leases[context_index(c)]
                     .as_ref()
                     .context("lease")?
                     .wall_deadline),
@@ -476,7 +472,7 @@ impl Owner2 {
             } else {
                 wire::MAX_WIRE as u64
             }),
-            u(self.leases[usize::from(c)]
+            u(self.leases[context_index(c)]
                 .as_ref()
                 .context("lease")?
                 .wall_deadline),

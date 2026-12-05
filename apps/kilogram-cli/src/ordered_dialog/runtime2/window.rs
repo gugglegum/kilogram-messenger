@@ -22,7 +22,7 @@ impl RefWindow2 {
     pub fn new(enabled: &[u8]) -> Arc<Self> {
         let mut limits = [0; MAX_CONTEXTS];
         for c in enabled {
-            limits[usize::from(*c)] = if enabled.len() == 2 { 64 } else { 128 };
+            limits[context_index(*c)] = if enabled.len() == 2 { 64 } else { 128 };
         }
         Self::with_limits(limits, false)
     }
@@ -42,14 +42,14 @@ impl RefWindow2 {
     }
     pub fn reserve(self: &Arc<Self>, c: u8, count: usize) -> Result<RefPermit2> {
         ensure!(
-            usize::from(c) < if self.contacts { MAX_CONTEXTS } else { 2 } && count > 0,
+            context_index(c) < if self.contacts { MAX_CONTEXTS } else { 2 } && count > 0,
             "window reservation"
         );
-        let c = usize::from(c);
+        let c = context_index(c);
         // A noisy relationship cannot hold both account turns through its two
         // contexts. Legacy scheduling retains its original per-context shares.
         if self.contacts {
-            self.pair_turns[c / 2]
+            self.pair_turns[(c % db::contacts::MAX_CONTEXTS) / 2]
                 .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| anyhow::anyhow!("SchedulingWindowBusy"))?;
             if self
@@ -59,7 +59,7 @@ impl RefWindow2 {
                 })
                 .is_err()
             {
-                self.pair_turns[c / 2].store(0, Ordering::Release);
+                self.pair_turns[(c % db::contacts::MAX_CONTEXTS) / 2].store(0, Ordering::Release);
                 anyhow::bail!("SchedulingWindowBusy");
             }
         }
@@ -93,7 +93,7 @@ impl RefWindow2 {
     fn release_turn(&self, c: usize) {
         if self.contacts {
             self.turns.fetch_sub(1, Ordering::AcqRel);
-            self.pair_turns[c / 2].store(0, Ordering::Release);
+            self.pair_turns[(c % db::contacts::MAX_CONTEXTS) / 2].store(0, Ordering::Release);
         }
     }
     /// Existing two-context callers keep their exact local API/serialized view.

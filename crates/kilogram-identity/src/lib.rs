@@ -28,6 +28,11 @@ pub use account::{
     MAX_ACCOUNT_ROOT_RECOVERY_WITNESS_BYTES, verify_device_authorization,
     verify_device_authorization_with_snapshot,
 };
+pub use account::{
+    MAX_SCOPED_GRANT_BYTES, ScopedAdvanceClaim, ScopedAdvanceFrontier, ScopedAuthorityAdvance,
+    ScopedAuthorityFloor, ScopedAuthorityNonce, ScopedGrant,
+    ScopedIdentityScope, ScopedPurpose, ScopedRecoveryWitness, VerifiedScopedGrant,
+};
 pub use kilogram_crypto::{DeviceEncryptionIdentity, EncryptionPublicKey};
 pub use recovery_policy::{
     AccountRecoveryPolicyState, AccountRecoveryPolicyTransitionApproval,
@@ -281,6 +286,21 @@ fn load_or_create_encryption_identity(
 
 #[derive(Debug, Error)]
 pub enum IdentityError {
+    #[error("invalid or non-canonical scoped identity grant")]
+    InvalidScopedGrant,
+
+    #[error("scoped identity grant does not match the confirmed scope and authority")]
+    ScopedGrantBinding,
+
+    #[error("scoped authority revision is stale or conflicting")]
+    ScopedGrantRollback,
+
+    #[error("scoped authority has no active messaging device")]
+    ScopedDeviceInactive,
+
+    #[error("scoped recovery checkpoint or companion does not match the retained witness")]
+    ScopedRecoveryMismatch,
+
     #[error("device state I/O failed")]
     Io(#[from] io::Error),
 

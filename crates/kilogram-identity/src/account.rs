@@ -14,6 +14,13 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{DeviceId, DeviceState, IdentityError, SECRET_KEY_BYTES, open_new_secret_file};
 
+mod scoped;
+pub use scoped::{
+    MAX_SCOPED_GRANT_BYTES, ScopedAdvanceClaim, ScopedAdvanceFrontier, ScopedAuthorityAdvance,
+    ScopedAuthorityFloor, ScopedAuthorityNonce, ScopedGrant,
+    ScopedIdentityScope, ScopedPurpose, ScopedRecoveryWitness, VerifiedScopedGrant,
+};
+
 const ACCOUNT_ROOT_SECRET_FILE: &str = "account-root-secret.key";
 const ACCOUNT_ROOT_KEY_ENVELOPE_MAGIC: &[u8; 16] = b"KILOGRAM-ROOTK01";
 const ACCOUNT_ROOT_KEY_ENVELOPE_VERSION: u8 = 1;

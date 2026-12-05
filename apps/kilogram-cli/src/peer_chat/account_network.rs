@@ -55,7 +55,7 @@ impl PeerNetwork {
         Ok(())
     }
 }
-fn protect(raw: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn protect(raw: &[u8]) -> Result<Vec<u8>> {
     #[cfg(windows)]
     {
         Ok(stellar_agent_windows_identity::dpapi_protect(raw)?)
@@ -65,7 +65,7 @@ fn protect(raw: &[u8]) -> Result<Vec<u8>> {
         Ok(raw.to_vec())
     }
 }
-fn unprotect(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+pub(super) fn unprotect(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     #[cfg(windows)]
     {
         Ok(Zeroizing::new(

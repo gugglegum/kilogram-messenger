@@ -191,7 +191,7 @@ fn indexed_component_deletion_corruption_scope_and_complete_range() -> TestResul
         )?;
     }
     let k = event(0, 2)?;
-    let a = store.crypto.address(k.slot()? as u8, b"value", &k.bytes)?;
+    let a = store.crypto.address(k.slot()? as u16, b"value", &k.bytes)?;
     let original = raw_row(&store, VALUES, a)?;
     raw_set(&store, VALUES, a, None)?;
     assert!(matches!(store.get(k), Err(Error::Integrity(_))));
@@ -214,7 +214,7 @@ fn indexed_component_deletion_corruption_scope_and_complete_range() -> TestResul
     apply(&mut store, vec![Mutation::put(auth, vec![2; 64])], vec![])?;
     let auth_address = store
         .crypto
-        .address(auth.slot()? as u8, b"value", &auth.bytes)?;
+        .address(auth.slot()? as u16, b"value", &auth.bytes)?;
     raw_set(
         &store,
         VALUES,
@@ -226,7 +226,7 @@ fn indexed_component_deletion_corruption_scope_and_complete_range() -> TestResul
     let other = event(1, 2)?;
     let b = store
         .crypto
-        .address(other.slot()? as u8, b"value", &other.bytes)?;
+        .address(other.slot()? as u16, b"value", &other.bytes)?;
     raw_set(&store, VALUES, a, Some(&raw_row(&store, VALUES, b)?))?;
     assert!(matches!(store.get(k), Err(Error::Integrity(_))));
     raw_set(&store, VALUES, a, Some(&original))?;

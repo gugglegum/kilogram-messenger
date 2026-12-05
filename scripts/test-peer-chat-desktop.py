@@ -130,9 +130,31 @@ class Window:
     def stage(self,text):
         view=self.wait(lambda v:v['selected'] is not None and v['draft_bytes'].get(v['selected'],0)==0,30)
         self.text('composer',text);return self.wait(lambda v:v['draft_bytes'].get(v['selected'])==len(text.encode('utf-8')),10)
-    def send(self,text):
+    def send(self,text,*,settle_draft=False):
         prior=self.inspect();known={r['request_id'] for r in prior['history']}|{p['request_id'] for p in prior['pending']}
-        self.stage(text);button=self.ready_widget('send');start=time.perf_counter();seq=self.command('click',widget='send',id=button['id'])
+        self.stage(text)
+        if settle_draft:
+            # Setup after navigation can replace the captured button while the
+            # first draft saves. Wait for the displayed saved draft and two
+            # identical actionable frames before the one unmeasured gesture.
+            target=prior['selected'];last_button=None
+            def stable(view):
+                nonlocal last_button
+                assert view['selected']==target
+                widget=self.widget('send')
+                saved=any(d['context']==target and d['text']==text and d['saved'] for d in view['drafts'])
+                if not saved or not widget or not widget['enabled'] or not widget['eligible_center']:
+                    last_button=None
+                    return False
+                identity=(widget['id'],widget['rect'])
+                same=identity==last_button
+                last_button=identity
+                return same
+            self.wait(stable,30)
+            button=self.widget('send')
+        else:
+            button=self.ready_widget('send')
+        start=time.perf_counter();seq=self.command('click',widget='send',id=button['id'])
         self.until(lambda e:e.get('kind')=='frame' and e['seq']==seq)
         admitted=lambda v:any(p['request_id'] not in known and p['text']==text and p['state'] in ('Queued','Materialized','Delivered') for p in v['pending'])
         canonical=lambda v:[r for r in v['history'] if not r['incoming'] and r['request_id'] not in known and r['text']==text]
@@ -161,11 +183,11 @@ class Window:
             if not page['has_more']:return rows
             last=page['batch'];self.ready_widget('history-next');mark=self.mark();self.click('history-next')
         raise RuntimeError('GUI bounded fixture history page count')
-    def close(self,expected_failure=False):
+    def close(self,expected_failure=False,expected_owner_started=False):
         if self.closed:return
         self.cleaning_up=True;primary=None
         try:
-            self._close(expected_failure)
+            self._close(expected_failure,expected_owner_started)
         except Exception as error:
             primary=error
             raise
@@ -181,7 +203,7 @@ class Window:
                     try:(self.out/(self.name+'-background-diagnostic-error.json')).write_text(json.dumps(dict(primary=repr(primary),diagnostic=repr(diagnostic_error)))+'\n',encoding='utf-8')
                     except OSError as write_error:primary.add_note('Separate background diagnostic persistence failure: '+repr(diagnostic_error)+'; '+repr(write_error))
             self.cleaning_up=False
-    def _close(self,expected_failure=False):
+    def _close(self,expected_failure=False,expected_owner_started=False):
         if self.process.poll() is None:
             already_closed=any(e.get('kind')=='closed' for _,e in self.events)
             existing_flow=bool(self.frame and (self.frame['view'].get('closing') or self.frame['view'].get('draft_saving')))
@@ -215,7 +237,8 @@ class Window:
         assert not self.reader.is_alive(),'GUI stdout EOF'
         assert len(reports)==1,(self.name,code,reports)
         report=reports[0]
-        if expected_failure:assert code!=0 and not report['clean'] and not report['owner_started'] and report['primary'],(self.name,code,report)
+        if expected_failure:
+            assert code!=0 and not report['clean'] and report['owner_started']==expected_owner_started and report['primary'],(self.name,code,report)
         else:assert code==0 and report['clean'],(self.name,code,reports)
         assert not report['forced'] and report['empty_owned_job'] and report['worker_joined'] and report['lease_released']
         if report['owner_started']:assert report['graceful'] and report['reaped'] and report['eof'] and report['helper_cleanup_confirmed']

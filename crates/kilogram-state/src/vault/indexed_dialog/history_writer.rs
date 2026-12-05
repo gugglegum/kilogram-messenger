@@ -200,7 +200,7 @@ impl<
             if key.namespace.global()
                 && let Some(leaf) = self
                     .tree
-                    .find(slot as u8, self.root.roots[slot], key.bytes)?
+                    .find(slot as u16, self.root.roots[slot], key.bytes)?
             {
                 let tree::Body::Leaf { owner, .. } = leaf.body else {
                     return Err(Error::Integrity("Author leaf"));
@@ -263,7 +263,7 @@ impl<
                 let suffix = lane(c, role as u8, heads.frontiers[role])?;
                 if !self
                     .tree
-                    .range(slot as u8, self.root.roots[slot], suffix.bytes, 1)?
+                    .range(slot as u16, self.root.roots[slot], suffix.bytes, 1)?
                     .is_empty()
                 {
                     return Err(Error::Integrity("history Lane suffix"));
@@ -277,7 +277,9 @@ impl<
         }
         let native_key = Key::hash(c, Namespace::Native, [0; 32])?;
         let native = self.hget(native_key)?;
-        let expected = u64::from(heads.tails[0].is_some());
+        let awaiting_genesis = self.scoped_active_boundary(c)?
+            .is_some_and(|epoch| heads.frontiers[0] == epoch.base[0]);
+        let expected = u64::from(heads.tails[0].is_some() && !awaiting_genesis);
         if self.root.roots[native_key.slot()?].count != expected
             || match native {
                 None => expected != 0,
@@ -291,6 +293,17 @@ impl<
     fn history_fresh(&self, c: u8) -> Result<()> {
         self.root.context_id(c)?;
         if self.root.layout.is_contacts() {
+            if let Some(slot) = scoped_contacts::ScopedSlot::from_tag(c) {
+                let base = self.root.context_base(usize::from(c))?;
+                let author = types::SCOPED_AUTHOR_BASE + usize::from(slot.ordinal());
+                if self.root.roots[base..base + 21].iter().any(|s| *s != Summary::default())
+                    || self.root.roots[author] != Summary::default()
+                    || !self.root.ledger(c)?.is_pristine()
+                {
+                    return Err(Error::ExistingStateRequiresMigration);
+                }
+                return Ok(());
+            }
             let owner = usize::from(c);
             let base = self.root.context_base(owner)?;
             let (used, reserved) = self.root.all_totals()?;
@@ -587,8 +600,15 @@ impl<
         let mut staged = BTreeMap::<Id, Binding>::new();
         let mut frame_ids = Vec::new();
         let mut queue_start = 0;
+        let epoch = self.scoped_active_boundary(c)?;
         for row in rows {
-            if row.scope != identity.init.scope {
+            if let Some(span) = epoch.as_ref() {
+                let expected = span.authorization.claim().next_epochs[usize::from(span.slot)];
+                if row.format != 2 || row.scope.context != identity.init.scope.context
+                    || row.scope.epoch != expected || span.session.as_deref() != Some(&row.scope.session_id) {
+                    return Err(Error::Conflict);
+                }
+            } else if row.scope != identity.init.scope {
                 return Err(Error::Conflict);
             }
             if row.kind == 4 && !self.root.layout.supports_attachments() {
@@ -619,12 +639,20 @@ impl<
             binding.check()?;
             let role = usize::from(binding.role);
             if genesis {
-                if is_user_event(binding.kind)
-                    || !row.text.is_empty()
-                    || heads.tails[role].is_some()
-                    || (role == 1 && heads.tails[0].is_none())
-                    || (role == 0 && heads.tails[1].is_some())
-                {
+                let ordered = match &epoch {
+                    Some(span) => binding.ordinal == span.base[role]
+                        && heads.frontiers[role] == span.base[role]
+                        && binding.previous == heads.tails[role]
+                        && heads.tails[role] == Some(span.previous[role])
+                        && if role == 0 {
+                            heads.frontiers[1] == span.base[1]
+                        } else {
+                            span.base[0].checked_add(1) == Some(heads.frontiers[0])
+                        },
+                    None => heads.tails[role].is_none()
+                        && if role == 0 { heads.tails[1].is_none() } else { heads.tails[0].is_some() },
+                };
+                if is_user_event(binding.kind) || !row.text.is_empty() || !ordered {
                     return Err(Error::Conflict);
                 }
             } else if !is_user_event(binding.kind)
@@ -685,7 +713,7 @@ impl<
                 let slot = first.slot()?;
                 let minimum = self
                     .tree
-                    .range(slot as u8, self.root.roots[slot], first.bytes, 1)?;
+                    .range(slot as u16, self.root.roots[slot], first.bytes, 1)?;
                 if minimum.first().map(|n| n.prefix)
                     != Some(Key::ordinal(c, Namespace::Queue, request.queue)?.bytes)
                 {
@@ -719,6 +747,7 @@ impl<
                 p.put(receipt_key, id.to_vec())?;
                 Origin::Peer
             };
+            let scoped = self.scoped_author(c, &row.source)?;
             p.put(event_key, row.source)?;
             let binding_bytes = binding.encode()?;
             let projection = if let Some(revision) = &row.revision {
@@ -750,7 +779,11 @@ impl<
                 p.put(key, value)?;
                 records.push(key);
             }
-            if let Some(slot) = row.extras.author_slot {
+            if let Some((key, evidence)) = scoped {
+                let value = postcard::to_allocvec(&evidence).map_err(|_| Error::Bound("scoped author evidence"))?;
+                p.put(key, value)?;
+                records.push(key);
+            } else if let Some(slot) = row.extras.author_slot {
                 let ns = match slot {
                     0 => Namespace::Author0,
                     1 => Namespace::Author1,
@@ -792,7 +825,7 @@ impl<
                 refs: records,
             });
             heads.tails[role] = Some(id);
-            if !genesis {
+            if !genesis || epoch.is_some() {
                 heads.frontiers[role] = heads.frontiers[role]
                     .checked_add(1)
                     .ok_or(Error::Bound("history frontier overflow"))?;
@@ -844,6 +877,9 @@ impl<
             if key.context != c {
                 return Err(Error::Bound("history cross-context effect"));
             }
+            if key.namespace == Namespace::ScopedAuthor {
+                self.check_scoped_author_write(*key, value)?;
+            }
             let slot = key.slot()?;
             if key.namespace.global() {
                 if !self.valid_global_scope(key.namespace, c, value)? {
@@ -851,8 +887,8 @@ impl<
                 }
                 if let Some(leaf) = self
                     .tree
-                    .find(slot as u8, self.root.roots[slot], key.bytes)?
-                    && !matches!(leaf.body,tree::Body::Leaf {owner,..} if owner == c)
+                    .find(slot as u16, self.root.roots[slot], key.bytes)?
+                    && !matches!(leaf.body,tree::Body::Leaf {owner,..} if owner == key.quota_owner())
                 {
                     return Err(Error::Conflict);
                 }
@@ -894,6 +930,7 @@ impl<
                     | Namespace::Author2
                     | Namespace::Author3
                     | Namespace::Author4
+                    | Namespace::ScopedAuthor
                     | Namespace::Request
                     | Namespace::ReceiptA
                     | Namespace::ReceiptB => p.rows.iter().any(|r| r.refs.contains(key)),
@@ -1079,16 +1116,28 @@ impl<
         }
         let native_key = Key::hash(c, Namespace::Native, [0; 32])?;
         let has_source = matches!(p.purpose, Purpose::Text | Purpose::Genesis);
+        let genesis_position = if p.purpose == Purpose::Genesis && p.rows.len() == 1 {
+            Some(self.runtime_position(c, p.rows[0].role, 0)?)
+        } else {
+            None
+        };
         if p.puts.contains_key(&native_key) != has_source
             || has_source && p.rows.is_empty()
             || p.purpose == Purpose::Text && p.rows.iter().any(|r| r.ordinal == 0)
-            || p.purpose == Purpose::Genesis && (p.rows.len() != 1 || p.rows[0].ordinal != 0)
+            || p.purpose == Purpose::Genesis && genesis_position != p.rows.first().map(|row| row.ordinal)
             || !has_source && !p.rows.is_empty()
         {
             return Err(Error::Bound("history Native/source purpose"));
         }
         Ok(())
     }
+    pub(in crate::vault::indexed_dialog) fn check_scoped_author_write(&mut self, key: Key, value: &[u8]) -> Result<()> {
+        if self.hget(key)?.is_some_and(|saved| saved != value) {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
     fn history_execute(&mut self, p: Plan) -> Result<()> {
         profiled!(WriterValidation, self.history_validate_plan(&p))?;
         for (key, value) in p.puts {

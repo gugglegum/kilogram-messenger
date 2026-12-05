@@ -5,28 +5,16 @@ use kilogram_protocol::group_files_v1::{
 };
 
 impl Owner2 {
-    pub(super) fn group_file_context(&mut self, peer: Peer) -> Result<u8> {
-        let account = self.repository.account_profile()?;
-        let context = account
-            .directory
-            .relationships
-            .iter()
-            .position(|relationship| {
-                relationship
-                    .peer
-                    .as_ref()
-                    .is_some_and(|pin| pin.account == peer.account)
-            })
-            .context("Сначала подтвердите личный контакт с участником")?
-            as u8
-            * 2;
+    pub(super) fn group_file_context(&mut self, record: &Record, peer: Peer) -> Result<u8> {
+        let context = self.room_context_for(record, peer)?;
         let (snapshot, current) = self.require(context, false)?;
         ensure!(
-            super::peer(&current.peers[usize::from(1 - snapshot.head.role)]) == peer,
+            Kind::genesis_mode(&record.genesis)?.1
+                || super::peer(&current.peers[usize::from(1 - snapshot.head.role)]) == peer,
             "Участник изменил устройство или разрешение"
         );
         ensure!(
-            self.leases[usize::from(context)]
+            self.leases[context_index(context)]
                 .as_ref()
                 .is_none_or(|lease| {
                     !lease.valid.load(std::sync::atomic::Ordering::Acquire)
@@ -54,7 +42,7 @@ impl Owner2 {
             record.phase == Phase::Active,
             "Группа недоступна для файлов"
         );
-        let identity = self.group_self()?;
+        let identity = self.group_self_for(&record)?;
         let own = record
             .local
             .as_ref()
@@ -68,7 +56,7 @@ impl Owner2 {
             }
         };
         for recipient in audience.iter() {
-            self.group_file_context(recipient.peer)?;
+            self.group_file_context(&record, recipient.peer)?;
         }
         Ok((scope, audience))
     }
@@ -206,7 +194,7 @@ impl Owner2 {
             )?,
             descriptor: descriptor.digest()?,
         }
-        .sign(&self.device)?;
+        .sign(&self.group_signer(intent.group)?)?;
         let id = file::event_id(&event)?;
         if self.repository.group_file_intent(copy.object)?.is_none() {
             self.change_group_file(FileChange::Remember(intent))?;
@@ -386,7 +374,7 @@ impl Owner2 {
             author_present = file::LeafIdentity::from_leaf(author)? == descriptor.scope.author;
         }
         ensure!(author_present, "Исходный автор больше не состоит в группе");
-        self.group_file_context(descriptor.scope.author.peer)?;
+        self.group_file_context(&record, descriptor.scope.author.peer)?;
         self.file_io()?;
         if let Some(copy) = copy {
             ensure!(revision == Some(copy.revision), "Копия изменилась");

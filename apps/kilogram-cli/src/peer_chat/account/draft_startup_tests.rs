@@ -63,7 +63,8 @@ async fn seed(home: &Path, remote: &Profile) -> Result<Seed> {
             doc, client, ownership: profile.ownership.clone(), pairs: Mutex::new(BTreeMap::new()),
             signer: Mutex::new(()), changes: Arc::new(tokio::sync::Notify::new()),
             endpoint: Mutex::new(None), permits: control_budget::ControlBudget::new(),
-            policy: RoutePolicy::Auto, ui, helper_failed: AtomicBool::new(false), composers: Mutex::new(None),
+            policy: RoutePolicy::Auto, ui, helper_failed: AtomicBool::new(false), scoped_enabled: AtomicBool::new(false),
+            scoped_new: Mutex::new(()), scoped_messengers: Mutex::new(BTreeMap::new()), composers: Mutex::new(None),
         };
         let pair = pair_record(&host, remote, true, SecretKey::generate().public())?;
         let catalogue = host.catalogue()?;

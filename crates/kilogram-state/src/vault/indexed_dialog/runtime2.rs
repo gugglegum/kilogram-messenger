@@ -11,9 +11,9 @@ pub use read::*;
 
 const PROFILE_BYTES: usize = 64 * 1024;
 pub(super) const SPEC_BYTES: usize = 128 * 1024;
-const HEAD_BYTES: usize = 8 * 1024;
-const SELECTION_BYTES: usize = 256 * 1024;
-const PRE_NATIVE_BYTES: usize = 256 * 1024;
+pub(super) const HEAD_BYTES: usize = 8 * 1024;
+pub(super) const SELECTION_BYTES: usize = 256 * 1024;
+pub(super) const PRE_NATIVE_BYTES: usize = 256 * 1024;
 
 /// The complete metadata capacity is prepaid through authenticated leaf reservations.
 /// Encrypt only real bytes; unused capacity is funding, never unauthenticated padding.
@@ -111,7 +111,7 @@ pub struct RuntimeContextSpec {
     pub peer_locator_revision: u64,
 }
 impl RuntimeContextSpec {
-    fn check(&self, profile: &RuntimeProfile) -> Result<()> {
+    pub(super) fn check(&self, profile: &RuntimeProfile) -> Result<()> {
         if self.role > 1
             || self.accounts[usize::from(self.role)] != profile.account
             || self.certs[usize::from(self.role)]
@@ -162,7 +162,7 @@ pub struct RuntimeHead {
     pub blocked: Option<String>,
 }
 impl RuntimeHead {
-    fn new(context: Id, role: u8) -> Self {
+    pub(super) fn new(context: Id, role: u8) -> Self {
         Self {
             context,
             role,
@@ -184,7 +184,7 @@ impl RuntimeHead {
             blocked: None,
         }
     }
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         let epoch = self.offer.is_some()
             && self.grant.is_some()
             && self.dialog.is_some()
@@ -252,6 +252,8 @@ pub struct RuntimeSnapshot {
     pub context_ref: Option<contacts::ContextRef>,
     pub account_policy_generation: Option<u64>,
     pub directory_peer: Option<contacts::Peer>,
+    pub scoped_authority_changed: bool,
+    pub scoped_advance_pending: bool,
     pub root_generation: u64,
     pub profile: RuntimeProfile,
     pub spec: RuntimeContextSpec,
@@ -566,14 +568,10 @@ impl RuntimeRepository {
             } else {
                 None
             },
+            scoped_authority_changed: w.scoped_authority_changed(c)?,
+            scoped_advance_pending: w.scoped_advance_pending(c)?,
             context_ordinal: c,
-            context_ref: self
-                .store
-                .root
-                .contacts
-                .as_ref()
-                .map(|r| r.directory.context(c).map(|r| r.reference()))
-                .transpose()?,
+            context_ref: self.store.root.contact_reference(c)?,
             root_generation: self.generation(),
             profile,
             spec,
@@ -707,14 +705,14 @@ impl<
             Namespace::Runtime | Namespace::RuntimeProfile
         ) || !matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13
+            RootLayout::Runtime6 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14
         ) {
             return Err(Error::Bound("runtime metadata purpose"));
         }
         let slot = key.slot()?;
         let old = self
             .tree
-            .find(slot as u8, self.root.roots[slot], key.bytes)?;
+            .find(slot as u16, self.root.roots[slot], key.bytes)?;
         let mut prepaid = None;
         if let Some(old) = &old {
             let tree::Body::Leaf {

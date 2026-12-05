@@ -603,7 +603,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         let slot = key.slot()?;
         let leaf = self
             .tree
-            .find(slot as u8, self.root.roots[slot], key.bytes)?
+            .find(slot as u16, self.root.roots[slot], key.bytes)?
             .ok_or(Error::Integrity("required migration leaf"))?;
         match leaf.body {
             tree::Body::Leaf {

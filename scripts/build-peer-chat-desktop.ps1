@@ -1,5 +1,5 @@
 # Source-bound optimized build of the four manual-launch desktop product images.
-param([Parameter(Mandatory)][string]$Evidence)
+param([Parameter(Mandatory)][string]$Evidence,[ValidateSet('verification-scale','verification')][string]$Profile='verification-scale')
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1"
 $repo=Split-Path $PSScriptRoot -Parent;$Evidence=[IO.Path]::GetFullPath($Evidence)
@@ -24,7 +24,7 @@ $watch=[KilogramS5Deadline]::new(3300,3360,[KilogramS5Deadline]::TickNow())
 $child=$null;$exit=$null;$primary=$null;$forced=$false;$empty=$false;$same=$false;$images=[ordered]@{}
 try {
     $si=[Diagnostics.ProcessStartInfo]::new();$si.FileName=(Get-Command cargo -CommandType Application|Select-Object -First 1).Source
-    $si.Arguments='build --locked --offline -p kilogram-cli -p kilogram-bootstrap -p kilogram-windows --bin kilogram-peer --bin kilogram-cli --bin kilogram-bootstrap --bin kilogram-windows --profile verification-scale --jobs '+$jobs
+    $si.Arguments='build --locked --offline -p kilogram-cli -p kilogram-bootstrap -p kilogram-windows --bin kilogram-peer --bin kilogram-cli --bin kilogram-bootstrap --bin kilogram-windows --profile '+$Profile+' --jobs '+$jobs
     $si.WorkingDirectory=$repo;$si.UseShellExecute=$false;$si.CreateNoWindow=$true;$si.RedirectStandardInput=$true;$si.RedirectStandardOutput=$true;$si.RedirectStandardError=$true
     $child=[Diagnostics.Process]::Start($si);$watch.VerifyChild($child);$child.StandardInput.Close()
     $stdout=[IO.File]::Create((Join-Path $Evidence 'cargo.stdout.log'));$stderr=[IO.File]::Create((Join-Path $Evidence 'cargo.stderr.log'))
@@ -36,7 +36,7 @@ try {
     }finally{$stdout.Dispose();$stderr.Dispose()}
     $same=$before -ceq (Source-Inventory)
     if($exit -ne 0 -or !$same){throw 'Build failed or source changed during compilation'}
-    foreach($name in @('kilogram-peer.exe','kilogram-cli.exe','kilogram-bootstrap.exe','kilogram-windows.exe')){$images[$name]=(Get-FileHash -LiteralPath (Join-Path $repo "target/verification-scale/$name")).Hash.ToLowerInvariant()}
+    foreach($name in @('kilogram-peer.exe','kilogram-cli.exe','kilogram-bootstrap.exe','kilogram-windows.exe')){$images[$name]=(Get-FileHash -LiteralPath (Join-Path $repo "target/$Profile/$name")).Hash.ToLowerInvariant()}
 }catch{$primary=$_.Exception.Message}
 finally{
     $firstMembers=@($watch.Children());$firstDetails=@(foreach($ownedPid in $firstMembers){try{$proc=Get-Process -Id $ownedPid -ErrorAction Stop;@{pid=$ownedPid;name=$proc.ProcessName;path=$proc.Path;started=$proc.StartTime.ToUniversalTime().ToFileTimeUtc();has_exited=$proc.HasExited}}catch{@{pid=$ownedPid;error=$_.Exception.Message}}});@{ticks=[KilogramS5Deadline]::TickNow();pids=$firstMembers;details=$firstDetails}|ConvertTo-Json -Depth 6|Set-Content -LiteralPath (Join-Path $Evidence 'descendants-first.json') -Encoding UTF8
@@ -45,7 +45,7 @@ finally{
     @{pids=$remaining;details=$details}|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $Evidence 'descendants.json') -Encoding UTF8
     $forced=$remaining.Count -gt 0;if($forced){$watch.CleanupChildren(6000)}
     $empty=@($watch.Children()).Count -eq 0;$watch.Finish();if($child){$child.Dispose()}
-    @{v=1;exit=$exit;error=$primary;forced=$forced;empty_owned_job=$empty;source_unchanged=$same;source_inventory_sha256=(Get-FileHash -LiteralPath (Join-Path $Evidence 'source-inventory.json')).Hash.ToLowerInvariant();images=$images;profile='verification-scale';jobs=$jobs;priority='Idle';work_seconds=3300;whole_seconds=3360;build_script_sha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash.ToLowerInvariant()}|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $Evidence 'build-receipt.json') -Encoding UTF8
+    @{v=1;exit=$exit;error=$primary;forced=$forced;empty_owned_job=$empty;source_unchanged=$same;source_inventory_sha256=(Get-FileHash -LiteralPath (Join-Path $Evidence 'source-inventory.json')).Hash.ToLowerInvariant();images=$images;profile=$Profile;jobs=$jobs;priority='Idle';work_seconds=3300;whole_seconds=3360;build_script_sha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash.ToLowerInvariant()}|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $Evidence 'build-receipt.json') -Encoding UTF8
 }
 if($primary -or $exit -ne 0 -or $forced -or !$empty -or !$same){throw ('Product build not confirmed: '+$primary)}
 Get-Content -LiteralPath (Join-Path $Evidence 'build-receipt.json') -Raw

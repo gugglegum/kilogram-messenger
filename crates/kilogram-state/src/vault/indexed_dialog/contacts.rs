@@ -64,6 +64,10 @@ pub struct ResolvedContext {
     ordinal: u8,
 }
 impl ResolvedContext {
+    pub(super) fn scoped(reference: ContextRef, ordinal: u8) -> Self {
+        Self { reference, ordinal }
+    }
+
     pub fn reference(self) -> ContextRef {
         self.reference
     }
@@ -167,6 +171,12 @@ pub(crate) enum Scope {
         reference: ContextRef,
         namespace: u8,
     },
+    ScopedContact {
+        pair: Id,
+        pair_incarnation: Id,
+        wire: Id,
+        namespace: u8,
+    },
 }
 impl Scope {
     pub(crate) fn prefix(self, incarnation: Id, account: Id, legacy: [Id; 2]) -> Result<Vec<u8>> {
@@ -174,6 +184,7 @@ impl Scope {
             Self::Legacy(_) => b"kilogram:a3:v5\0".to_vec(),
             Self::Account(_) => b"kilogram:a3:contacts:account/v1\0".to_vec(),
             Self::Contact { .. } => b"kilogram:a3:contacts:context/v1\0".to_vec(),
+            Self::ScopedContact { .. } => b"kilogram:a3:scoped-context/v1\0".to_vec(),
         };
         out.extend(incarnation);
         match self {
@@ -187,6 +198,15 @@ impl Scope {
             }
             Self::Account(namespace) => {
                 out.extend(account);
+                out.push(namespace);
+            }
+            Self::ScopedContact { pair, pair_incarnation, wire, namespace } => {
+                if [pair, pair_incarnation, wire].contains(&[0; 32]) {
+                    return Err(Error::Bound("scoped contact crypto scope"));
+                }
+                out.extend(pair);
+                out.extend(pair_incarnation);
+                out.extend(wire);
                 out.push(namespace);
             }
             Self::Contact {

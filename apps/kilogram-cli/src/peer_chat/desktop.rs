@@ -1,5 +1,6 @@
 //! In-process typed presenter port. No account keys, writer or lease is exposed.
 use super::*;
+use super::decision::selection::MAX_DISPLAY_CHOICES;
 use std::collections::BTreeMap;
 use std::sync::Condvar;
 use std::thread::JoinHandle;
@@ -47,11 +48,12 @@ struct State {
     queries: BTreeMap<String, u64>,
     applied: BTreeMap<String, String>,
     send_refs: BTreeMap<u64, SendAction>,
-    // At most eight displayed contexts. Receipt ACK must not forget an
+    // At most one entry per physical context. Receipt ACK must not forget an
     // ambiguous business request, nor may an older projection replace it.
     sends: BTreeMap<String, SendUpdate>,
     samples: BTreeMap<String, std::time::Instant>,
     preferred_contact: Option<String>,
+    preferred_context: Option<String>,
     explicit_unbound: bool,
     invitation_contact: Option<String>,
 }
@@ -76,7 +78,7 @@ impl State {
             .sends
             .get(&key)
             .is_some_and(|s| s.reference.same_request(&update.reference))
-            || adopt && !self.sends.contains_key(&key) && self.sends.len() < 8
+            || adopt && !self.sends.contains_key(&key) && self.sends.len() < MAX_DISPLAY_CHOICES
         {
             self.sends.insert(key, update);
         }
@@ -128,6 +130,7 @@ impl Port {
                 sends: BTreeMap::new(),
                 samples: BTreeMap::new(),
                 preferred_contact: None,
+                preferred_context: None,
                 explicit_unbound: false,
                 invitation_contact: None,
                 view: AccountView {
@@ -142,6 +145,14 @@ impl Port {
                     control_network_ready: false,
                     problem: None,
                     contacts: Vec::new(),
+                    scoped_available: false,
+                    scoped_upgrades: Vec::new(),
+                    scoped_invites: Vec::new(),
+                    scoped_link: None,
+                    scoped_advance: None,
+                    scoped_problem: None,
+                    scoped_recovery: None,
+                    scoped_disclosure: None,
                     focused_contact: None,
                     selected: None,
                     decision: None,
@@ -205,6 +216,22 @@ impl Port {
         (self.repaint)();
         Ok(true)
     }
+    fn lock_send_presentation(&self) -> Result<std::sync::MutexGuard<'_, State>> {
+        // A click can coincide with a brief background projection update.
+        // Wait within one frame's budget, before admitting any request.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(4);
+        loop {
+            match self.state.try_lock() {
+                Ok(state) => return Ok(state),
+                Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::yield_now();
+                }
+                Err(std::sync::TryLockError::WouldBlock) => bail!("Представление занято; отправка не принята"),
+                Err(std::sync::TryLockError::Poisoned(_)) => bail!("Представление недоступно"),
+            }
+        }
+    }
+
     fn admit(
         &self,
         ingress: &decision::Ingress,
@@ -212,10 +239,12 @@ impl Port {
         draft_revision: Option<(u64, Option<kilogram_first_dialog::composer::Capture>)>,
         confirmation: bool,
     ) -> Result<u64> {
-        let mut state = self
-            .state
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("Представление занято; действие не принято"))?;
+        let new_message = matches!(input.intent, decision::Intent::Message { .. });
+        let mut state = if new_message {
+            self.lock_send_presentation()?
+        } else {
+            self.state.try_lock().map_err(|_| anyhow::anyhow!("Представление занято; действие не принято"))?
+        };
         ensure!(
             state.view.receipts.len() < 16,
             "Очередь действий занята; текст сохранён в черновике"
@@ -241,7 +270,6 @@ impl Port {
                 capture,
                 original_text: Arc::new(Zeroizing::new(input.text.clone())),
             };
-            let new_message = matches!(input.intent, decision::Intent::Message { .. });
             if new_message {
                 let key = reference.context_key();
                 ensure!(!self.files.lock().map_err(|_| anyhow::anyhow!("File actions unavailable"))?.blocks_send(&key),
@@ -295,7 +323,7 @@ impl Port {
                     );
                 }
                 ensure!(
-                    state.sends.contains_key(&key) || state.sends.len() < 8,
+                    state.sends.contains_key(&key) || state.sends.len() < MAX_DISPLAY_CHOICES,
                     "Send context bound"
                 );
             }
@@ -386,6 +414,7 @@ impl Port {
     pub fn selected(&self, target: Arc<decision::selection::Target>) {
         self.update(|s| {
             s.preferred_contact = Some(artifact::hex(&target.binding.context.relationship));
+            s.preferred_context = Some(artifact::hex(&target.binding.context.context));
             s.explicit_unbound = false;
             s.view.selected = Some(TargetOffer {
                 scope: self.scope.clone(),
@@ -412,6 +441,20 @@ impl Port {
             }
             if let Some(ready) = catalogue["control_network_ready"].as_bool() {
                 s.view.control_network_ready = ready;
+            }
+            if let Some(available) = catalogue["scoped_available"].as_bool() {
+                s.view.scoped_available = available;
+            }
+            if let Some(upgrades) = catalogue.get("scoped_upgrades")
+                && let Ok(records) = serde_json::from_value(upgrades.clone()) {
+                s.view.scoped_upgrades = records;
+            }
+            if let Some(invites) = catalogue.get("scoped_invites")
+                && let Ok(records) = serde_json::from_value(invites.clone()) {
+                s.view.scoped_invites = records;
+            }
+            if let Some(problem) = catalogue.get("scoped_problem") {
+                s.view.scoped_problem = problem.as_str().map(str::to_owned);
             }
             if let (Some(pid), Some(instance), Some(incarnation)) = (
                 catalogue["pid"]
@@ -440,20 +483,40 @@ impl Port {
                 s.invitation_contact = None;
             }
             let old = std::mem::take(&mut s.view.contacts);
-            s.view.contacts = catalogue["pairs"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let mut rows = catalogue["pairs"].as_array().cloned().unwrap_or_default();
+            let scoped = catalogue["scoped_pairs"].as_array();
+            for entry in scoped.into_iter().flatten().filter(|entry| entry["ready"] == true) {
+                if rows.iter().any(|row| row["relationship"] == entry["relationship"]) {
+                    continue;
+                }
+                let fingerprint = entry["peer"].as_str().unwrap_or_default();
+                let label = entry["label"].as_str().map_or_else(
+                    || format!("Контакт {}", fingerprint.get(..8).unwrap_or(fingerprint)), str::to_owned);
+                rows.push(json!({
+                    "relationship":entry["relationship"], "contexts":entry["contexts"], "status":entry["status"],
+                    "label":label,
+                    "peer":{"account":entry["peer"]}, "active":true, "approved":true,
+                }));
+            }
+            s.view.contacts = rows.iter()
                 .take(4)
                 .map(|p| {
                     let relationship = p["relationship"].as_str().unwrap_or_default().to_owned();
                     let previous = old.iter().find(|c| c.relationship == relationship);
+                    let scoped_row = scoped.into_iter().flatten().find(|entry| {
+                        entry["relationship"] == relationship && entry["ready"] == true
+                    });
                     let conversations = choices
                         .iter()
                         .filter(|c| artifact::hex(&c.binding.context.relationship) == relationship)
-                        .enumerate()
-                        .map(|(slot, choice)| {
-                            let status = &p["status"][slot];
+                        .map(|choice| {
+                            let context = artifact::hex(&choice.binding.context.context);
+                            let scoped = scoped_row.is_some_and(|row| row["contexts"]
+                                .as_array().is_some_and(|items| items.iter().any(|id| id == &context)));
+                            let status = std::iter::once(p).chain(scoped_row)
+                                .find_map(|row| row["contexts"].as_array()?
+                                    .iter().position(|c| c.as_str() == Some(&context)).map(|slot| &row["status"][slot]))
+                                .unwrap_or(&Value::Null);
                             let old_context = previous.and_then(|c| {
                                 c.conversations.iter().find(|v| {
                                     v.choice.key() == artifact::hex(&choice.binding.context.context)
@@ -461,6 +524,8 @@ impl Port {
                             });
                             let has_sample = status.is_object();
                             ConversationView {
+                                scoped,
+                                previous: scoped_row.is_some() && !scoped,
                                 waiting_revisions: status["waiting_revisions"].as_u64().unwrap_or_else(||old_context.map_or(0, |view|view.waiting_revisions)),
                                 unavailable_revisions: status["unavailable_revisions"].as_u64().unwrap_or_else(||old_context.map_or(0, |view|view.unavailable_revisions)),
                                 choice: ChoiceRef {
@@ -485,6 +550,7 @@ impl Port {
                                     status["phase"] == 3
                                         && status["active"] == true
                                         && status["history_ready"] == true
+                                        && status["accepts_originals"] != false
                                 } else {
                                     old_context.is_some_and(|v| v.queue_ready)
                                 },
@@ -566,6 +632,55 @@ impl Port {
                 })
                 .collect();
         });
+    }
+
+    pub fn scoped_link(&self, link: Option<ScopedLink>) {
+        self.update(|state| { state.view.scoped_link = link; });
+    }
+
+    pub fn scoped_advance(&self, current: Option<ScopedAdvanceView>) {
+        self.update(|state| { state.view.scoped_advance = current; });
+    }
+
+    pub fn scoped_recovery(&self, status: ScopedRecoveryStatus) {
+        self.update(|state| { state.view.scoped_recovery = Some(status); });
+    }
+
+    pub fn refresh_scoped_recovery(&self, update: Option<ScopedRecoveryStatus>) {
+        self.update(|state| {
+            let Some(status) = &mut state.view.scoped_recovery else { return; };
+            if !matches!(status.state.as_str(), "verified" | "saved" | "historical" | "currentness_unconfirmed") {
+                return;
+            }
+            if let Some(value) = update
+                && matches!(value.state.as_str(), "verified" | "saved" | "historical" | "currentness_unconfirmed")
+            {
+                *status = value;
+            } else {
+                status.state = "currentness_unconfirmed".into();
+            }
+        });
+    }
+
+    pub fn scoped_disclosure(&self, mut next: ScopedDisclosureView, clear_preview: bool) {
+        self.update(|state| {
+            if !state.view.selected.as_ref().is_some_and(|target|
+                target.key() == next.context && target.generation() == next.generation)
+            {
+                return;
+            }
+            if !clear_preview && next.preview.is_none()
+                && let Some(previous) = &state.view.scoped_disclosure
+                && previous.context == next.context && previous.generation == next.generation
+            {
+                next.preview = previous.preview.clone();
+            }
+            state.view.scoped_disclosure = Some(next);
+        });
+    }
+
+    pub fn scoped_disclosure_snapshot(&self) -> Option<ScopedDisclosureView> {
+        self.state.lock().ok()?.view.scoped_disclosure.clone()
     }
     pub fn emit(&self, ui: &Ui, kind: &str, text: &str, value: Value) -> bool {
         if kind == "recovery" {
@@ -732,6 +847,11 @@ impl Port {
     }
     pub fn preferred_contact(&self) -> Option<String> {
         self.state.try_lock().ok()?.preferred_contact.clone()
+    }
+
+    pub fn preferred_conversation(&self) -> Option<(String, Option<String>)> {
+        let state = self.state.try_lock().ok()?;
+        Some((state.preferred_contact.clone()?, state.preferred_context.clone()))
     }
     pub fn initial_relationship(&self) -> Option<String> {
         let state = self.state.try_lock().ok()?;

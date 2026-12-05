@@ -231,6 +231,16 @@ pub enum Change {
     Add { invitation: Id, member: Id },
     Remove { member: Id },
     ChannelRotate,
+    ScopedAdd { invitation: Id, member: Id, proof: Box<scoped::ScopedLeafProof> },
+}
+
+impl Change {
+    pub fn added(&self) -> Option<(Id, Id)> {
+        match self {
+            Self::Add { invitation, member } | Self::ScopedAdd { invitation, member, .. } => Some((*invitation, *member)),
+            Self::Remove { .. } | Self::ChannelRotate => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -369,6 +379,12 @@ pub enum Payload {
         event: Id,
         ciphertext: Limited<u8, MAX_APPLICATION>,
     },
+    ScopedControl {
+        control: Limited<u8, MAX_CONTROL>,
+    },
+    ScopedDisclosure {
+        control: Limited<u8, MAX_CONTROL>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -384,3 +400,5 @@ pub type Packet = Signed<Message>;
 pub fn frame_id(packet: &Packet) -> Result<Id> {
     Ok(digest(b"frame-id", &encode(packet, MAX_CONTROL)?))
 }
+
+pub mod scoped;

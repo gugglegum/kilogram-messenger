@@ -7,7 +7,7 @@ mod attachments;
 pub(super) struct GroupUi {
     pub selected: Option<String>,
     projection: Option<GroupsView>,
-    title: Option<(String, bool)>,
+    title: Option<(String, bool, bool)>,
     buffers: BTreeMap<String, Zeroizing<String>>,
     dirty: BTreeMap<String, Option<DraftStamp>>,
     shown_draft: Option<DraftStamp>,
@@ -133,7 +133,7 @@ impl AccountDesktopApp {
         );
         qualify_widget!(self, "group-new", add);
         if add.clicked() {
-            self.groups.title = Some((String::new(), false));
+            self.groups.title = Some((String::new(), false, false));
             self.add_open = false;
         }
         if groups.channels {
@@ -143,8 +143,19 @@ impl AccountDesktopApp {
             );
             qualify_widget!(self, "channel-new", add);
             if add.clicked() {
-                self.groups.title = Some((String::new(), true));
+                self.groups.title = Some((String::new(), true, false));
                 self.add_open = false;
+            }
+        }
+        if groups.scoped {
+            for (channel, label) in [(false, "Новая контекстная группа"), (true, "Новый контекстный канал")] {
+                if channel && !groups.channels { continue; }
+                let create = ui.add_enabled(!self.closing && !self.close_prompt, egui::Button::new(label));
+                qualify_widget!(self, if channel { "scoped-channel-new" } else { "scoped-group-new" }, create);
+                if create.clicked() {
+                    self.groups.title = Some((String::new(), channel, true));
+                    self.add_open = false;
+                }
             }
         }
         for card in groups.groups {
@@ -180,11 +191,17 @@ impl AccountDesktopApp {
     }
 
     pub(super) fn group_create_window(&mut self, ctx: &egui::Context) {
-        let Some((mut title, channel)) = self.groups.title.take() else {
+        let Some((mut title, channel, scoped)) = self.groups.title.take() else {
             return;
         };
         let mut keep = true;
-        egui::Window::new(if channel { "Новый закрытый канал" } else { "Новая группа" })
+        let heading = match (channel, scoped) {
+            (true, true) => "Новый контекстный канал",
+            (true, false) => "Новый закрытый канал",
+            (false, true) => "Новая контекстная группа",
+            (false, false) => "Новая группа",
+        };
+        egui::Window::new(heading)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
@@ -201,7 +218,13 @@ impl AccountDesktopApp {
                     && let Some(handle) = &self.handle
                 {
                     let name = title.trim().to_owned();
-                    let result = if channel { handle.create_channel(name) } else { handle.create_group(name) };
+                    let result = if scoped {
+                        handle.create_scoped_room(name, channel)
+                    } else if channel {
+                        handle.create_channel(name)
+                    } else {
+                        handle.create_group(name)
+                    };
                     match result {
                         Ok(()) => keep = false,
                         Err(error) => self.problem = Some(error.to_string()),
@@ -212,7 +235,7 @@ impl AccountDesktopApp {
                 }
             });
         if keep {
-            self.groups.title = Some((title, channel));
+            self.groups.title = Some((title, channel, scoped));
         }
     }
 
@@ -440,10 +463,28 @@ impl AccountDesktopApp {
                     "Ждём участника · {}",
                     member_label(view, &invitation.target)
                 ));
+                if let Some(candidate) = &card.scoped_candidate {
+                    let confirm = ui.add_enabled(enabled, egui::Button::new("Подтвердить участника"));
+                    qualify_widget!(self, "scoped-room-confirm-candidate", confirm);
+                    if confirm.clicked() {
+                        self.submit_group(shown, GroupAction::AcceptScopedCandidate(candidate.clone()));
+                    }
+                }
             }
         }
         if card.members.is_empty() {
             return;
+        }
+        if let Some(binding) = &card.scoped_binding
+            && let Some(contact) = view.contacts.iter().find(|contact| contact.relationship == binding.relationship)
+        {
+            ui.label(format!("{} предлагает связать личный чат с участником {}", safe(&contact.label), member_label(view, &binding.member)));
+            ui.small("Собеседник узнает соответствие этих двух удостоверений.");
+            let confirm = ui.add_enabled(enabled, egui::Button::new("Подтвердить связь"));
+            qualify_widget!(self, "scoped-room-confirm-binding", confirm);
+            if confirm.clicked() {
+                self.submit_group(shown, GroupAction::ConfirmScopedBinding(binding.request.clone()));
+            }
         }
         let members = ui.collapsing("Участники", |ui| {
             for member in &card.members {
@@ -477,6 +518,25 @@ impl AccountDesktopApp {
                         }
                     }
                 });
+                if card.scoped && card.phase == GroupPhase::Active
+                    && matches!(member.route, GroupRoute::MissingContact | GroupRoute::Waiting)
+                    && (!channel || card.is_creator || member.peer == card.creator)
+                {
+                    let link = ui.collapsing(format!("Связь с участником {}", member_label(view, &member.peer)), |ui| {
+                        ui.small("Выбранный собеседник узнает удостоверение, которым вы пользуетесь в этой комнате.");
+                        for contact in view.contacts.iter().filter(|contact| contact.active && contact.approved) {
+                            let Some(context) = contact.conversations.iter().find(|context| context.scoped && !context.previous) else { continue; };
+                            let send = ui.add_enabled(enabled, egui::Button::new(format!("Предложить · {}", safe(&contact.label))));
+                            qualify_widget!(self, format!("scoped-room-bind:{}:{}", member.id, contact.relationship), send);
+                            if send.clicked() {
+                                self.submit_group(shown, GroupAction::ProposeScopedBinding {
+                                    member: member.id.clone(), target: context.choice.clone(),
+                                });
+                            }
+                        }
+                    });
+                    qualify_widget!(self, format!("scoped-room-bind-list:{}", member.id), link.header_response);
+                }
             }
         });
         qualify_widget!(self, "group-member-list", members.header_response);
@@ -501,7 +561,9 @@ impl AccountDesktopApp {
                     {
                         continue;
                     }
-                    if let Some(context) = contact.conversations.first() {
+                    if let Some(context) = contact.conversations.iter()
+                        .find(|context| context.scoped == card.scoped && (!context.scoped || !context.previous))
+                    {
                         let invite =
                             ui.add_enabled(enabled, egui::Button::new(safe(&contact.label)));
                         qualify_widget!(

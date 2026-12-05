@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Exe,[Parameter(Mandatory)][string]$Evidence,[ValidateRange(1,100)][int]$Samples=62,[switch]$Smoke,[switch]$SendFixture,[switch]$Continuity,[string]$MigrationFixture,[switch]$Background,[switch]$Drafts,[string]$DraftDormantFixture,[switch]$ContactFlow,[switch]$Unicode,[switch]$Attachments,[string]$AttachmentPreviousExe,[switch]$AttachmentLegacySeed,[string]$AttachmentLegacyEvidence,[switch]$Groups,[switch]$GroupLegacySeed,[string]$GroupLegacyEvidence,[switch]$GroupResumePending,[switch]$GroupLegacyRefusal,[switch]$GroupFiles,[switch]$GroupFileSeedV5,[string]$GroupFileV5Evidence,[string]$GroupFileV6Refusal,[switch]$GroupFileMixedV5,[switch]$GroupFileMembership,[switch]$Channels,[switch]$ChannelMixedV6,[switch]$ChannelFileResume,[switch]$Revisions,[switch]$RevisionMixedV7,[switch]$RevisionRollover,[switch]$RevisionRoomsOnly)
+param([Parameter(Mandatory)][string]$Exe,[Parameter(Mandatory)][string]$Evidence,[ValidateRange(1,100)][int]$Samples=62,[switch]$Smoke,[switch]$SendFixture,[switch]$Continuity,[string]$MigrationFixture,[switch]$Background,[switch]$Drafts,[string]$DraftDormantFixture,[switch]$ContactFlow,[switch]$Unicode,[switch]$Attachments,[string]$AttachmentPreviousExe,[switch]$AttachmentLegacySeed,[string]$AttachmentLegacyEvidence,[switch]$Groups,[switch]$GroupLegacySeed,[string]$GroupLegacyEvidence,[switch]$GroupResumePending,[switch]$GroupLegacyRefusal,[switch]$GroupFiles,[switch]$GroupFileSeedV5,[string]$GroupFileV5Evidence,[string]$GroupFileV6Refusal,[switch]$GroupFileMixedV5,[switch]$GroupFileMembership,[switch]$Channels,[switch]$ChannelMixedV6,[switch]$ChannelFileResume,[switch]$Revisions,[switch]$RevisionMixedV7,[switch]$RevisionRollover,[switch]$RevisionRoomsOnly,[switch]$ContextualIdentity,[switch]$ContextualFresh,[switch]$ContextualRooms,[switch]$ContextualPairDiagnostic,[switch]$ContextualDeviceAdvance,[ValidateSet("staged","reply","locators","lapsed")][string]$ContextualAdvanceExpiry,[switch]$ContextualRecoveryCheckpoint,[switch]$ContextualLoad,[switch]$ContextualMixedV8,[switch]$ContextualSeedV8,[string]$ContextualResumeV8,[switch]$ContextualInterruptV8,[switch]$ContextualPrivacy,[switch]$ContextualLegacyContinuity,[switch]$ContextualRenewal,[switch]$ContextualLegacyPeerV8,[switch]$ContextualDecline)
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 $repo=Split-Path $PSScriptRoot -Parent;$Evidence=[IO.Path]::GetFullPath($Evidence);$Exe=[IO.Path]::GetFullPath($Exe)
 if($SendFixture -and ($Smoke -or $Continuity -or $MigrationFixture)){throw 'Isolated send fixture preparation only'}
@@ -23,6 +23,25 @@ if($Revisions -and (!$Background -or $Smoke -or $SendFixture -or $Continuity -or
 if($RevisionMixedV7 -and (!$Revisions -or $Samples -ne 1)){throw 'Run the disposable v7 compatibility case separately'}
 if($RevisionRollover -and (!$Revisions -or $Samples -ne 1 -or $RevisionMixedV7)){throw 'Run the channel revision rollover case separately'}
 if($RevisionRoomsOnly -and (!$Revisions -or $Samples -ne 1 -or $RevisionMixedV7 -or $RevisionRollover)){throw 'Run the diagnostic group and channel case separately'}
+if($ContextualIdentity -and (!$Background -or ($ContextualLoad -and $Samples -ne 62) -or (!$ContextualLoad -and $Samples -ne 1) -or $Smoke -or $SendFixture -or $Continuity -or $MigrationFixture -or $Drafts -or $ContactFlow -or $Unicode -or $Attachments -or $Groups -or $GroupFiles -or $Channels -or $Revisions)){throw 'Run the disposable contextual contact migration separately'}
+if(($ContextualFresh -or $ContextualRooms -or $ContextualPairDiagnostic -or $ContextualDeviceAdvance -or $ContextualLoad -or $ContextualMixedV8) -and !$ContextualIdentity){throw 'Scoped fixtures require the contextual identity case'}
+if($ContextualAdvanceExpiry -and (!$ContextualDeviceAdvance -or !$ContextualPairDiagnostic)){throw 'Expiry controls require the scoped device pair fixture'}
+if($ContextualRecoveryCheckpoint -and (!$ContextualDeviceAdvance -or !$ContextualPairDiagnostic -or $ContextualAdvanceExpiry)){throw 'Run the recovery checkpoint with ordinary device advance in the scoped pair fixture'}
+if($ContextualInterruptV8 -and (!$ContextualMixedV8 -or $ContextualSeedV8)){throw 'Run interruption fixtures only while migrating a disposable prior build profile'}
+if($ContextualPrivacy -and (!$ContextualIdentity -or !$ContextualFresh)){throw 'Privacy fixture requires newly scoped contacts'}
+if($ContextualLegacyContinuity -and (!$ContextualIdentity -or $ContextualMixedV8 -or $ContextualRooms)){throw 'Legacy and scoped room pairs each fill the two active room slots; run them separately'}
+if($ContextualRenewal -and (!$ContextualIdentity -or $ContextualFresh -or $ContextualRooms -or $ContextualDeviceAdvance -or $ContextualLoad -or $ContextualMixedV8 -or $ContextualLegacyContinuity)){throw 'Scope renewal is a separate disposable fixture'}
+if($ContextualDecline -and (!$ContextualIdentity -or !$ContextualPairDiagnostic -or $ContextualFresh -or $ContextualRooms -or $ContextualDeviceAdvance -or $ContextualLoad -or $ContextualMixedV8 -or $ContextualLegacyContinuity -or $ContextualRenewal)){throw 'Run the disposable two-profile refusal fixture separately'}
+if($ContextualLoad -and (!$ContextualFresh -or !$ContextualRooms -or $ContextualPairDiagnostic)){throw 'Scoped load requires the full contacts and mixed rooms case'}
+if($ContextualMixedV8 -and ($ContextualFresh -or $ContextualRooms -or $ContextualPairDiagnostic -or $ContextualDeviceAdvance -or $ContextualLoad)){throw 'Run the v8 profile bridge separately'}
+if($ContextualLegacyPeerV8 -and (!$ContextualMixedV8 -or $ContextualSeedV8 -or $ContextualResumeV8 -or $ContextualInterruptV8)){throw 'Run the Legacy peer fixture separately from migration'}
+if(($ContextualSeedV8 -or $ContextualResumeV8) -and (!$ContextualMixedV8 -or ($ContextualSeedV8 -and $ContextualResumeV8))){throw 'Use one v8 seed or resume lane'}
+if($ContextualResumeV8){
+    $ContextualResumeV8=[IO.Path]::GetFullPath($ContextualResumeV8)
+    if((Split-Path $ContextualResumeV8 -Parent) -ine [IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat')) -or !(Split-Path $ContextualResumeV8 -Leaf).StartsWith('gui-public-')){throw 'Own disposable predecessor seed required'}
+    $seedRun=Get-Content -LiteralPath (Join-Path $ContextualResumeV8 'outer.json') -Raw | ConvertFrom-Json
+    if(!$seedRun.passed -or $seedRun.forced -or !$seedRun.empty_owned_job){throw 'Ordinary predecessor seed closure required'}
+}
 if(($AttachmentLegacySeed -or $AttachmentLegacyEvidence) -and (!$Attachments -or ($AttachmentLegacySeed -and ($AttachmentLegacyEvidence -or $AttachmentPreviousExe -or $Samples -ne 1)))){throw 'The attachment predecessor seed is a separate disposable text-only run'}
 if($AttachmentLegacyEvidence){$AttachmentLegacyEvidence=[IO.Path]::GetFullPath($AttachmentLegacyEvidence)}
 if($AttachmentPreviousExe){
@@ -35,6 +54,32 @@ if($Exe -ine [IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat/gui-
 [void][IO.Directory]::CreateDirectory($Evidence)
 $pins=[ordered]@{};foreach($p in @($PSCommandPath,(Join-Path $PSScriptRoot 'test-peer-chat-desktop.py'),(Join-Path $PSScriptRoot 'peer_chat_gui_background.py'),(Join-Path $PSScriptRoot 'migration-s5-l1-deadline.ps1'),$Exe,(Join-Path (Split-Path $Exe) 'kilogram-cli.exe'),(Join-Path (Split-Path $Exe) 'kilogram-peer.exe'),(Join-Path (Split-Path $Exe) 'kilogram-bootstrap.exe'))){$pins[$p]=(Get-FileHash -LiteralPath $p).Hash.ToLowerInvariant()}
 $pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8
+if($ContextualIdentity){
+    $scopeDriver=Join-Path $PSScriptRoot 'test-peer-chat-contextual-identity.py'
+    $pins[$scopeDriver]=(Get-FileHash -LiteralPath $scopeDriver).Hash.ToLowerInvariant()
+    $pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8
+    Copy-Item -LiteralPath $scopeDriver -Destination $Evidence
+    foreach($path in @('test-peer-chat-groups.py','test-peer-chat-group-files.py','test-peer-chat-attachments.py','test-peer-chat-channels.py','test-peer-chat-revisions.py')){
+        $driverPath=Join-Path $PSScriptRoot $path
+        $pins[$driverPath]=(Get-FileHash -LiteralPath $driverPath).Hash.ToLowerInvariant()
+        Copy-Item -LiteralPath $driverPath -Destination $Evidence
+    }
+    $pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8
+}
+if($ContextualResumeV8){
+    foreach($part in @('outer.json','inputs.json','gui-public-case/v8-seed.json')){
+        $fixture=Join-Path $ContextualResumeV8 $part
+        $pins[$fixture]=(Get-FileHash -LiteralPath $fixture).Hash.ToLowerInvariant()
+    }
+}
+if($ContextualMixedV8){
+    $v8=Join-Path $repo '.tmp/usable-peer-chat/gui-bin-v8-compat'
+    foreach($name in @('kilogram-windows.exe','kilogram-cli.exe','kilogram-peer.exe','kilogram-bootstrap.exe')){
+        $path=Join-Path $v8 $name
+        $pins[$path]=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+    }
+    $pins|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $Evidence 'inputs.json') -Encoding UTF8
+}
 if($Channels){
     $channelDriver=Join-Path $PSScriptRoot 'test-peer-chat-channels.py'
     foreach($path in @($channelDriver,(Join-Path $PSScriptRoot 'test-peer-chat-group-files.py'),(Join-Path $PSScriptRoot 'test-peer-chat-groups.py'),(Join-Path $PSScriptRoot 'test-peer-chat-attachments.py'))){
@@ -146,7 +191,7 @@ $work=if($Smoke -or $SendFixture){300}else{1500};$whole=$work+60;$active=$work-6
 if($GroupFiles){
     @{profile_seed_v5=[bool]$GroupFileSeedV5;v5_seed=$GroupFileV5Evidence;v6_refusal=$GroupFileV6Refusal;mixed_v5=[bool]$GroupFileMixedV5;membership=[bool]$GroupFileMembership;minimum_qualifying_samples=62;max_ms=2000;p95_ms=500}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $Evidence 'group-files-invocation.json') -Encoding UTF8
 }
-@{samples=$(if($ContactFlow -or $Unicode){0}else{$Samples});send_fixture=[bool]$SendFixture;smoke=[bool]$Smoke;continuity=[bool]$Continuity;drafts=[bool]$Drafts;contact_flow=[bool]$ContactFlow;unicode=[bool]$Unicode;attachments=[bool]$Attachments;groups=[bool]$Groups;background=[bool]$Background;active_seconds=$active;work_seconds=$work;whole_seconds=$whole;physical_network=$false;latency=$(if($Background){'offscreen pointer-down controller clock to actual receiver GPU widget readback; not visible/DWM/native input'}else{'one causal pointer-down controller clock to actual receiver GPU widget readback; no native keyboard-focus claim'});p95_ms=500;minimum_qualifying_samples=62;p95_gate_applied=($Samples -ge 62 -and !$SendFixture -and !$Drafts -and !$ContactFlow -and !$Unicode);max_ms=2000}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $Evidence 'invocation.json') -Encoding UTF8
+@{samples=$(if($ContactFlow -or $Unicode){0}else{$Samples});send_fixture=[bool]$SendFixture;smoke=[bool]$Smoke;continuity=[bool]$Continuity;drafts=[bool]$Drafts;contact_flow=[bool]$ContactFlow;unicode=[bool]$Unicode;attachments=[bool]$Attachments;groups=[bool]$Groups;background=[bool]$Background;contextual_identity=[bool]$ContextualIdentity;contextual_device=[bool]$ContextualDeviceAdvance;contextual_advance_expiry=$ContextualAdvanceExpiry;contextual_recovery_checkpoint=[bool]$ContextualRecoveryCheckpoint;contextual_decline=[bool]$ContextualDecline;contextual_rooms=[bool]$ContextualRooms;contextual_fresh=[bool]$ContextualFresh;contextual_pair_diagnostic=[bool]$ContextualPairDiagnostic;contextual_load=[bool]$ContextualLoad;contextual_mixed_v8=[bool]$ContextualMixedV8;contextual_legacy_peer_v8=[bool]$ContextualLegacyPeerV8;contextual_seed_v8=[bool]$ContextualSeedV8;contextual_resume_v8=[bool]$ContextualResumeV8;contextual_interrupt_v8=[bool]$ContextualInterruptV8;contextual_privacy=[bool]$ContextualPrivacy;contextual_legacy_continuity=[bool]$ContextualLegacyContinuity;contextual_renewal=[bool]$ContextualRenewal;active_seconds=$active;work_seconds=$work;whole_seconds=$whole;physical_network=$false;latency=$(if($Background){'offscreen pointer-down controller clock to actual receiver GPU widget readback; not visible/DWM/native input'}else{'one causal pointer-down controller clock to actual receiver GPU widget readback; no native keyboard-focus claim'});p95_ms=500;minimum_qualifying_samples=62;p95_gate_applied=($Samples -ge 62 -and !$SendFixture -and !$Drafts -and !$ContactFlow -and !$Unicode);max_ms=2000}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $Evidence 'invocation.json') -Encoding UTF8
 . (Join-Path $PSScriptRoot 'migration-s5-l1-deadline.ps1');$guard=[KilogramS5Deadline]::new($work,$whole,[KilogramS5Deadline]::TickNow());$p=$null;$exit=$null;$primary=$null;$oeof=$false;$eeof=$false;$same=$false
 try {
  $si=[Diagnostics.ProcessStartInfo]::new();$si.FileName='C:/Users/Paul/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe'
@@ -158,6 +203,7 @@ try {
  if($Groups){$si.Arguments='-X utf8 -B "'+$groupDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples}
  if($GroupFiles){$si.Arguments='-X utf8 -B "'+$groupFileDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples}
  if($Channels){$si.Arguments='-X utf8 -B "'+$channelDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples}
+ if($ContextualIdentity){$si.Arguments='-X utf8 -B "'+$scopeDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+$(if($ContextualFresh){' --fresh'}else{''})+$(if($ContextualRooms){' --rooms'}else{''})+$(if($ContextualPairDiagnostic){' --pair-diagnostic'}else{''})+$(if($ContextualDeviceAdvance){' --device'}else{''})+$(if($ContextualAdvanceExpiry){' --advance-expiry '+$ContextualAdvanceExpiry}else{''})+$(if($ContextualRecoveryCheckpoint){' --recovery-checkpoint'}else{''})+$(if($ContextualLoad){' --load'}else{''})+$(if($ContextualMixedV8){' --mixed-v8 "'+(Join-Path $v8 'kilogram-windows.exe')+'"'}else{''})+$(if($ContextualSeedV8){' --seed-v8'}else{''})+$(if($ContextualResumeV8){' --resume-v8 "'+$ContextualResumeV8+'"'}else{''})+$(if($ContextualInterruptV8){' --interrupt-v8'}else{''})+$(if($ContextualPrivacy){' --privacy'}else{''})+$(if($ContextualLegacyContinuity){' --legacy-continuity'}else{''})+$(if($ContextualRenewal){' --renewal'}else{''})+$(if($ContextualLegacyPeerV8){' --legacy-peer-v8'}else{''})+$(if($ContextualDecline){' --decline'}else{''})}
  if($Revisions){$si.Arguments='-X utf8 -B "'+$revisionDriver+'" --exe "'+$Exe+'" --evidence "'+(Join-Path $Evidence 'gui-public-case')+'" --seconds '+$active+' --samples '+$Samples}
  if($RevisionMixedV7){$si.Arguments+=' --mixed-v7 "'+(Join-Path $revisionV7 'kilogram-windows.exe')+'"'}
  if($RevisionRollover){$si.Arguments+=' --rollover'}

@@ -1,7 +1,7 @@
 //! One retained account owner. A Pair contains public/DPAPI-bound projections,
 //! never another repository, child, profile lease or private identity.
 use super::*;
-use kilogram_first_dialog::account::{AccountMessenger, PairRecord, Profile, RuntimePairStore};
+use kilogram_first_dialog::account::{AccountMessenger, PairRecord, Profile, RuntimePairStore, ScopedDirectContact};
 use kilogram_first_dialog::connection::account::AccountSession;
 use kilogram_runtime_ipc::account3::{Client3, ContextRef3, Profile3Document};
 use kilogram_runtime_ipc::ordered2::{ProfileRoute2, ProfileRoutePolicy2};
@@ -22,6 +22,17 @@ mod desktop;
 mod display;
 #[path = "account/following.rs"]
 mod following;
+#[path = "account/scoped_control.rs"]
+mod scoped_control;
+#[path = "account/scoped_ceremony.rs"]
+mod scoped_ceremony;
+#[path = "account/scoped_fresh.rs"]
+mod scoped_fresh;
+#[path = "account/scoped_advance.rs"]
+mod scoped_advance;
+#[path = "account/scoped_upgrade.rs"]
+mod scoped_upgrade;
+pub(super) use scoped_control::ScopedNotice;
 fn trace(stage: &str) {
     if cfg!(debug_assertions)
         && std::env::var("KILOGRAM_TEST_ACCOUNT_STAGES").is_ok_and(|v| v == "1")
@@ -37,6 +48,7 @@ struct Pair {
     home: PathBuf,
     local: Arc<Mutex<Local>>,
     messenger: Mutex<Option<AccountMessenger>>,
+    upgrade: Mutex<()>,
 }
 impl Pair {
     fn with_messenger<T>(
@@ -70,6 +82,12 @@ impl Pair {
         apply(slot.as_mut().context("Scoped messenger")?)
     }
 }
+struct ScopedMessenger {
+    contact: ScopedDirectContact,
+    messenger: AccountMessenger,
+}
+type ScopedMessengerSlot = Arc<Mutex<Option<ScopedMessenger>>>;
+
 struct Host {
     doc: Profile3Document,
     client: Client3,
@@ -83,9 +101,56 @@ struct Host {
     policy: RoutePolicy,
     ui: Ui,
     helper_failed: AtomicBool,
+    scoped_enabled: AtomicBool,
+    scoped_new: Mutex<()>,
+    scoped_messengers: Mutex<BTreeMap<String, ScopedMessengerSlot>>,
     composers: Mutex<Option<kilogram_first_dialog::composer::Handle>>,
 }
 impl Host {
+    fn scoped_messenger_slot(&self, relationship: &str) -> Result<ScopedMessengerSlot> {
+        let mut slots = self.scoped_messengers.lock()
+            .map_err(|_| anyhow::anyhow!("Scoped send state unavailable"))?;
+        if let Some(slot) = slots.get(relationship) {
+            return Ok(slot.clone());
+        }
+        ensure!(slots.len() < 4, "Scoped send state capacity");
+        let slot = Arc::new(Mutex::new(None));
+        slots.insert(relationship.to_owned(), slot.clone());
+        Ok(slot)
+    }
+
+    fn scoped_messenger_for<'a>(
+        &self, slot: &'a mut Option<ScopedMessenger>, contact: &ScopedDirectContact,
+    ) -> Result<&'a mut AccountMessenger> {
+        if let Some(previous) = slot.as_mut()
+            && previous.contact != *contact
+        {
+            // A real credential change is rare. Read the Owner's current
+            // binding before replacing the process-local coordinator.
+            ensure!(display::scoped_contacts(&self.catalogue()?)?.contains(contact),
+                "Контекстная переписка изменилась");
+            previous.messenger.refresh();
+            ensure!(!previous.messenger.projection().has_unsettled_original(),
+                "Сначала проверьте исходную отправку");
+            *slot = None;
+        }
+        if slot.is_none() {
+            let messenger = AccountMessenger::scoped(
+                contact, &self.doc, self.client.clone(), self.composer()?,
+            )?;
+            *slot = Some(ScopedMessenger { contact: contact.clone(), messenger });
+        }
+        Ok(&mut slot.as_mut().context("Scoped send state unavailable")?.messenger)
+    }
+
+    fn with_scoped_messenger<T>(
+        &self, contact: &ScopedDirectContact, apply: impl FnOnce(&mut AccountMessenger) -> Result<T>,
+    ) -> Result<T> {
+        let slot = self.scoped_messenger_slot(&contact.relationship)?;
+        let mut state = slot.lock().map_err(|_| anyhow::anyhow!("Scoped send state unavailable"))?;
+        apply(self.scoped_messenger_for(&mut state, contact)?)
+    }
+
     fn composer(&self) -> Result<kilogram_first_dialog::composer::Handle> {
         self.composers
             .lock()
@@ -207,6 +272,7 @@ impl Host {
                 locators: None,
                 address: None,
                 renewal,
+                scoped: None,
             },
             changes: self.changes.clone(),
             ui: self.ui.clone(),
@@ -231,6 +297,7 @@ impl Host {
                 .clone(),
             home: pair.home.clone(),
             messenger: Mutex::new(messenger),
+            upgrade: Mutex::new(()),
             local: Arc::new(Mutex::new(local)),
         }))
     }
@@ -240,6 +307,20 @@ impl Host {
             && let Some(s) = handle.snapshot()
         {
             value["composer"] = json!({"available":s.available,"drafts":s.slots.iter().filter(|s|!s.text.is_empty()).count(),"generation":s.generation});
+        }
+        Ok(value)
+    }
+    fn catalogue_for_display(&self) -> Result<Value> {
+        let mut value = self.catalogue()?;
+        if self.scoped_enabled.load(Ordering::Acquire) {
+            value["scoped_available"] = json!(true);
+            let link = match scoped_fresh::project(self, &mut value) {
+                Ok(link) => { value["scoped_problem"] = Value::Null; link }
+                Err(error) => { value["scoped_problem"] = json!(error.to_string()); None }
+            };
+            if let Some(port) = &self.ui.desktop {
+                port.scoped_link(link);
+            }
         }
         Ok(value)
     }
@@ -254,7 +335,8 @@ impl Host {
             context,
         })
     }
-    fn update(&self, pair: &Pair, peer: EndpointId, public: Public) -> Result<Public> {
+    fn update(&self, id: &str, pair: &Pair, peer: EndpointId, mut public: Public) -> Result<Public> {
+        let notice = public.scoped.take();
         {
             let mut l = pair
                 .local
@@ -265,9 +347,15 @@ impl Host {
                 // cannot wait behind C's separate, explicit Root ceremony.
                 l.update(peer, public)?;
                 self.helper_outcome(&l)?;
-                return Ok(l.public.clone());
+                let reply = l.public.clone();
+                drop(l);
+                if let Some(notice) = notice {
+                    scoped_control::import(self, id, pair, notice)?;
+                }
+                return Ok(reply);
             }
         }
+        ensure!(notice.is_none(), "Scoped cutover requires an established legacy contact");
         let _signer = self
             .signer
             .lock()
@@ -479,6 +567,9 @@ pub(super) async fn run(
         },
         ui: ui.clone(),
         helper_failed: AtomicBool::new(false),
+        scoped_enabled: AtomicBool::new(false),
+        scoped_new: Mutex::new(()),
+        scoped_messengers: Mutex::new(BTreeMap::new()),
         composers: Mutex::new(None),
     });
     let mut composer_service = None;
@@ -511,6 +602,10 @@ pub(super) async fn run(
             prepare_group_files(&host.client, &mut profile).await?;
             prepare_channels(&host.client, &mut profile).await?;
             prepare_revisions(&host.client, &mut profile, host.composer()?).await?;
+            if composer_available || profile.header.scoped_identity.is_some() {
+                prepare_scoped_identity(&host.client, &mut profile).await?;
+                host.scoped_enabled.store(true, Ordering::Release);
+            }
         }
         let loading = host.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
@@ -717,4 +812,49 @@ async fn prepare_revisions(client: &Client3, profile: &mut Profile,
     let token = pending.token.clone();
     tokio::task::spawn_blocking(move || composer.initialize_revisions(token)).await??;
     profile.finish_revisions(&pending)
+}
+
+async fn prepare_scoped_identity(client: &Client3, profile: &mut Profile) -> Result<()> {
+    let layout = client.command(json!({"op":"scoped-identity-layout"})).await?;
+    let pending = match profile.header.scoped_identity.clone() {
+        Some(header) => header,
+        None => {
+            ensure!(layout["upgrade"].is_null(), "Missing scoped identity profile fence");
+            profile.begin_scoped_identity(
+                layout["generation"].as_u64().context("Scoped identity predecessor generation")?,
+                layout["digest"].as_str().context("Scoped identity predecessor digest")?.to_owned(),
+            )?
+        }
+    };
+    let expected = json!({"source_generation":pending.source_generation,"source_digest":pending.source_digest,"token":pending.token});
+    if pending.ready {
+        ensure!(layout["upgrade"] == expected, "Scoped identity profile/DB fence mismatch");
+        return Ok(());
+    }
+    #[cfg(debug_assertions)]
+    interrupt_scoped_setup(profile, "profile-written")?;
+    let completed = client.command(json!({"op":"initialize-scoped-identity","token":pending.token})).await?;
+    ensure!(completed["upgrade"] == expected, "Scoped identity initialization readback mismatch");
+    #[cfg(debug_assertions)]
+    interrupt_scoped_setup(profile, "vault-written")?;
+    profile.finish_scoped_identity(&pending)
+}
+
+#[cfg(debug_assertions)]
+fn interrupt_scoped_setup(profile: &Profile, boundary: &str) -> Result<()> {
+    if !std::env::var("KILOGRAM_TEST_SCOPED_INIT_STOP").is_ok_and(|value| value == boundary)
+        || !std::env::var("KILOGRAM_GUI_QUALIFICATION").is_ok_and(|value| value == "1")
+    {
+        return Ok(());
+    }
+    let allowed = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/usable-peer-chat")
+        .canonicalize()?;
+    let home = profile.home.canonicalize()?;
+    let relative = home.strip_prefix(allowed).context("Disposable scoped setup fixture required")?;
+    ensure!(home.file_name().is_some_and(|name| name == "profile")
+        && relative.components().next().is_some_and(|part|
+            part.as_os_str().to_string_lossy().starts_with("gui-public-")),
+        "Disposable scoped setup fixture required");
+    anyhow::bail!("Controlled scoped initialization interruption: {boundary}");
 }

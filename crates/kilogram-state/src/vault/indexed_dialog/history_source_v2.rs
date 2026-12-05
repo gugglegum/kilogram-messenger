@@ -351,22 +351,26 @@ pub(in crate::vault::indexed_dialog) struct AuthFields {
     pub cert: Id,
 }
 pub(in crate::vault::indexed_dialog) fn read_auth_bundle(raw: &[u8]) -> Result<AuthFields> {
-    let v = read(raw, 16 * 1024)?;
-    let f = v.fields(3)?;
-    yes(f[0].uint()? == 1, "bundle version")?;
-    f[2].bytes()?;
+    let (cert, _) = runtime_credential_parts(raw)?;
     Ok(AuthFields {
         id: hash_parts(b"", &[raw]),
-        cert: hash_parts(b"", &[f[1].bytes()?]),
+        cert,
     })
 }
 pub(in crate::vault::indexed_dialog) fn runtime_credential_parts(
     raw: &[u8],
-) -> Result<(Id, &[u8])> {
+) -> Result<(Id, std::borrow::Cow<'_, [u8]>)> {
     let v = read(raw, 16 * 1024)?;
+    if let Ok(f) = v.fields(2)
+        && f[0].uint()? == 2
+    {
+        let bundle = kilogram_protocol::ordered_dialog_v2::ParsedCredentialBundle::parse(raw)
+            .map_err(|_| Error::Integrity("scoped credential bundle"))?;
+        return Ok((bundle.cert_ref(), std::borrow::Cow::Owned(bundle.authority_raw().to_vec())));
+    }
     let f = v.fields(3)?;
     yes(f[0].uint()? == 1, "credential version")?;
-    Ok((hash_parts(b"", &[f[1].bytes()?]), f[2].bytes()?))
+    Ok((hash_parts(b"", &[f[1].bytes()?]), std::borrow::Cow::Borrowed(f[2].bytes()?)))
 }
 
 #[derive(Clone, Debug)]

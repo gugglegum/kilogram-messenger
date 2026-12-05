@@ -11,6 +11,8 @@ pub const ALPN: &[u8] = b"kilogram/m1/ordered-dialog/cbor/2/files/1/groups/2/cha
 pub const EPOCH_PUBLICATIONS: usize = 64;
 pub const PREFIX_LIMIT: usize = 16 * 1024;
 pub const GENESIS: &[u8] = b"channels/1/genesis";
+const SCOPED_GROUP_GENESIS: &[u8] = b"scoped-room/v1/group-genesis";
+const SCOPED_CHANNEL_GENESIS: &[u8] = b"scoped-room/v1/channel-genesis";
 pub const PUBLISHER: &[u8] = b"channels/1/publisher-leaf";
 pub const READER: &[u8] = b"channels/1/reader-leaf";
 pub const FRAME: &[u8] = b"channels/1/frame";
@@ -32,12 +34,26 @@ pub enum Kind {
 
 impl Kind {
     pub fn from_genesis(genesis: &Signed<group::Genesis>) -> Result<Self> {
+        Self::genesis_mode(genesis).map(|(kind, _)| kind)
+    }
+
+    pub fn genesis_mode(genesis: &Signed<group::Genesis>) -> Result<(Self, bool)> {
         let author = genesis.data.creator.device;
-        if genesis.verify(author, GENESIS, 1024).is_ok() {
-            return Ok(Self::Channel);
+        for (kind, scoped) in [(Self::Channel, false), (Self::Group, false), (Self::Channel, true), (Self::Group, true)] {
+            if genesis.verify(author, kind.genesis(scoped), 1024).is_ok() {
+                return Ok((kind, scoped));
+            }
         }
-        genesis.verify(author, group::GENESIS, 1024)?;
-        Ok(Self::Group)
+        Err(Error::Signature)
+    }
+
+    pub const fn genesis(self, scoped: bool) -> &'static [u8] {
+        match (self, scoped) {
+            (Self::Group, false) => group::GENESIS,
+            (Self::Channel, false) => GENESIS,
+            (Self::Group, true) => SCOPED_GROUP_GENESIS,
+            (Self::Channel, true) => SCOPED_CHANNEL_GENESIS,
+        }
     }
 
     pub const fn leaf(self, publisher: bool) -> &'static [u8] {

@@ -12,6 +12,7 @@ default = []
 sync-v2-evidence = ["dep:ed25519-dalek"]
 verification-s53-cold = ["kilogram-state/verification-state-lock-adoption"]
 verification-revision-fixture = ["kilogram-state/verification-revision-fixture"]
+verification-scoped-fixture = ["kilogram-state/verification-scoped-fixture"]
 
 [[test]]
 name = "migration_s53_cold"

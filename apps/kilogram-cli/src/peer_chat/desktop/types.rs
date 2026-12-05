@@ -117,6 +117,8 @@ pub struct ConversationView {
     pub waiting_revisions: u64,
     pub unavailable_revisions: u64,
     pub choice: ChoiceRef,
+    pub scoped: bool,
+    pub previous: bool,
     pub installed: bool,
     pub history_ready: bool,
     /// Local context initialization; independent of whether the peer is online.
@@ -525,6 +527,14 @@ pub struct AccountView {
     pub control_network_ready: bool,
     pub problem: Option<String>,
     pub contacts: Vec<ContactView>,
+    pub scoped_available: bool,
+    pub scoped_upgrades: Vec<ScopedUpgradeView>,
+    pub scoped_invites: Vec<ScopedInviteView>,
+    pub scoped_link: Option<ScopedLink>,
+    pub scoped_advance: Option<ScopedAdvanceView>,
+    pub scoped_problem: Option<String>,
+    pub scoped_recovery: Option<ScopedRecoveryStatus>,
+    pub scoped_disclosure: Option<ScopedDisclosureView>,
     /// A pending contact can be focused without granting any text recipient.
     pub focused_contact: Option<String>,
     pub selected: Option<TargetOffer>,
@@ -537,6 +547,133 @@ pub struct AccountView {
     pub history: Vec<HistoryBatch>,
     pub close: Option<CloseReport>,
     pub composers: Option<kilogram_first_dialog::composer::Snapshot>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedUpgradeView {
+    pub card: String,
+    pub offer: String,
+    pub displayed: Option<String>,
+    pub own: Option<String>,
+    pub peer: Option<String>,
+    pub peer_name: Option<String>,
+    pub old_own: String,
+    pub old_peer: String,
+    pub expires: u64,
+    pub waiting: bool,
+    pub reply_needed: bool,
+    pub expired: bool,
+    pub may_decline: bool,
+    pub may_seal: bool,
+}
+
+pub enum ScopedUpgradeAction {
+    Start { name: String },
+    Reply { shown: String, name: String },
+    Confirm { shown: String },
+    Seal { shown: String },
+    Decline { shown: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedInviteView {
+    pub card: String,
+    pub label: String,
+    pub issuing: bool,
+    pub expires: u64,
+    pub expired: bool,
+    pub can_copy: bool,
+    pub peer_ready: bool,
+    pub peer_name: Option<String>,
+    pub peer: Option<String>,
+    pub own: Option<String>,
+    pub intent: Option<String>,
+    pub offered: String,
+    pub waiting: bool,
+}
+
+#[derive(Clone)]
+pub struct ScopedLink {
+    pub card: String,
+    pub offer: String,
+    pub text: Zeroizing<String>,
+}
+
+pub enum ScopedInviteAction {
+    Start { alias: String, displayed_name: String, invitation: Option<Zeroizing<String>> },
+    Confirm { card: String, shown: String, displayed_name: String },
+}
+
+#[derive(Clone, Serialize)]
+pub struct ScopedAdvanceView {
+    pub relationship: String,
+    pub context: String,
+    pub confirmation: Option<String>,
+    pub former: Option<String>,
+    pub successor: Option<String>,
+    pub status: &'static str,
+    pub can_start: bool,
+    pub renew_permission: bool,
+    #[serde(skip)]
+    pub link: Option<Zeroizing<String>>,
+}
+
+pub enum ScopedAdvanceAction {
+    Start { invitation: Option<Zeroizing<String>> },
+    RenewPermission,
+    Confirm { shown: String },
+}
+
+#[derive(Clone)]
+pub struct ScopedDisclosureChoice {
+    pub label: String,
+    pub id: String,
+    pub(super) scope: Arc<()>,
+    pub(in crate::peer_chat) selector: crate::ordered_dialog::runtime2::scoped_disclosure::Selector,
+}
+
+pub enum ScopedDisclosureAction {
+    Refresh,
+    Preview([ScopedDisclosureChoice; 2]),
+    Send {
+        choices: [ScopedDisclosureChoice; 2],
+        capture: kilogram_protocol::ordered_dialog_v2::ScopedLinkIntent,
+    },
+    Confirm(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct ScopedDisclosureView {
+    #[serde(default)]
+    pub context: String,
+    #[serde(default)]
+    pub generation: u64,
+    pub sent: Option<ScopedDisclosureEntry>,
+    pub received: Option<ScopedDisclosureEntry>,
+    #[serde(default)]
+    pub preview: Option<kilogram_protocol::ordered_dialog_v2::ScopedLinkIntent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct ScopedDisclosureEntry {
+    pub id: String,
+    pub identities: [kilogram_protocol::ordered_dialog_v2::ScopedLinkPin; 2],
+    pub sender: kilogram_protocol::ordered_dialog_v2::ScopedLinkPin,
+    pub recipient: kilogram_protocol::ordered_dialog_v2::ScopedLinkPin,
+    pub expired: bool,
+    pub confirmed: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedRecoveryStatus {
+    pub state: String,
+    pub revision: Option<u64>,
+    pub problem: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
 }
 
 #[derive(Clone)]

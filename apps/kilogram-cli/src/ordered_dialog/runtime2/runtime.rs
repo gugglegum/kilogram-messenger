@@ -16,7 +16,7 @@ use kilogram_runtime_ipc::{RuntimeIpcCommand, RuntimeIpcResponse, RuntimeIpcServ
 use kilogram_transport_iroh::ordered2 as transport;
 use kilogram_protocol::attachments_v1 as file_wire;
 use network::{AckProgress2, Dispatch2, PrefixPlan2};
-use owner::Owner2;
+use owner::{Owner2, ScopedTextTurn};
 use std::{
     net::IpAddr,
     path::Path,
@@ -103,6 +103,7 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
         .name("kilogram-od2-owner".into())
         .spawn(move || {
             let mut next = 0;
+            let mut used_text_turn = false;
             let mut interactive_turns = 0u8;
             let mut receive_turn = [false; MAX_CONTEXTS];
             let mut retry_at = [Instant::now(); MAX_CONTEXTS];
@@ -156,9 +157,24 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
                     }
                     continue;
                 }
-                let c = owner.enabled[next % owner.enabled.len()];
-                next = (next + 1) % owner.enabled.len();
-                if Instant::now() < retry_at[usize::from(c)] {
+                // A just-admitted scoped text can use one send or receive turn
+                // before the next ordinary turn. Every lane still has its turn.
+                let immediate = if used_text_turn {
+                    None
+                } else {
+                    owner.scoped_text_turn.take().filter(|turn| {
+                        let context = turn.context();
+                        owner.enabled.contains(&context)
+                            && Instant::now() >= retry_at[context_index(context)]
+                    })
+                };
+                let c = immediate.map(ScopedTextTurn::context).unwrap_or_else(|| {
+                    let c = owner.enabled[next % owner.enabled.len()];
+                    next = (next + 1) % owner.enabled.len();
+                    c
+                });
+                used_text_turn = immediate.is_some();
+                if Instant::now() < retry_at[context_index(c)] {
                     if !worked {
                         timing::idle_sleep(Duration::from_millis(2));
                     }
@@ -167,24 +183,31 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
                 // Empty turns use poison-checked authenticated root/ledger counters.
                 // Nonempty work still loads its installed snapshot and checks phase,
                 // current policy/time/provider/lease before the closed commit gate.
-                let result = if receive_turn[usize::from(c)] {
+                let receive = match immediate {
+                    Some(ScopedTextTurn::Receive(_)) => true,
+                    Some(ScopedTextTurn::Send(_)) => false,
+                    None => receive_turn[context_index(c)],
+                };
+                let result = if receive {
                     owner.drain(c)
                 } else {
                     owner.materialize(c)
                 };
-                receive_turn[usize::from(c)] = !receive_turn[usize::from(c)];
+                if !used_text_turn {
+                    receive_turn[context_index(c)] = !receive_turn[context_index(c)];
+                }
                 match result {
                     Ok(v) => {
                         worked |= v;
-                        last_error[usize::from(c)] = None;
+                        last_error[context_index(c)] = None;
                     }
                     Err(error) => {
                         let message = format!("{error:#}").chars().take(512).collect::<String>();
-                        if last_error[usize::from(c)].as_ref() != Some(&message) {
+                        if last_error[context_index(c)].as_ref() != Some(&message) {
                             eprintln!("od2_context_wait context={c} {message}");
-                            last_error[usize::from(c)] = Some(message);
+                            last_error[context_index(c)] = Some(message);
                         }
-                        retry_at[usize::from(c)] = Instant::now() + Duration::from_millis(100);
+                        retry_at[context_index(c)] = Instant::now() + Duration::from_millis(100);
                     }
                 }
                 if owner.needs_reopen
@@ -233,6 +256,12 @@ async fn rpc(connection: &Connection, dispatch: Dispatch2) -> Result<wire::Parse
     let _timing = timing::span(timing::Metric::Rpc);
     tokio::time::timeout(Duration::from_secs(15), async {
         let evidence = ack_evidence(&dispatch.frame)?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        if !evidence.is_empty() || dispatch.frame.body().kind() == wire::FrameKind::AckQuery {
+            eprintln!("ack_trace_send c={} kind={:?} ids={:?}", dispatch.c, dispatch.frame.body().kind(), evidence.iter().map(|id| hex(id)).collect::<Vec<_>>());
+        }
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        hooks::scoped_receipts::before_write(&dispatch.frame, &evidence).await?;
         hooks::transport_barrier(dispatch.c, dispatch.frame.body().kind(), &evidence).await?;
         dispatch.check(connection)?;
         let request = dispatch.frame.request();
@@ -240,7 +269,15 @@ async fn rpc(connection: &Connection, dispatch: Dispatch2) -> Result<wire::Parse
         dispatch.check(connection)?;
         write_data_prefix(connection, &mut send).await?;
         transport::write(&mut send, &dispatch.frame).await?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        if dispatch.frame.body().kind() == wire::FrameKind::Ready {
+            eprintln!("ack_trace_ready_written c={}", dispatch.c);
+        }
         let reply = read_data(connection, &mut receive).await?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        if !ack_evidence(&reply)?.is_empty() || dispatch.frame.body().kind() == wire::FrameKind::AckQuery {
+            eprintln!("ack_trace_reply c={} kind={:?} ids={:?}", dispatch.c, reply.body().kind(), ack_evidence(&reply)?.iter().map(|id| hex(id)).collect::<Vec<_>>());
+        }
         ensure!(reply.request() == request, "round correlation");
         Ok(reply)
     })
@@ -314,6 +351,7 @@ type DialTarget2 = (
     Option<Instant>,
 );
 fn dial_peer(owner: &mut Owner2, c: u8) -> Result<DialTarget2> {
+    owner.require_mixed_turn(c)?;
     let (s, current) = owner.require(c, false)?;
     let pair = owner.pair_for(&s, now()?)?.cloned();
     let hint_deadline = pair
@@ -380,6 +418,9 @@ async fn admit_a(
     let connection = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline.min(Instant::now() + Duration::from_secs(15))),
         async {
+            if db::scoped_context_index(c).is_some() {
+                return endpoint.connect(remote, wire::SCOPED_DIRECT_ALPN).await;
+            }
             if enable_revisions {
                 match endpoint.connect(remote.clone(), kilogram_protocol::revisions_v1::ALPN).await {
                     Ok(connection) => return Ok(connection),
@@ -517,6 +558,10 @@ async fn admit_b(
     let (c, g, own, permit) = handle
         .call(move |owner| {
             let c = owner.slot(id)?;
+            ensure!(
+                (conn.alpn() == wire::SCOPED_DIRECT_ALPN) == db::scoped_context_index(c).is_some(),
+                "Negotiated identity mode does not match the wire context"
+            );
             ensure!(group_transfer::supports_files(&conn) || owner.repository.file_feature_id(c)?.is_none(), "File-enabled context requires its negotiated ALPN");
             let revisions = group_transfer::supports_revisions(&conn);
             if revisions {
@@ -599,8 +644,24 @@ async fn sign_prepared(
         })
         .await
 }
-async fn fresh_a(handle: &Handle2, connection: &Connection, link: &Link2) -> Result<()> {
+async fn fresh_a(handle: &Handle2, connection: &Connection, link: &Link2) -> Result<bool> {
     let c = link.c;
+    if db::scoped_context_index(c).is_some()
+        && handle.call(move |owner| {
+            let (s, _) = owner.require(c, true)?;
+            Ok(s.head.active && s.head.blocked.is_none() && !s.scoped_advance_pending)
+        }).await?
+    {
+        // Active means the current epoch already has both Genesis and both
+        // signed Ready records. The peer necessarily produced its own Ready;
+        // this exchange also recovers the case where our Ready reply was lost.
+        // Confirm that same epoch on the newly authenticated transport before
+        // entering the data and receipt path.
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        eprintln!("ack_trace_resume_ready c={c}");
+        exchange_ready_a(handle, connection, link).await?;
+        return Ok(true);
+    }
     eprintln!("od2_fresh_begin context={c}");
     let body = handle
         .call(move |owner| {
@@ -658,6 +719,12 @@ async fn fresh_a(handle: &Handle2, connection: &Connection, link: &Link2) -> Res
     handle
         .call(move |owner| owner.receive_genesis(c, raw))
         .await?;
+    exchange_ready_a(handle, connection, link).await?;
+    Ok(false)
+}
+
+async fn exchange_ready_a(handle: &Handle2, connection: &Connection, link: &Link2) -> Result<()> {
+    let c = link.c;
     let body = handle
         .call(move |owner| {
             let ready = owner.ready(c)?;
@@ -670,6 +737,8 @@ async fn fresh_a(handle: &Handle2, connection: &Connection, link: &Link2) -> Res
             ]))
         })
         .await?;
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    eprintln!("ack_trace_ready_prepared c={c}");
     let reply = rpc(
         connection,
         sign(
@@ -686,10 +755,9 @@ async fn fresh_a(handle: &Handle2, connection: &Connection, link: &Link2) -> Res
     ensure!(reply.body().kind() == wire::FrameKind::Ready, "Ready reply");
     let raw = reply.body().value().fields(4)?[3].bytes()?.to_vec();
     handle.call(move |owner| owner.accept_ready(c, raw)).await?;
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    eprintln!("ack_trace_ready_accepted c={c}");
     Ok(())
-}
-async fn grant_for_frontier(handle: &Handle2, c: u8) -> Result<()> {
-    handle.call(move |owner| owner.grant_repair(c)).await
 }
 async fn take_prefix(
     handle: &Handle2,
@@ -720,15 +788,15 @@ async fn take_prefix(
         handle
             .call(move |owner| {
                 if head {
-                    owner.stats.prefix_head_pages[usize::from(c)] += 1;
+                    owner.stats.prefix_head_pages[context_index(c)] += 1;
                 } else {
-                    owner.stats.prefix_pages[usize::from(c)] += 1;
+                    owner.stats.prefix_pages[context_index(c)] += 1;
                 }
                 eprintln!("od2_prefix_saved context={c} head={head} start={start} count={count}");
                 if !head {
                     hooks::prefix_saved(
                         c,
-                        owner.stats.prefix_pages[usize::from(c)],
+                        owner.stats.prefix_pages[context_index(c)],
                         serde_json::json!({"start":start,"count":count}),
                     )?;
                 }
@@ -738,17 +806,22 @@ async fn take_prefix(
     }
     Ok(ids)
 }
-async fn take_ack(handle: &Handle2, c: u8, body: Value) -> Result<()> {
+async fn take_ack(handle: &Handle2, c: u8, body: Value) -> Result<bool> {
     let _timing = timing::span(timing::Metric::TakeAck);
     let (items, records) = handle.call(move |owner| owner.ack_items(c, &body)).await?;
+    let active = !items.is_empty();
     let records = Arc::new(records);
     for raw in items {
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        let receipt = wire::ParsedReceipt2::parse(&raw)?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        eprintln!("ack_trace_apply c={c} n={} receipt={}", receipt.fields().n, hex(&receipt.id()));
         let records = records.clone();
         handle
             .call(move |owner| owner.acknowledge(c, raw, &records))
             .await?;
     }
-    Ok(())
+    Ok(active)
 }
 async fn take_delivery(handle: &Handle2, c: u8, body: Value) -> Result<Vec<Id>> {
     let _timing = timing::span(timing::Metric::TakeDelivery);
@@ -772,7 +845,7 @@ async fn push_live_a(
     connection: &Connection,
     link: &Link2,
     cursor: &mut u64,
-) -> Result<()> {
+) -> Result<bool> {
     let _timing = timing::span(timing::Metric::PushLive);
     let c = link.c;
     let first = *cursor;
@@ -781,7 +854,7 @@ async fn push_live_a(
         .await?
     else {
         *cursor = 1;
-        return Ok(());
+        return Ok(false);
     };
     let body = window.bodies.first().context("live window page")?;
     let last = wire::tagged_items(&body.fields(7)?[6], wire::MAX_EVENT)?
@@ -828,33 +901,30 @@ async fn push_live_a(
     .await
     .context("live window deadline")??;
     *cursor = next;
-    Ok(())
+    Ok(true)
 }
 async fn data_round_a(
     handle: &Handle2,
     connection: &Connection,
     link: &Link2,
     live_cursor: &mut u64,
-) -> Result<()> {
+) -> Result<bool> {
     let _timing = timing::span(timing::Metric::DataRound);
-    push_live_a(handle, connection, link, live_cursor).await?;
+    let mut active = push_live_a(handle, connection, link, live_cursor).await?;
     let c = link.c;
-    let body = handle.call(move |owner| owner.head_body(c)).await?;
-    let reply = rpc(
-        connection,
-        sign(
-            handle,
-            link,
-            wire::FrameKind::Head,
-            body,
-            shared_admin::random()?,
-        )
-        .await?,
-    )
-    .await?;
+    let request = shared_admin::random()?;
+    let owned = link.clone();
+    let dispatch = handle
+        .call(move |owner| {
+            let body = owner.head_body(c)?;
+            owner.frame(&owned, wire::FrameKind::Head, body, request, None)
+        })
+        .await?;
+    let reply = rpc(connection, dispatch).await?;
     verify(handle, link, &reply).await?;
     match reply.body().kind() {
         wire::FrameKind::PrefixReq => {
+            active = true;
             let request = reply.request();
             let remote = reply.body().value().clone();
             let body = handle
@@ -882,15 +952,16 @@ async fn data_round_a(
         }
         wire::FrameKind::Head => {
             let body = reply.body().value().clone();
-            handle
-                .call(move |owner| owner.accept_head(c, &body))
-                .await?;
-            grant_for_frontier(handle, c).await?;
             let request = shared_admin::random()?;
             if let Some((body, plan)) = handle
-                .call(move |owner| owner.prefix_request(c, request))
+                .call(move |owner| {
+                    owner.accept_head(c, &body)?;
+                    owner.grant_repair(c)?;
+                    owner.prefix_request(c, request)
+                })
                 .await?
             {
+                active = true;
                 let reply = rpc(
                     connection,
                     sign(handle, link, wire::FrameKind::PrefixReq, body, request).await?,
@@ -905,6 +976,7 @@ async fn data_round_a(
             }
         }
         wire::FrameKind::Deliver => {
+            active = true;
             let request = reply.request();
             let ids = take_delivery(handle, c, reply.body().value().clone()).await?;
             let body = handle
@@ -931,31 +1003,30 @@ async fn data_round_a(
         }
         _ => anyhow::bail!("Head response kind"),
     }
-    let (body, progress) = handle.call(move |owner| owner.ack_body(c, None)).await?;
-    let reply = rpc(
-        connection,
-        sign(
-            handle,
-            link,
-            wire::FrameKind::AckBatch,
-            body,
-            shared_admin::random()?,
-        )
-        .await?,
-    )
-    .await?;
+    let request = shared_admin::random()?;
+    let owned = link.clone();
+    let (dispatch, progress) = handle
+        .call(move |owner| {
+            let (body, progress) = owner.ack_body(c, None)?;
+            let dispatch = owner.frame(&owned, wire::FrameKind::AckBatch, body, request, None)?;
+            Ok((dispatch, progress))
+        })
+        .await?;
+    let reply = rpc(connection, dispatch).await?;
     verify(handle, link, &reply).await?;
     ensure!(
         reply.body().kind() == wire::FrameKind::AckBatch,
         "AckBatch reply"
     );
-    take_ack(handle, c, reply.body().value().clone()).await?;
+    active |= take_ack(handle, c, reply.body().value().clone()).await?;
     if let Some(progress) = progress {
+        active = true;
         handle
             .call(move |owner| owner.ack_progress(c, progress))
             .await?;
     }
     if let Some(body) = handle.call(move |owner| owner.ack_query(c)).await? {
+        active = true;
         let reply = rpc(
             connection,
             sign_prepared(
@@ -975,7 +1046,7 @@ async fn data_round_a(
         );
         take_ack(handle, c, reply.body().value().clone()).await?;
     }
-    Ok(())
+    Ok(active)
 }
 type PendingDelivery2 = ([u8; 16], Vec<Id>, Vec<Id>, window::RefPermit2, Instant);
 async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut data: Option<mpsc::Receiver<file_transfer::Stream>>) -> Result<()> {
@@ -993,6 +1064,10 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
             } else {
                 read_round(connection).await?
             };
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            if frame.body().kind() == wire::FrameKind::Ready {
+                eprintln!("ack_trace_ready_received c={c}");
+            }
             verify(handle, link, &frame).await?;
             let request = frame.request();
             let body = frame.body().value().clone();
@@ -1055,19 +1130,27 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
                     (wire::FrameKind::Ready, response)
                 }
                 wire::FrameKind::Head => {
-                    handle
-                        .call(move |owner| owner.accept_head(c, &body))
+                    let live_slot_free = pending_delivery.is_none();
+                    let prefer_live = send_live && live_slot_free;
+                    let scoped = db::scoped_context_index(c).is_some();
+                    let first = live_cursor;
+                    let (live, prefix, tried_live) = handle
+                        .call(move |owner| {
+                            owner.accept_head(c, &body)?;
+                            owner.grant_repair(c)?;
+                            if prefer_live && let Some(live) = owner.live_window(c, first)? {
+                                return Ok((Some(live), None, true));
+                            }
+                            let prefix = owner.prefix_request(c, request)?;
+                            // Keep the alternating repair turn when it has
+                            // work. A scoped sender can use an empty turn to
+                            // return the same bounded live page immediately.
+                            if scoped && live_slot_free && !prefer_live && prefix.is_none() {
+                                return Ok((owner.live_window(c, first)?, None, true));
+                            }
+                            Ok((None, prefix, prefer_live))
+                        })
                         .await?;
-                    grant_for_frontier(handle, c).await?;
-                    let tried_live = send_live && pending_delivery.is_none();
-                    let live = if tried_live {
-                        let first = live_cursor;
-                        handle
-                            .call(move |owner| owner.live_window(c, first))
-                            .await?
-                    } else {
-                        None
-                    };
                     send_live = !send_live;
                     if let Some(mut live) = live {
                         live_cursor = live.next;
@@ -1099,10 +1182,7 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
                         if tried_live {
                             live_cursor = 1;
                         }
-                        if let Some((body, plan)) = handle
-                            .call(move |owner| owner.prefix_request(c, request))
-                            .await?
-                        {
+                        if let Some((body, plan)) = prefix {
                             pending = Some(plan);
                             (wire::FrameKind::PrefixReq, body)
                         } else {
@@ -1175,6 +1255,12 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
                 .call(move |owner| owner.frame(&link_owned, kind, response, request, references))
                 .await?;
             let evidence = ack_evidence(&dispatch.frame)?;
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            if !evidence.is_empty() || frame.body().kind() == wire::FrameKind::AckQuery {
+                eprintln!("ack_trace_serve c={c} incoming={:?} kind={kind:?} ids={:?}", frame.body().kind(), evidence.iter().map(|id| hex(id)).collect::<Vec<_>>());
+            }
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            hooks::scoped_receipts::before_write(&dispatch.frame, &evidence).await?;
             hooks::transport_barrier(c, kind, &evidence).await?;
             dispatch.check(connection)?;
             write_data_prefix(connection, &mut send).await?;
@@ -1307,7 +1393,7 @@ pub(super) fn start_transport(
                         if !matches!(&admitted,Ok(Ok(_))) { handle.diagnostics.event(Event::InboundAdmissionError); }
                         let result=match admitted{Ok(Ok(link))=>{
                             let c=link.c;
-                            let peer=handle.call(move|owner|{let s=owner.snapshot(c)?;Ok(s.spec.accounts[usize::from(1-s.head.role)])}).await?;
+                            let peer=handle.call(move|owner|peer_budget_identity(owner,c)).await?;
                             let _peer=handle.resources.peer(peer)?;
                             drop(handshake);drop(handshake_count);
                             if group_transfer::supports_files(&connection) {
@@ -1378,7 +1464,7 @@ pub(super) fn spawn_manual(
     let endpoint = endpoint.clone();
     let handle = handle.clone();
     let budget = budget.clone();
-    let mut changed = handle.transport_changes[usize::from(c)].subscribe();
+    let mut changed = handle.transport_changes[context_index(c)].subscribe();
     tasks.spawn(async move{tokio::select!{
         _=stop.wait_for(|stop|*stop)=>{},
         _=async{
@@ -1424,39 +1510,71 @@ async fn outbound_with_handshake(
     if let Ok(Ok((connection, link))) = outcome {
         let _close = CloseOnFailure(connection.clone(), true);
         let outcome: Result<()> = async {
-            let peer = handle
-                .call(move |owner| {
-                    let s = owner.snapshot(c)?;
-                    Ok(s.spec.accounts[usize::from(1 - s.head.role)])
-                })
-                .await?;
+            let peer = handle.call(move |owner| peer_budget_identity(owner, c)).await?;
             let _peer = handle.resources.peer(peer)?;
             drop(handshake);
             drop(handshake_count);
             handle.diagnostics.stage(c, DialStage::FreshProtocol);
             let fresh = fresh_a(handle, &connection, &link).await;
             handle.diagnostics.fresh(c, fresh.is_ok());
-            fresh?;
+            let resumed = fresh?;
             handle.diagnostics.stage(c, DialStage::Serving);
             let group_turn_ready = tokio::sync::Notify::new();
             let data = async {
+                const ACTIVE_WINDOW: Duration = Duration::from_secs(1);
+                const ACTIVE_POLL: Duration = Duration::from_millis(25);
+                const IDLE_POLL: Duration = Duration::from_millis(150);
                 let mut cursor = 1;
                 let mut direct_turns = 0;
+                let mut last_activity = Instant::now();
                 loop {
-                    data_round_a(handle, &connection, &link, &mut cursor).await?;
+                    if data_round_a(handle, &connection, &link, &mut cursor).await? {
+                        last_activity = Instant::now();
+                    }
                     direct_turns += 1;
                     if direct_turns == 4 {
                         group_turn_ready.notify_one();
                         direct_turns = 0;
                     }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    // Idle authenticated connections still probe for either
+                    // peer's next original. Recent data or repair keeps the
+                    // faster cadence, and rooms retain their own fallback poll.
+                    let delay = if last_activity.elapsed() < ACTIVE_WINDOW {
+                        ACTIVE_POLL
+                    } else {
+                        IDLE_POLL
+                    };
+                    tokio::time::sleep(delay).await;
                 }
                 #[allow(unreachable_code)]
                 Ok::<_, anyhow::Error>(())
             };
             if group_transfer::supports_files(&connection) {
-                file_transfer::negotiate(handle, &connection, &link).await?;
-                tokio::try_join!(file_transfer::route(handle, &connection, &link, None), file_transfer::pull(handle, &connection, &link), group_transfer::run(handle, &connection, &link, &group_turn_ready), data)?;
+                let negotiate = || async {
+                    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+                    eprintln!("ack_trace_negotiate_begin c={c}");
+                    file_transfer::negotiate(handle, &connection, &link).await?;
+                    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+                    eprintln!("ack_trace_negotiate_end c={c}");
+                    Ok::<_, anyhow::Error>(())
+                };
+                if !resumed {
+                    negotiate().await?;
+                }
+                let pull = file_transfer::pull(handle, &connection, &link);
+                let rooms = group_transfer::run(handle, &connection, &link, &group_turn_ready);
+                // A resumed Direct session can drain its persisted receipts
+                // immediately. Optional file features have their own bounded
+                // negotiation and still gate both auxiliary workers.
+                let auxiliary = async {
+                    if resumed {
+                        negotiate().await?;
+                    }
+                    tokio::try_join!(pull, rooms)?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                let route = file_transfer::route(handle, &connection, &link, None);
+                tokio::try_join!(route, auxiliary, data)?;
             } else {
                 data.await?;
             }
@@ -1476,13 +1594,23 @@ async fn outbound_with_handshake(
         );
         handle.diagnostics.admission_error(c, outcome.is_err());
         match outcome {
-            Ok(Err(error)) => handle
-                .diagnostics
-                .error(Event::OutboundAdmissionError, &error),
+            Ok(Err(error)) => {
+                #[cfg(test)]
+                if db::scoped_context_index(c).is_some() && handle.diagnostics.enabled() {
+                    eprintln!("scoped_direct_admission context={c} {error:#}");
+                }
+                handle.diagnostics.error(Event::OutboundAdmissionError, &error);
+            }
             Err(_) => handle.diagnostics.event(Event::OutboundAdmissionTimeout),
             _ => {}
         }
     }
+}
+
+fn peer_budget_identity(owner: &mut Owner2, c: u8) -> Result<Id> {
+    let s = owner.snapshot(c)?;
+    Ok(s.context_ref.map_or(s.spec.accounts[usize::from(1 - s.head.role)],
+        |reference| reference.relationship))
 }
 
 fn retry_delay(failures: u32, jitter: u16) -> Duration {
@@ -1678,7 +1806,7 @@ pub async fn run(profile: config::Profile2) -> Result<()> {
                             }
                             let raw = owner.export_locator(c, instance, &addr)?;
                             let id = owner.snapshot(c)?.head.context;
-                            if owner.exported[usize::from(c)]
+                            if owner.exported[context_index(c)]
                                 == Some(wire::hash(wire::DESCRIPTOR, &raw))
                             {
                                 return Ok(None);
@@ -1858,7 +1986,7 @@ fn ipc2(
                     serde_json::Value::Null
                 };
                 let details = serde_json::json!({"native":native,"native_hash":s.head.native_hash.map(|id|hex(&id)),"offer":s.head.offer.map(|id|hex(&id)),"grant":s.head.grant.map(|id|hex(&id)),"readies":s.head.ready.iter().map(|r|r.as_ref().map(|r|hex(&wire::hash(b"",r)))).collect::<Vec<_>>(),"current_consent":wire::ParsedConsent2::parse(&s.spec.consent).ok().map(|v|hex(&v.reference())),"selected_hash":hex(&wire::hash(b"",&s.selection.proof)),"policy_generation":s.profile.policy_generation,"wall_high_water":s.profile.wall_high_water});
-                let mut row = serde_json::json!({"slot":c,"live_admitted":live_admitted,"lease_expires":lease_expires,"context":hex(&s.head.context),"role":s.head.role,"phase":s.head.phase,"active":s.head.active,"native_generation":s.head.native_generation,"d":s.head.dialog.map(|x|hex(&x)),"e":s.head.epoch.map(|x|hex(&x)),"sid":s.head.sid,"q":s.head.mode_ref.map(|x|hex(&x)),"blocked":s.head.blocked,"own_locator_revision":s.spec.own_locator_revision,"peer_locator_revision":s.spec.peer_locator_revision,"publication_ready":publication_ready,"file_exported":owner.exported[usize::from(c)].is_some(),"policy_error":policy_error,"counts":counts,"details":details});
+                let mut row = serde_json::json!({"slot":c,"live_admitted":live_admitted,"lease_expires":lease_expires,"context":hex(&s.head.context),"role":s.head.role,"phase":s.head.phase,"active":s.head.active,"native_generation":s.head.native_generation,"d":s.head.dialog.map(|x|hex(&x)),"e":s.head.epoch.map(|x|hex(&x)),"sid":s.head.sid,"q":s.head.mode_ref.map(|x|hex(&x)),"blocked":s.head.blocked,"own_locator_revision":s.spec.own_locator_revision,"peer_locator_revision":s.spec.peer_locator_revision,"publication_ready":publication_ready,"file_exported":owner.exported[context_index(c)].is_some(),"policy_error":policy_error,"counts":counts,"details":details});
                 if let Some((_, Some(socket))) = lease {
                     row["selected_lan_peer"] = serde_json::json!(socket);
                 }
@@ -1870,7 +1998,7 @@ fn ipc2(
                     && (owner.route.is_internet()
                         || owner.route.base().policy
                             == kilogram_transport_iroh::RoutePolicy::RelayOnly)
-                    && let Some(lease) = owner.leases[usize::from(c)].as_ref()
+                    && let Some(lease) = owner.leases[context_index(c)].as_ref()
                     && let Some(path) = lease.connection.paths().iter().find(|p| p.is_selected())
                 {
                     match path.remote_addr() {

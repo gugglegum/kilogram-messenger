@@ -148,7 +148,7 @@ impl Owner2 {
             positions: epoch.positions.clone(),
         };
         epoch.prefix = Some(Signed::new(
-            &self.device,
+            &self.group_signer(record.id())?,
             channel::PREFIX,
             prefix,
             channel::PREFIX_LIMIT,
@@ -232,7 +232,7 @@ impl Owner2 {
             self.begin_channel_publish(record, audience, &local)?;
         let (sequence, previous) = next_position(&epoch)?;
         let event = Signed::new(
-            &self.device,
+            &self.group_signer(id)?,
             channel::PUBLICATION,
             group::Event {
                 group: id,
@@ -309,7 +309,7 @@ impl Owner2 {
         self.remember_channel_publication(&record, publication, None)?;
         let (mut change, work, mut epoch, peers) = self.begin_channel_publish(record, audience, local)?;
         let (sequence, previous) = next_position(&epoch)?;
-        let signed = Signed::new(&self.device, revisions::CHANNEL_EVENT, revisions::Event {
+        let signed = Signed::new(&self.group_signer(change.apply.record.id())?, revisions::CHANNEL_EVENT, revisions::Event {
             group: change.apply.record.id(), head: epoch.head, member: local.data.id,
             sequence, previous, parents: Default::default(), revision,
         }, group::MAX_APPLICATION)?;
@@ -374,7 +374,7 @@ impl Owner2 {
             "Состав канала изменился. Подтвердите новый состав"
         );
         ensure!(
-            self.group_self()? == record.genesis.data.creator,
+            self.group_self_for(record)? == record.genesis.data.creator,
             "Издатель канала недоступен"
         );
         let roster: Vec<_> = record.roster.iter().map(|leaf| leaf.data.peer).collect();
@@ -448,7 +448,7 @@ impl Owner2 {
             parents: Default::default(),
             descriptor: descriptor.digest()?,
         }
-        .sign_channel(&self.device)?;
+        .sign_channel(&self.group_signer(change.apply.record.id())?)?;
         let ciphertext = work.encrypt_file(&local, &signed, &descriptor)?;
         let event = self.finish_channel_publish(
             &mut change,
@@ -479,7 +479,7 @@ impl Owner2 {
             "Состав канала изменился. Подтвердите новый состав"
         );
         ensure!(
-            self.group_self()? == local.data.peer,
+            self.group_self_for(&record)? == local.data.peer,
             "Издатель канала недоступен"
         );
         ensure!(
@@ -497,7 +497,7 @@ impl Owner2 {
             "Очередь канала заполнена"
         );
         let roster: Vec<_> = record.roster.iter().map(|leaf| leaf.data.peer).collect();
-        let publication_gate = self.known_audience(&roster, Some(local.data.peer))?;
+        let publication_gate = self.room_audience(&record, &roster, Some(local.data.peer))?;
         let recipients: Vec<_> = roster
             .into_iter()
             .filter(|peer| *peer != local.data.peer)
@@ -512,7 +512,7 @@ impl Owner2 {
             let parent = record.head;
             let (head, commit) = work.rotate(local, parent, &record.roster)?;
             let transition = Signed::new(
-                &self.device,
+                &self.group_signer(id)?,
                 channel::ADVANCE,
                 group::Transition {
                     group: id,
@@ -557,7 +557,7 @@ impl Owner2 {
         );
         let issued = now()?;
         let header = Signed::new(
-            &self.device,
+            &self.group_signer(stamp.group)?,
             channel::HEADER,
             PublicationHeader {
                 channel: stamp.group,
@@ -647,7 +647,7 @@ impl Owner2 {
     ) -> Result<()> {
         cursor.check()?;
         ensure!(
-            record.genesis.data.creator == self.group_self()?
+            record.genesis.data.creator == self.group_self_for(&record)?
                 && matches!(record.phase, Phase::Active | Phase::Closed),
             "Only the publisher accepts a channel cursor"
         );
@@ -803,7 +803,7 @@ impl Owner2 {
         wall: u64,
     ) -> Result<Option<Packet>> {
         let id = record.id();
-        let own = self.group_self()?;
+        let own = self.group_self_for(record)?;
         let publisher = record.genesis.data.creator;
         if own != publisher {
             if target != publisher {
@@ -902,7 +902,7 @@ impl Owner2 {
         if let Some(position) = epoch.positions.get(cursor.sequence as usize) {
             if wall >= position.expires {
                 let skip = Signed::new(
-                    &self.device,
+                    &self.group_signer(id)?,
                     channel::POSITION,
                     channel::Skip {
                         channel: id,

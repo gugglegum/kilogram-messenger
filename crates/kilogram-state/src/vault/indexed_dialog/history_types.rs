@@ -573,9 +573,9 @@ impl Binding {
                 return Err(Error::Integrity("history Text"));
             }
         } else if !((self.kind == 1 && self.role == 0) || (self.kind == 2 && self.role == 1))
-            || self.ordinal != 0
             || self.request != [0; 16]
-            || self.previous.is_some()
+            || if self.format == 2 && self.ordinal != 0 { self.previous.is_none() }
+                else { self.ordinal != 0 || self.previous.is_some() }
             || !self.parents.is_empty()
         {
             return Err(Error::Integrity("history genesis"));

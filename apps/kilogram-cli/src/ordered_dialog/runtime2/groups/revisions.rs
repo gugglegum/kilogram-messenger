@@ -121,8 +121,8 @@ impl Owner2 {
             .map(|leaf| leaf.data.peer)
             .collect::<Vec<_>>();
         let publisher = (record.kind()? == Kind::Channel).then_some(record.genesis.data.creator);
-        let gate = self.known_audience(&roster, publisher)?;
-        self.require_revision_audience(&roster)?;
+        let gate = self.room_audience(record, &roster, publisher)?;
+        self.require_room_revision_audience(record, &roster)?;
         Ok(gate)
     }
 
@@ -157,7 +157,21 @@ impl Owner2 {
                 .repository
                 .revisions_required(Location::Group(record.id()), [0; 32])?
         {
-            self.require_revision_audience(roster)?;
+            self.require_room_revision_audience(record, roster)?;
+        }
+        Ok(())
+    }
+
+    fn require_room_revision_audience(&mut self, record: &Record, roster: &[Peer]) -> Result<()> {
+        if !Kind::genesis_mode(&record.genesis)?.1 { return self.require_revision_audience(roster); }
+        let own = self.group_self_for(record)?;
+        let kind = record.kind()?;
+        let publisher = record.genesis.data.creator;
+        for peer in roster.iter().filter(|peer| **peer != own) {
+            if kind == Kind::Channel && own != publisher && *peer != publisher { continue; }
+            let context = self.room_context_for(record, *peer)?;
+            let (snapshot, current) = self.require(context, false)?;
+            self.current_revision_support(&snapshot, &current)?;
         }
         Ok(())
     }
@@ -191,7 +205,7 @@ impl Owner2 {
             .clone();
         let kind = record.kind()?;
         let (original, base) = self.group_revision_subject(&record, revision.original.event)?;
-        let own = self.group_self()?;
+        let own = self.group_self_for(&record)?;
         ensure!(
             original == revision.original
                 && original.author == rev::Author::Member(LeafIdentity::from_leaf(&local)?)
@@ -253,7 +267,7 @@ impl Owner2 {
         let request = revision.request;
         let intent = revision.intent()?;
         let signed = Signed::new(
-            &self.device,
+            &self.group_signer(id)?,
             rev::GROUP_EVENT,
             rev::Event {
                 group: id,

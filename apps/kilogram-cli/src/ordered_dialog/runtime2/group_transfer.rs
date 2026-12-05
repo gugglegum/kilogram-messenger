@@ -27,6 +27,7 @@ pub(super) fn supports_channels(connection: &Connection) -> bool {
 
 pub(super) fn supports_revisions(connection: &Connection) -> bool {
     connection.alpn() == kilogram_protocol::revisions_v1::ALPN
+        || connection.alpn() == wire::SCOPED_DIRECT_ALPN
 }
 
 fn live(link: &Link2) -> Result<()> {
@@ -70,6 +71,7 @@ async fn reply(receive: &mut RecvStream) -> Result<Option<Packet>> {
         packet.as_ref().is_none_or(|packet| matches!(
             packet.data.payload,
             Payload::Receipt { .. } | Payload::RelayAdvance(_) | Payload::DecisionEvidence(_)
+                | Payload::ScopedControl { .. }
         )),
         "Group reply type"
     );
@@ -95,8 +97,11 @@ async fn receive_packet(
         let result = handle
             .call(move |owner| owner.group_ingest(&owned, packet))
             .await;
-        if result.is_err() {
+        if let Err(error) = &result {
             handle.resources.group_failed();
+            if handle.diagnostics.enabled() {
+                eprintln!("group_ingress_refused {error}");
+            }
         }
         return result;
     }
@@ -105,7 +110,11 @@ async fn receive_packet(
 
 async fn pending(handle: &Handle2, link: &Link2) -> Result<Option<Packet>> {
     let owned = link.clone();
-    handle.call(move |owner| owner.group_outgoing(&owned)).await
+    handle.call(move |owner| owner.group_outgoing(&owned)).await.inspect_err(|error| {
+        if handle.diagnostics.enabled() {
+            eprintln!("group_egress_refused {error}");
+        }
+    })
 }
 
 pub(super) async fn serve(
@@ -134,15 +143,19 @@ pub(super) async fn serve(
 async fn exchange(handle: &Handle2, connection: &Connection, link: &Link2) -> Result<()> {
     let _permit = handle.group_turn.clone().try_acquire_owned()?;
     let _count = handle.resources.group_started();
-    let (mut send, mut receive) = connection.open_bi().await?;
+    // The owner lookup can outlast this turn. Do it before opening a stream
+    // so an interrupted lookup does not leave a lane without its first byte.
     let queued = pending(handle, link).await?;
+    live(link)?;
+    let (mut send, mut receive) = connection.open_bi().await?;
     send.set_priority(-1)?;
     live(link)?;
     send.write_all(&[LANE]).await?;
     write(&mut send, link, queued.as_ref()).await?;
     let receipt = reply(&mut receive).await?;
     let response = receive_packet(handle, link, receipt).await.unwrap_or_default()
-        .filter(|packet| matches!(packet.data.payload, Payload::DecisionEvidence(_)));
+        .filter(|packet| matches!(packet.data.payload,
+            Payload::DecisionEvidence(_) | Payload::ScopedControl { .. }));
     let incoming = read(&mut receive).await?;
     eof(&mut receive).await?;
     let acknowledgement = receive_packet(handle, link, incoming)
@@ -162,12 +175,21 @@ pub(super) async fn run(
     if !supports_groups(connection) || link.c % 2 != 0 {
         return Ok(());
     }
+    let mut scoped_turn = 0usize;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(350)) => (),
             _ = direct_turns.notified() => (),
         }
         live(link)?;
+        if connection.alpn() == wire::SCOPED_DIRECT_ALPN {
+            // Stagger turns across active scoped connections. A notification
+            // from Direct can otherwise wake multiple competing turns at once.
+            let delay = 25 + u64::from(link.binding[scoped_turn % link.binding.len()] % 128);
+            scoped_turn = scoped_turn.wrapping_add(1);
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            live(link)?;
+        }
         let deadline = link.deadline.min(Instant::now() + Duration::from_secs(3));
         let _ = tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),

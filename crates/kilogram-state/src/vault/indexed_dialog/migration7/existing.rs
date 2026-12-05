@@ -544,7 +544,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             let slot = usize::from(c) * 24 + Namespace::Pending as usize;
             let rows = self
                 .tree
-                .range(slot as u8, self.root.roots[slot], [0; 32], 66)?;
+                .range(slot as u16, self.root.roots[slot], [0; 32], 66)?;
             if rows.len() as u64 != self.root.roots[slot].count {
                 return Err(Error::Integrity("pending cut count"));
             }

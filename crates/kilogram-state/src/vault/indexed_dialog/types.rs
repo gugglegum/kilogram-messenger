@@ -79,7 +79,9 @@ pub const TEMP_CREDIT: u64 = 64 * 1024;
 pub const REPAIR_POOL: u64 = 64 * 1024 * 1024;
 pub const HEADROOM: u64 = 256 * 1024 * 1024;
 pub(crate) const LEGACY_ROOTS: usize = 64;
-pub(crate) const ROOTS: usize = LEGACY_ROOTS + 6 * 24;
+pub(crate) const CONTACT_ROOTS: usize = LEGACY_ROOTS + 6 * 24;
+pub(crate) const SCOPED_AUTHOR_BASE: usize = CONTACT_ROOTS + super::contacts::MAX_CONTEXTS * 24;
+pub(crate) const ROOTS: usize = SCOPED_AUTHOR_BASE + super::contacts::MAX_CONTEXTS;
 pub(crate) const NODE_CAP: usize = 256;
 /// Contacts use explicitly tagged nodes; format5 nodes retain their old codec/cost.
 pub(crate) const CONTACT_NODE_CAP: usize = 512;
@@ -168,6 +170,7 @@ pub enum Namespace {
     GroupSecrets = 30,
     GroupHistory = 31,
     GroupDelivery = 32,
+    ScopedAuthor = 33,
 }
 impl Namespace {
     pub(crate) fn mutable(self) -> bool {
@@ -219,6 +222,15 @@ impl Namespace {
             Self::Author0 | Self::Author1 | Self::Author2 | Self::Author3 | Self::Author4
         )
     }
+
+    fn scoped_tree(self) -> Option<usize> {
+        let value = self as usize;
+        if value <= Self::Credit as usize || matches!(self, Self::Admission | Self::Runtime) {
+            Some(value)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -234,7 +246,16 @@ impl Key {
         Self::hash(context, Namespace::Request, bytes)
     }
     pub fn hash(context: u8, namespace: Namespace, bytes: Id) -> Result<Self> {
-        if usize::from(context) > super::contacts::MAX_CONTEXTS || namespace.numeric() {
+        if let Some(slot) = super::scoped_contacts::ScopedSlot::from_tag(context) {
+            if namespace.numeric() || namespace == Namespace::ScopedAuthor {
+                return Err(Error::Bound("scoped hash key"));
+            }
+            return Self::scoped(slot, namespace, bytes);
+        }
+        if namespace == Namespace::ScopedAuthor
+            || usize::from(context) > super::contacts::MAX_CONTEXTS
+            || namespace.numeric()
+        {
             return Err(Error::Bound("hash key"));
         }
         Ok(Self {
@@ -243,12 +264,40 @@ impl Key {
             bytes,
         })
     }
+
+    pub(super) fn scoped(
+        slot: super::scoped_contacts::ScopedSlot,
+        namespace: Namespace,
+        bytes: Id,
+    ) -> Result<Self> {
+        let key = Self {
+            context: slot.tag(),
+            namespace,
+            bytes,
+        };
+        key.slot()?;
+        Ok(key)
+    }
+
+    pub(super) fn scoped_slot(self) -> Option<super::scoped_contacts::ScopedSlot> {
+        super::scoped_contacts::ScopedSlot::from_tag(self.context)
+    }
+
+    pub(super) fn quota_owner(self) -> u8 {
+        self.scoped_slot().map_or(self.context, |slot| slot.ordinal())
+    }
     pub fn ordinal(context: u8, namespace: Namespace, ordinal: u64) -> Result<Self> {
-        if usize::from(context) >= super::contacts::MAX_CONTEXTS || !namespace.numeric() {
+        if !namespace.numeric() {
             return Err(Error::Bound("ordinal key"));
         }
         let mut bytes = [0; 32];
         bytes[..8].copy_from_slice(&ordinal.to_be_bytes());
+        if let Some(slot) = super::scoped_contacts::ScopedSlot::from_tag(context) {
+            return Self::scoped(slot, namespace, bytes);
+        }
+        if usize::from(context) >= super::contacts::MAX_CONTEXTS {
+            return Err(Error::Bound("ordinal context"));
+        }
         Ok(Self {
             context,
             namespace,
@@ -266,6 +315,33 @@ impl Key {
         ))
     }
     pub(crate) fn slot(self) -> Result<usize> {
+        if let Some(slot) = self.scoped_slot() {
+            if self.namespace.numeric() {
+                self.ordinal_value()?;
+            }
+            if self.namespace == Namespace::Native && self.bytes != [0; 32] {
+                return Err(Error::Bound("single scoped native slot"));
+            }
+            if matches!(self.namespace, Namespace::Request | Namespace::GlobalRequest)
+                && self.bytes[16..] != [0; 16]
+            {
+                return Err(Error::Bound("scoped request128"));
+            }
+            if self.namespace == Namespace::GlobalRequest {
+                return Ok(59);
+            }
+            if self.namespace == Namespace::ScopedAuthor {
+                return Ok(SCOPED_AUTHOR_BASE + usize::from(slot.ordinal()));
+            }
+            let namespace = self
+                .namespace
+                .scoped_tree()
+                .ok_or(Error::Bound("scoped context namespace"))?;
+            return Ok(CONTACT_ROOTS + usize::from(slot.ordinal()) * 24 + namespace);
+        }
+        if self.namespace == Namespace::ScopedAuthor {
+            return Err(Error::Bound("scoped author owner"));
+        }
         if usize::from(self.context) > super::contacts::MAX_CONTEXTS {
             return Err(Error::Bound("context"));
         }

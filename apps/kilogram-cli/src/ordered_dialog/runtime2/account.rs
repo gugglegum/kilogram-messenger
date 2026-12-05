@@ -158,6 +158,7 @@ pub async fn run_file(path: &Path) -> Result<()> {
     run(doc).await
 }
 pub async fn run(doc: Profile3Document) -> Result<()> {
+    let _diagnostic_report = timing::Report;
     doc.validate()?;
     kilogram_first_dialog::account::verify_receipt(&doc.public)?;
     let route = route(&doc)?;
@@ -193,7 +194,7 @@ pub async fn run(doc: Profile3Document) -> Result<()> {
         material.enrollment.device == *doc.public.device_id.as_bytes(),
         "account Device pin"
     );
-    let enabled = (0..material.contexts.len() as u8).collect();
+    let enabled = repo.registered_context_slots()?;
     let owner = owner::Owner2::new(repo, route, enabled)?;
     let account = doc.public.account_id;
     // Neither control nor data bind is a prerequisite for local authenticated IPC.
@@ -305,12 +306,13 @@ async fn network(
         tokio::select! {biased;_=stop.wait_for(|v|*v)=>return Ok(()),_=changed.changed()=>{}}
     }
     let mut last = None;
-    let (files, group_files, channels, revisions) = handle.call(|owner| {
+    let (files, group_files, channels, revisions, scoped) = handle.call(|owner| {
         let files = owner.files.is_some();
         let group_files = files && owner.repository.group_files_layout().is_ok_and(|layout| layout.upgrade.is_some());
         let channels = owner.repository.channels_layout().is_ok_and(|layout| layout.upgrade.is_some());
         let revisions = owner.repository.revisions_layout().is_ok_and(|layout| layout.upgrade.is_some());
-        Ok((files, group_files, channels, revisions))
+        let scoped = owner.repository.scoped_identity_layout().is_ok_and(|layout| layout.upgrade.is_some());
+        Ok((files, group_files, channels, revisions, scoped))
     }).await?;
     let endpoint = loop {
         let bound = tokio::select! {biased;_=stop.wait_for(|v|*v)=>return Ok(()),bound=kilogram_transport_iroh::ordered2::bind_account_revisions(&route, files, group_files, channels, revisions)=>bound};
@@ -343,6 +345,9 @@ async fn network(
         None,
         stop.clone(),
     );
+    if scoped {
+        kilogram_transport_iroh::ordered2::enable_scoped_identity(&endpoint, files, group_files, channels, revisions);
+    }
     let mut started = [false; MAX_CONTEXTS];
     let result=async{
         let initial_address=endpoint.addr();
@@ -360,9 +365,10 @@ async fn network(
                         owner.rotate_locator(c,instance,&address)?;
                     }
                 }
+                active.sort_by_key(|&context| (owner.mixed_standby(context), context));
                 Ok(active)
             }).await?;
-            for c in active{if !started[usize::from(c)]{spawn_manual(&mut tasks,&handle,&endpoint,c,&budget,stop.clone());started[usize::from(c)]=true;}}
+            for c in active{if !started[context_index(c)]{spawn_manual(&mut tasks,&handle,&endpoint,c,&budget,stop.clone());started[context_index(c)]=true;}}
             tokio::select!{biased;
                 _=stop.wait_for(|v|*v)=>break,
                 next=tasks.join_next(),if !tasks.is_empty()=>{if let Some(result)=next{result?;anyhow::bail!("account transport worker ended unexpectedly");}},

@@ -1,0 +1,383 @@
+use super::*;
+use crate::StateDirectoryLock;
+use crate::vault::indexed_dialog::{
+    AccountCreationClaim, AccountOperation, AttachmentUpgrade, Config, ExpectedOwner,
+    RuntimeEnrollment, RuntimeRepository, groups,
+};
+use kilogram_identity::{
+    AccountRootState, DeviceCapability, DeviceCertificate, DeviceEncryptionIdentity,
+    DeviceIdentity, ScopedAuthorityNonce, VerifiedScopedGrant,
+};
+use zeroize::Zeroizing;
+
+struct Party {
+    grant: VerifiedScopedGrant,
+    root_device: DeviceCertificate,
+    device: DeviceIdentity,
+    encryption: DeviceEncryptionIdentity,
+    nonce: ScopedAuthorityNonce,
+}
+
+fn grant(root: &AccountRootState, scope: ScopedIdentityScope) -> Result<Party> {
+    let account_device = DeviceIdentity::generate().map_err(|_| Error::Conflict)?;
+    let account_encryption = DeviceEncryptionIdentity::generate().map_err(|_| Error::Conflict)?;
+    let account_cert = root
+        .issue_device_certificate(
+            account_device.device_id(),
+            account_encryption.public_key(),
+            &DeviceCapability::MESSAGING,
+        )
+        .map_err(|_| Error::Conflict)?;
+    let device = DeviceIdentity::generate().map_err(|_| Error::Conflict)?;
+    let encryption = DeviceEncryptionIdentity::generate().map_err(|_| Error::Conflict)?;
+    let nonce = ScopedAuthorityNonce::generate().map_err(|_| Error::Conflict)?;
+    let grant = root
+        .prepare_scoped_grant(
+            &account_cert,
+            scope,
+            &nonce,
+            1,
+            Some((device.device_id(), encryption.public_key())),
+        )
+        .map_err(|_| Error::Conflict)?;
+    Ok(Party {
+        grant,
+        root_device: account_cert,
+        device,
+        encryption,
+        nonce,
+    })
+}
+
+fn prepare_pair(
+    home: &std::path::Path,
+) -> Result<(
+    ScopedPairPrepare,
+    ScopedPairInstall,
+    ScopedPairKeys,
+    Vec<u8>,
+)> {
+    let local = AccountRootState::create(home.join("local")).map_err(|_| Error::Conflict)?;
+    let remote = AccountRootState::create(home.join("remote")).map_err(|_| Error::Conflict)?;
+    let scope = ScopedIdentityScope {
+        purpose: ScopedPurpose::Direct,
+        id: [20; 32],
+        incarnation: [21; 32],
+    };
+    let mut peers = [
+        (&local, grant(&local, scope)?),
+        (&remote, grant(&remote, scope)?),
+    ];
+    let local_role = u8::from(
+        peers[0].1.grant.floor().authority.as_bytes()
+            > peers[1].1.grant.floor().authority.as_bytes(),
+    );
+    if local_role == 1 {
+        peers.swap(0, 1);
+    }
+    let [(_, first), (_, second)] = &peers;
+    let intent = ScopedPairIntent {
+        request: [23; 16],
+        scope,
+        wire: [[24; 32], [25; 32]],
+        grants: [first.grant.floor().digest, second.grant.floor().digest],
+        offers: [[37; 32], [38; 32]],
+        expires: 200,
+    };
+    let binding = ScopedPairBinding::from_confirmed_grants(
+        intent.wire,
+        [first.grant.clone(), second.grant.clone()],
+    )
+    .map_err(|_| Error::Conflict)?;
+    let approvals = [
+        ScopedPairConsent::prepare(intent.clone(), 0, &binding, &first.device, 100)
+            .map_err(|_| Error::Conflict)?,
+        ScopedPairConsent::prepare(intent.clone(), 1, &binding, &second.device, 100)
+            .map_err(|_| Error::Conflict)?,
+    ];
+    let candidate = ScopedPairPrepare {
+        slot: 3,
+        card: [22; 32],
+        local_role,
+        intent,
+        approvals,
+        cutover: None,
+        grants: [
+            first.grant.encode().map_err(|_| Error::Conflict)?,
+            second.grant.encode().map_err(|_| Error::Conflict)?,
+        ],
+    };
+    let spec = |wire_slot: u8| -> Result<runtime2::RuntimeContextSpec> {
+        let consents = binding
+            .consent_bytes(wire_slot, 90, 300)
+            .map_err(|_| Error::Conflict)?;
+        let sign = |(root, party): &(&AccountRootState, Party)| {
+            root.sign_scoped_context_consent(
+                &party.root_device,
+                &party.grant,
+                &party.nonce,
+                &consents,
+            )
+            .map_err(|_| Error::Conflict)
+        };
+        let signed = binding
+            .assemble_consent(wire_slot, 90, 300, [sign(&peers[0])?, sign(&peers[1])?])
+            .map_err(|_| Error::Conflict)?;
+        let membership = peers[0]
+            .0
+            .sign_scoped_context_membership(
+                &first.root_device,
+                [&first.grant, &second.grant],
+                &first.nonce,
+                candidate.intent.wire[usize::from(wire_slot)],
+            )
+            .and_then(|proof| proof.encode())
+            .map_err(|_| Error::Conflict)?;
+        let a = binding.credential(0).map_err(|_| Error::Conflict)?;
+        let b = binding.credential(1).map_err(|_| Error::Conflict)?;
+        Ok(runtime2::RuntimeContextSpec {
+            role: local_role,
+            accounts: [
+                *a.certificate().account_id().as_bytes(),
+                *b.certificate().account_id().as_bytes(),
+            ],
+            certs: [a.cert_ref(), b.cert_ref()],
+            credentials: [a.raw().to_vec(), b.raw().to_vec()],
+            membership,
+            consent: signed.raw().to_vec(),
+            own_locator: None,
+            peer_locator: None,
+            own_locator_revision: 0,
+            peer_locator_revision: 0,
+        })
+    };
+    let local = &peers[usize::from(local_role)].1;
+    let install = ScopedPairInstall {
+        slot: candidate.slot,
+        card: candidate.card,
+        request: candidate.intent.request,
+        specs: [spec(0)?, spec(1)?],
+    };
+    let keys = ScopedPairKeys::from_devices(
+        &local.device,
+        &local.encryption,
+        *local.nonce.protected_bytes(),
+    );
+    let (remote_root, remote) = &peers[usize::from(1 - local_role)];
+    let revocation = remote_root
+        .prepare_scoped_grant(&remote.root_device, scope, &remote.nonce, 2, None)
+        .and_then(|grant| grant.encode())
+        .map_err(|_| Error::Conflict)?;
+    Ok((candidate, install, keys, revocation))
+}
+
+#[test]
+fn scoped_pair_prepare_commits_once_and_reopens_exact_original() -> Result<()> {
+    let fixtures = tempfile::tempdir()?;
+    let (candidate, install, keys, revocation) = prepare_pair(fixtures.path())?;
+    let owner = ExpectedOwner {
+        account: [1; 32],
+        claim: [10; 32],
+    };
+    let config = Config::default();
+    let data = fixtures.path().join("vault");
+    std::fs::create_dir(&data)?;
+    let mut repository = RuntimeRepository::create_account(
+        StateDirectoryLock::acquire(&data)?,
+        AccountCreationClaim {
+            account: owner.account,
+            claim: owner.claim,
+            signing_secret: Zeroizing::new([2; 32]),
+            encryption_secret: Zeroizing::new([3; 32]),
+        },
+        RuntimeEnrollment {
+            device: [4; 32],
+            certificate: vec![5; 32],
+            authority: vec![6; 32],
+            authority_revision: 1,
+        },
+        config,
+    )?;
+    let layout = repository.attachment_layout()?;
+    repository.account_commit(
+        layout.generation,
+        [11; 32],
+        AccountOperation::InitializeAttachments(AttachmentUpgrade {
+            source_generation: layout.generation,
+            source_digest: layout.digest,
+            token: [11; 32],
+        }),
+        &mut || Ok(()),
+    )?;
+    for (marker, layout, operation) in [
+        (
+            12,
+            RuntimeRepository::groups_layout as fn(&RuntimeRepository) -> Result<groups::Layout>,
+            AccountOperation::InitializeGroups as fn(groups::GroupsUpgrade) -> AccountOperation,
+        ),
+        (
+            13,
+            RuntimeRepository::group_files_layout,
+            AccountOperation::InitializeGroupFiles,
+        ),
+        (
+            14,
+            RuntimeRepository::channels_layout,
+            AccountOperation::InitializeChannels,
+        ),
+        (
+            15,
+            RuntimeRepository::revisions_layout,
+            AccountOperation::InitializeRevisions,
+        ),
+        (
+            16,
+            RuntimeRepository::scoped_identity_layout,
+            AccountOperation::InitializeScopedIdentity,
+        ),
+    ] {
+        let layout = layout(&repository)?;
+        let token = [marker; 32];
+        repository.account_commit(
+            layout.generation,
+            token,
+            operation(groups::GroupsUpgrade {
+                source_generation: layout.generation,
+                source_digest: layout.digest,
+                token,
+            }),
+            &mut || Ok(()),
+        )?;
+    }
+    let before = repository.generation();
+    let request = || AccountOperation::PrepareScopedPair(Box::new(candidate.clone()), keys.clone());
+    assert!(matches!(
+        repository.account_commit(before, [26; 32], request(), &mut || Err(
+            Error::PolicyRejected("fixture before scoped pair commit")
+        )),
+        Err(Error::PolicyRejected("fixture before scoped pair commit"))
+    ));
+    assert_eq!(repository.generation(), before);
+    repository.account_commit(before, [26; 32], request(), &mut || Ok(()))?;
+    let first = candidate.first_slot()?;
+    assert!(!repository.relationship_ready(first.tag())?);
+    assert_eq!(
+        repository
+            .profile_for_context(first.tag())?
+            .next_author_sequence,
+        0
+    );
+    drop(repository);
+    let mut repository =
+        RuntimeRepository::open(StateDirectoryLock::acquire(&data)?, owner, config)?;
+    assert!(
+        repository
+            .account_commit(before, [26; 32], request(), &mut || Ok(()))?
+            .duplicate
+    );
+    repository.read_groups(|work| {
+        let slot = candidate.first_slot()?;
+        let (key, original) = prepare_request(&candidate)?;
+        assert_eq!(work.root.context_id(slot.tag())?, candidate.intent.wire[0]);
+        assert_eq!(work.get(key)?, Some(original.encode()));
+        let saved = work.get(pending_key(slot)?)?.ok_or(Error::Conflict)?;
+        assert_eq!(saved, runtime2::packed(&candidate, PAIR_METADATA_CAP)?);
+        Ok(())
+    })?;
+    let mut conflicting = candidate.clone();
+    conflicting.card = [32; 32];
+    assert!(matches!(
+        repository.account_commit(
+            repository.generation(),
+            [27; 32],
+            AccountOperation::PrepareScopedPair(Box::new(conflicting), keys),
+            &mut || Ok(())
+        ),
+        Err(Error::Conflict)
+    ));
+    assert!(!repository.relationship_ready(first.tag())?);
+    let install_generation = repository.generation();
+    repository.account_commit(
+        install_generation,
+        [28; 32],
+        AccountOperation::InstallScopedPair(Box::new(install.clone())),
+        &mut || Ok(()),
+    )?;
+    assert!(repository.relationship_ready(first.tag())?);
+    drop(repository);
+    let mut repository =
+        RuntimeRepository::open(StateDirectoryLock::acquire(&data)?, owner, config)?;
+    let contexts = repository.registered_context_slots()?;
+    assert_eq!(contexts.len(), 2);
+    for (wire, c) in contexts.into_iter().enumerate() {
+        assert!(repository.relationship_ready(c)?);
+        assert_eq!(
+            repository.context_slot_for_wire(candidate.intent.wire[wire])?,
+            c
+        );
+        let snapshot = repository.snapshot(c)?;
+        assert_eq!(snapshot.profile.next_author_sequence, 0);
+        assert_eq!(snapshot.spec.role, candidate.local_role);
+        assert_eq!(
+            repository
+                .scoped_pair_keys(c)?
+                .signing()
+                .device_id()
+                .as_bytes(),
+            &snapshot.profile.enrollment.device
+        );
+    }
+    let c = first.tag();
+    let target = contacts::ContextRef {
+        relationship: candidate.card,
+        context: candidate.intent.wire[0],
+    };
+    let now = repository.generation();
+    let update = AccountOperation::PinScopedAuthority {
+        target,
+        raw: revocation,
+    };
+    assert!(matches!(
+        repository.account_commit(now, [29; 32], update.clone(), &mut || Err(
+            Error::PolicyRejected("fixture before scoped revocation")
+        )),
+        Err(Error::PolicyRejected("fixture before scoped revocation"))
+    ));
+    assert!(!repository.snapshot(c)?.scoped_authority_changed);
+    repository.account_commit(now, [29; 32], update, &mut || Ok(()))?;
+    assert!(repository.snapshot(c)?.scoped_authority_changed);
+    assert!(repository.snapshot(c + 1)?.scoped_authority_changed);
+    let metadata = repository.scoped_recovery_companion()?;
+    let digest = metadata.metadata_digest()?;
+    let mut revision = metadata.revision();
+    for (marker, next) in [(52_u8, revision + 1), (53, revision + 2)] {
+        let generation = repository.generation();
+        let reserve = || AccountOperation::ReserveScopedRecovery { revision: next };
+        assert!(matches!(repository.account_commit(generation, [marker; 32], reserve(),
+            &mut || Err(Error::PolicyRejected("withheld publication"))),
+            Err(Error::PolicyRejected("withheld publication"))));
+        assert_eq!(repository.generation(), generation);
+        repository.account_commit(generation, [marker; 32], reserve(), &mut || Ok(()))?;
+        let captured = repository.scoped_recovery_companion()?;
+        assert_eq!(captured.revision(), next);
+        assert_eq!(captured.metadata_digest()?, digest);
+        revision = next;
+    }
+    drop(repository);
+    let mut repository =
+        RuntimeRepository::open(StateDirectoryLock::acquire(&data)?, owner, config)?;
+    assert!(repository.snapshot(c)?.scoped_authority_changed);
+    let rollback = AccountOperation::PinScopedAuthority {
+        target,
+        raw: candidate.grants[usize::from(1 - candidate.local_role)].clone(),
+    };
+    assert!(
+        repository
+            .account_commit(repository.generation(), [30; 32], rollback, &mut || Ok(()))
+            .is_err()
+    );
+    assert_eq!(repository.scoped_recovery_companion()?.revision(), revision);
+    assert!(matches!(repository.account_commit(repository.generation(), [54; 32],
+        AccountOperation::ReserveScopedRecovery { revision }, &mut || Ok(())), Err(Error::StaleGeneration)));
+    Ok(())
+}

@@ -247,21 +247,21 @@ impl Counters {
     pub fn stage(&self, slot: u8, stage: DialStage) {
         super::timing::event(super::timing::Event::DialStage, slot, stage as u64);
         if self.enabled
-            && let Some(value) = self.slots.get(usize::from(slot))
+            && let Some(value) = self.slots.get(super::context_index(slot))
         {
             value.stage.store(stage as u64, Relaxed);
         }
     }
     pub fn attempt(&self, slot: u8) {
         if self.enabled
-            && let Some(value) = self.slots.get(usize::from(slot))
+            && let Some(value) = self.slots.get(super::context_index(slot))
         {
             increment(&value.attempts);
         }
     }
     pub fn admission_error(&self, slot: u8, timeout: bool) {
         if self.enabled
-            && let Some(value) = self.slots.get(usize::from(slot))
+            && let Some(value) = self.slots.get(super::context_index(slot))
         {
             increment(if timeout {
                 &value.timeouts
@@ -272,14 +272,14 @@ impl Counters {
     }
     pub fn lease(&self, slot: u8) {
         if self.enabled
-            && let Some(value) = self.slots.get(usize::from(slot))
+            && let Some(value) = self.slots.get(super::context_index(slot))
         {
             increment(&value.leases);
         }
     }
     pub fn fresh(&self, slot: u8, ok: bool) {
         if self.enabled
-            && let Some(value) = self.slots.get(usize::from(slot))
+            && let Some(value) = self.slots.get(super::context_index(slot))
         {
             increment(if ok {
                 &value.fresh_ok

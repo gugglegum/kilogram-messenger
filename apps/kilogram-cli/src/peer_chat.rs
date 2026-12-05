@@ -522,6 +522,8 @@ struct Public {
     address: Option<EndpointAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     renewal: Option<kilogram_first_dialog::renewal_wire::Packet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scoped: Option<account::ScopedNotice>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -706,6 +708,7 @@ impl Local {
     }
     fn update(&mut self, peer: EndpointId, public: Public) -> Result<()> {
         ensure!(!self.ui.stop.load(Ordering::Acquire), "Closing");
+        ensure!(public.scoped.is_none(), "Unrouted scoped control notice");
         ensure!(
             self.state
                 .peer
@@ -1351,6 +1354,7 @@ async fn run_inner(
             locators: None,
             address: Some(endpoint.addr()),
             renewal,
+            scoped: None,
         },
         ui: ui.clone(),
         changes: changes.clone(),

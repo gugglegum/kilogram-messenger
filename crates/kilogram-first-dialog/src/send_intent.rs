@@ -20,14 +20,27 @@ const TEXT_CAP: usize = kilogram_protocol::ordered_dialog_v2::MAX_TEXT;
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Binding {
-    setup: String,
-    invitation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    setup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invitation: Option<String>,
     account: String,
     device: String,
     claim: String,
     peer_account: String,
     peer_device: String,
     contexts: [String; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scoped: Option<ScopedBinding>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ScopedBinding {
+    relationship: String,
+    scope: String,
+    incarnation: String,
+    peer_certificate: String,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -81,6 +94,7 @@ struct LegacyIntent {
 fn decode_legacy(raw: &[u8]) -> Result<Intent> {
     let i: LegacyIntent = serde_json::from_slice(raw)
         .map_err(|_| anyhow::anyhow!("Invalid legacy pending intent encoding"))?;
+    ensure!(i.binding.scoped.is_none(), "Scoped binding in legacy pending intent");
     Ok(Intent {
         kind: i.kind,
         version: i.version,
@@ -137,14 +151,15 @@ impl Store {
         Ok(Self {
             home: setup.home.clone(),
             binding: Binding {
-                setup: setup.record.local_id.clone(),
-                invitation: setup.record.invitation.clone(),
+                setup: Some(setup.record.local_id.clone()),
+                invitation: Some(setup.record.invitation.clone()),
                 account: profile.account.clone(),
                 device: profile.device.clone(),
                 claim: profile.claim.clone(),
                 peer_account: peer.account.to_string(),
                 peer_device: peer.device.to_string(),
                 contexts: profile.contexts.clone(),
+                scoped: None,
             },
             #[cfg(test)]
             fault: std::cell::Cell::default(),
@@ -327,20 +342,44 @@ impl Drop for Store {
 }
 
 impl Binding {
+    pub(crate) fn from_scoped(
+        contact: &crate::account::ScopedDirectContact,
+        profile: &kilogram_runtime_ipc::account3::Profile3Document,
+    ) -> Result<Self> {
+        for value in [
+            &contact.relationship, &contact.scope, &contact.incarnation, &contact.contexts[0],
+            &contact.contexts[1], &contact.peer_authority, &contact.peer_device, &contact.peer_certificate,
+        ] {
+            crate::artifact::canonical_id(value)?;
+        }
+        ensure!(contact.contexts[0] != contact.contexts[1], "Scoped original contexts");
+        Ok(Self {
+            setup: None, invitation: None,
+            account: profile.public.account_id.to_string(), device: profile.public.device_id.to_string(),
+            claim: profile.public.claim.clone(), peer_account: contact.peer_authority.clone(),
+            peer_device: contact.peer_device.clone(), contexts: contact.contexts.clone(),
+            scoped: Some(ScopedBinding {
+                relationship: contact.relationship.clone(), scope: contact.scope.clone(),
+                incarnation: contact.incarnation.clone(), peer_certificate: contact.peer_certificate.clone(),
+            }),
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn composer_fixture(
         profile: &crate::composer::ProfileBinding,
         contexts: [String; 2],
     ) -> Self {
         Self {
-            setup: "22".repeat(32),
-            invitation: "23".repeat(32),
+            setup: Some("22".repeat(32)),
+            invitation: Some("23".repeat(32)),
             account: profile.account.clone(),
             device: profile.device.clone(),
             claim: profile.claim.clone(),
             peer_account: "55".repeat(32),
             peer_device: "66".repeat(32),
             contexts,
+            scoped: None,
         }
     }
     pub(crate) fn from_record(record: &model::Record) -> Result<Self> {
@@ -350,14 +389,15 @@ impl Binding {
         peer.validate()?;
         ensure!(info.contexts == record.contexts, "Intent record contexts");
         Ok(Self {
-            setup: record.local_id.clone(),
-            invitation: record.invitation.clone(),
+            setup: Some(record.local_id.clone()),
+            invitation: Some(record.invitation.clone()),
             account: info.account_id.to_string(),
             device: info.device_id.to_string(),
             claim: info.claim.clone(),
             peer_account: peer.account.to_string(),
             peer_device: peer.device.to_string(),
             contexts: record.contexts.clone(),
+            scoped: None,
         })
     }
     pub(crate) fn context(&self, slot: u8) -> Result<[u8; 32]> {
@@ -381,7 +421,7 @@ impl Intent {
         );
         Ok(Self {
             kind: Kind::Send,
-            version: 2,
+            version: if binding.scoped.is_some() { 3 } else { 2 },
             context: binding.context(slot)?,
             binding,
             slot,
@@ -397,7 +437,7 @@ impl Intent {
         relationship: &str,
     ) -> Result<()> {
         ensure!(
-            self.version == 2
+            self.version == (if self.binding.scoped.is_some() { 3 } else { 2 })
                 && valid_text(&self.text)
                 && self.request != [0; 16]
                 && self.binding.context(self.slot)? == self.context,
@@ -407,19 +447,31 @@ impl Intent {
             ensure!(queue_sequence > 0, "Original queue sequence");
         }
         for value in [
-            &self.binding.setup,
-            &self.binding.invitation,
             &self.binding.peer_account,
             &self.binding.peer_device,
         ] {
             crate::artifact::canonical_id(value)?;
         }
+        let expected = match &self.binding.scoped {
+            Some(scope) => {
+                ensure!(self.binding.setup.is_none() && self.binding.invitation.is_none(),
+                    "Scoped original cannot carry a legacy setup");
+                for id in [&scope.relationship, &scope.scope, &scope.incarnation, &scope.peer_certificate] {
+                    crate::artifact::canonical_id(id)?;
+                }
+                scope.relationship.clone()
+            }
+            None => {
+                crate::artifact::canonical_id(self.binding.setup.as_deref().context("Original setup")?)?;
+                let invitation = self.binding.invitation.as_deref().context("Original invitation")?;
+                crate::account::relationship(invitation, &self.binding.contexts)?
+            }
+        };
         ensure!(
             self.binding.account == profile.account
                 && self.binding.device == profile.device
                 && self.binding.claim == profile.claim
-                && crate::account::relationship(&self.binding.invitation, &self.binding.contexts)?
-                    == relationship,
+                && expected == relationship,
             "Account original binding"
         );
         if let Some(c) = &self.capture {
@@ -429,7 +481,8 @@ impl Intent {
                     && c.binding.relationship == relationship
                     && c.binding.context == crate::artifact::hex(&self.context)
                     && c.binding.peer_account == self.binding.peer_account
-                    && c.binding.peer_device == self.binding.peer_device,
+                    && c.binding.peer_device == self.binding.peer_device
+                    && self.binding.scoped.as_ref().is_none_or(|scope| c.binding.peer_certificate == scope.peer_certificate),
                 "Captured original context"
             );
         }
@@ -503,7 +556,12 @@ impl IntentBackend {
     pub fn load(&self) -> Result<Option<Intent>> {
         match self {
             Self::Legacy(s) => s.load(),
-            Self::Account(s) => s.handle.load_intent(&s.relationship),
+            Self::Account(s) => {
+                let saved = s.handle.load_intent(&s.relationship)?;
+                ensure!(saved.as_ref().is_none_or(|intent| intent.binding == s.binding),
+                    "Protected original belongs to a different contact context");
+                Ok(saved)
+            }
         }
     }
     pub fn prepare(
