@@ -102,11 +102,11 @@ impl Owner2 {
         let wall = now()?;
         let mut hint = None;
         let mut records = self.repository.group_records()?;
+        let starting = &mut self.group_cursor[context_index(context)];
+        *starting = starting.wrapping_add(1);
         if records.is_empty() {
             return Ok(None);
         }
-        let starting = &mut self.group_cursor[context_index(context)];
-        *starting = starting.wrapping_add(1);
         let hint_turn = *starting % 8 == 0;
         let file_protocol = self.leases[context_index(context)].as_ref().is_some_and(|lease| {
             super::super::group_transfer::supports_group_files(&lease.connection)

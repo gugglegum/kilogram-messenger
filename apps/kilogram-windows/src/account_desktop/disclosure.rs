@@ -100,15 +100,23 @@ impl AccountDesktopApp {
                 state.context == subject.0 && state.generation == subject.1)
             {
                 if let Some(sent) = &state.sent {
-                    ui.small(if sent.confirmed { "Собеседник подтвердил связь" } else if sent.expired {
+                    let status = ui.small(if sent.confirmed {
+                        "Собеседник подтвердил связь"
+                    } else if sent.expired {
                         "Срок предложения истёк"
-                    } else { "Ожидается подтверждение собеседника" });
+                    } else {
+                        "Ожидается подтверждение собеседника"
+                    });
+                    if sent.confirmed {
+                        qualify_widget!(self, "scope-disclosure-sent-confirmed", status);
+                    }
                 }
                 if let Some(received) = &state.received {
                     ui.label("Собеседник предложил связать эти удостоверения");
                     for pin in &received.identities { ui.small(fingerprint(pin)); }
                     if received.confirmed {
-                        ui.small("Вы подтвердили связь");
+                        let status = ui.small("Вы подтвердили связь");
+                        qualify_widget!(self, "scope-disclosure-received-confirmed", status);
                     } else if received.expired {
                         ui.small("Срок предложения истёк");
                     } else {

@@ -225,7 +225,7 @@ def legacy_peer(start, close, predecessor):
             "current_to_old": original, "old_to_current_after_reopen": earlier}
 
 
-def disclose_identity(sender, receiver, other):
+def disclose_identity(sender, receiver, other, *, check_rendered=False):
     direct = sender.select("D отдельно")["selected"]
     sender_view = sender.inspect()
     another = contact(sender_view, "E отдельно")["contexts"][0]["context"]
@@ -251,10 +251,83 @@ def disclose_identity(sender, receiver, other):
     unaffected = other.wait(lambda view: (link := view["scoped_disclosure"]) and link["context"] == excluded, 30)
     assert unaffected["scoped_disclosure"]["received"] is None
     assert acknowledged["id"] == received["id"]
+    if check_rendered:
+        sender.wait(lambda _: sender.widget("scope-disclosure-sent-confirmed") is not None, 15)
+        receiver.wait(lambda _: receiver.widget("scope-disclosure-received-confirmed") is not None, 15)
     for window in (sender, receiver, other):
         window.click("scope-disclosure-close")
     return {"recipient_context": peer, "unrelated_context": excluded, "offer": received["id"],
             "confirmed": True, "unrelated_received": False}
+
+
+def disclosure_roundtrip(start, close):
+    sender, receiver, other = (start(name) for name in ("C", "D", "E"))
+    cd = fresh_pair(sender, receiver, "D отдельно", "C отдельно для D")
+    ce = fresh_pair(sender, other, "E отдельно", "C отдельно для E")
+    assert cd["pins"][0]["own"] != ce["pins"][0]["own"]
+    result = disclose_identity(sender, receiver, other, check_rendered=True)
+    close(sender)
+    close(receiver)
+    sender = start("C-disclosure-reopen", sender)
+    receiver = start("D-disclosure-reopen", receiver)
+    render_witnesses = {}
+    for window, label, direction in (
+        (sender, "D отдельно", "sent"), (receiver, "C отдельно для D", "received")
+    ):
+        context = result["recipient_context"]
+        tag = f"scope-disclosure-{direction}-confirmed"
+        assert window.select(label)["selected"] == context
+        window.click("scope-disclosure-open")
+
+        def exact_confirmation(view):
+            link = view["scoped_disclosure"]
+            status = link and link[direction]
+            widget = window.widget(tag)
+            return (view["selected"] == context and link and link["context"] == context
+                    and status and status["id"] == result["offer"] and status["confirmed"]
+                    and widget and widget["eligible_center"])
+
+        window.wait(exact_confirmation, 30)
+        assert window.widget("scope-disclosure-confirm") is None
+        frame_seq, widget = window.frame["seq"], window.widget(tag)
+        render = window.screenshot()
+        assert exact_confirmation(window.inspect())
+        name = render["file"]
+        assert name and Path(name).name == name
+        width, height = render["size"]
+        assert width > 0 and height > 0
+        capture = window.directory / name
+        header = f"P6\n{width} {height}\n255\n".encode("ascii")
+        assert capture.stat().st_size == len(header) + 3 * width * height
+        with capture.open("rb") as stream:
+            assert stream.read(len(header)) == header
+            stream.seek(0)
+            sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+        render_witnesses[direction] = {
+            "actor": window.name, "context": context, "offer": result["offer"],
+            "frame_seq": frame_seq, "widget": widget, "render": render,
+            "ppm": capture.relative_to(window.out).as_posix(), "sha256": sha256,
+        }
+        window.click("scope-disclosure-close")
+    result["reopened_exact_confirmations"] = ["sent", "received"]
+    result["reopened_confirmation_renders"] = render_witnesses
+
+    def ordinary(author, reader, body):
+        _, queued = author.send(body, settle_draft=True)
+        got = text_row(reader, body)
+        own = sent_original(author, queued)
+        assert (got["request_id"], got["event_id"]) == (own["request_id"], own["event_id"])
+        return got
+
+    forward = ordinary(sender, receiver, "Обычное сообщение после подтверждения связи")
+    reverse = ordinary(receiver, sender, "Ответ после повторного открытия")
+    assert sender.select("E отдельно")["selected"] == result["unrelated_context"]
+    assert other.select("C отдельно для E")["selected"] == result["unrelated_context"]
+    independent = ordinary(other, sender, "Отдельный контекст работает после подтверждения")
+    result["ordinary"] = [forward, reverse, independent]
+    for window in (sender, receiver, other):
+        close(window)
+    return result
 
 
 def recovery_kit(window):
@@ -893,6 +966,7 @@ def main():
     parser.add_argument("--background", action="store_true", required=True)
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--privacy", action="store_true")
+    parser.add_argument("--disclosure-only", action="store_true")
     parser.add_argument("--renewal", action="store_true")
     parser.add_argument("--legacy-continuity", action="store_true")
     parser.add_argument("--rooms", action="store_true")
@@ -912,6 +986,9 @@ def main():
     assert not args.advance_expiry or args.device and args.pair_diagnostic and not args.load
     assert not args.recovery_checkpoint or args.device and args.pair_diagnostic and not args.advance_expiry
     assert not args.privacy or args.fresh
+    if args.disclosure_only and any(value for name, value in vars(args).items()
+                                    if name not in {"exe", "evidence", "seconds", "background", "disclosure_only"}):
+        parser.error("--disclosure-only must run separately")
     assert not args.renewal or not any((args.fresh, args.rooms, args.device, args.load, args.privacy, args.mixed_v8))
     assert not args.legacy_continuity or not (args.mixed_v8 or args.rooms)
     assert not (args.seed_v8 or args.resume_v8) or args.mixed_v8
@@ -951,6 +1028,10 @@ def main():
         observed["closures"].append(window.name)
 
     try:
+        if args.disclosure_only:
+            observed["disclosure"] = disclosure_roundtrip(start, close)
+            observed["passed"] = True
+            return
         if args.mixed_v8:
             assert args.mixed_v8.resolve() == DESKTOP.ROOT / ".tmp/usable-peer-chat/gui-bin-v8-compat/kilogram-windows.exe"
             if args.legacy_peer_v8:

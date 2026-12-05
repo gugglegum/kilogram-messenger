@@ -8,6 +8,9 @@ mod advance;
 #[cfg(all(feature = "verification-scoped-fixture", debug_assertions))]
 #[path = "scoped_runtime_counter_tests.rs"]
 mod counters;
+#[cfg(feature = "verification-scoped-fixture")]
+#[path = "scoped_runtime_disclosure_tests.rs"]
+mod disclosure;
 
 struct TestRoot {
     root: AccountRootState,
@@ -692,20 +695,31 @@ async fn exchange_scoped_messages() -> Result<()> {
     result.and(closed)
 }
 
-async fn exercise_private_disclosure(actors: &Accounts, lanes: [u8; 2], recipient: u8, unrelated: u8) -> Result<()> {
+async fn send_private_disclosure(actors: &Accounts, lanes: [u8; 2]) -> Result<Id> {
     use super::scoped_disclosure::Selector;
-    let subject = actors.handles[0].call(move |owner| {
+    actors.handles[0].call(move |owner| {
         let [first, second] = lanes.map(|c| owner.repository.snapshot(c)
             .and_then(|snapshot| snapshot.context_ref.ok_or(db::Error::OwnerMismatch)));
         let choices = [Selector::Direct { target: first? }, Selector::Direct { target: second? }];
-        let captured = owner.capture_disclosure(lanes[0], &choices, [229; 16])?;
+        let captured = owner
+            .capture_disclosure(lanes[0], &choices, [229; 16])
+            .with_context(|| format!("Disclosure capture c={}", lanes[0]))?;
         assert_ne!(captured.disclosed[0].authority, captured.disclosed[1].authority);
         assert_ne!(captured.recipient.authority, captured.disclosed[1].authority);
         let before = owner.repository.generation();
         assert!(owner.send_disclosure(lanes[1], &choices, captured.clone()).is_err());
+        let mut expired = captured.clone();
+        expired.expires = now()?;
+        assert!(owner.send_disclosure(lanes[0], &choices, expired).is_err());
         assert_eq!(owner.repository.generation(), before);
-        owner.send_disclosure(lanes[0], &choices, captured)
-    }).await?;
+        owner
+            .send_disclosure(lanes[0], &choices, captured)
+            .with_context(|| format!("Disclosure send c={}", lanes[0]))
+    }).await
+}
+
+async fn exercise_private_disclosure(actors: &Accounts, lanes: [u8; 2], recipient: u8, unrelated: u8) -> Result<()> {
+    let subject = send_private_disclosure(actors, lanes).await?;
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         if actors.handles[1].call(move |owner| {

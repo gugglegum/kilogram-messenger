@@ -374,7 +374,7 @@ async fn sender_debt(handle: &Handle2, c: u8, event: Id) -> Result<Option<u8>> {
 }
 
 #[cfg(feature = "verification-scoped-fixture")]
-async fn reopen_receiver(actors: &mut Accounts, peer_lanes: [u8; 2], lanes: [u8; 2]) -> Result<()> {
+pub(super) async fn reopen_receiver(actors: &mut Accounts, peer_lanes: [u8; 2], lanes: [u8; 2]) -> Result<()> {
     let node = 1;
     let (expected, route) = actors.handles[node].call(|o| {
         let owner = o.repository.account_profile()?;
