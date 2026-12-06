@@ -1,5 +1,11 @@
 /target/
 /.tmp/
+
+# Local historical verification archives; existing tracked files stay tracked.
+/ai-docs/tasks/long-lived-dialog-a3-migration-s5-handoff-evidence/
+/ai-docs/tasks/long-lived-dialog-a3-migration-s5-final-block4h-head-repair-evidence-01/
+/ai-docs/tasks/long-lived-dialog-a3-migration-s5-final-block3e-p11b2-composition-evidence-01/
+
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/corpus/
