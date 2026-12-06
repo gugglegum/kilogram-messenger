@@ -976,13 +976,7 @@ where
     }
 
     fn put_scoped_profile(&mut self, slot: ScopedSlot, profile: &RuntimeProfile) -> Result<()> {
-        let bytes = runtime2::packed(profile, PROFILE_CAP)?;
-        self.put(
-            profile_key(slot)?,
-            &bytes,
-            (PROFILE_CAP - bytes.len()) as u64,
-            false,
-        )
+        self.runtime_put_key(profile_key(slot)?, profile, PROFILE_CAP)
     }
 
     fn initialize_scoped_profiles(

@@ -687,7 +687,7 @@ impl<
     V: ReadableTable<&'static [u8], &'static [u8]>,
 > Work<'a, N, V>
 {
-    fn runtime_put_key<T: Serialize>(
+    pub(super) fn runtime_put_key<T: Serialize>(
         &mut self,
         key: Key,
         value: &T,

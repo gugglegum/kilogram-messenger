@@ -13,6 +13,8 @@ mod counters;
 mod disclosure;
 #[path = "scoped_runtime_reading_tests.rs"]
 mod reading;
+#[path = "scoped_runtime_progress_tests.rs"]
+mod progress;
 
 struct TestRoot {
     root: AccountRootState,
