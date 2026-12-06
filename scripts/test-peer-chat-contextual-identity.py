@@ -755,7 +755,7 @@ def ready_scope_send(window, context, body):
     return window.widget("send")
 
 
-def scope_load(a, b, c, d, group, channel, evidence):
+def scope_load(a, b, c, d, group, channel, evidence, before_sample=None):
     groups = load_driver("groups")
     files = load_driver("group-files")
     revisions = load_driver("revisions")
@@ -801,6 +801,8 @@ def scope_load(a, b, c, d, group, channel, evidence):
     with ThreadPoolExecutor(max_workers=1) as tasks:
         parallel = None
         for sample in range(62):
+            if before_sample is not None:
+                before_sample(sample)
             if sample == 12:
                 parallel = tasks.submit(unaffected)
             body = f"Контекстный текст при передаче файлов {sample:03d}"

@@ -184,6 +184,7 @@ pub(super) fn fence(
         root,
         backend,
         poisoned: false,
+        projection_generation: 0,
     };
     let mut progress = Progress {
         mid,

@@ -274,6 +274,7 @@ pub struct Owner2 {
     native_cache: Box<[Option<(Id, Native2)>]>,
     pub(super) credential_cache: std::collections::VecDeque<(Id, wire::RootVerifiedCredential)>,
     pub(super) needs_reopen: bool,
+    pub(super) search: super::search::SearchState,
     pending_commit: Option<(Id, (u64, u64))>,
     pub(super) exported: [Option<Id>; MAX_CONTEXTS],
     used_faults: std::collections::BTreeSet<String>,
@@ -426,6 +427,7 @@ impl Owner2 {
             native_cache: empty_context_slots(),
             credential_cache: std::collections::VecDeque::new(),
             needs_reopen: false,
+            search: Default::default(),
             pending_commit: None,
             exported: std::array::from_fn(|_| None),
             used_faults: std::collections::BTreeSet::new(),
@@ -926,6 +928,7 @@ impl Owner2 {
         Ok(result?)
     }
     pub(super) fn recover(&mut self) -> Result<()> {
+        self.search.invalidate();
         self.publication_valid.store(false, Ordering::Release);
         self.invalidate();
         self.close_discovery_pair();

@@ -24,6 +24,8 @@ pub(super) struct ReadingUi {
     restored: bool,
     page_id: Option<u64>,
     jump: Option<Point>,
+    search_jump: Option<Point>,
+    search_surface: bool,
     verified_direct_end: Option<Point>,
     pub direct: Option<Arc<VecDeque<HistoryRow>>>,
     pub room: Option<GroupPage>,
@@ -115,11 +117,30 @@ impl ReadingUi {
         self.view.summaries.get(&selection.target)?.as_ref()
     }
 
+    pub fn search_selection(&self) -> Option<ReadingSelection> {
+        self.selection
+    }
+
+    pub fn search_binding(&self, selection: ReadingSelection) -> Option<u64> {
+        if self.selection != Some(selection) { return None; }
+        self.summary().map(|summary| summary.binding)
+    }
+
+    pub fn search_surface(&mut self, preview: bool, reset_dwell: bool, jump: Option<Point>) {
+        self.search_surface = preview;
+        if reset_dwell {
+            self.search_jump = jump;
+            self.visible.clear();
+            self.visible_since.clear();
+        }
+    }
+
     pub fn visible(&mut self, ui: &egui::Ui, response: &egui::Response, point: Option<Point>) {
         let Some(point) = point else { return };
-        if self.jump == Some(point) {
+        let jump = if self.search_surface { &mut self.search_jump } else { &mut self.jump };
+        if *jump == Some(point) {
             response.scroll_to_me(Some(egui::Align::TOP));
-            self.jump = None;
+            *jump = None;
             self.visible_since.clear();
         }
         let clip = ui.clip_rect();
@@ -153,9 +174,11 @@ impl ReadingUi {
         let shown = summary.exact.iter().copied().filter(|(_, event)| elapsed(event)).collect::<Vec<_>>();
         let change = if !shown.is_empty() {
             Some(Change::Visible(shown))
-        } else {
+        } else if !self.search_surface {
             self.visible.first().filter(|point| Some(**point) != summary.anchor && elapsed(&point.event()))
                 .map(|&point| Change::Park { expected: summary.anchor_revision, point })
+        } else {
+            None
         };
         if let Some(change) = change {
             let _ = handle.reading_mark(selection, summary.binding, change);
@@ -331,6 +354,7 @@ impl AccountDesktopApp {
                 self.reading.restored = true;
             }
         }
+        if self.search.results_shown() { return; }
         if let Some(problem) = &self.reading.view.problem { ui.small(safe(problem)); }
         let next = self.reading.view.page.as_ref().and_then(|(id, page, _)| match page.as_ref() {
             ReadingPage::Direct { at_end: false, .. } if self.reading.anchored => Some(*id),
@@ -339,7 +363,7 @@ impl AccountDesktopApp {
         });
         if mark_possible || next.is_some() {
             ui.horizontal_wrapped(|ui| {
-                if first || overflow {
+                if (first || overflow) && !self.reading.search_surface {
                     let label = if first { "К новым" } else { "К последнему учтённому сообщению" };
                     let jump = ui.add_enabled(enabled, egui::Button::new(label));
                     qualify_widget!(self, "reading-open", jump);
@@ -359,7 +383,7 @@ impl AccountDesktopApp {
                         let _ = handle.reading_mark(selection, captured.binding, Change::Through(captured.cut));
                     }
                 }
-                if let Some(id) = next {
+                if let Some(id) = next.filter(|_| !self.reading.search_surface) {
                     let button = ui.add_enabled(enabled, egui::Button::new("К более поздним"));
                     qualify_widget!(self, "reading-next", button);
                     if button.clicked() && let Some(handle) = &self.handle { let _ = handle.reading_next(selection, id); }

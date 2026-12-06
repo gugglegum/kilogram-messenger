@@ -10,6 +10,8 @@ use std::{path::Path, sync::atomic::Ordering, time::Duration};
 use tokio::sync::watch;
 
 mod commands;
+#[cfg(test)]
+pub(super) use commands::fixture_search_open;
 pub use commands::migrate;
 
 /// No file/header mutation. Acquire and release the actual old writer lease

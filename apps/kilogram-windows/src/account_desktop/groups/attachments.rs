@@ -81,6 +81,7 @@ impl AccountDesktopApp {
         reading_point: Option<ReadingPoint>,
     ) {
         let label = ui.label(format!("{} · {}", safe(&file.name), size_label(file.size)));
+        let label = self.search.highlight(ui, label, reading_point);
         self.reading.visible(ui, &label, reading_point);
         qualify_widget!(self, format!("group-file:{event}"), label);
         let status = match file.status.as_str() {

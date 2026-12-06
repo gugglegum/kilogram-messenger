@@ -140,3 +140,115 @@ async fn direct(actors: &Accounts, slots: &[Vec<u8>]) -> Result<()> {
         Ok(())
     }).await
 }
+
+#[test]
+fn local_search_direct_captures_frontier_and_only_confirmed_projection() -> Result<()> {
+    std::thread::Builder::new().name("kilogram-search-fixture".into()).stack_size(8 * 1024 * 1024)
+        .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            let OnlineScoped { mut actors, slots, .. } = online_scoped_accounts_config(true, true, true).await?;
+            let result = direct_search(&actors, slots[0][0], slots[1][0]).await;
+            let cleanup = actors.close().await;
+            if cleanup.is_ok() { println!("LOCAL_SEARCH_CLEAN actors=3"); }
+            result.and(cleanup)
+        }))?.join().map_err(|_| anyhow::anyhow!("Search fixture panicked"))?
+}
+
+async fn direct_search(actors: &Accounts, source: u8, destination: u8) -> Result<()> {
+    use crate::ordered_dialog::runtime2::search::{SearchPage, SearchProgress};
+    use kilogram_protocol::revisions_v1 as revisions;
+    for (node, lane) in [(0, source), (1, destination)] {
+        ready("Scoped search Direct handshakes", async || {
+            actors.handles[node].call(move |owner| {
+                let snapshot = owner.snapshot(lane)?;
+                if !snapshot.head.active { return Ok(false); }
+                let reference = snapshot.context_ref.context("Scoped search ContextRef")?;
+                ensure!(owner.repository.resolve_context(reference)?.ordinal() == lane);
+                owner.require(lane, false)?;
+                Ok(true)
+            }).await
+        }).await.with_context(|| format!("wait for search lane node={node} c={lane}"))?;
+    }
+    send_range(actors, source, destination, 1, 68).await.context("Seed Direct original range")?;
+    let receiver = &actors.handles[1];
+    let initial = receiver.call(move |owner| {
+        let address = target(owner, destination)?;
+        let page: SearchPage = serde_json::from_value(owner.search_begin(address, "READING ORIGINAL 1")?)?;
+        ensure!(page.total >= 68 && page.scanned == 0);
+        Ok(page)
+    }).await?;
+    send_range(actors, source, destination, 69, 69).await?;
+    let (page, event) = receiver.call(move |owner| {
+        let address = target(owner, destination)?;
+        let before = summary(&owner.repository, address)?;
+        let mut page = initial;
+        while page.progress == SearchProgress::Scanning {
+            let next_step = page.step + 1;
+            let next = owner.search_step(&page.token, next_step, false)?;
+            ensure!(next == owner.search_step(&page.token, next_step, false)?);
+            let after: SearchPage = serde_json::from_value(next)?;
+            ensure!(after.total == page.total && (1..=4).contains(&(after.scanned - page.scanned)));
+            page = after;
+        }
+        ensure!(page.progress == SearchProgress::Complete && page.scanned == page.total
+            && page.hits.len() == 11 && page.matches == 11);
+        let event = kilogram_runtime_ipc::ordered2::id(&page.hits.iter()
+            .find(|hit| hit.excerpt == "Reading original 1").context("Exact result")?.event)?;
+        let (found, point, _) = owner.search_point(&page.token, page.page, event)?;
+        ensure!(found == address && point.event() == event);
+        ensure!(owner.search_point(&page.token, page.page + 1, event).is_err());
+        ensure!(owner.search_point(&page.token, page.page, [0; 32]).is_err());
+        let cursor = owner.repository.reading_point(found, before.binding, point)?.context("Exact cursor")?;
+        let view = owner.repository.history(destination, Some(&cursor), 1)?;
+        ensure!(view.items.len() == 1 && view.items[0].id == event && view.items[0].text == "Reading original 1");
+        ensure!(summary(&owner.repository, address)? == before);
+        println!("LOCAL_SEARCH_DIRECT total={} scanned={} same_step=true exact_original={} unread_unchanged=true",
+            page.total, page.scanned, hex(&event));
+        Ok((page, event))
+    }).await?;
+    actors.handles[0].call(move |owner| {
+        let address = target(owner, source)?;
+        let page: SearchPage = serde_json::from_value(owner.search_begin(address, "Reading original 1")?)?;
+        let original = owner.repository.direct_revision_original(source, event)?.context("Revision subject")?;
+        let intent = revisions::Revision { original, predecessor:event, version:1,
+            request:[220; 16], edit_stamp:[220; 32], audience:None,
+            operation:revisions::Operation::Edit("Proof of updated search projection".into()) };
+        let snapshot = owner.repository.snapshot(source)?;
+        let operation = db::RuntimeOperation::QueueRevision { context:source,
+            fence:snapshot.fence(now()?), revision:db::HistoryRevision::from_revision(&intent)? };
+        let generation = owner.repository.generation();
+        let projection = owner.repository.projection_generation();
+        let id = [229; 32];
+        let refusal = owner.repository.commit(generation, id, operation.clone(),
+            &mut || Err(db::Error::PolicyRejected("disposable test gate")));
+        ensure!(matches!(refusal, Err(db::Error::PolicyRejected("disposable test gate"))));
+        ensure!(owner.repository.generation() == generation && owner.repository.projection_generation() == projection);
+        owner.search_status(&page.token)?;
+        let admitted = owner.repository.commit(generation, id, operation.clone(), &mut || Ok(()))?;
+        let stamp = owner.repository.projection_generation();
+        ensure!(stamp == admitted.generation && stamp != projection && owner.search_status(&page.token).is_err());
+        ensure!(owner.repository.commit(generation, id, operation, &mut || Ok(()))?.duplicate
+            && stamp == owner.repository.projection_generation());
+        Ok(())
+    }).await?;
+    ready("Search receiver applied edit", async || receiver.call(move |owner| {
+        Ok(owner.direct_version_projection(destination, event)?["text"] == "Proof of updated search projection")
+    }).await).await?;
+    receiver.call(move |owner| {
+        let target = target(owner, destination)?;
+        ensure!(owner.search_point(&page.token, page.page, event).is_err());
+        let mut current: SearchPage = serde_json::from_value(owner.search_begin(target, "SEARCH PROJECTION")?)?;
+        while current.progress == SearchProgress::Scanning {
+            current = serde_json::from_value(owner.search_step(&current.token, current.step + 1, false)?)?;
+        }
+        ensure!(current.hits.len() == 1 && current.hits[0].event == hex(&event)
+            && current.hits[0].excerpt == "Proof of updated search projection");
+        let replaced: SearchPage = serde_json::from_value(owner.search_begin(target, "SEARCH PROJECTION")?)?;
+        ensure!(replaced.token != current.token && owner.search_status(&current.token).is_err());
+        owner.search.cancel(&current.token);
+        owner.search_status(&replaced.token)?;
+        owner.recover()?;
+        ensure!(owner.search_status(&replaced.token).is_err());
+        println!("LOCAL_SEARCH_PROJECTION abort_unchanged=true capability_commit=true duplicate_unchanged=true edit_original={} aba_refused=true repository_reopen=true", hex(&event));
+        Ok(())
+    }).await
+}

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub(super) struct RevisionUi {
     active: Option<String>,
+    editor_visible: bool,
     hidden: bool,
     retract: Option<RetractionPreview>,
     editors: BTreeMap<String, (EditSlot, Draft)>,
@@ -56,7 +57,7 @@ impl RevisionUi {
 
 impl RevisionUi {
     pub(super) fn reading_uncovered(&self) -> bool {
-        (self.active.is_none() || self.hidden) && self.history.is_none() && self.retract.is_none()
+        (!self.editor_visible || self.hidden) && self.history.is_none() && self.retract.is_none()
     }
 
     pub(super) fn shown_offer(&self, event: &str, edit: Option<&EditTarget>, text: &str) -> Option<RevisionOffer> {
@@ -363,6 +364,7 @@ impl AccountDesktopApp {
                 ) {
                     let key = kilogram_first_dialog::artifact::hex(&target.original.event);
                     self.revisions.active = Some(key.clone());
+                    self.revisions.editor_visible = true;
                     self.revisions.retract = retract.then(|| RetractionPreview {
                         selection: selected.clone(),
                         message: RevisionOffer { target, text },
@@ -393,6 +395,9 @@ impl AccountDesktopApp {
         selected: &RevisionSelection,
         offer: Option<&RevisionOffer>,
     ) {
+        // The last target can outlive its confirmed slot after Close. Only a
+        // matching editor drawn for this conversation covers its history.
+        self.revisions.editor_visible = false;
         if self.revisions.retract.as_ref().is_some_and(|preview| !preview.selection.same_presentation(selected)) {
             self.revisions.retract = None;
             self.revisions.notice = Some("Переписка или состав изменились. Выберите строку заново для отзыва.".into());
@@ -515,6 +520,7 @@ impl AccountDesktopApp {
                 });
             return;
         }
+        self.revisions.editor_visible = true;
         let key = saved.key();
         self.revisions.retire_saved_editors(slots, &key);
         self.revisions.active = Some(key.clone());

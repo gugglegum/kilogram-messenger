@@ -46,6 +46,10 @@ pub(super) struct Position {
     pub next: [u64; 2],
 }
 impl Position {
+    pub(super) fn start(frontiers: [u64; 2]) -> Self {
+        Self { frontiers, next: [1, 1] }
+    }
+
     pub(super) fn follow(self, frontiers: [u64; 2]) -> Result<Self> {
         if self.next.contains(&0) || self.next != self.frontiers {
             return Err(Error::InvalidCursor);

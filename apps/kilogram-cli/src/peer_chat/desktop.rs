@@ -11,6 +11,8 @@ pub use types::*;
 #[path = "desktop/session.rs"]
 mod session;
 pub use session::AppHandle;
+#[cfg(test)]
+pub(crate) use session::assert_delayed_search_replies;
 #[path = "desktop/drafts.rs"]
 mod drafts;
 #[path = "desktop/files.rs"]
@@ -29,6 +31,10 @@ pub(super) use revisions::RevisionCommand;
 mod reading;
 pub use reading::{ReadingPage, ReadingRoomProjection, ReadingSelection, ReadingView};
 pub(super) use reading::ReadingWork;
+#[path = "desktop/search.rs"]
+mod search;
+pub use search::{SearchPreview, SearchProgress, SearchView};
+pub(super) use search::{SearchJob, SearchReply};
 
 pub(in crate::peer_chat) struct Port {
     pub scope: Arc<()>,
@@ -45,6 +51,7 @@ pub(in crate::peer_chat) struct Port {
     groups: Mutex<groups::GroupPort>,
     revisions: Mutex<revisions::RevisionPort>,
     reading: Mutex<reading::ReadingPort>,
+    search: Mutex<search::SearchPort>,
 }
 struct State {
     view: AccountView,
@@ -127,6 +134,7 @@ impl Port {
             groups: Mutex::new(groups::GroupPort::default()),
             revisions: Mutex::new(revisions::RevisionPort::default()),
             reading: Mutex::new(reading::ReadingPort::default()),
+            search: Mutex::new(search::SearchPort::default()),
             state: Mutex::new(State {
                 next: 0,
                 presented_frame: 0,

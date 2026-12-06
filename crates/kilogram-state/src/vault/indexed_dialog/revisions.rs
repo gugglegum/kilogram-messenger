@@ -475,6 +475,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         let key = capability_key(location, epoch)?;
         if self.get(key)?.is_none() {
             self.put(key, &[1], 0, true)?;
+            self.projection_changed = true;
         }
         Ok(())
     }
@@ -629,6 +630,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         let chain = chain_key(location, event)?;
         if self.get(chain)?.is_some() {
             self.remove(chain)?;
+            self.projection_changed = true;
         }
         let terminal = unavailable_key(location, event)?;
         if self.get(terminal)?.is_some() {
@@ -653,16 +655,14 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         head: group::Head,
         terminal: bool,
     ) -> Result<()> {
-        for key in [
-            tag_key(id, head)?,
-            capability_key(
-                Location::Group(id),
-                if terminal { [0; 32] } else { head.id },
-            )?,
-        ] {
-            if self.get(key)?.is_some() {
-                self.remove(key)?;
-            }
+        let tag = tag_key(id, head)?;
+        if self.get(tag)?.is_some() {
+            self.remove(tag)?;
+        }
+        let capability = capability_key(Location::Group(id), if terminal { [0; 32] } else { head.id })?;
+        if self.get(capability)?.is_some() {
+            self.remove(capability)?;
+            self.projection_changed = true;
         }
         Ok(())
     }
@@ -847,16 +847,20 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         local: bool,
     ) -> Result<Outcome> {
         let key = chain_key(location, revision.original.event)?;
-        let mut chain = match self.revision_chain(location, revision.original.event)? {
-            Some(chain) => chain,
+        let previous = self.revision_chain(location, revision.original.event)?;
+        let mut chain = match &previous {
+            Some(chain) => chain.clone(),
             None => Chain::new(revision.original, original_audience)?,
         };
         if local && !chain.may_extend(revision, audience.as_ref()) {
             return Err(Error::Conflict);
         }
         let outcome = chain.accept(event, revision, audience)?;
-        if matches!(outcome, Outcome::Applied | Outcome::Conflict) {
+        if matches!(outcome, Outcome::Applied | Outcome::Conflict)
+            && previous.as_ref() != Some(&chain)
+        {
             self.put(key, &encode(&chain)?, 0, true)?;
+            self.projection_changed = true;
         }
         Ok(outcome)
     }

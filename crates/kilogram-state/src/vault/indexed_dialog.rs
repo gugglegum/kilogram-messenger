@@ -628,6 +628,7 @@ pub struct IndexedDialogVault {
     root: Root,
     backend: backend::BackendControl,
     poisoned: bool,
+    projection_generation: u64,
 }
 struct LoadedCore {
     vault: EncryptedStateVault,
@@ -756,6 +757,7 @@ impl IndexedDialogVault {
             root,
             backend: control,
             poisoned: false,
+            projection_generation: 0,
         };
         let mut tx = result.vault.database.begin_write().map_err(db)?;
         tx.set_durability(Durability::Immediate).map_err(db)?;
@@ -798,6 +800,7 @@ impl IndexedDialogVault {
             root: loaded.root,
             backend: loaded.backend,
             poisoned: false,
+            projection_generation: 0,
         }
     }
     fn into_owner_lease(self) -> (StateDirectoryLock, ExpectedOwner) {
@@ -1388,6 +1391,7 @@ impl IndexedDialogVault {
             )?;
         }
         let plan = plan.len();
+        let projection_changed = w.projection_changed;
         let new_root = w.root;
         let changed = w.changed;
         let changed_nodes = w.tree.changed;
@@ -1472,6 +1476,9 @@ impl IndexedDialogVault {
         }
         self.root = new_root;
         self.crypto = self.crypto.rebind(&self.root)?;
+        if projection_changed {
+            self.projection_generation = self.root.generation;
+        }
         report.generation = self.root.generation;
         report.commit_id = id;
         report.encoded_plan_bytes = plan as u64;
@@ -1552,6 +1559,7 @@ struct Work<
     profile_work: u64,
     settled: [bool; types::OWNERS],
     runtime_scope: Option<u8>,
+    projection_changed: bool,
 }
 impl<
     'a,
@@ -1578,6 +1586,7 @@ impl<
             profile_work: profile::new_work(),
             settled: [false; types::OWNERS],
             runtime_scope: None,
+            projection_changed: false,
         }
     }
     fn get(&mut self, key: Key) -> Result<Option<Vec<u8>>> {

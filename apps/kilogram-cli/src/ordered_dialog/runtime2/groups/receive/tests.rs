@@ -1751,6 +1751,19 @@ fn install_channel(
 
 #[test]
 fn revision_history_pagination_mls_maximum_retained_conflict() -> Result<()> {
+    mls_maximum_retained_conflict(false)
+}
+
+#[test]
+fn local_search_room_and_channel_use_confirmed_version_and_fixed_slice() -> Result<()> {
+    mls_maximum_retained_conflict(true)
+}
+
+#[path = "search_boundaries.rs"]
+mod search_boundaries;
+
+fn mls_maximum_retained_conflict(search: bool) -> Result<()> {
+    use crate::ordered_dialog::runtime2::search::{SearchPage, SearchProgress};
     use crate::ordered_dialog::runtime2::revisions::pagination_tests as page;
     use kilogram_protocol::{group_files_v1::LeafIdentity, revisions_v1 as rev};
     for kind in [Kind::Group, Kind::Channel] {
@@ -1764,6 +1777,9 @@ fn revision_history_pagination_mls_maximum_retained_conflict() -> Result<()> {
         let mut reader = b.owner(&home, true)?;
         revision_layout(&mut sender)?;
         revision_layout(&mut reader)?;
+        if search {
+            reading_room_layout(&mut reader)?;
+        }
         let (alice, bob) = (peer(&a.credential()?), peer(&b.credential()?));
         let genesis = Signed::new(&a.device, if is_channel { channel::GENESIS } else { group::GENESIS },
             group::Genesis { group:id, title:"Version history boundary".into(), creator:alice }, 1024)?;
@@ -1813,7 +1829,22 @@ fn revision_history_pagination_mls_maximum_retained_conflict() -> Result<()> {
                 parents:Default::default(), text:body.into(),
             }, group::MAX_APPLICATION);
         let original_id = send(&mut reader, Application::Text(text(1, None, "MLS original")?))?;
+        let target = db::reading::Target::Room(id);
+        let captured = if search {
+            Some(serde_json::from_value::<SearchPage>(reader.search_begin(target, "MLS")?)?)
+        } else {
+            None
+        };
         let other = send(&mut reader, Application::Text(text(2, Some(original_id), "MLS other original")?))?;
+        if let Some(captured) = &captured {
+            let result: SearchPage = serde_json::from_value(reader.search_step(&captured.token, 1, false)?)?;
+            assert_eq!(result.progress, SearchProgress::Complete);
+            assert_eq!((result.scanned, result.total, result.matches), (1, 1, 1));
+            let (found, point, _) = reader.search_point(&result.token, result.page, original_id)?;
+            assert_eq!(found, target);
+            assert_eq!(point.event(), original_id);
+            assert!(reader.search_point(&result.token, result.page, other).is_err());
+        }
         let original = rev::Original {
             scope: if is_channel { rev::Scope::Channel { id, head } } else { rev::Scope::Group { id, head } },
             event:original_id, author:rev::Author::Member(LeafIdentity::from_leaf(&own)?), audience:Some(audience),
@@ -1834,6 +1865,12 @@ fn revision_history_pagination_mls_maximum_retained_conflict() -> Result<()> {
             previous = predecessor;
             expected.push(page::row(predecessor, version, Some(&text), false, "applied"));
         }
+        let edited = if let Some(captured) = &captured {
+            assert!(reader.search_status(&captured.token).is_err());
+            Some(serde_json::from_value::<SearchPage>(reader.search_begin(target, "MLS EDIT 8")?)?)
+        } else {
+            None
+        };
         let stale = page::cursor(&reader.group_version_history(id, original_id, 0, None)?)?;
         let last = rev::MAX_EDITS + 1;
         let mut siblings = Vec::new();
@@ -1852,12 +1889,39 @@ fn revision_history_pagination_mls_maximum_retained_conflict() -> Result<()> {
             }
             previous = send(&mut reader, Application::Revision(selected.context("Bounded sibling ordering fixture")?))?;
             siblings.push(previous);
+            if index == 0 && let Some(edited) = &edited {
+                assert!(reader.search_status(&edited.token).is_err());
+                let mut retracted: SearchPage = serde_json::from_value(reader.search_begin(target, "MLS EDIT 8")?)?;
+                while retracted.progress == SearchProgress::Scanning {
+                    retracted = serde_json::from_value(reader.search_step(&retracted.token, retracted.step + 1, false)?)?;
+                }
+                assert_eq!(retracted.progress, SearchProgress::Complete);
+                assert_eq!(retracted.matches, 0);
+            }
         }
         expected.push(page::row(siblings[0], last, None, true, "withdrawn_by_conflict"));
         siblings[1..].sort_unstable();
         for &event in &siblings[1..] { expected.push(page::row(event, last, None, true, "conflict_evidence")); }
         let chain = reader.repository.revision_chain(db::revisions::Location::Group(id), original_id)?.context("MLS conflict")?;
         assert_eq!(chain.conflict.context("MLS conflict evidence")?.evidence, siblings[1..]);
+        if search {
+            let captured: SearchPage = serde_json::from_value(reader.search_begin(target, "MLS edit 8")?)?;
+            let generation = reader.repository.generation();
+            let projection = reader.repository.projection_generation();
+            let sequence = u32::from(last) + 5;
+            let extra = (1..=64u8).find_map(|marker| {
+                let mut request = [250; 16];
+                request[0] = marker;
+                let event = bind(sequence, previous, predecessor, last, request, rev::Operation::Retract).ok()?;
+                (rev::Event::id(&event).ok()?[0] >= 128).then_some(event)
+            }).context("Bounded non-retained sibling fixture")?;
+            send(&mut reader, Application::Revision(extra))?;
+            assert!(reader.repository.generation() > generation);
+            assert_eq!(reader.repository.projection_generation(), projection);
+            assert_eq!(reader.repository.revision_chain(db::revisions::Location::Group(id), original_id)?, Some(chain.clone()));
+            reader.search_status(&captured.token)?;
+            println!("LOCAL_SEARCH_NO_CHANGE {kind:?} authenticated_unretained_sibling=true current_session=true");
+        }
         assert_eq!(reader.group_version_projection(&record(&reader, id)?, original_id)?["event"], hex(&predecessor));
         assert!(reader.group_version_history(id, original_id, 2, stale).is_err());
         let first = reader.group_version_history(id, original_id, 0, None)?;
@@ -1874,7 +1938,22 @@ fn revision_history_pagination_mls_maximum_retained_conflict() -> Result<()> {
         assert!(reader.repository.revision_cursor(location, other, Some(&chain), 2).is_err());
         assert!(reader.group_version_history(id, original_id, expected.len(), page::cursor(&pages[4])?).is_err());
         drop(reader);
-        let reader = b.owner(&home, false)?;
+        let mut reader = b.owner(&home, false)?;
+        if let Some(edited) = &edited {
+            assert!(reader.search_status(&edited.token).is_err());
+            let before = reading_room_summary(&reader, id)?;
+            let mut verified: SearchPage = serde_json::from_value(reader.search_begin(target, "mls edit 8")?)?;
+            while verified.progress == SearchProgress::Scanning {
+                verified = serde_json::from_value(reader.search_step(&verified.token, verified.step + 1, false)?)?;
+            }
+            assert_eq!(verified.progress, SearchProgress::Complete);
+            assert_eq!(verified.matches, 1);
+            assert_eq!(verified.hits[0].event, hex(&original_id));
+            let (_, point, _) = reader.search_point(&verified.token, verified.page, original_id)?;
+            assert_eq!(point.event(), original_id);
+            assert_eq!(reading_room_summary(&reader, id)?, before);
+            println!("LOCAL_SEARCH_ROOM {kind:?} original={} captured=1 conflict_uses_predecessor=true retract_hidden=true unread_unchanged=true reopen=true", hex(&original_id));
+        }
         let again = page::pages(original_id, &expected, |offset, cursor| reader.group_version_history(id, original_id, offset, cursor))?;
         assert_eq!(again, pages);
         if is_channel && let Some(path) = std::env::var_os("KILOGRAM_REVISION_PAGE_FIXTURE_OUT") {

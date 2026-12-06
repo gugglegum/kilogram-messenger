@@ -376,7 +376,7 @@ impl Owner2 {
         })
     }
 
-    pub(super) fn group_version_projection(&self, record: &Record, event: Id) -> Result<Value> {
+    pub(in crate::ordered_dialog::runtime2) fn group_version_projection(&self, record: &Record, event: Id) -> Result<Value> {
         let Some(chain) = self
             .repository
             .revision_chain(Location::Group(record.id()), event)?

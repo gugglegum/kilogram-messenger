@@ -345,6 +345,12 @@ impl RuntimeRepository {
     ) -> Result<HistoryPosition> {
         self.store.history_position(c, completed)
     }
+    pub fn history_start(&self, c: u8) -> Result<HistoryPosition> {
+        self.store.history_start(c)
+    }
+    pub fn projection_generation(&self) -> u64 {
+        self.store.projection_generation
+    }
     pub fn history_file(&mut self, c: u8, event: Id) -> Result<Option<HistoryAttachment>> {
         read_work!(self, w, { w.history_file(c, event) })
     }

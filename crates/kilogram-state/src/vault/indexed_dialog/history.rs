@@ -173,6 +173,19 @@ impl IndexedDialogVault {
         context: u8,
         completed: Option<&HistoryCursor>,
     ) -> Result<HistoryPosition> {
+        self.capture_history_position(context, completed, false)
+    }
+
+    pub(super) fn history_start(&self, context: u8) -> Result<HistoryPosition> {
+        self.capture_history_position(context, None, true)
+    }
+
+    fn capture_history_position(
+        &self,
+        context: u8,
+        completed: Option<&HistoryCursor>,
+        from_start: bool,
+    ) -> Result<HistoryPosition> {
         if self.poisoned {
             return Err(Error::ReopenRequired);
         }
@@ -187,10 +200,8 @@ impl IndexedDialogVault {
             Some(cursor) => {
                 cursor::authenticate(&self.crypto, &identity, cursor)?.follow(heads.frontiers)?
             }
-            None => Position {
-                frontiers: heads.frontiers,
-                next: heads.frontiers,
-            },
+            None if from_start => Position::start(heads.frontiers),
+            None => Position { frontiers: heads.frontiers, next: heads.frontiers },
         };
         if work.history_gets > 3 {
             return Err(Error::Bound("history position read work"));
@@ -241,10 +252,7 @@ impl IndexedDialogVault {
         let mut position = if let Some(supplied) = supplied {
             cursor::authenticate(&self.crypto, &identity, supplied)?
         } else {
-            Position {
-                frontiers: heads.frontiers,
-                next: [1, 1],
-            }
+            Position::start(heads.frontiers)
         };
         for role in 0..2 {
             if position.next[role] == 0 || position.next[role] > position.frontiers[role] {

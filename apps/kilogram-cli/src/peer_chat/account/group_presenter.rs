@@ -1,7 +1,7 @@
 use super::*;
 use crate::ordered_dialog::runtime2::group_presenter_barrier;
 use crate::peer_chat::desktop::{GroupAction, GroupCommand, GroupEdit, GroupFileAction, GroupsView, PresentedGroup,
-    ReadingPage, ReadingSelection, ReadingWork};
+    ReadingPage, ReadingSelection, ReadingWork, SearchJob, SearchReply};
 use kilogram_first_dialog::composer::{GroupDraft, GroupIntent};
 use kilogram_state::indexed_dialog::reading::{Point as ReadingPoint, Summary as ReadingSummary, Target as ReadingTarget};
 
@@ -132,12 +132,67 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
                     Duration::from_secs(2)
                 };
         }
+        if let Some((generation, job)) = port.search_work(std::time::Instant::now()) {
+            let result = search_action(&host, &port, &job).await;
+            port.search_finish(generation, &job, result);
+        }
         tokio::time::sleep(if unsaved.is_empty() {
             Duration::from_millis(35)
         } else {
             Duration::from_millis(250)
         })
         .await;
+    }
+}
+
+async fn search_action(host: &Host, port: &Port, job: &SearchJob) -> Result<SearchReply> {
+    match job {
+        SearchJob::Begin { target, query } => {
+            let value = host.client.command(json!({"op":"search-begin","target":target.target,"query":query})).await?;
+            Ok(SearchReply::Page(serde_json::from_value(value)?))
+        }
+        SearchJob::Step { token, step, next_page } => {
+            let request = json!({"op":"search-step","token":token,"step":step,"next_page":next_page});
+            #[cfg(debug_assertions)]
+            let request = if host.ui.qualification {
+                let mut request = request;
+                request["measure"] = json!(true);
+                request
+            } else {
+                request
+            };
+            let value = host.client.command(request).await?;
+            Ok(SearchReply::Page(serde_json::from_value(value)?))
+        }
+        SearchJob::Status(token) => {
+            host.client.command(json!({"op":"search-status","token":token})).await?;
+            Ok(SearchReply::Status)
+        }
+        SearchJob::Open { target, token, page, event, binding } => {
+            let value = host.client.command(json!({"op":"search-open","token":token,"page":page,"event":event,"binding":binding})).await?;
+            let point = serde_json::from_value(value["search_point"].clone())?;
+            let page = search_reading_page(host, port, target.target, &value).await?;
+            Ok(SearchReply::View(point, page, *binding))
+        }
+        SearchJob::Refresh { target, point, binding } => {
+            let value = host.client.command(json!({"op":"reading-open","target":target.target,"binding":binding,"point":point})).await?;
+            let page = search_reading_page(host, port, target.target, &value).await?;
+            Ok(SearchReply::View(*point, page, *binding))
+        }
+        SearchJob::Cancel(token) => {
+            host.client.command(json!({"op":"search-cancel","token":token})).await?;
+            Ok(SearchReply::Cancelled)
+        }
+    }
+}
+
+async fn search_reading_page(host: &Host, port: &Port, target: ReadingTarget, value: &Value) -> Result<ReadingPage> {
+    match target {
+        ReadingTarget::Direct(target) => direct_reading_page(host, port, target, value).await,
+        ReadingTarget::Room(room) => {
+            ensure!(value["id"] == artifact::hex(&room), "Переписка изменилась");
+            Ok(ReadingPage::Room(serde_json::from_value(value.clone())?))
+        }
     }
 }
 

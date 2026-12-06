@@ -45,6 +45,18 @@ enum Command {
     ReadingOverview { targets: Vec<db::reading::Target>, expanded: Option<db::reading::Target> },
     ReadingMark { operation: String, mark: db::reading::Mark },
     ReadingOpen { target: db::reading::Target, binding: u64, point: db::reading::Point },
+    SearchBegin { target: db::reading::Target, query: String },
+    SearchStep {
+        token: String,
+        step: u64,
+        next_page: bool,
+        #[cfg(debug_assertions)]
+        #[serde(default)]
+        measure: bool,
+    },
+    SearchStatus { token: String },
+    SearchOpen { token: String, page: u64, event: String, binding: u64 },
+    SearchCancel { token: String },
     PrepareScopedPair {
         generation: u64,
         operation: String,
@@ -526,6 +538,19 @@ pub(super) fn frame(
     };
     Ok(wire::encode(&a([u(3), u(opcode), result]), 48 * 1024)?)
 }
+#[cfg(test)]
+pub(in crate::ordered_dialog::runtime2) fn fixture_search_open(
+    owner: &mut owner::Owner2,
+    document: &Profile3Document,
+    page: &super::super::search::SearchPage,
+    event: Id,
+    binding: u64,
+) -> Result<Json> {
+    let request = json!({"op":"search-open", "token":page.token, "page":page.page,
+        "event":hex(&event), "binding":binding});
+    execute(owner, &serde_json::to_vec(&request)?, [0; 32], document)
+}
+
 fn execute(
     owner: &mut owner::Owner2,
     raw: &[u8],
@@ -689,24 +714,41 @@ fn execute(
             result?;
             Ok(json!(owner.repository.reading_summaries(&[target], Some(target))?.pop().flatten()))
         }
-        Command::ReadingOpen { target, binding, point } => {
-            match target {
-                db::reading::Target::Direct(target_ref) => {
-                    let cursor = owner.repository.reading_point(target, binding, point)?.context("Reading position")?;
-                    let c = owner.repository.resolve_context(target_ref)?.ordinal();
-                    let target = ContextRef3 { relationship: hex(&target_ref.relationship), context: hex(&target_ref.context) };
-                    let mut page = history_response(owner, c, &target, Some(&cursor), 1, true)?;
-                    let completed = db::HistoryCursor::from_base64(page["cursor"].as_str().context("Reading page cursor")?)?;
-                    let follow = owner.repository.history_position(c, Some(&completed))?;
-                    page["at_end"] = json!(follow.next == follow.frontiers);
-                    Ok(page)
-                }
-                db::reading::Target::Room(id) => {
-                    owner.repository.reading_point(target, binding, point)?;
-                    let db::reading::Point::Room(position) = point else { anyhow::bail!("Reading position") };
-                    owner.group_page_around(id, position)
-                }
+        Command::ReadingOpen { target, binding, point } => reading_open(owner, target, binding, point),
+        Command::SearchBegin { target, query } => owner.search_begin(target, &query),
+        Command::SearchStep { token, step, next_page, #[cfg(debug_assertions)] measure } => {
+            #[cfg(debug_assertions)]
+            if measure {
+                let wall_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_micros();
+                let start = std::time::Instant::now();
+                let mut reply = owner.search_step(&token, step, next_page)?;
+                let elapsed_us = start.elapsed().as_micros();
+                reply["timing"] = json!({"token":token,"step":step,"wall_us":wall_us,"elapsed_us":elapsed_us});
+                return Ok(reply);
             }
+            owner.search_step(&token, step, next_page)
+        }
+        Command::SearchStatus { token } => owner.search_status(&token),
+        Command::SearchOpen { token, page, event, binding } => {
+            let event_id = parse_id(&event)?;
+            let (target, point, hit) = owner.search_point(&token, page, event_id)?;
+            let mut view = reading_open(owner, target, binding, point)
+                .map_err(|_| anyhow::anyhow!("Позиция результата недоступна"))?;
+            let (field, key) = if matches!(point, db::reading::Point::Direct(_)) {
+                ("items", "event_id")
+            } else {
+                ("rows", "id")
+            };
+            let row = view[field].as_array()
+                .and_then(|rows| rows.iter().find(|row| row[key] == event))
+                .context("Позиция результата недоступна")?;
+            ensure!(hit.agrees_with(&row["version"]), "Версия результата изменилась");
+            view["search_point"] = json!(point);
+            Ok(view)
+        }
+        Command::SearchCancel { token } => {
+            owner.search.cancel(&token);
+            Ok(Json::Null)
         }
         Command::ScopedCutoverStatus { target } => {
             let target = reference(&target)?;
@@ -1582,6 +1624,24 @@ fn execute(
             }
             result
         }
+    }
+}
+
+fn reading_open(owner: &mut owner::Owner2, target: db::reading::Target, binding: u64, point: db::reading::Point) -> Result<Json> {
+    let cursor = owner.repository.reading_point(target, binding, point)?;
+    match (target, point) {
+        (db::reading::Target::Direct(reference), db::reading::Point::Direct(_)) => {
+            let cursor = cursor.context("Reading position")?;
+            let c = owner.repository.resolve_context(reference)?.ordinal();
+            let target = ContextRef3 { relationship: hex(&reference.relationship), context: hex(&reference.context) };
+            let mut page = history_response(owner, c, &target, Some(&cursor), 1, true)?;
+            let completed = db::HistoryCursor::from_base64(page["cursor"].as_str().context("Reading page cursor")?)?;
+            let follow = owner.repository.history_position(c, Some(&completed))?;
+            page["at_end"] = json!(follow.next == follow.frontiers);
+            Ok(page)
+        }
+        (db::reading::Target::Room(id), db::reading::Point::Room(position)) => owner.group_page_around(id, position),
+        _ => anyhow::bail!("Reading position"),
     }
 }
 

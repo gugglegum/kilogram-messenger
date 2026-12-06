@@ -301,13 +301,14 @@ impl AccountDesktopApp {
             } else {
                 phase_label(card.phase)
             };
-            let (phase, details_button) =
+            let (phase, details_button, search_button) =
                 workspace::header(ui, &safe(&card.title), kind, status, self.details_open);
             qualify_widget!(self, "group-phase", phase);
             qualify_widget!(self, "conversation-details", details_button);
             if details_button.clicked() {
                 self.details_open = !self.details_open;
             }
+            self.search_header(ui, search_button);
             if card.channel_expired > 0 {
                 ui.label(format!("Пропущено публикаций по сроку доставки · {}", card.channel_expired));
             }
@@ -362,10 +363,25 @@ impl AccountDesktopApp {
             let revision_target = RevisionSelection::Group(shown.clone());
             let mut revision_offer = None;
             self.reading_controls(ui);
+            self.search_panel(ui);
             self.reload_room_reading_position(card);
             self.refresh_parked_room(card);
+            if self.search.results_shown() {
+                self.revision_editor(ui.ctx(), view, &revision_target, None);
+                return;
+            }
+            let preview = match self.search.daily_page() {
+                Some(kilogram_cli::peer_app::ReadingPage::Room(page)) if page.id == id && page.head == card.head =>
+                    Some(page.clone()),
+                _ => None,
+            };
+            let search_serial = self.search.preview().map(|preview| preview.serial);
+            let scroll_id = search_serial.map_or_else(|| id.clone(), |serial| format!("search-{id}-{serial}"));
             let parked = self.reading.room.clone().filter(|page| page.id == id && page.head == card.head);
-            if let Some(page) = parked.or_else(|| groups.page.filter(|page| page.id == id && page.head == card.head)) {
+            if let Some(page) = preview.or_else(|| search_serial.is_none().then(|| parked.or_else(||
+                groups.page.filter(|page| page.id == id && page.head == card.head))).flatten())
+            {
+                if search_serial.is_none() {
                 ui.horizontal(|ui| {
                     if let Some(cursor) = &page.older {
                         let button = ui.add_enabled(enabled && !self.reading.busy(), egui::Button::new("Раньше"));
@@ -373,7 +389,9 @@ impl AccountDesktopApp {
                     }
                     if ui.add_enabled(!self.reading.busy(), egui::Button::new("Последние")).clicked() { self.reading.normal_history(); self.submit_group(&shown, GroupAction::Latest); }
                 });
-                let out = history_scroller(&id, ui.available_height(), self.reading.stick_to_end(page.newer.is_none())).show(ui, |ui| {
+                }
+                let out = history_scroller(&scroll_id, ui.available_height(), search_serial.is_none()
+                    && self.reading.stick_to_end(page.newer.is_none())).show(ui, |ui| {
                         for row in &page.rows {
                             workspace::group_bubble(ui, row.origin, |ui| {
                                 let author = if row.origin == GroupHistoryOrigin::Own {
@@ -399,6 +417,7 @@ impl AccountDesktopApp {
                                         revision_offer = self.revisions.shown_offer(&row.id, row.edit.as_ref(), text);
                                     }
                                     let response = history_message(ui, text);
+                                    let response = self.search.highlight(ui, response, row.reading_point);
                                     self.reading.visible(ui, &response, row.reading_point);
                                     qualify_widget!(self, format!("group-row:{}", row.id), response);
                                     #[cfg(debug_assertions)]
@@ -437,7 +456,9 @@ impl AccountDesktopApp {
                             });
                         }
                     });
-                self.reading.room_scroll(&out, &page);
+                if search_serial.is_none() {
+                    self.reading.room_scroll(&out, &page);
+                }
             }
             self.revision_editor(ui.ctx(), view, &revision_target, revision_offer.as_ref());
         });

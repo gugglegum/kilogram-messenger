@@ -1,10 +1,15 @@
 //! Production typed ingress/receipts. No account, OS desktop, network or keys.
 use super::*;
+use crate::ordered_dialog::runtime2::search::SearchPage;
 use decision::selection::{Binding, Choice};
 use kilogram_state::indexed_dialog::contacts::ContextRef;
 
 fn fixture() -> Result<AppHandle> {
-    let port = Arc::new(Port::new(Arc::new(|| {})));
+    fixture_with_repaint(Arc::new(|| {}))
+}
+
+fn fixture_with_repaint(repaint: Arc<dyn Fn() + Send + Sync>) -> Result<AppHandle> {
+    let port = Arc::new(Port::new(repaint));
     let (mut ui, ingress) = Ui::channel(false);
     ui.desktop = Some(port.clone());
     ui.prompts.defer_presentation();
@@ -25,6 +30,75 @@ fn fixture() -> Result<AppHandle> {
         final_report: None,
         panicked: false,
     })
+}
+
+pub(crate) fn assert_delayed_search_replies(
+    target: kilogram_state::indexed_dialog::reading::Target,
+    binding: u64,
+    (old_begin, old): (SearchPage, SearchPage),
+    (current_begin, current): (SearchPage, SearchPage),
+    original: [u8; 32],
+    owner_open: Value,
+) -> Result<()> {
+    use kilogram_state::indexed_dialog::reading::{Point, Target};
+    use std::{
+        sync::atomic::AtomicUsize,
+        time::{Duration, Instant},
+    };
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let repaint = Arc::clone(&count);
+    let handle = fixture_with_repaint(Arc::new(move || {
+        repaint.fetch_add(1, Ordering::Relaxed);
+    }))?;
+    let first = ReadingSelection { target, generation: 1 };
+    let other = ReadingSelection { target: Target::Room([71; 32]), generation: 2 };
+    let returned = ReadingSelection { target, generation: 3 };
+    let point: Point = serde_json::from_value(owner_open["search_point"].clone())?;
+    let view: GroupPage = serde_json::from_value(owner_open)?;
+    let event = artifact::hex(&original);
+    ensure!(point.event() == original && view.rows.iter().any(|row| row.id == event));
+    ensure!(old.token != current.token && current.hits.iter().any(|hit| hit.event == event));
+    ensure!(old_begin.token == old.token && old_begin.step == 0 && old.step == 1 && !old.hits.is_empty());
+    ensure!(current_begin.token == current.token && current_begin.step == 0 && current.step == 1);
+    handle.reading_select(Some(first));
+    handle.search_select(Some(first));
+    handle.search_query(first, Some("original".into()))?;
+    let (old_generation, job) = handle.port.search_work(Instant::now()).context("old Begin")?;
+    ensure!(matches!(&job, SearchJob::Begin { query, .. } if query == "original"));
+    handle.port.search_finish(old_generation, &job, Ok(SearchReply::Page(old_begin)));
+    let (held_generation, old_job) = handle.port.search_work(Instant::now() + Duration::from_millis(200)).context("retained Step")?;
+    ensure!(held_generation == old_generation && matches!(&old_job, SearchJob::Step { token, step: 1, next_page: false } if token == &old.token));
+    handle.search_query(first, Some("earlier arrival".into()))?;
+    let before = count.load(Ordering::Relaxed);
+    handle.port.search_finish(held_generation, &old_job, Ok(SearchReply::Page(old.clone())));
+    let interim = handle.search_view(first).context("replacement pending")?;
+    ensure!(interim.pending && interim.page.is_none() && interim.preview.is_none() && !interim.fresh());
+    ensure!(count.load(Ordering::Relaxed) == before);
+    let (current_generation, job) = handle.port.search_work(Instant::now()).context("replacement Begin")?;
+    ensure!(matches!(&job, SearchJob::Begin { query, .. } if query == "earlier arrival"));
+    handle.port.search_finish(current_generation, &job, Ok(SearchReply::Page(current_begin)));
+    let (step_generation, step_job) = handle.port.search_work(Instant::now() + Duration::from_millis(200)).context("replacement Step")?;
+    ensure!(current_generation == step_generation && matches!(&step_job, SearchJob::Step { token, step: 1, next_page: false } if token == &current.token));
+    handle.port.search_finish(step_generation, &step_job, Ok(SearchReply::Page(current.clone())));
+    handle.search_open(first, &current.token, current.page, &event, binding)?;
+    let (open_generation, open_job) = handle.port.search_work(Instant::now()).context("retained Open")?;
+    ensure!(matches!(&open_job, SearchJob::Open { event: shown, .. } if shown == &event));
+    handle.search_query(first, None)?;
+    for selection in [other, returned] {
+        handle.reading_select(Some(selection));
+        handle.search_select(Some(selection));
+    }
+    let before = count.load(Ordering::Relaxed);
+    handle.port.search_finish(open_generation, &open_job, Ok(SearchReply::View(point, ReadingPage::Room(view), binding)));
+    let shown = handle.search_view(returned).context("returned generation")?;
+    let reading = handle.reading_view().context("ordinary reading")?;
+    ensure!(!shown.pending && shown.page.is_none() && shown.preview.is_none() && !shown.fresh());
+    ensure!(handle.search_view(first).is_none() && reading.selection == Some(returned) && reading.page.is_none());
+    ensure!(count.load(Ordering::Relaxed) == before);
+    println!("LOCAL_SEARCH_RETAINED_REPLY old={} current={} event={event} replace_kept=true cancel_aba=true ordinary_unchanged=true stale_repaints=0",
+        old.token, current.token);
+    Ok(())
 }
 fn choices(handle: &AppHandle) -> Result<Vec<Choice>> {
     let binding = |n| Binding {

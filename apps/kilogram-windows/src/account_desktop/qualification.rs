@@ -933,6 +933,7 @@ impl AccountDesktopApp {
         }
         snapshot["group_selection"] = json!(self.groups.selected);
         snapshot["reading"] = self.reading.qualification_view();
+        snapshot["search"] = self.search.qualification_view();
         snapshot["modeled_reading_observation"] = json!(q.reading_observation());
         snapshot["groups"] = json!(self.handle.as_ref().and_then(AppHandle::groups));
         snapshot["group_drafts"] = json!(view.composers.iter().flat_map(|snapshot| &snapshot.groups).map(|draft| json!({

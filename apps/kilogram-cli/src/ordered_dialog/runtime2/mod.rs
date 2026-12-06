@@ -53,6 +53,7 @@ mod policy;
 mod public_import;
 mod resources;
 mod revisions;
+pub(crate) mod search;
 pub mod runtime;
 mod timing;
 pub(super) mod window;

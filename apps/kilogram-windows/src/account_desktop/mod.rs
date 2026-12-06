@@ -39,6 +39,7 @@ mod revisions;
 mod draft_persistence;
 mod workspace;
 mod reading;
+mod search;
 use draft_persistence::DraftAction;
 
 pub(crate) struct Options {
@@ -279,6 +280,7 @@ pub(crate) struct AccountDesktopApp {
     unbound: Draft,
     history: BTreeMap<String, History>,
     reading: reading::ReadingUi,
+    search: search::SearchUi,
     pending: BTreeMap<String, SendPresentation>,
     contact_rects: Vec<(egui::Rect, egui::LayerId, ChoiceRef)>,
     displayed_contacts: Vec<String>,
@@ -415,6 +417,7 @@ impl AccountDesktopApp {
             unbound: Draft::default(),
             history: BTreeMap::new(),
             reading: reading::ReadingUi::default(),
+            search: search::SearchUi::default(),
             pending: BTreeMap::new(),
             contact_rects: Vec::new(),
             displayed_contacts: Vec::new(),
@@ -643,7 +646,9 @@ impl AccountDesktopApp {
         self.close_prompt = false;
         self.secret = None;
         self.add_invite.zeroize();
+        self.search = search::SearchUi::default();
         if let Some(handle) = &self.handle {
+            handle.search_select(None);
             if self.draft_explicit_unsaved {
                 handle.begin_close_without_draft_guarantee();
             } else {
@@ -1252,7 +1257,7 @@ impl AccountDesktopApp {
             } else {
                 "Личная переписка"
             };
-            let (setup, details_button) = workspace::header(
+            let (setup, details_button, search_button) = workspace::header(
                 ui, &safe(&contact.label), kind,
                 contact.conversation_label(conversation, view.network_waiting), self.details_open,
             );
@@ -1261,6 +1266,7 @@ impl AccountDesktopApp {
             if details_button.clicked() {
                 self.details_open = !self.details_open;
             }
+            self.search_header(ui, search_button);
             let mut details = self.details_open;
             let close_details = workspace::details(ui.ctx(), &safe(&contact.label), &mut details, |ui| {
                 ui.small("История доступна локально. Доставка на устройство не означает прочтение.");
@@ -1362,11 +1368,25 @@ impl AccountDesktopApp {
                 });
             }
             self.reading_controls(ui);
+            self.search_panel(ui);
+            let revision_target = file_target.clone().map(RevisionSelection::Direct);
+            if self.search.results_shown() {
+                if let Some(target) = revision_target {
+                    self.revision_editor(ui.ctx(), view, &target, None);
+                }
+                return;
+            }
+            let preview = match self.search.daily_page() {
+                Some(kilogram_cli::peer_app::ReadingPage::Direct { rows, .. }) =>
+                    Some(rows.iter().cloned().collect::<VecDeque<_>>()),
+                _ => None,
+            };
             let history=self.history.entry(key.clone()).or_default();
             if conversation.history_ready && !history.loaded && !history.loading && history.problem.is_none() {
                 if let Some(handle)=&self.handle {match handle.history(&conversation.choice,None){Ok(())=>history.loading=true,Err(e)=>history.problem=Some(e.to_string())}}
             }
             if conversation.installed && !conversation.history_ready && !history.loaded && history.problem.is_none() {ui.label("Подготавливаю локальную историю…");}
+            if preview.is_none() {
             if history.loading{ui.label("Загружаю проверенную историю…");}
             if let Some(problem)=&history.problem{
                 ui.colored_label(ui.visuals().warn_fg_color,"История ещё не подтверждена. Сообщения и прежняя позиция сохранены.");
@@ -1381,15 +1401,21 @@ impl AccountDesktopApp {
                 if first.clicked() && let Some(handle)=&self.handle{match handle.history(&conversation.choice,None){Ok(())=>{self.reading.normal_history();history.loading=true;history.reset_on_page=true;},Err(e)=>history.problem=Some(e.to_string())}}
             }
             if history.continuation.is_some(){let next=history_button(ui,"Следующая страница истории",&key,"next",history.last_query,!history.loading && !self.reading.busy());qualify_widget!(self,"history-next",next);if next.clicked(){if let Some(handle)=&self.handle{match handle.history(&conversation.choice,history.continuation.as_ref()){Ok(())=>{self.reading.normal_history();history.loading=true;},Err(e)=>history.problem=Some(e.to_string())}}}}
-            if self.reading.direct.is_some() && ui.add_enabled(!self.reading.busy(), egui::Button::new("К последним").small()).clicked() { self.reading.normal_history(); }
-            let revision_target = file_target.clone().map(RevisionSelection::Direct);
+            if self.reading.direct.is_some() {
+                let latest = ui.add_enabled(!self.reading.busy(), egui::Button::new("К последним").small());
+                qualify_widget!(self, "history-return-latest", latest);
+                if latest.clicked() { self.reading.normal_history(); }
+            }
+            }
             let mut revision_row = None;
             let mut revision_offer = None;
             let verified_end = history.loaded && history.continuation.is_none();
             self.reading.resume_verified_direct_end(&history.rows);
             let parked = self.reading.direct.clone();
-            let displayed = parked.as_deref().unwrap_or(&history.rows);
-            let out = history_scroller(&key,ui.available_height(), self.reading.stick_to_end(verified_end)).show(ui,|ui|{
+            let displayed = preview.as_ref().or(parked.as_deref()).unwrap_or(&history.rows);
+            let search_serial = self.search.preview().map(|preview| preview.serial);
+            let scroll_id = search_serial.map_or_else(|| key.clone(), |serial| format!("search-{key}-{serial}"));
+            let out = history_scroller(&scroll_id,ui.available_height(), preview.is_none() && self.reading.stick_to_end(verified_end)).show(ui,|ui|{
                 for row in displayed {
                     workspace::bubble(ui, !row.incoming, |ui| {
                         if let Some(file)=&row.attachment {
@@ -1398,6 +1424,7 @@ impl AccountDesktopApp {
                                     ui.set_max_width(ui.available_width().min(520.0));
                                     ui.horizontal_wrapped(|ui| {
                                         let name = ui.add(egui::Label::new(safe(&file.name)).wrap());
+                                        let name = self.search.highlight(ui, name, row.reading_point);
                                         self.reading.visible(ui, &name, row.reading_point);
                                         let _ = &name;
                                         #[cfg(debug_assertions)]
@@ -1461,6 +1488,7 @@ impl AccountDesktopApp {
                             revision_offer = self.revisions.shown_offer(&row.event_id, row.edit.as_ref(), text);
                         }
                         let response=history_message(ui,text);
+                        let response=self.search.highlight(ui, response, row.reading_point);
                         self.reading.visible(ui, &response, row.reading_point);
                         let _=&response;
                         #[cfg(debug_assertions)]
@@ -1473,6 +1501,7 @@ impl AccountDesktopApp {
                         ) { revision_row = Some(action); }
                     });
                 }
+                if preview.is_none() {
                 for pending in view.pending.iter().filter(|p|p.reference.context_key()==key && !history.rows.iter().any(|r|r.request_id==p.reference.request_id())) {
                     workspace::bubble(ui,true,|ui|{history_message(ui,pending.text.as_str());ui.small("Сохранено на этом устройстве; проверяю доставку");});
                 }
@@ -1485,8 +1514,11 @@ impl AccountDesktopApp {
                         ui.small("Исходный текст сохранён в этом окне; результат отправки ещё проверяется");
                     });
                 }
+                }
             });
-            self.reading.direct_scroll(&out, verified_end, displayed);
+            if preview.is_none() {
+                self.reading.direct_scroll(&out, verified_end, displayed);
+            }
             if let Some(target) = revision_target {
                 if let Some(action) = revision_row {
                     self.revision_row(&target, action, &format!("Личная переписка · {}", contact.label),
@@ -2017,6 +2049,7 @@ impl eframe::App for AccountDesktopApp {
                 )
             });
         }
+        self.search_ingress(ctx, input, editing_frozen);
         let focused = ctx.memory(|m| m.focused());
         let prior_editor = self.last_editor.clone().filter(|key| {
             !editing_frozen
@@ -2257,6 +2290,7 @@ impl AccountDesktopApp {
                         self.send_key = false;
                     }
                     self.reading_begin(view);
+                    self.search_begin_frame(ctx);
                     if self.groups.selected.is_some() {
                         self.group_chat(ctx, view);
                     } else {

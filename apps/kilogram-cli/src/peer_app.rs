@@ -8,6 +8,7 @@ pub use crate::peer_chat::desktop::{
     GroupAction, GroupCard, GroupDelivery, GroupExport, GroupFile, GroupFileAction, GroupIdentity, GroupImport, GroupInvitation, GroupMember, GroupPage, GroupPhase, GroupRoute, GroupRow, GroupsView, PresentedGroup,
     MessageVersion, RevisionAction, RevisionSelection, VersionPage,
     ReadingPage, ReadingRoomProjection, ReadingSelection, ReadingView,
+    SearchPreview, SearchProgress, SearchView,
     ScopedUpgradeAction, ScopedUpgradeView, ScopedInviteAction, ScopedInviteView, ScopedLink, ScopedRecoveryStatus,
     ScopedAdvanceAction, ScopedAdvanceView,
     ScopedDisclosureAction, ScopedDisclosureChoice, ScopedDisclosureEntry, ScopedDisclosureView,
