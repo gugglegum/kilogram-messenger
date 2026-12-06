@@ -136,7 +136,7 @@ fn unicode_long_editor_and_history_keep_real_wheel_scroll_and_controls() -> Resu
                             draft.edit(ui, id);
                         } else {
                             let output =
-                                history_scroller("unicode-history", 260.0).show(ui, |ui| {
+                                history_scroller("unicode-history", 260.0, true).show(ui, |ui| {
                                     history_message(ui, &text);
                                 });
                             scroll_id = Some(output.id);

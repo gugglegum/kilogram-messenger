@@ -40,6 +40,11 @@ enum Command {
     InitializeRevisions { token: String },
     ScopedIdentityLayout,
     InitializeScopedIdentity { token: String },
+    ReadingLayout,
+    InitializeReading { token: String },
+    ReadingOverview { targets: Vec<db::reading::Target>, expanded: Option<db::reading::Target> },
+    ReadingMark { operation: String, mark: db::reading::Mark },
+    ReadingOpen { target: db::reading::Target, binding: u64, point: db::reading::Point },
     PrepareScopedPair {
         generation: u64,
         operation: String,
@@ -107,6 +112,7 @@ enum Command {
     },
     Groups,
     GroupHistory { group: String, before: Option<String> },
+    GroupHistoryAfter { group: String, after: db::groups::Position },
     GroupRevision { group: String, head: kilogram_protocol::groups_v1::Head, revision: kilogram_protocol::revisions_v1::Revision },
     GroupRevisionStatus { group: String, revision: kilogram_protocol::revisions_v1::Revision },
     GroupRevisionCancel { group: String, revision: kilogram_protocol::revisions_v1::Revision },
@@ -657,6 +663,51 @@ fn execute(
             }
             group_layout_json(owner.repository.scoped_identity_layout()?)
         }
+        Command::ReadingLayout => group_layout_json(owner.repository.reading_layout()?),
+        Command::InitializeReading { token } => {
+            ensure!(!owner.account_network_requested, "Reading conversion at account startup only");
+            let header = Profile::read_header(&doc.home)?.reading.context("Missing reading initialization")?;
+            ensure!(!header.ready && header.token == token, "Exact reading initialization token");
+            let upgrade = groups_upgrade(&header)?;
+            if owner.repository.reading_layout()?.upgrade.as_ref() != Some(&upgrade) {
+                commit_pair(owner, &token, Some(header.source_generation), db::AccountOperation::InitializeReading(upgrade))?;
+            }
+            group_layout_json(owner.repository.reading_layout()?)
+        }
+        Command::ReadingOverview { targets, expanded } => {
+            ensure!(targets.iter().collect::<std::collections::BTreeSet<_>>().len() == targets.len(), "Duplicate reading targets");
+            Ok(json!(owner.repository.reading_summaries(&targets, expanded)?))
+        }
+        Command::ReadingMark { operation, mark } => {
+            let target = mark.target;
+            let generation = owner.repository.generation();
+            let result = owner.repository.account_commit(generation, parse_id(&operation)?,
+                db::AccountOperation::Reading(mark), &mut || Ok(()));
+            if owner.repository.requires_reopen() {
+                owner.needs_reopen = true;
+            }
+            result?;
+            Ok(json!(owner.repository.reading_summaries(&[target], Some(target))?.pop().flatten()))
+        }
+        Command::ReadingOpen { target, binding, point } => {
+            match target {
+                db::reading::Target::Direct(target_ref) => {
+                    let cursor = owner.repository.reading_point(target, binding, point)?.context("Reading position")?;
+                    let c = owner.repository.resolve_context(target_ref)?.ordinal();
+                    let target = ContextRef3 { relationship: hex(&target_ref.relationship), context: hex(&target_ref.context) };
+                    let mut page = history_response(owner, c, &target, Some(&cursor), 1, true)?;
+                    let completed = db::HistoryCursor::from_base64(page["cursor"].as_str().context("Reading page cursor")?)?;
+                    let follow = owner.repository.history_position(c, Some(&completed))?;
+                    page["at_end"] = json!(follow.next == follow.frontiers);
+                    Ok(page)
+                }
+                db::reading::Target::Room(id) => {
+                    owner.repository.reading_point(target, binding, point)?;
+                    let db::reading::Point::Room(position) = point else { anyhow::bail!("Reading position") };
+                    owner.group_page_around(id, position)
+                }
+            }
+        }
         Command::ScopedCutoverStatus { target } => {
             let target = reference(&target)?;
             let Some(status) = owner.repository.scoped_cutover_read(target)? else {
@@ -770,6 +821,7 @@ fn execute(
         Command::ScopedRecoveryStatus { request } => owner.scoped_recovery_status(parse_id(&request)?),
         Command::Groups => owner.group_view(),
         Command::GroupHistory { group, before } => owner.group_page(parse_id(&group)?, before.as_deref().map(parse_id).transpose()?),
+        Command::GroupHistoryAfter { group, after } => owner.group_page_after(parse_id(&group)?, after),
         Command::GroupRevision { group, head, revision } => {
             let event = owner.send_group_revision(parse_id(&group)?, head, revision)?;
             Ok(json!({"state":"event","event":hex(&event)}))
@@ -969,6 +1021,11 @@ fn execute(
         }
         Command::NetworkStart => {
             let profile = Profile::read_header(&doc.home)?;
+            match (profile.reading.as_ref(), owner.repository.reading_layout().ok().and_then(|layout| layout.upgrade)) {
+                (Some(reading), Some(marker)) => ensure!(reading.ready && groups_upgrade(reading)? == marker, "Reading profile has not reached Ready"),
+                (None, None) => (),
+                _ => anyhow::bail!("Reading profile/DB fence mismatch"),
+            }
             match (profile.scoped_identity.as_ref(), owner.repository.scoped_identity_layout().ok().and_then(|layout| layout.upgrade)) {
                 (Some(scoped), Some(marker)) => ensure!(scoped.ready && groups_upgrade(scoped)? == marker, "Scoped identity profile has not reached Ready"),
                 (None, None) => (),
@@ -1545,6 +1602,7 @@ fn history_response(owner: &mut owner::Owner2, c: u8, target: &ContextRef3,
                 row = original;
             }
             if !seen.insert(row.id) { continue; }
+            let reading_point = (!update).then(|| page.reading_points.iter().find(|point| point.event == row.id)).flatten();
             let version = if revisable && row.attachment.is_none() {
                 owner.direct_version_projection(c, row.id)?
             } else { Json::Null };
@@ -1559,6 +1617,7 @@ fn history_response(owner: &mut owner::Owner2, c: u8, target: &ContextRef3,
             if let Some(digest) = digest { value["original_digest"] = json!(digest); }
             if let Some(snapshot) = &snapshot { value["projection_generation"] = json!(snapshot.root_generation); }
             if update { value["projection_update"] = json!(true); }
+            if let Some(point) = reading_point { value["reading_point"] = json!(db::reading::Point::Direct(*point)); }
             rows.push(value);
         }
         let response = json!({"items":rows,"cursor":page.cursor.to_base64(),"finished":page.finished,

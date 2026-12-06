@@ -431,6 +431,19 @@ class Fixture:
         author, reader, left, right = (self.start(name) for name in ("A", "B", "C", "D"))
         SCOPED["fresh_pair"](author, reader, "B", "A")
         SCOPED["fresh_pair"](left, right, "D отдельно", "C отдельно для D")
+        # Start the measurement at the live end. Fresh pairing sends one
+        # ordinary onboarding message to each reader before the workload.
+        for window in (reader, right):
+            if "reading" in window.inspect():
+                confirmed = window.wait(lambda view: (shown := view["reading"]["selected"])
+                                        and shown["exact_count"] == 1 and not view["reading"]["pending"], 35)
+                if confirmed["reading"]["position"] is None:
+                    window.click("reading-open")
+                    window.wait(lambda view: view["reading"]["position"] is not None
+                                and not view["reading"]["pending"], 35)
+                window.click("reading-mark")
+                window.wait(lambda view: (shown := view["reading"]["selected"])
+                            and shown["exact_count"] == 0 and not view["reading"]["pending"], 35)
         group = self.create_room(author, reader, channel=False)
         channel = self.create_room(author, reader, channel=True)
         metrics = SCOPED["scope_load"](author, reader, left, right, group, channel, self.out)

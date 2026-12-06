@@ -20,6 +20,10 @@ pub(super) struct GroupUi {
 }
 
 impl GroupUi {
+    pub(super) fn reading_uncovered(&self) -> bool {
+        self.title.is_none() && self.confirmation.is_none() && self.archive_confirmation.is_none() && self.export.is_none()
+    }
+
     pub(super) fn reset_selection(&mut self) {
         self.selected = None;
         self.confirmation = None;
@@ -175,10 +179,13 @@ impl AccountDesktopApp {
             }
             for card in cards {
                 let width = ui.available_width();
+                let badge = kilogram_runtime_ipc::ordered2::id(&card.id).ok().map_or_else(String::new, |id|
+                    self.reading.badge([ReadingTarget::Room(id)]));
+                let title = if badge.is_empty() { safe(&card.title) } else { format!("{}  · {badge}", safe(&card.title)) };
                 let open = ui.add_enabled(
                     !self.closing && !self.close_prompt,
                     workspace::navigation_row(
-                        &safe(&card.title), self.groups.selected.as_ref() == Some(&card.id), width),
+                        &title, self.groups.selected.as_ref() == Some(&card.id), width),
                 );
                 qualify_widget!(self, format!("group-open:{}", card.id), open);
                 if open.clicked()
@@ -354,16 +361,20 @@ impl AccountDesktopApp {
             });
             let revision_target = RevisionSelection::Group(shown.clone());
             let mut revision_offer = None;
-            if let Some(page) = groups.page.filter(|page| page.id == id && page.head == card.head) {
+            self.reading_controls(ui);
+            self.reload_room_reading_position(card);
+            self.refresh_parked_room(card);
+            let parked = self.reading.room.clone().filter(|page| page.id == id && page.head == card.head);
+            if let Some(page) = parked.or_else(|| groups.page.filter(|page| page.id == id && page.head == card.head)) {
                 ui.horizontal(|ui| {
-                    if let Some(cursor) = page.older {
-                        let button = ui.add_enabled(enabled, egui::Button::new("Раньше"));
-                        if button.clicked() { self.submit_group(&shown, GroupAction::Older(cursor)); }
+                    if let Some(cursor) = &page.older {
+                        let button = ui.add_enabled(enabled && !self.reading.busy(), egui::Button::new("Раньше"));
+                        if button.clicked() { self.reading.normal_history(); self.submit_group(&shown, GroupAction::Older(cursor.clone())); }
                     }
-                    if ui.button("Последние").clicked() { self.submit_group(&shown, GroupAction::Latest); }
+                    if ui.add_enabled(!self.reading.busy(), egui::Button::new("Последние")).clicked() { self.reading.normal_history(); self.submit_group(&shown, GroupAction::Latest); }
                 });
-                history_scroller(&id, ui.available_height()).show(ui, |ui| {
-                        for row in page.rows {
+                let out = history_scroller(&id, ui.available_height(), self.reading.stick_to_end(page.newer.is_none())).show(ui, |ui| {
+                        for row in &page.rows {
                             workspace::group_bubble(ui, row.origin, |ui| {
                                 let author = if row.origin == GroupHistoryOrigin::Own {
                                     "Вы".to_owned()
@@ -381,13 +392,14 @@ impl AccountDesktopApp {
                                 ui.add(egui::Label::new(egui::RichText::new(author).small().strong()).truncate())
                                     .on_hover_text(&row.author);
                                 if let Some(file) = &row.file {
-                                    self.group_file_row(ui, view, &shown, &row.id, file, enabled);
+                                    self.group_file_row(ui, view, &shown, &row.id, file, enabled, row.reading_point);
                                 } else {
                                     let text = revisions::visible_text(&row.text, row.version.as_ref());
                                     if revision_offer.is_none() {
                                         revision_offer = self.revisions.shown_offer(&row.id, row.edit.as_ref(), text);
                                     }
                                     let response = history_message(ui, text);
+                                    self.reading.visible(ui, &response, row.reading_point);
                                     qualify_widget!(self, format!("group-row:{}", row.id), response);
                                     #[cfg(debug_assertions)]
                                     if let Some(q) = &mut self.qualification {
@@ -411,7 +423,7 @@ impl AccountDesktopApp {
                                     }
                                 }
                                 if row.waiting { ui.small("Ждём предыдущие сообщения"); }
-                                for delivery in row.delivery {
+                                for delivery in &row.delivery {
                                     let status = match delivery.state {
                                         kilogram_cli::peer_app::GroupDeliveryState::Queued => "В очереди",
                                         kilogram_cli::peer_app::GroupDeliveryState::AwaitingParent => "Ждём предыдущие сообщения",
@@ -425,6 +437,7 @@ impl AccountDesktopApp {
                             });
                         }
                     });
+                self.reading.room_scroll(&out, &page);
             }
             self.revision_editor(ui.ctx(), view, &revision_target, revision_offer.as_ref());
         });

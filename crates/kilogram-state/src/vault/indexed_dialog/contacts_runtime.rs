@@ -137,6 +137,8 @@ pub enum AccountOperation {
     ScopedCounterFixture { context: u8, expected: u64 },
     #[cfg(all(feature = "verification-scoped-fixture", debug_assertions))]
     ScopedQuotaFixture { context: u8, reserve: bool },
+    InitializeReading(groups::GroupsUpgrade),
+    Reading(reading::Mark),
 }
 #[derive(Clone, Serialize)]
 pub enum RelationshipTransition {
@@ -245,14 +247,14 @@ impl RuntimeRepository {
     }
 
     pub fn scoped_pairs(&self) -> Result<Vec<super::ScopedPairSummary>> {
-        if self.store.root.layout != RootLayout::RuntimeScoped14 {
+        if !self.store.root.layout.scoped() {
             return Ok(Vec::new());
         }
         self.read_groups(|work| work.scoped_pairs())
     }
 
     pub fn retired_scoped_cutover(&self, target: contacts::ContextRef) -> Result<Option<super::ScopedRetiredCutover>> {
-        if self.store.root.layout != RootLayout::RuntimeScoped14 {
+        if !self.store.root.layout.scoped() {
             return Ok(None);
         }
         self.read_groups(|work| work.retired_cutover(target))
@@ -297,7 +299,7 @@ impl RuntimeRepository {
     }
 
     pub fn legacy_originals_closed(&self, c: u8, role: u8) -> Result<bool> {
-        if self.store.root.layout != RootLayout::RuntimeScoped14
+        if !self.store.root.layout.scoped()
             || scoped_contacts::ScopedSlot::from_tag(c).is_some()
         {
             return Ok(false);
@@ -306,7 +308,7 @@ impl RuntimeRepository {
     }
 
     pub fn scoped_cutover_read(&self, target: contacts::ContextRef) -> Result<Option<super::ScopedCutoverRead>> {
-        if self.store.root.layout != RootLayout::RuntimeScoped14 {
+        if !self.store.root.layout.scoped() {
             self.resolve_context(target)?;
             return Ok(None);
         }
@@ -744,10 +746,21 @@ impl<
         Ok(())
     }
     pub(super) fn account_check(&mut self, op: &AccountOperation, retry: bool) -> Result<()> {
+        if let AccountOperation::InitializeReading(upgrade) = op {
+            let contacts = self.root.contacts.as_ref().ok_or(Error::UnsupportedRuntimeProfile)?;
+            return if if retry {
+                self.root.layout.reading() && contacts.reading_upgrade.as_ref() == Some(upgrade)
+            } else {
+                self.root.layout == RootLayout::RuntimeScoped14
+                    && upgrade.source_generation == self.root.generation
+                    && upgrade.source_digest == *blake3::hash(&self.root.encode()).as_bytes()
+                    && upgrade.token != [0; 32]
+            } { Ok(()) } else { Err(Error::Conflict) };
+        }
         if let AccountOperation::InitializeScopedIdentity(upgrade) = op {
             let contacts = self.root.contacts.as_ref().ok_or(Error::UnsupportedRuntimeProfile)?;
             let valid = if retry {
-                self.root.layout == RootLayout::RuntimeScoped14
+                self.root.layout.scoped()
                     && contacts.scoped_upgrade.as_ref() == Some(upgrade)
             } else {
                 self.root.layout == RootLayout::RuntimeRevisions13
@@ -781,7 +794,9 @@ impl<
             return Ok(());
         }
         match op {
-            AccountOperation::InitializeAttachments(_) | AccountOperation::InitializeScopedIdentity(_) => Err(Error::Conflict),
+            AccountOperation::InitializeAttachments(_) | AccountOperation::InitializeScopedIdentity(_)
+            | AccountOperation::InitializeReading(_) => Err(Error::Conflict),
+            AccountOperation::Reading(mark) => self.reading_validate(mark),
             AccountOperation::PrepareScopedPair(candidate, keys) => self.check_scoped_prepare(candidate, keys),
             AccountOperation::RecordScopedCutover { card, slot, decision, wall } => {
                 self.check_scoped_decision(*card, *slot, decision, *wall)
@@ -1111,6 +1126,12 @@ impl<
                 self.root.layout = RootLayout::RuntimeRevisions13;
                 Ok(())
             }
+            AccountOperation::InitializeReading(upgrade) => {
+                self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?.reading_upgrade = Some(upgrade);
+                self.root.layout = RootLayout::RuntimeReading15;
+                self.initialize_reading()
+            }
+            AccountOperation::Reading(mark) => self.reading_apply(mark),
             AccountOperation::InitializeScopedIdentity(upgrade) => {
                 let contacts = self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?;
                 contacts.scoped_upgrade = Some(upgrade);
@@ -1311,6 +1332,7 @@ impl<
                         p.relationships.pop();
                         p.directory.relationships.pop();
                         for c in index * 2..index * 2 + 2 {
+                            self.reading_release_direct(c as u8)?;
                             if c < 2 {
                                 self.root.ledger[c] = credits::Ledger::migration_unfunded(0);
                             } else {

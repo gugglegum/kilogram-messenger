@@ -604,6 +604,7 @@ pub(super) async fn run(
             prepare_revisions(&host.client, &mut profile, host.composer()?).await?;
             if composer_available || profile.header.scoped_identity.is_some() {
                 prepare_scoped_identity(&host.client, &mut profile).await?;
+                prepare_reading(&host.client, &mut profile).await?;
                 host.scoped_enabled.store(true, Ordering::Release);
             }
         }
@@ -832,17 +833,43 @@ async fn prepare_scoped_identity(client: &Client3, profile: &mut Profile) -> Res
         return Ok(());
     }
     #[cfg(debug_assertions)]
-    interrupt_scoped_setup(profile, "profile-written")?;
+    interrupt_account_upgrade(profile, "KILOGRAM_TEST_SCOPED_INIT_STOP", "scoped", "profile-written")?;
     let completed = client.command(json!({"op":"initialize-scoped-identity","token":pending.token})).await?;
     ensure!(completed["upgrade"] == expected, "Scoped identity initialization readback mismatch");
     #[cfg(debug_assertions)]
-    interrupt_scoped_setup(profile, "vault-written")?;
+    interrupt_account_upgrade(profile, "KILOGRAM_TEST_SCOPED_INIT_STOP", "scoped", "vault-written")?;
     profile.finish_scoped_identity(&pending)
 }
 
+async fn prepare_reading(client: &Client3, profile: &mut Profile) -> Result<()> {
+    let layout = client.command(json!({"op":"reading-layout"})).await?;
+    let pending = match profile.header.reading.clone() {
+        Some(header) => header,
+        None => {
+            ensure!(layout["upgrade"].is_null(), "Missing reading profile fence");
+            profile.begin_reading(
+                layout["generation"].as_u64().context("Reading predecessor generation")?,
+                layout["digest"].as_str().context("Reading predecessor digest")?.to_owned(),
+            )?
+        }
+    };
+    let expected = json!({"source_generation":pending.source_generation,"source_digest":pending.source_digest,"token":pending.token});
+    if pending.ready {
+        ensure!(layout["upgrade"] == expected, "Reading profile/DB fence mismatch");
+        return Ok(());
+    }
+    #[cfg(debug_assertions)]
+    interrupt_account_upgrade(profile, "KILOGRAM_TEST_READING_INIT_STOP", "reading", "profile-written")?;
+    let completed = client.command(json!({"op":"initialize-reading","token":pending.token})).await?;
+    ensure!(completed["upgrade"] == expected, "Reading initialization readback mismatch");
+    #[cfg(debug_assertions)]
+    interrupt_account_upgrade(profile, "KILOGRAM_TEST_READING_INIT_STOP", "reading", "vault-written")?;
+    profile.finish_reading(&pending)
+}
+
 #[cfg(debug_assertions)]
-fn interrupt_scoped_setup(profile: &Profile, boundary: &str) -> Result<()> {
-    if !std::env::var("KILOGRAM_TEST_SCOPED_INIT_STOP").is_ok_and(|value| value == boundary)
+fn interrupt_account_upgrade(profile: &Profile, variable: &str, exercise: &str, boundary: &str) -> Result<()> {
+    if !std::env::var(variable).is_ok_and(|value| value == boundary)
         || !std::env::var("KILOGRAM_GUI_QUALIFICATION").is_ok_and(|value| value == "1")
     {
         return Ok(());
@@ -856,5 +883,5 @@ fn interrupt_scoped_setup(profile: &Profile, boundary: &str) -> Result<()> {
         && relative.components().next().is_some_and(|part|
             part.as_os_str().to_string_lossy().starts_with("gui-public-")),
         "Disposable scoped setup fixture required");
-    anyhow::bail!("Controlled scoped initialization interruption: {boundary}");
+    anyhow::bail!("Controlled {exercise} initialization interruption: {boundary}");
 }

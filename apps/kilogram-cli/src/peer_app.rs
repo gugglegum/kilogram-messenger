@@ -7,6 +7,7 @@ pub use crate::peer_chat::desktop::{
     SendState, SendUpdate, TargetOffer,
     GroupAction, GroupCard, GroupDelivery, GroupExport, GroupFile, GroupFileAction, GroupIdentity, GroupImport, GroupInvitation, GroupMember, GroupPage, GroupPhase, GroupRoute, GroupRow, GroupsView, PresentedGroup,
     MessageVersion, RevisionAction, RevisionSelection, VersionPage,
+    ReadingPage, ReadingRoomProjection, ReadingSelection, ReadingView,
     ScopedUpgradeAction, ScopedUpgradeView, ScopedInviteAction, ScopedInviteView, ScopedLink, ScopedRecoveryStatus,
     ScopedAdvanceAction, ScopedAdvanceView,
     ScopedDisclosureAction, ScopedDisclosureChoice, ScopedDisclosureEntry, ScopedDisclosureView,
@@ -16,6 +17,8 @@ use anyhow::{Result, ensure};
 pub use kilogram_protocol::groups_v1::Delivery as GroupDeliveryState;
 pub use kilogram_state::indexed_dialog::revisions::HistoryDisposition;
 pub use kilogram_state::indexed_dialog::groups::HistoryOrigin as GroupHistoryOrigin;
+pub use kilogram_state::indexed_dialog::reading::{Change as ReadingChange, Point as ReadingPoint,
+    Summary as ReadingSummary, Target as ReadingTarget};
 pub use kilogram_first_dialog::composer::{
     ContextBinding as DraftContext, Slot as DraftSlot, Snapshot as DraftSnapshot,
     Stamp as DraftStamp, Ticket as DraftTicket,

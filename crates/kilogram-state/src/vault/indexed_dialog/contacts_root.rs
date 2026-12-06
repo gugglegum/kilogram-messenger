@@ -11,6 +11,7 @@ const HEADER_GROUP_FILES: &[u8; 11] = b"\x0bKGOD2GF\0\x00\x01";
 const HEADER_CHANNELS: &[u8; 11] = b"\x0cKGOD2CH\0\x00\x01";
 const HEADER_REVISIONS: &[u8; 11] = b"\x0dKGOD2RV\0\x00\x01";
 const HEADER_SCOPED: &[u8; 11] = b"\x0eKGOD2SI\0\x00\x01";
+const HEADER_READING: &[u8; 11] = b"\x0fKGOD2RD\0\x00\x01";
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct ContactsRoot {
@@ -29,6 +30,7 @@ pub(super) struct ContactsRoot {
     pub revision_upgrade: Option<groups::GroupsUpgrade>,
     pub scoped_upgrade: Option<groups::GroupsUpgrade>,
     pub scoped: Option<Box<scoped_contacts::ScopedDirectory>>,
+    pub reading_upgrade: Option<groups::GroupsUpgrade>,
 }
 impl ContactsRoot {
     pub fn empty(context_quotas: [u64; 2]) -> Self {
@@ -46,6 +48,7 @@ impl ContactsRoot {
             revision_upgrade: None,
             scoped_upgrade: None,
             scoped: None,
+            reading_upgrade: None,
         }
     }
 }
@@ -209,6 +212,7 @@ impl Root {
     pub(super) fn encode_contacts(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(16 * 1024));
         out.extend(match self.layout {
+            RootLayout::RuntimeReading15 => HEADER_READING,
             RootLayout::RuntimeScoped14 => HEADER_SCOPED,
             RootLayout::RuntimeRevisions13 => HEADER_REVISIONS,
             RootLayout::RuntimeChannels12 => HEADER_CHANNELS,
@@ -267,7 +271,7 @@ impl Root {
         out.extend((count as u16).to_be_bytes());
         for (slot, summary) in self.roots.iter().enumerate() {
             if *summary != Summary::default() {
-                if self.layout == RootLayout::RuntimeScoped14 {
+                if self.layout.scoped() {
                     out.extend((slot as u16).to_be_bytes());
                 } else {
                     out.push(slot as u8);
@@ -314,6 +318,11 @@ impl Root {
         if let Some(scoped) = &contacts.scoped {
             scoped.encode(&mut out);
         }
+        if let Some(upgrade) = &contacts.reading_upgrade {
+            out.extend(upgrade.source_generation.to_be_bytes());
+            out.extend(upgrade.source_digest);
+            out.extend(upgrade.token);
+        }
         out
     }
     pub(super) fn decode_contacts(raw: &[u8]) -> Result<Self> {
@@ -325,6 +334,7 @@ impl Root {
             raw if raw == HEADER_GROUP_FILES => RootLayout::RuntimeGroupFiles11,
             raw if raw == HEADER_CHANNELS => RootLayout::RuntimeChannels12,
             raw if raw == HEADER_REVISIONS => RootLayout::RuntimeRevisions13,
+            raw if raw == HEADER_READING => RootLayout::RuntimeReading15,
             raw if raw == HEADER_SCOPED => RootLayout::RuntimeScoped14,
             _ => return Err(Error::Integrity("contacts anchor version")),
         };
@@ -378,7 +388,7 @@ impl Root {
                 renewing,
             });
         }
-        let wide = layout == RootLayout::RuntimeScoped14;
+        let wide = layout.scoped();
         let roots_limit = if wide { ROOTS } else { types::CONTACT_ROOTS };
         let count = usize::from(r.u16()?);
         if count > roots_limit {
@@ -481,6 +491,15 @@ impl Root {
         } else {
             (None, None)
         };
+        let reading_upgrade = if layout.reading() {
+            let source_generation = r.u64()?;
+            if source_generation >= generation {
+                return Err(Error::Integrity("reading anchor predecessor"));
+            }
+            Some(groups::GroupsUpgrade { source_generation, source_digest: r.id()?, token: r.id()? })
+        } else {
+            None
+        };
         r.end()?;
         let result = Self {
             layout,
@@ -509,6 +528,7 @@ impl Root {
                 revision_upgrade,
                 scoped_upgrade,
                 scoped,
+                reading_upgrade,
             })),
         };
         result.check_contacts()?;
@@ -569,7 +589,7 @@ impl Root {
             return Err(Error::Integrity("attachment anchor conversion witness"));
         }
         extension.directory.validate()?;
-        if (self.layout == RootLayout::RuntimeScoped14) != extension.scoped_upgrade.is_some()
+        if self.layout.scoped() != extension.scoped_upgrade.is_some()
             || extension.scoped_upgrade.is_some() != extension.scoped.is_some()
             || extension.scoped_upgrade.as_ref().is_some_and(|upgrade| {
                 upgrade.source_generation == 0 || upgrade.source_generation > self.generation
@@ -580,6 +600,16 @@ impl Root {
             })
         {
             return Err(Error::Integrity("scoped anchor predecessor"));
+        }
+        if self.layout.reading() != extension.reading_upgrade.is_some()
+            || extension.reading_upgrade.as_ref().is_some_and(|upgrade| {
+                upgrade.source_generation > self.generation || upgrade.source_digest == [0; 32]
+                    || upgrade.token == [0; 32] || extension.scoped_upgrade.as_ref().is_none_or(|old| {
+                        old.source_generation >= upgrade.source_generation
+                    })
+            })
+        {
+            return Err(Error::Integrity("reading anchor predecessor"));
         }
         if let Some(scoped) = &extension.scoped {
             scoped.validate(&extension.directory)?;
@@ -615,10 +645,12 @@ impl Root {
             return Err(Error::Integrity("contacts metadata reserve/configuration"));
         }
         let attachment_capacity = if self.layout.supports_attachments() { attachments::CAPACITY as u64 + 1097 } else { 0 };
-        if self.roots[58].count != 1 + u64::from(attachment_capacity != 0)
+        let reading_slots = if self.layout.reading() { u64::from(reading::SLOTS) } else { 0 };
+        let reading_capacity = if self.layout.reading() { reading::PREPAID } else { 0 };
+        if self.roots[58].count != 1 + u64::from(attachment_capacity != 0) + reading_slots
             || self.roots[58].used[ACCOUNT_OWNER]
                 .checked_add(self.roots[58].reserved[ACCOUNT_OWNER])
-                != Some(contacts_runtime::ACCOUNT_BYTES as u64 + 1097 + attachment_capacity)
+                != Some(contacts_runtime::ACCOUNT_BYTES as u64 + 1097 + attachment_capacity + reading_capacity)
         {
             return Err(Error::Integrity("account catalogue prepaid root"));
         }

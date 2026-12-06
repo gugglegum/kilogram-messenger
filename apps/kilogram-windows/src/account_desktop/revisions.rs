@@ -55,6 +55,10 @@ impl RevisionUi {
 }
 
 impl RevisionUi {
+    pub(super) fn reading_uncovered(&self) -> bool {
+        (self.active.is_none() || self.hidden) && self.history.is_none() && self.retract.is_none()
+    }
+
     pub(super) fn shown_offer(&self, event: &str, edit: Option<&EditTarget>, text: &str) -> Option<RevisionOffer> {
         let target = edit.filter(|target| self.active.as_deref() == Some(event)
             || self.retract.as_ref().is_some_and(|preview| preview.message.target.original == target.original))?;

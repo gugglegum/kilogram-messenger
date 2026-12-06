@@ -443,6 +443,7 @@ pub struct HistoryRow {
     pub projection_generation: u64,
     pub projection_update: bool,
     pub original_digest: Option<String>,
+    pub reading_point: Option<kilogram_state::indexed_dialog::reading::Point>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]

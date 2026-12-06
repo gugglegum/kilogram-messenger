@@ -1367,6 +1367,7 @@ impl<
             };
             let mut p = Plan::new(c, Purpose::Init);
             p.protocol2 = true;
+            p.reading_view = Some(identity.view_id()?);
             p.put(identity_key(c)?, identity.encode()?)?;
             p.put(
                 heads_key(c)?,

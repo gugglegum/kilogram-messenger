@@ -38,6 +38,8 @@ struct Plan {
     allowed: BTreeSet<Key>,
     rows: Vec<RowClaim>,
     credits: Vec<CreditAction>,
+    reading_view: Option<Id>,
+    reading_points: Vec<reading::DirectPoint>,
 }
 impl Plan {
     fn new(context: u8, purpose: Purpose) -> Self {
@@ -49,6 +51,8 @@ impl Plan {
             allowed: BTreeSet::new(),
             rows: Vec::new(),
             credits: Vec::new(),
+            reading_view: None,
+            reading_points: Vec::new(),
         }
     }
     fn put(&mut self, key: Key, value: Vec<u8>) -> Result<()> {
@@ -395,6 +399,7 @@ impl<
                 tails: [None, None],
             };
             let mut plan = Plan::new(c, Purpose::Init);
+            plan.reading_view = Some(heads.view);
             plan.put(identity_key(c)?, identity.encode()?)?;
             plan.put(heads_key(c)?, heads.encode())?;
             return self.history_execute(plan);
@@ -598,6 +603,7 @@ impl<
             },
         );
         let mut staged = BTreeMap::<Id, Binding>::new();
+        p.reading_view = Some(heads.view);
         let mut frame_ids = Vec::new();
         let mut queue_start = 0;
         let epoch = self.scoped_active_boundary(c)?;
@@ -748,6 +754,9 @@ impl<
                 Origin::Peer
             };
             let scoped = self.scoped_author(c, &row.source)?;
+            if self.root.layout.reading() && matches!(origin, Origin::Peer) && row.revision.is_none() {
+                p.reading_points.push(reading::DirectPoint { event: id, role: binding.role, before: heads.frontiers });
+            }
             p.put(event_key, row.source)?;
             let binding_bytes = binding.encode()?;
             let projection = if let Some(revision) = &row.revision {
@@ -1145,6 +1154,13 @@ impl<
         }
         for action in p.credits {
             credits::apply(self, action)?;
+        }
+        if let Some(view) = p.reading_view {
+            if p.purpose == Purpose::Init {
+                self.reading_bind_direct(p.context, view, false)?;
+            } else {
+                self.reading_arrivals_direct(p.context, view, p.reading_points)?;
+            }
         }
         Ok(())
     }

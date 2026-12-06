@@ -24,6 +24,7 @@ pub(super) use writer::protocol2;
 
 #[derive(Clone, Debug)]
 pub struct HistoryPage {
+    pub reading_points: Vec<reading::DirectPoint>,
     pub view: Id,
     pub frontiers: [u64; 2],
     pub finished: bool,
@@ -273,6 +274,7 @@ impl IndexedDialogVault {
         }
         stats.max_candidates = candidates.iter().flatten().count();
         let mut items = Vec::with_capacity(limit);
+        let mut reading_points = Vec::new();
         // Covers cursor/view/frontiers and all envelope fields, including maximum integers.
         let mut json_bytes = 1024;
         while items.len() < limit && position.next != position.frontiers {
@@ -282,7 +284,8 @@ impl IndexedDialogVault {
                     .as_ref()
                     .ok_or(Error::Integrity("history candidate missing"))?
                     .row;
-                let bytes = super::history_codec::row_json_bytes(row)? + 1;
+                let bytes = super::history_codec::row_json_bytes(row)? + 1
+                    + if self.root.layout.reading() { 512 } else { 0 };
                 if json_bytes + bytes > cap {
                     break;
                 }
@@ -291,6 +294,13 @@ impl IndexedDialogVault {
             let candidate = candidates[selected]
                 .take()
                 .ok_or(Error::Integrity("history candidate missing"))?;
+            if self.root.layout.reading() && !candidate.row.revision {
+                reading_points.push(reading::DirectPoint {
+                    event: candidate.row.id,
+                    role: selected as u8,
+                    before: position.next,
+                });
+            }
             items.push(candidate.row);
             position.next[selected] = position.next[selected]
                 .checked_add(1)
@@ -330,6 +340,7 @@ impl IndexedDialogVault {
             finished: position.next == position.frontiers,
             cursor: cursor::seal(&self.crypto, &identity, &position)?,
             items,
+            reading_points,
             stats,
         };
         // No advanced cursor escapes before both actual response encodings fit.
@@ -474,6 +485,27 @@ impl<
             (None, None) => HistoryBody::Text(projection.text),
         };
         Ok(Some((binding, body)))
+    }
+
+    pub(super) fn reading_direct_cursor(&mut self, c: u8, point: reading::DirectPoint) -> Result<HistoryCursor> {
+        let (identity, heads) = self.history_view(c)?;
+        let role = usize::from(point.role);
+        if role >= 2 || point.before.contains(&0) {
+            return Err(Error::InvalidCursor);
+        }
+        let mut after = point.before;
+        after[role] = after[role].checked_add(1).ok_or(Error::InvalidCursor)?;
+        if after.into_iter().zip(heads.frontiers).any(|(required, current)| required > current) {
+            return Err(Error::SnapshotUnavailable);
+        }
+        let candidate = self.history_candidate(c, point.role, point.before[role], &heads.view, after)?;
+        if candidate.row.id != point.event || candidate.row.revision
+            || !kilogram_protocol::ordered_dialog_v2::is_user_event(candidate.binding.kind)
+            || !candidate.binding.parents.iter().all(|parent| parent.ordinal < point.before[usize::from(parent.role)])
+        {
+            return Err(Error::InvalidCursor);
+        }
+        cursor::seal(&self.crypto, &identity, &Position { frontiers: after, next: point.before })
     }
 
     pub(super) fn history_file(&mut self, c: u8, id: Id) -> Result<Option<HistoryAttachment>> {

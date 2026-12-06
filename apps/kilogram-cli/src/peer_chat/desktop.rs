@@ -25,6 +25,10 @@ pub(super) use groups::{GroupCommand, GroupEdit};
 mod revisions;
 pub use revisions::{RevisionAction, RevisionSelection, VersionPage};
 pub(super) use revisions::RevisionCommand;
+#[path = "desktop/reading.rs"]
+mod reading;
+pub use reading::{ReadingPage, ReadingRoomProjection, ReadingSelection, ReadingView};
+pub(super) use reading::ReadingWork;
 
 pub(in crate::peer_chat) struct Port {
     pub scope: Arc<()>,
@@ -40,6 +44,7 @@ pub(in crate::peer_chat) struct Port {
     files: Mutex<files::FilePort>,
     groups: Mutex<groups::GroupPort>,
     revisions: Mutex<revisions::RevisionPort>,
+    reading: Mutex<reading::ReadingPort>,
 }
 struct State {
     view: AccountView,
@@ -121,6 +126,7 @@ impl Port {
             files: Mutex::new(files::FilePort::default()),
             groups: Mutex::new(groups::GroupPort::default()),
             revisions: Mutex::new(revisions::RevisionPort::default()),
+            reading: Mutex::new(reading::ReadingPort::default()),
             state: Mutex::new(State {
                 next: 0,
                 presented_frame: 0,
@@ -1147,5 +1153,6 @@ fn history_row(value: &Value, role: u64) -> Result<HistoryRow> {
         projection_generation: value["projection_generation"].as_u64().unwrap_or(0),
         projection_update: value["projection_update"].as_bool().unwrap_or(false),
         original_digest: value["original_digest"].as_str().map(str::to_owned),
+        reading_point: serde_json::from_value(value["reading_point"].clone())?,
     })
 }

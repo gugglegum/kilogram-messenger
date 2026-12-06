@@ -705,7 +705,7 @@ impl<
             Namespace::Runtime | Namespace::RuntimeProfile
         ) || !matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14
+            RootLayout::Runtime6 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15
         ) {
             return Err(Error::Bound("runtime metadata purpose"));
         }

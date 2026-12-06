@@ -1,5 +1,5 @@
 use super::*;
-use crate::vault::indexed_dialog::{HistoryOperation, HistoryRepair, RootLayout, RuntimeContextSpec, RuntimeHead, RuntimeSelection};
+use crate::vault::indexed_dialog::{HistoryOperation, HistoryRepair, RuntimeContextSpec, RuntimeHead, RuntimeSelection};
 use kilogram_identity::{ScopedAdvanceFrontier, ScopedAuthorityAdvance, ScopedAuthorityFloor, ScopedIdentityScope, VerifiedScopedGrant};
 use kilogram_protocol::ordered_dialog_v2::{self as wire, ParsedConsent2, RootVerifiedCredential};
 
@@ -120,7 +120,7 @@ where
     V: ReadableTable<&'static [u8], &'static [u8]>,
 {
     fn advance_slot(&self, target: contacts::ContextRef) -> Result<ScopedSlot> {
-        if self.root.layout != RootLayout::RuntimeScoped14 {
+        if !self.root.layout.scoped() {
             return Err(Error::UnsupportedRuntimeProfile);
         }
         let lane = self.root.contacts.as_ref().and_then(|root| root.scoped.as_ref())

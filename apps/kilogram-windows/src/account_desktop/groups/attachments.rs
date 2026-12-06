@@ -78,8 +78,10 @@ impl AccountDesktopApp {
         event: &str,
         file: &GroupFile,
         enabled: bool,
+        reading_point: Option<ReadingPoint>,
     ) {
         let label = ui.label(format!("{} · {}", safe(&file.name), size_label(file.size)));
+        self.reading.visible(ui, &label, reading_point);
         qualify_widget!(self, format!("group-file:{event}"), label);
         let status = match file.status.as_str() {
             "downloading" => format!(

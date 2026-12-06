@@ -144,7 +144,7 @@ mod tests {
                                 ui.add(egui::TextEdit::multiline(&mut text).desired_rows(3));
                                 action = ui.button("Отправить").rect;
                             });
-                            history = history_scroller("test", ui.available_height()).show(ui, |ui| {
+                            history = history_scroller("test", ui.available_height(), true).show(ui, |ui| {
                                 bubble(ui, false, |ui| { incoming = history_message(ui, &body).rect; });
                                 bubble(ui, true, |ui| { outgoing = history_message(ui, &body).rect; });
                             }).inner_rect;

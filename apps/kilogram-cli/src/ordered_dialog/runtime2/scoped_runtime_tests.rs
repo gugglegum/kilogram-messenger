@@ -11,6 +11,8 @@ mod counters;
 #[cfg(feature = "verification-scoped-fixture")]
 #[path = "scoped_runtime_disclosure_tests.rs"]
 mod disclosure;
+#[path = "scoped_runtime_reading_tests.rs"]
+mod reading;
 
 struct TestRoot {
     root: AccountRootState,
@@ -421,6 +423,7 @@ async fn exercise_scoped_rooms(actors: &Accounts, slots: &[Vec<u8>]) -> Result<(
     let event = actors.handles[1].call(move |owner| owner.send_group(group, head, [183; 16], "Group scope".into())).await?;
     wait_room_message(&actors.handles[0], group, event).await?;
     wait_room_message(&actors.handles[2], group, event).await?;
+    reading::assert_room_marks(actors, group, event, 1, &[0, 2]).await?;
     let reader = add_scoped_member(actors, channel, slots[0][0], 1, 1).await.context("Scoped channel first reader")?;
     let other = add_scoped_member(actors, channel, slots[0][2], 2, 2).await.context("Scoped channel additional reader")?;
     let first = room_record(&actors.handles[1], channel, Phase::Active, 3).await?;
@@ -435,6 +438,7 @@ async fn exercise_scoped_rooms(actors: &Accounts, slots: &[Vec<u8>]) -> Result<(
     }).await?;
     wait_room_message(&actors.handles[1], channel, event).await?;
     wait_room_message(&actors.handles[2], channel, event).await?;
+    reading::assert_room_marks(actors, channel, event, 0, &[1, 2]).await?;
     actors.handles[0].call(move |owner| owner.exclude_group_member(group, head, member)).await?;
     let removed = room_record(&actors.handles[2], group, Phase::Removed, 3).await?;
     assert_eq!(removed.local.context("Old member retained")?.data.id, member);
@@ -449,6 +453,10 @@ async fn online_scoped_accounts(mesh: bool) -> Result<OnlineScoped> {
 }
 
 async fn online_scoped_accounts_with(mesh: bool, another_pair: bool) -> Result<OnlineScoped> {
+    online_scoped_accounts_config(mesh, another_pair, false).await
+}
+
+async fn online_scoped_accounts_config(mesh: bool, another_pair: bool, reading: bool) -> Result<OnlineScoped> {
     ensure!(!mesh || another_pair, "Mesh requires the other scoped pair");
     let dir = tempfile::tempdir()?;
     let route = kilogram_transport_iroh::ordered2::RouteConfig2 {
@@ -466,6 +474,11 @@ async fn online_scoped_accounts_with(mesh: bool, another_pair: bool) -> Result<O
     } else { Vec::new() };
     if mesh {
         install_pair(&mut b, &mut c, 1, 1, 110).context("Install scoped pair B/C")?;
+    }
+    if reading {
+        for (index, account) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
+            reading::initialize(&mut account.owner.repository, 230 + index as u8)?;
+        }
     }
     let mut owners = Vec::new();
     let mut endpoints = Vec::new();

@@ -119,6 +119,8 @@ pub struct GroupPage {
     pub revision: u64,
     pub rows: Vec<GroupRow>,
     pub older: Option<String>,
+    #[serde(default)]
+    pub newer: Option<kilogram_state::indexed_dialog::groups::Position>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -128,6 +130,8 @@ pub struct GroupRow {
     pub author: String,
     #[serde(default)]
     pub origin: kilogram_state::indexed_dialog::groups::HistoryOrigin,
+    #[serde(default)]
+    pub reading_point: Option<kilogram_state::indexed_dialog::reading::Point>,
     pub height: u32,
     pub waiting: bool,
     pub text: String,
@@ -331,6 +335,10 @@ pub(super) struct GroupPort {
 }
 
 impl GroupPort {
+    pub(super) fn reading_ids(&self) -> impl Iterator<Item = &str> {
+        self.view.groups.iter().map(|card| card.id.as_str())
+    }
+
     fn select(&mut self, id: Option<String>) -> Result<()> {
         self.generation = self
             .generation

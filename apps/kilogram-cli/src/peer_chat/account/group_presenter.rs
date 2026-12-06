@@ -1,7 +1,9 @@
 use super::*;
 use crate::ordered_dialog::runtime2::group_presenter_barrier;
-use crate::peer_chat::desktop::{GroupAction, GroupCommand, GroupEdit, GroupFileAction, GroupsView, PresentedGroup};
+use crate::peer_chat::desktop::{GroupAction, GroupCommand, GroupEdit, GroupFileAction, GroupsView, PresentedGroup,
+    ReadingPage, ReadingSelection, ReadingWork};
 use kilogram_first_dialog::composer::{GroupDraft, GroupIntent};
+use kilogram_state::indexed_dialog::reading::{Point as ReadingPoint, Summary as ReadingSummary, Target as ReadingTarget};
 
 pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
     let mut refresh = tokio::time::Instant::now();
@@ -18,11 +20,19 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
             }
         }
         if host.ui.stop.load(Ordering::Acquire) {
+            while let Some((id, selection, work)) = port.reading_work() {
+                if matches!(work, ReadingWork::Mark(_)) {
+                    port.reading_finish(id, selection, reading_action(&host, &port, selection, work).await);
+                }
+            }
             ensure!(
                 unsaved.is_empty(),
                 "Черновик группы остался в памяти при завершении"
             );
             return Ok(());
+        }
+        if let Some((id, selection, work)) = port.reading_work() {
+            port.reading_finish(id, selection, reading_action(&host, &port, selection, work).await);
         }
         let mut force = false;
         if let Some(action) = action {
@@ -103,6 +113,18 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
                     let _read = page(&host, &port, generation, &id, None).await;
                 }
             }
+            let (targets, selection) = port.reading_catalogue();
+            let summaries = host.client.command(json!({"op":"reading-overview","targets":targets,
+                "expanded":selection.map(|selection| selection.target)})).await.ok()
+                .and_then(|value| serde_json::from_value(value).ok()).unwrap_or_else(|| vec![None; targets.len()]);
+            port.reading_overview(targets, selection, summaries);
+            if let Some(request) = port.reading_projection_work()
+                && let Ok(value) = host.client.command(json!({"op":"reading-open","target":request.selection.target,
+                    "binding":request.binding,"point":request.through})).await
+                && let Ok(page) = serde_json::from_value::<crate::peer_chat::desktop::GroupPage>(value)
+            {
+                port.reading_projection_finish(request, page);
+            }
             refresh = tokio::time::Instant::now()
                 + if unsaved.is_empty() {
                     Duration::from_millis(650)
@@ -117,6 +139,58 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
         })
         .await;
     }
+}
+
+async fn reading_action(host: &Host, port: &Port, selection: ReadingSelection, work: ReadingWork)
+    -> Result<(Option<ReadingSummary>, Option<ReadingPage>, Option<ReadingPoint>)>
+{
+    if let ReadingWork::Mark(mark) = work {
+        let value = host.client.command(json!({"op":"reading-mark","operation":artifact::id()?,"mark":mark})).await?;
+        return Ok((serde_json::from_value(value)?, None, None));
+    }
+    let (page, point) = match work {
+        ReadingWork::Open { binding, point } => {
+            let value = host.client.command(json!({"op":"reading-open","target":selection.target,"binding":binding,"point":point})).await?;
+            let page = match selection.target {
+                ReadingTarget::Direct(target) => direct_reading_page(host, port, target, &value).await?,
+                ReadingTarget::Room(_) => ReadingPage::Room(serde_json::from_value(value)?),
+            };
+            (page, Some(point))
+        }
+        ReadingWork::Next(ReadingPage::Direct { cursor, finished, rows, .. }) => {
+            let ReadingTarget::Direct(target) = selection.target else { anyhow::bail!("Переписка изменилась") };
+            let reference = json!({"relationship":artifact::hex(&target.relationship),"context":artifact::hex(&target.context)});
+            let value = host.client.command(if finished {
+                json!({"op":"history-follow","target":reference,"completed":cursor,"projected":true})
+            } else {
+                json!({"op":"history","target":reference,"cursor":cursor,"limit":4,"projected":true})
+            }).await?;
+            let page = if finished && value.is_null() {
+                ReadingPage::Direct { rows, cursor, finished, at_end: true }
+            } else {
+                direct_reading_page(host, port, target, &value).await?
+            };
+            (page, None)
+        }
+        ReadingWork::Next(ReadingPage::Room(previous)) => {
+            let ReadingTarget::Room(id) = selection.target else { anyhow::bail!("Переписка изменилась") };
+            ensure!(previous.id == artifact::hex(&id), "Переписка изменилась");
+            let after = previous.newer.context("Конец истории")?;
+            let value = host.client.command(json!({"op":"group-history-after","group":previous.id,"after":after})).await?;
+            (ReadingPage::Room(serde_json::from_value(value)?), None)
+        }
+        ReadingWork::Mark(_) => unreachable!("handled above"),
+    };
+    Ok((None, Some(page), point))
+}
+
+async fn direct_reading_page(host: &Host, port: &Port, target: kilogram_state::indexed_dialog::contacts::ContextRef,
+    value: &Value) -> Result<ReadingPage>
+{
+    let target = json!({"relationship":artifact::hex(&target.relationship),"context":artifact::hex(&target.context)});
+    ensure!(value["target"] == target, "Переписка изменилась");
+    let status = host.client.command(json!({"op":"context-status","target":target})).await?;
+    port.reading_direct_page(value, status["role"].as_u64().context("Роль переписки")?)
 }
 
 async fn page(

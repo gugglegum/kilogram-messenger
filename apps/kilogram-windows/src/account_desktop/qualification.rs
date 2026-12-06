@@ -82,6 +82,7 @@ struct Input {
 enum Command {
     Inspect,
     NarrowWorkspace,
+    ReadingObservation { enabled: bool },
     Click {
         widget: String,
         id: u64,
@@ -146,6 +147,7 @@ pub(super) struct Qualification {
     release: Option<(u64, String, egui::Id, egui::Pos2)>,
     background: bool,
     native_focused: Option<bool>,
+    reading_observation: bool,
     file_fixture_root: PathBuf,
     file_pick: Option<(bool, PathBuf)>,
 }
@@ -247,6 +249,7 @@ impl Qualification {
             release: None,
             background: background_position.is_some(),
             native_focused: None,
+            reading_observation: false,
             file_fixture_root,
             file_pick: None,
         })
@@ -255,6 +258,10 @@ impl Qualification {
     pub fn choose_file(&mut self, export: bool) -> Option<PathBuf> {
         let (expected, path) = self.file_pick.take()?;
         (expected == export).then_some(path)
+    }
+
+    pub fn reading_observation(&self) -> bool {
+        self.background && self.native_focused == Some(false) && self.reading_observation
     }
     fn emit(&self, value: Value) {
         if self
@@ -480,6 +487,11 @@ impl Qualification {
                 self.watch = Some((seq, text));
                 self.emit(json!({"kind":"watching","seq":seq}));
             }
+            Command::ReadingObservation { enabled } => {
+                ensure!(self.background && !secret_visible, "Modeled reading requires the background fixture");
+                self.reading_observation = enabled;
+                self.inspect = Some(seq);
+            }
             Command::Screenshot => {
                 ensure!(
                     !secret_visible && !self.pending_capture,
@@ -650,6 +662,7 @@ mod tests {
                 release: None,
                 background: false,
                 native_focused: None,
+                reading_observation: false,
                 file_fixture_root: PathBuf::new(),
                 file_pick: None,
             },
@@ -864,6 +877,11 @@ impl AccountDesktopApp {
         let Some(q) = &mut self.qualification else {
             return;
         };
+        // The paint-only GPU watch does not emit a model snapshot. Build the
+        // full payload only for a requested inspect or pointer-press report.
+        if q.inspect.is_none() && q.press_report.is_none() {
+            return;
+        }
         let active = self.active.as_ref().and_then(|c| self.history.get(c));
         let history:Vec<_>=active.into_iter().flat_map(|h|h.rows.iter()).map(attachment_history_row).collect();
         let files = self.handle.as_ref().zip(self.target.as_ref()).and_then(|(handle,target)|handle.file_status(target));
@@ -873,7 +891,7 @@ impl AccountDesktopApp {
         let hit_details:Vec<_>=hits.into_iter().filter_map(|id|ctx.read_response(id).map(|r|json!({"id":id.value(),"rect":[r.rect.min.x,r.rect.min.y,r.rect.max.x,r.rect.max.y],"sense":format!("{:?}",r.sense),"enabled":r.enabled(),"down":r.is_pointer_button_down_on()}))).collect();
         let interaction=ctx.interaction_snapshot(|s|json!({"clicked":s.clicked.map(|id|id.value()),"dragged":s.dragged.map(|id|id.value()),"hits":hit_details}));
         let mut snapshot = json!({"frame":self.frame,"lifecycle":format!("{:?}",view.lifecycle),"native_focused":q.native_focused,"egui_focused":ctx.input(|i|i.focused),"background":q.background,"modeled_local_focus":q.background,"qualification_pointer":pointer,"qualification_interaction":interaction,"ime_pending":self.ime.waiting(),"account":view.account,"device":view.device,"owner":view.owner.as_ref().map(|o|json!({"pid":o.pid,"instance":o.instance,"incarnation":o.incarnation})),"selected":self.active,"notice":view.notice,"network_issue":view.network_issue,"problem":self.problem,"network_waiting":view.network_waiting,"control_network_ready":view.control_network_ready,
-            "contacts":view.contacts.iter().map(|c|json!({"label":c.label,"relationship":c.relationship,"peer_account":c.peer_account,"approved":c.approved,"can_cancel":c.cancel.is_some(),"needs_decision":c.needs_decision,"setup_phase":c.setup.code(),"setup_status":c.setup_label(view.network_waiting),"contexts":c.conversations.iter().map(|v|json!({"context":v.choice.key(),"installed":v.installed,"history_ready":v.history_ready,"queue_ready":v.queue_ready,"permission_current":v.permission_is_current(),"permission_id":v.permission_id,"expires":v.permission_expires,"connected":v.connected,"route":v.route_label(),"unread":self.history.get(&v.choice.key()).map_or(0,|h|h.unread)})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+            "contacts":view.contacts.iter().map(|c|json!({"label":c.label,"relationship":c.relationship,"peer_account":c.peer_account,"approved":c.approved,"can_cancel":c.cancel.is_some(),"needs_decision":c.needs_decision,"setup_phase":c.setup.code(),"setup_status":c.setup_label(view.network_waiting),"contexts":c.conversations.iter().map(|v|json!({"context":v.choice.key(),"installed":v.installed,"history_ready":v.history_ready,"queue_ready":v.queue_ready,"permission_current":v.permission_is_current(),"permission_id":v.permission_id,"expires":v.permission_expires,"connected":v.connected,"route":v.route_label(),"unread":self.reading.qualification_count(v.choice.reading_target()).unwrap_or(0)})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "decision":view.decision.as_ref().map(|d|json!({"generation":d.offer.generation(),"renewal":d.renewal,"relationship":d.relationship,"presented":self.decision.as_ref().is_some_and(|p|p.generation()==d.offer.generation())})),"focused_contact":view.focused_contact,"selected_setup_status":self.active.as_ref().and_then(|key|view.contacts.iter().flat_map(|c|c.conversations.iter().map(move|v|(c,v))).find(|(_,v)|v.choice.key()==*key).map(|(c,v)|c.conversation_label(v,view.network_waiting))),"invitation_available":view.invitation.is_some(),"history":history,
             "history_model":self.history.iter().map(|(context,h)|json!({"context":context,"loaded":h.loaded,"loading":h.loading,"has_more":h.continuation.is_some(),"problem":h.problem,"last_query":h.last_query,"rows":h.rows.len()})).collect::<Vec<_>>(),
             "pending":view.pending.iter().map(|p|json!({"request_id":p.reference.request_id(),"context":p.reference.context_key(),"state":format!("{:?}",p.state),"event_id":p.event_id,"text":p.text.as_str()})).collect::<Vec<_>>(),
@@ -914,6 +932,8 @@ impl AccountDesktopApp {
             })).collect::<Vec<_>>());
         }
         snapshot["group_selection"] = json!(self.groups.selected);
+        snapshot["reading"] = self.reading.qualification_view();
+        snapshot["modeled_reading_observation"] = json!(q.reading_observation());
         snapshot["groups"] = json!(self.handle.as_ref().and_then(AppHandle::groups));
         snapshot["group_drafts"] = json!(view.composers.iter().flat_map(|snapshot| &snapshot.groups).map(|draft| json!({
             "group":draft.group,"stamp":draft.stamp,"text":draft.text,

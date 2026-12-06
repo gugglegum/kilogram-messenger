@@ -1,5 +1,5 @@
 use super::*;
-use crate::vault::indexed_dialog::{RootLayout, RuntimeContextSpec};
+use crate::vault::indexed_dialog::RuntimeContextSpec;
 use kilogram_protocol::ordered_dialog_v2::{RootVerifiedCredential, ScopedLinkOffer, ScopedLinkReceipt};
 
 const DISCLOSURE_BYTES: usize = 4096;
@@ -51,7 +51,7 @@ where
     V: ReadableTable<&'static [u8], &'static [u8]>,
 {
     fn disclosure_slot(&self, context: contacts::ContextRef) -> Result<ScopedSlot> {
-        if self.root.layout != RootLayout::RuntimeScoped14 {
+        if !self.root.layout.scoped() {
             return Err(Error::UnsupportedRuntimeProfile);
         }
         self.root.contacts.as_ref().and_then(|root| root.scoped.as_ref())

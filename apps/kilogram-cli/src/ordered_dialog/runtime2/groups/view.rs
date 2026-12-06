@@ -203,6 +203,28 @@ impl Owner2 {
             None => record.events.len(),
         };
         let start = end.saturating_sub(6);
+        self.group_window(record, start, end, false)
+    }
+
+    pub(in crate::ordered_dialog::runtime2) fn group_page_around(&self, id: Id, point: db::groups::Position) -> Result<Value> {
+        let record = self.repository.group_record(id)?.context("Группа недоступна")?;
+        let end = record.events.binary_search(&point).ok().context("Позиция группы недоступна")? + 1;
+        let page = self.group_window(record, end.saturating_sub(6), end, false)?;
+        ensure!(page["rows"].as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == hex(&point.event))),
+            "Позиция группы недоступна");
+        Ok(page)
+    }
+
+    pub(in crate::ordered_dialog::runtime2) fn group_page_after(&self, id: Id, point: db::groups::Position) -> Result<Value> {
+        let record = self.repository.group_record(id)?.context("Группа недоступна")?;
+        let start = record.events.binary_search(&point).ok().context("Позиция группы недоступна")? + 1;
+        let end = (start + 6).min(record.events.len());
+        self.group_window(record, start, end, true)
+    }
+
+    fn group_window(&self, record: Record, start: usize, end: usize, forward: bool) -> Result<Value> {
+        ensure!(record.phase != Phase::Retiring, "Идёт удаление архива");
+        let id = record.id();
         let visible = record
             .events
             .iter()
@@ -214,11 +236,15 @@ impl Owner2 {
         let copies = self.repository.group_file_copies()?;
         let mut rows = Vec::new();
         let mut used = 0;
-        let mut first = end;
-        for (id, (row, origin)) in visible.iter().zip(history).rev() {
+        let mut boundary = if forward { start } else { end };
+        let mut rows_in_order = visible.iter().zip(history).enumerate().collect::<Vec<_>>();
+        if !forward { rows_in_order.reverse(); }
+        for (offset, (id, (row, origin))) in rows_in_order {
+            let index = start + offset;
+            let consumed = if forward { index + 1 } else { index };
             let header = row.event.header();
             if matches!(row.event, Application::Revision(_)) {
-                first = start + visible.iter().position(|event| event == id).context("Missing history position")?;
+                boundary = consumed;
                 continue;
             }
             let text = match &row.event {
@@ -238,6 +264,7 @@ impl Owner2 {
             let mut json = json!({
                 "id":hex(id),"head":header.head,"author":hex(&header.author),"origin":origin,
                 "height":row.height,"waiting":row.waiting,"text":text,
+                "reading_point":db::reading::Point::Room(record.events[index]),
                 "request":hex(&header.request),"file":file,
                 "version":version,"edit":edit,
                 "delivery":row.deliveries.iter().map(|(peer,state)| {
@@ -259,12 +286,15 @@ impl Owner2 {
                 break;
             }
             rows.push(json);
-            first -= 1;
+            boundary = consumed;
         }
-        rows.reverse();
+        if !forward { rows.reverse(); }
+        let first = if forward { start } else { boundary };
+        let last = if forward { boundary } else { end };
         Ok(
             json!({"id":hex(&id),"head":record.head,"revision":record.revision,
-            "rows":rows,"older":(first != 0 && first != end).then(||hex(&record.events[first].event))}),
+            "rows":rows,"older":(first != 0 && first < last).then(||hex(&record.events[first].event)),
+            "newer":(last != 0 && last < record.events.len()).then(|| record.events[last - 1])}),
         )
     }
 

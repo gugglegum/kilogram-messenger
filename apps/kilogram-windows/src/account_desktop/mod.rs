@@ -38,6 +38,7 @@ mod disclosure;
 mod revisions;
 mod draft_persistence;
 mod workspace;
+mod reading;
 use draft_persistence::DraftAction;
 
 pub(crate) struct Options {
@@ -187,13 +188,12 @@ struct History {
     loaded: bool,
     loading: bool,
     problem: Option<String>,
-    unread: u64,
     last_background: Option<u64>,
     last_query: Option<u64>,
     reset_on_page: bool,
 }
 impl History {
-    fn apply(&mut self, batch: &HistoryBatch, selected: bool) -> Result<bool, String> {
+    fn apply(&mut self, batch: &HistoryBatch) -> Result<bool, String> {
         if batch.background && self.last_background.is_some_and(|id| id >= batch.id) {
             return Ok(false);
         }
@@ -227,18 +227,15 @@ impl History {
         } else {
             self.rows.clone()
         };
-        let mut unread = self.unread;
         for row in &batch.rows {
             if let Some(old) = rows.iter_mut().find(|r| r.event_id == row.event_id) {
                 if row.projection_generation >= old.projection_generation {
                     old.version.clone_from(&row.version);
                     old.edit.clone_from(&row.edit);
                     old.projection_generation = row.projection_generation;
+                    if row.reading_point.is_some() { old.reading_point = row.reading_point; }
                 }
             } else if !row.projection_update {
-                if row.incoming && batch.background && !selected {
-                    unread = unread.saturating_add(1);
-                }
                 rows.push_back(row.clone());
             }
         }
@@ -246,7 +243,6 @@ impl History {
             rows.pop_front();
         }
         self.rows = rows;
-        self.unread = unread;
         if !batch.background {
             self.continuation = batch.continuation.clone();
             self.loaded = true;
@@ -282,6 +278,7 @@ pub(crate) struct AccountDesktopApp {
     drafts: BTreeMap<String, Draft>,
     unbound: Draft,
     history: BTreeMap<String, History>,
+    reading: reading::ReadingUi,
     pending: BTreeMap<String, SendPresentation>,
     contact_rects: Vec<(egui::Rect, egui::LayerId, ChoiceRef)>,
     displayed_contacts: Vec<String>,
@@ -417,6 +414,7 @@ impl AccountDesktopApp {
             drafts: BTreeMap::new(),
             unbound: Draft::default(),
             history: BTreeMap::new(),
+            reading: reading::ReadingUi::default(),
             pending: BTreeMap::new(),
             contact_rects: Vec::new(),
             displayed_contacts: Vec::new(),
@@ -510,8 +508,9 @@ impl AccountDesktopApp {
                 }
                 for batch in &view.history {
                     let history = self.history.entry(batch.context.clone()).or_default();
-                    match history.apply(batch, self.active.as_ref() == Some(&batch.context)) {
+                    match history.apply(batch) {
                         Ok(new) => {
+                            if new { self.reading.refresh_parked_direct(batch); }
                             #[cfg(debug_assertions)]
                             if new && let Some(q) = &self.qualification {
                                 q.applied(batch, self.active.as_ref() == Some(&batch.context));
@@ -837,12 +836,8 @@ impl AccountDesktopApp {
                 }
                 for contact in &view.contacts {
                     ui.push_id(&contact.relationship, |ui| {
-                        let unread: u64 = contact
-                            .conversations
-                            .iter()
-                            .map(|c| self.history.get(&c.choice.key()).map_or(0, |h| h.unread))
-                            .sum();
-                        let label = if unread > 0 {
+                        let unread = self.reading.badge(contact.conversations.iter().map(|c| c.choice.reading_target()));
+                        let label = if !unread.is_empty() {
                             format!("{}  · {unread}", safe(&contact.label))
                         } else {
                             safe(&contact.label)
@@ -898,6 +893,10 @@ impl AccountDesktopApp {
                                     |ui| {
                                       for (index, second) in extra_conversations {
                                         let key = second.choice.key();
+                                        let label = if conversation.scoped { safe(second.choice.label()) }
+                                            else { "Открыть вторую переписку".into() };
+                                        let badge = self.reading.badge([second.choice.reading_target()]);
+                                        let label = if badge.is_empty() { label } else { format!("{label}  · {badge}") };
                                         let response = ui
                                             .push_id(
                                                 ("choice", &key, second.choice.generation()),
@@ -908,11 +907,7 @@ impl AccountDesktopApp {
                                                             && self
                                                                 .displayed_contacts
                                                                 .contains(&key),
-                                                        egui::Button::new(if conversation.scoped {
-                                                            safe(second.choice.label())
-                                                        } else {
-                                                            "Открыть вторую переписку".into()
-                                                        }).small().selected(self.active.as_ref() == Some(&key)),
+                                                        egui::Button::new(label).small().selected(self.active.as_ref() == Some(&key)),
                                                     )
                                                 },
                                             )
@@ -1366,8 +1361,8 @@ impl AccountDesktopApp {
                     self.file_activity(ui, target, status, enabled);
                 });
             }
+            self.reading_controls(ui);
             let history=self.history.entry(key.clone()).or_default();
-            history.unread=0;
             if conversation.history_ready && !history.loaded && !history.loading && history.problem.is_none() {
                 if let Some(handle)=&self.handle {match handle.history(&conversation.choice,None){Ok(())=>history.loading=true,Err(e)=>history.problem=Some(e.to_string())}}
             }
@@ -1376,21 +1371,26 @@ impl AccountDesktopApp {
             if let Some(problem)=&history.problem{
                 ui.colored_label(ui.visuals().warn_fg_color,"История ещё не подтверждена. Сообщения и прежняя позиция сохранены.");
                 ui.collapsing("Подробности проверки истории",|ui|{ui.label(safe(problem));});
-                let retry=history_button(ui,"Проверить историю заново",&key,"first",None,!history.loading);qualify_widget!(self,"history-first",retry);
+                let retry=history_button(ui,"Проверить историю заново",&key,"first",None,!history.loading && !self.reading.busy());qualify_widget!(self,"history-first",retry);
                 if retry.clicked() && let Some(handle)=&self.handle {
-                    match handle.history(&conversation.choice,None){Ok(())=>{history.loading=true;history.reset_on_page=true;history.problem=None;},Err(e)=>history.problem=Some(e.to_string())}
+                    match handle.history(&conversation.choice,None){Ok(())=>{self.reading.normal_history();history.loading=true;history.reset_on_page=true;history.problem=None;},Err(e)=>history.problem=Some(e.to_string())}
                 }
             }
             else if history.loaded {
-                let first=history_button(ui,"К началу истории",&key,"first",None,!history.loading);qualify_widget!(self,"history-first",first);
-                if first.clicked() && let Some(handle)=&self.handle{match handle.history(&conversation.choice,None){Ok(())=>{history.loading=true;history.reset_on_page=true;},Err(e)=>history.problem=Some(e.to_string())}}
+                let first=history_button(ui,"К началу истории",&key,"first",None,!history.loading && !self.reading.busy());qualify_widget!(self,"history-first",first);
+                if first.clicked() && let Some(handle)=&self.handle{match handle.history(&conversation.choice,None){Ok(())=>{self.reading.normal_history();history.loading=true;history.reset_on_page=true;},Err(e)=>history.problem=Some(e.to_string())}}
             }
-            if history.continuation.is_some(){let next=history_button(ui,"Следующая страница истории",&key,"next",history.last_query,!history.loading);qualify_widget!(self,"history-next",next);if next.clicked(){if let Some(handle)=&self.handle{match handle.history(&conversation.choice,history.continuation.as_ref()){Ok(())=>history.loading=true,Err(e)=>history.problem=Some(e.to_string())}}}}
+            if history.continuation.is_some(){let next=history_button(ui,"Следующая страница истории",&key,"next",history.last_query,!history.loading && !self.reading.busy());qualify_widget!(self,"history-next",next);if next.clicked(){if let Some(handle)=&self.handle{match handle.history(&conversation.choice,history.continuation.as_ref()){Ok(())=>{self.reading.normal_history();history.loading=true;},Err(e)=>history.problem=Some(e.to_string())}}}}
+            if self.reading.direct.is_some() && ui.add_enabled(!self.reading.busy(), egui::Button::new("К последним").small()).clicked() { self.reading.normal_history(); }
             let revision_target = file_target.clone().map(RevisionSelection::Direct);
             let mut revision_row = None;
             let mut revision_offer = None;
-            history_scroller(&key,ui.available_height()).show(ui,|ui|{
-                for row in &history.rows {
+            let verified_end = history.loaded && history.continuation.is_none();
+            self.reading.resume_verified_direct_end(&history.rows);
+            let parked = self.reading.direct.clone();
+            let displayed = parked.as_deref().unwrap_or(&history.rows);
+            let out = history_scroller(&key,ui.available_height(), self.reading.stick_to_end(verified_end)).show(ui,|ui|{
+                for row in displayed {
                     workspace::bubble(ui, !row.incoming, |ui| {
                         if let Some(file)=&row.attachment {
                             ui.push_id(("attachment", &row.event_id), |ui| {
@@ -1398,6 +1398,7 @@ impl AccountDesktopApp {
                                     ui.set_max_width(ui.available_width().min(520.0));
                                     ui.horizontal_wrapped(|ui| {
                                         let name = ui.add(egui::Label::new(safe(&file.name)).wrap());
+                                        self.reading.visible(ui, &name, row.reading_point);
                                         let _ = &name;
                                         #[cfg(debug_assertions)]
                                         if let Some(q) = &mut self.qualification {
@@ -1460,6 +1461,7 @@ impl AccountDesktopApp {
                             revision_offer = self.revisions.shown_offer(&row.event_id, row.edit.as_ref(), text);
                         }
                         let response=history_message(ui,text);
+                        self.reading.visible(ui, &response, row.reading_point);
                         let _=&response;
                         #[cfg(debug_assertions)]
                         if let Some(q)=&mut self.qualification{q.message_text(ui,text,&row.event_id,&response);}
@@ -1484,6 +1486,7 @@ impl AccountDesktopApp {
                     });
                 }
             });
+            self.reading.direct_scroll(&out, verified_end, displayed);
             if let Some(target) = revision_target {
                 if let Some(action) = revision_row {
                     self.revision_row(&target, action, &format!("Личная переписка · {}", contact.label),
@@ -1909,7 +1912,7 @@ fn history_button(
     )
     .inner
 }
-fn history_scroller(context: &str, height: f32) -> egui::ScrollArea {
+fn history_scroller(context: &str, height: f32, follow_end: bool) -> egui::ScrollArea {
     // egui 0.33 uses its PREVIOUS interact_rect for content dragging. When
     // history controls appear above a shrinking viewport, that drag surface
     // can cover their current buttons. Desktop wheel/bar scrolling avoids
@@ -1917,7 +1920,7 @@ fn history_scroller(context: &str, height: f32) -> egui::ScrollArea {
     egui::ScrollArea::vertical()
         .id_salt(("history", context))
         .max_height(height.max(100.0))
-        .stick_to_bottom(true)
+        .stick_to_bottom(follow_end)
         .scroll_source(
             egui::scroll_area::ScrollSource::SCROLL_BAR
                 | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
@@ -1972,6 +1975,7 @@ impl eframe::App for AccountDesktopApp {
         false
     }
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.reading.native_focus = input.focused;
         #[cfg(debug_assertions)]
         if let Some(q) = &mut self.qualification {
             let sensitive = self.secret.is_some()
@@ -1993,6 +1997,7 @@ impl eframe::App for AccountDesktopApp {
         self.frame = next;
         self.gesture_target = self.target.clone();
         self.groups.freeze_gesture(input);
+        self.reading.ingress(input);
         self.gesture_decision = self.decision.clone();
         self.gesture_cancel = self.cancel.clone();
         self.input_consumed = false;
@@ -2251,6 +2256,7 @@ impl AccountDesktopApp {
                         }
                         self.send_key = false;
                     }
+                    self.reading_begin(view);
                     if self.groups.selected.is_some() {
                         self.group_chat(ctx, view);
                     } else {
@@ -2259,6 +2265,7 @@ impl AccountDesktopApp {
                     self.add_panel(ctx);
                     self.group_create_window(ctx);
                     self.decision_panel(ctx, view);
+                    self.finish_reading_frame(ctx);
                 }
                 Lifecycle::Opening | Lifecycle::Creating => {
                     egui::CentralPanel::default().show(ctx, |ui| {

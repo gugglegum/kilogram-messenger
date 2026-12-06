@@ -1376,6 +1376,15 @@ fn groups_correction_control_reserve_survives_ordinary_queue_saturation() -> Res
 
 #[test]
 fn groups_correction_causal_gap_releases_or_closes_atomically() -> Result<()> {
+    causal_gap_releases_or_closes(false)
+}
+
+#[test]
+fn reading_room_boundary_causal_gap_releases_or_closes() -> Result<()> {
+    causal_gap_releases_or_closes(true)
+}
+
+fn causal_gap_releases_or_closes(reading: bool) -> Result<()> {
     for terminate in [false, true] {
         let Base {
             dir,
@@ -1387,6 +1396,10 @@ fn groups_correction_causal_gap_releases_or_closes_atomically() -> Result<()> {
             head,
             ..
         } = Base::new()?;
+        if reading {
+            revision_layout(&mut continuing)?;
+            reading_room_layout(&mut continuing)?;
+        }
         let alice = peer(&a.credential()?);
         let bob = peer(&b.credential()?);
         let signer = record(&creator, id)?.local.context("creator leaf")?;
@@ -1442,6 +1455,11 @@ fn groups_correction_causal_gap_releases_or_closes_atomically() -> Result<()> {
                 .context("durable gap")?
                 .waiting
         );
+        if reading {
+            let summary = reading_room_summary(&continuing, id)?;
+            assert_eq!(summary.cut, 0);
+            assert!(summary.exact.is_empty());
+        }
         assert_eq!(
             continuing.repository.group_sequence(&event.data)?,
             Some(*digest)
@@ -1484,6 +1502,18 @@ fn groups_correction_causal_gap_releases_or_closes_atomically() -> Result<()> {
             ));
         }
         assert!(record(&continuing, id)?.gaps.is_empty());
+        if reading {
+            let summary = reading_room_summary(&continuing, id)?;
+            if terminate {
+                assert_eq!(summary.cut, 0);
+                assert!(summary.exact.is_empty());
+            } else {
+                assert_eq!(summary.cut, 2);
+                assert_eq!(summary.exact.iter().map(|(_, id)| *id).collect::<std::collections::BTreeSet<_>>(),
+                           authored.iter().map(|(id, _, _)| *id).collect());
+            }
+            println!("READING_CAUSAL_GAP terminal={terminate} durable_waiting_unmarked=true exact_count={}", summary.exact_count);
+        }
         println!("GROUP_CORRECTION_CAUSAL_GAP terminal={terminate} reopened=true");
     }
     Ok(())
@@ -1525,6 +1555,26 @@ fn revision_layout(owner: &mut Owner2) -> Result<()> {
         }), &mut || Ok(()),
     )?;
     Ok(())
+}
+
+fn reading_room_layout(owner: &mut Owner2) -> Result<()> {
+    for (marker, layout, operation) in [
+        (240, db::RuntimeRepository::scoped_identity_layout as fn(&db::RuntimeRepository) -> db::Result<store::Layout>,
+            db::AccountOperation::InitializeScopedIdentity as fn(store::GroupsUpgrade) -> db::AccountOperation),
+        (241, db::RuntimeRepository::reading_layout, db::AccountOperation::InitializeReading),
+    ] {
+        let before = layout(&owner.repository)?;
+        let token = [marker; 32];
+        owner.repository.account_commit(before.generation, token, operation(store::GroupsUpgrade {
+            source_generation: before.generation, source_digest: before.digest, token,
+        }), &mut || Ok(()))?;
+    }
+    Ok(())
+}
+
+fn reading_room_summary(owner: &Owner2, id: Id) -> Result<db::reading::Summary> {
+    let target = db::reading::Target::Room(id);
+    owner.repository.reading_summaries(&[target], Some(target))?.pop().flatten().context("room reading summary")
 }
 
 #[test]
@@ -1840,6 +1890,15 @@ fn revision_history_pagination_mls_maximum_retained_conflict() -> Result<()> {
 
 #[test]
 fn message_revisions_channel_signed_skip_preserves_dependent_source() -> Result<()> {
+    channel_signed_skip_preserves_dependent_source(false)
+}
+
+#[test]
+fn reading_room_boundary_signed_skip_and_revision_are_not_originals() -> Result<()> {
+    channel_signed_skip_preserves_dependent_source(true)
+}
+
+fn channel_signed_skip_preserves_dependent_source(reading: bool) -> Result<()> {
     use kilogram_protocol::{group_files_v1::LeafIdentity, revisions_v1 as rev};
     let dir = disposable()?;
     let a = Member::new(dir.path(), "skip-a-root", 51)?;
@@ -1850,6 +1909,7 @@ fn message_revisions_channel_signed_skip_preserves_dependent_source() -> Result<
     let mut reader = b.owner(&home, true)?;
     revision_layout(&mut publisher)?;
     revision_layout(&mut reader)?;
+    if reading { reading_room_layout(&mut reader)?; }
     let (alice, bob) = (peer(&a.credential()?), peer(&b.credential()?));
     let genesis = Signed::new(&a.device, channel::GENESIS,
         group::Genesis { group: id, title: "Skip and exact dependency".into(), creator: alice }, 1024)?;
@@ -1896,6 +1956,10 @@ fn message_revisions_channel_signed_skip_preserves_dependent_source() -> Result<
     assert_eq!(&reader.repository.channel_epoch(id, head)?.positions[..], &[skipped]);
     assert!(reader.repository.group_event(id, skipped.event)?.is_none());
 
+    if reading {
+        assert_eq!(reading_room_summary(&reader, id)?.cut, 0);
+    }
+
     let revision = Signed::new(&a.device, rev::CHANNEL_EVENT, rev::Event {
         group:id, head, member:al.data.id, sequence:2, previous:Some(skipped.event),
         parents:Default::default(), revision:rev::Revision {
@@ -1936,6 +2000,9 @@ fn message_revisions_channel_signed_skip_preserves_dependent_source() -> Result<
     assert_eq!(audit["source"], serde_json::to_value(revision)?);
     assert!(reader.repository.revision_chain(db::revisions::Location::Group(id), skipped.event)?.is_none());
     assert!(reader.repository.group_event(id, skipped.event)?.is_none());
+    if reading {
+        assert_eq!(reading_room_summary(&reader, id)?.cut, 0);
+    }
     let generation = reader.repository.generation();
     let native = reader.repository.group_secrets(id)?.context("Reader after revision")?;
     assert!(reader.group_ingest_from(alice, packet)?.is_some());
@@ -1955,6 +2022,12 @@ fn message_revisions_channel_signed_skip_preserves_dependent_source() -> Result<
         .any(|row| row["id"] == hex(&next.event)));
     assert!(!page["rows"].as_array().context("Publication history")?.iter()
         .any(|row| row["id"] == hex(&skipped.event) || row["id"] == hex(&dependent.event)));
+    if reading {
+        let summary = reading_room_summary(&reader, id)?;
+        assert_eq!(summary.exact, vec![(1, next.event)]);
+        assert_eq!(summary.cut, 1);
+        println!("READING_SIGNED_SKIP no_skip_or_revision_mark=true reopen=true next={}", hex(&next.event));
+    }
     println!("MESSAGE_REVISIONS_SIGNED_SKIP exact_position=true unavailable_audit=true duplicate_no_commit=true reopen_prefix=true later_publication=true");
     Ok(())
 }

@@ -678,7 +678,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         Ok(None)
     }
 
-    fn group_ids(&mut self) -> Result<group::Limited<Id, RECORD_LIMIT>> {
+    pub(super) fn group_ids(&mut self) -> Result<group::Limited<Id, RECORD_LIMIT>> {
         decode(
             &self
                 .get(index_key()?)?
@@ -816,6 +816,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 let mut ids = self.group_ids()?;
                 ids.retain(|entry| *entry != id);
                 self.put(index_key()?, &encode(&ids)?, 0, true)?;
+                self.reading_release_room(&record)?;
                 return self.remove(key(Namespace::GroupCatalogue, id)?);
             }
         }
@@ -938,7 +939,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             return Err(Error::Bound("MLS provider snapshot"));
         }
         if matches!(record.phase, Phase::Left | Phase::Removed | Phase::Closed) {
-            let scoped = self.root.layout == RootLayout::RuntimeScoped14
+            let scoped = self.root.layout.scoped()
                 && Kind::genesis_mode(&record.genesis).map_err(|_| Error::Integrity("scope genesis"))?.1;
             let terminal_identity = |bytes: &[u8]| scoped
                 && bytes.starts_with(group::scoped::TERMINAL_IDENTITY_PREFIX);
@@ -1008,6 +1009,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
 
     pub(super) fn group_apply(&mut self, mut operation: Apply) -> Result<()> {
         let id = operation.record.id();
+        let mut reading_points = Vec::new();
         if operation.before.is_none() {
             let mut ids = self.group_ids()?.into_vec();
             ids.push(id);
@@ -1046,6 +1048,13 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             }
             let destination = history_key(id, event_id, event.event.kind())?;
             let previous = self.application_history(id, event_id)?;
+            if self.root.layout.reading() && !event.waiting
+                && matches!(event.event, Application::Text(_) | Application::File(_))
+                && previous.as_ref().is_none_or(|(_, row)| row.waiting)
+                && !operation.request.as_ref().is_some_and(|request| request.event == event_id)
+            {
+                reading_points.push(position);
+            }
             if self.root.layout.supports_revisions() && previous.is_none()
                 && header.head == operation.record.head
                 && matches!(event.event, Application::Text(_) | Application::Revision(_))
@@ -1148,6 +1157,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             }
             self.put(destination, &encode(&request)?, 0, true)?;
         }
+        self.reading_arrivals_room(&operation.record, operation.before.is_none(), reading_points)?;
         for update in operation.delivery {
             let (destination, mut row) =
                 self.application_history(id, update.event)?.ok_or(Error::Conflict)?;

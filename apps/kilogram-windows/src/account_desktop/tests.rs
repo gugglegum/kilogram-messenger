@@ -425,7 +425,7 @@ fn desktop_actual_history_scroll_transition_does_not_steal_next_button_press() -
                     if more {
                         next = Some(history_button(ui, "Next", "B", "next", Some(7), true));
                     }
-                    let area = history_scroller("B", 180.0);
+                    let area = history_scroller("B", 180.0, true);
                     // Exact previous production/default SDK preset, solely for
                     // the controlled before/after layout fixture. No account data.
                     let area = if legacy_drag {
