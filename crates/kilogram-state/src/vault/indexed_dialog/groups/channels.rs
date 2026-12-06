@@ -265,6 +265,14 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 (channel::ContentIntent::Revision { intent }, Application::Revision(post)) => {
                     post.data.revision.intent().ok() == Some(*intent)
                 }
+                (channel::ContentIntent::Reply { body_digest, .. }, Application::Reply(post)) => {
+                    post.data.text.encode().ok().is_some_and(|body| {
+                        *body_digest == group::digest(kilogram_protocol::replies_v1::CHANNEL_EVENT, &body)
+                    })
+                }
+                (channel::ContentIntent::ReplyRevision { intent }, Application::ReplyRevision(post)) => {
+                    post.data.revision.intent().ok() == Some(*intent)
+                }
                 _ => false,
             };
             if !content_matches
@@ -435,6 +443,8 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         match (&intent.content, file) {
             (channel::ContentIntent::Text { .. }, None) => {}
             (channel::ContentIntent::Revision { .. }, None) if self.root.layout.supports_revisions() => {}
+            (channel::ContentIntent::Reply { .. } | channel::ContentIntent::ReplyRevision { .. }, None)
+                if self.root.layout.replies() => {}
             (
                 channel::ContentIntent::File {
                     object, revision, ..

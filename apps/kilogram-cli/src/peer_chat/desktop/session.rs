@@ -4,7 +4,7 @@ use super::*;
 #[path = "session_tests.rs"]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::assert_delayed_search_replies;
+pub(crate) use tests::{assert_delayed_reply_response, assert_delayed_search_replies};
 
 /// One shell and one joined account worker. A view/token never owns the lease.
 pub struct AppHandle {
@@ -25,6 +25,33 @@ struct ShellJob {
     released: bool,
 }
 struct CompletionNotice(Arc<Port>);
+
+#[cfg(any(test, all(debug_assertions, feature = "verification-scoped-fixture")))]
+impl AppHandle {
+    pub(super) fn fixture_with_repaint(repaint: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
+        let port = Arc::new(Port::new(repaint));
+        let (mut ui, ingress) = Ui::channel(false);
+        ui.desktop = Some(port.clone());
+        ui.prompts.defer_presentation();
+        Ok(Self {
+            port,
+            ingress,
+            ui,
+            worker: None,
+            // The test Job has no child process.
+            job: ShellJob {
+                #[cfg(windows)]
+                job: win32job::Job::create()?,
+                released: true,
+            },
+            joined: Some(Ok(())),
+            drain_started: None,
+            finished: false,
+            final_report: None,
+            panicked: false,
+        })
+    }
+}
 #[cfg(debug_assertions)]
 fn qualification_home(home: &Path) -> Result<()> {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -417,6 +444,11 @@ impl AppHandle {
         draft_revision: u64,
         text: Zeroizing<String>,
     ) -> Result<SendRef> {
+        self.send_value(target, draft_revision, text, None)
+    }
+
+    pub fn send_value(&self, target: &PresentedTarget, draft_revision: u64, text: Zeroizing<String>,
+        reply: Option<kilogram_protocol::replies_v1::CapturedTarget>) -> Result<SendRef> {
         self.scope(&target.offer.scope)?;
         ensure!(
             target.frame != 0 && self.ui.prompts.selection.is_current(&target.offer.target),
@@ -426,6 +458,11 @@ impl AppHandle {
             kilogram_first_dialog::send_intent::valid_text(&text),
             "Пустое сообщение или больше4096 байт"
         );
+        if let Some(reply) = reply {
+            ensure!(!text.trim().is_empty() && text.len() <= kilogram_protocol::replies_v1::MAX_TEXT,
+                "Ответ пустой или больше3840 байт");
+            reply.reference().check()?;
+        }
         // A live account always installs its composer before Ready. The
         // test-only in-memory Port has no account/IO service and remains a
         // scoped presenter model, never a production protection fallback.
@@ -436,8 +473,9 @@ impl AppHandle {
             .map_err(|_| anyhow::anyhow!("Draft ownership busy"))?
             .is_some()
         {
-            Some(self.capture_draft(&target.offer.target.binding, draft_revision, &text)?)
+            Some(self.capture_draft(&target.offer.target.binding, draft_revision, &text, reply)?)
         } else {
+            ensure!(reply.is_none(), "Хранилище исходного ответа недоступно");
             None
         };
         let mut request = [0; 16];

@@ -107,6 +107,11 @@ pub(super) async fn negotiate(
             eprintln!("revision_not_ready context={} {error:#}", link.c);
         }
     }
+    if super::group_transfer::supports_replies(connection) {
+        if let Err(error) = negotiate_feature(handle, connection, link, FeatureKind::Reply).await {
+            eprintln!("reply_not_ready context={} {error:#}", link.c);
+        }
+    }
     if channels {
         negotiate_feature(handle, connection, link, FeatureKind::Channel).await?;
     }
@@ -129,10 +134,21 @@ pub(super) async fn negotiate(
 async fn negotiate_feature(
     handle: &Handle2, connection: &Connection, link: &Link2, kind: FeatureKind,
 ) -> Result<()> {
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    let feature = match kind {
+        FeatureKind::Direct => "direct-file",
+        FeatureKind::Group => "group-file",
+        FeatureKind::Channel => "channel",
+        FeatureKind::Revision => "revision",
+        FeatureKind::Reply => "reply",
+    };
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    eprintln!("feature_negotiate_begin c={} kind={feature}", link.c);
     let owned = link.clone();
     let offer = handle.call(move |owner| match kind {
         FeatureKind::Channel => owner.offer_channel(&owned),
         FeatureKind::Revision => owner.offer_revision_support(&owned),
+        FeatureKind::Reply => owner.offer_reply_support(&owned),
         _ => owner.offer_files(&owned, kind == FeatureKind::Group),
     }).await?;
     let response = tokio::time::timeout_at(deadline(link), async {
@@ -148,12 +164,15 @@ async fn negotiate_feature(
         (Header::GroupFeature(raw), _) if kind == FeatureKind::Group => raw,
         (Header::ChannelFeature(raw), _) if kind == FeatureKind::Channel => raw,
         (Header::RevisionFeature(raw), _) if kind == FeatureKind::Revision => raw,
+        (Header::ReplyFeature(raw), _) if kind == FeatureKind::Reply => raw,
         _ => anyhow::bail!("File support reply"),
     };
     let owned = link.clone();
     handle
         .call(move |owner| accept_feature(owner, &owned, &raw, kind))
         .await?;
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    eprintln!("feature_negotiate_end c={} kind={feature}", link.c);
     Ok(())
 }
 
@@ -163,6 +182,7 @@ fn feature_header(raw: Vec<u8>, kind: FeatureKind) -> Header {
         FeatureKind::Group => Header::GroupFeature(raw),
         FeatureKind::Channel => Header::ChannelFeature(raw),
         FeatureKind::Revision => Header::RevisionFeature(raw),
+        FeatureKind::Reply => Header::ReplyFeature(raw),
     }
 }
 
@@ -171,6 +191,7 @@ fn accept_feature(owner: &mut Owner2, link: &Link2, raw: &[u8], kind: FeatureKin
     match kind {
         FeatureKind::Channel => owner.finish_channel_offer(link, proof),
         FeatureKind::Revision => owner.finish_revision_support(link, proof),
+        FeatureKind::Reply => owner.finish_reply_support(link, proof),
         _ => owner.finish_file_offer(link, proof, kind == FeatureKind::Group),
     }
 }
@@ -237,12 +258,13 @@ async fn serve(
 ) -> Result<()> {
     let (header, _) = read_frame(&mut receive, true).await?;
     match header {
-        feature @ (Header::Feature(_) | Header::GroupFeature(_) | Header::ChannelFeature(_) | Header::RevisionFeature(_)) => {
+        feature @ (Header::Feature(_) | Header::GroupFeature(_) | Header::ChannelFeature(_) | Header::RevisionFeature(_) | Header::ReplyFeature(_)) => {
             let (raw, kind) = match feature {
                 Header::Feature(raw) => (raw, FeatureKind::Direct),
                 Header::GroupFeature(raw) => (raw, FeatureKind::Group),
                 Header::ChannelFeature(raw) => (raw, FeatureKind::Channel),
                 Header::RevisionFeature(raw) => (raw, FeatureKind::Revision),
+                Header::ReplyFeature(raw) => (raw, FeatureKind::Reply),
                 _ => unreachable!(),
             };
             let owned = link.clone();

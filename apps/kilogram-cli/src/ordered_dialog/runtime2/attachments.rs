@@ -1524,6 +1524,50 @@ impl Owner2 {
         Ok(())
     }
 
+    pub(super) fn current_reply_support(&self, snapshot: &db::RuntimeSnapshot, current: &policy::Current2) -> Result<u64> {
+        let raw = self.repository.reply_feature(snapshot.context_ordinal)?
+            .context("Собеседник ещё не подтвердил поддержку ответов")?;
+        let proof = FileFeatureProof1::decode_kind(&raw, FeatureKind::Reply)?;
+        let claims = proof.claims();
+        ensure!(claims == group_feature_claims(snapshot, current, claims.negotiation_binding)?
+            && claims.valid_at(now()?), "Разрешение для ответов изменилось или истекло");
+        proof.verify(current.peers.each_ref().map(|peer| peer.certificate().device_id()))?;
+        Ok(claims.expires)
+    }
+
+    fn reply_link_claims(&mut self, link: &Link2) -> Result<(db::RuntimeSnapshot, policy::Current2, FeatureClaims)> {
+        ensure!(self.repository.replies_layout()?.upgrade.is_some()
+            && self.leases[context_index(link.c)].as_ref().is_some_and(|lease| {
+                super::group_transfer::supports_replies(&lease.connection)
+            }), "Replies require Ready and the negotiated ALPN");
+        let (snapshot, current) = self.file_link(link)?;
+        let claims = group_feature_claims(&snapshot, &current, link.binding)?;
+        ensure!(claims.valid_at(now()?), "Reply lease expired");
+        Ok((snapshot, current, claims))
+    }
+
+    pub(super) fn offer_reply_support(&mut self, link: &Link2) -> Result<FileFeatureProof1> {
+        let (snapshot, _, claims) = self.reply_link_claims(link)?;
+        let mut proof = FileFeatureProof1::offer_kind(claims, FeatureKind::Reply);
+        proof.sign(usize::from(snapshot.head.role), self.context_device(snapshot.context_ordinal)?)?;
+        Ok(proof)
+    }
+
+    pub(super) fn finish_reply_support(&mut self, link: &Link2, mut proof: FileFeatureProof1) -> Result<FileFeatureProof1> {
+        let (snapshot, current, expected) = self.reply_link_claims(link)?;
+        ensure!(proof.claims() == expected, "Reply proof claims changed");
+        let signers = current.peers.each_ref().map(|peer| peer.certificate().device_id());
+        let remote = usize::from(1 - snapshot.head.role);
+        proof.verify_signer(remote, signers[remote])?;
+        proof.sign(usize::from(snapshot.head.role), self.context_device(snapshot.context_ordinal)?)?;
+        proof.verify(signers)?;
+        let bytes = proof.encode()?;
+        if self.repository.reply_feature(link.c)?.as_deref() != Some(bytes.as_slice()) {
+            self.change_file(Change::SaveReplyFeature { context: link.c, proof: bytes })?;
+        }
+        Ok(proof)
+    }
+
     fn revision_link_claims(&mut self, link: &Link2) -> Result<(db::RuntimeSnapshot, policy::Current2, FeatureClaims)> {
         ensure!(self.repository.revisions_layout()?.upgrade.is_some()
             && self.leases[context_index(link.c)].as_ref().is_some_and(|lease| {

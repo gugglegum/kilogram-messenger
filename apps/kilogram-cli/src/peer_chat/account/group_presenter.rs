@@ -1,7 +1,7 @@
 use super::*;
 use crate::ordered_dialog::runtime2::group_presenter_barrier;
 use crate::peer_chat::desktop::{GroupAction, GroupCommand, GroupEdit, GroupFileAction, GroupsView, PresentedGroup,
-    ReadingPage, ReadingSelection, ReadingWork, SearchJob, SearchReply};
+    ReadingPage, ReadingSelection, ReadingWork, ReplyAction, ReplyCard, ReplyResult, ReplyTargetRow, SearchJob, SearchReply};
 use kilogram_first_dialog::composer::{GroupDraft, GroupIntent};
 use kilogram_state::indexed_dialog::reading::{Point as ReadingPoint, Summary as ReadingSummary, Target as ReadingTarget};
 
@@ -114,10 +114,11 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
                 }
             }
             let (targets, selection) = port.reading_catalogue();
-            let summaries = host.client.command(json!({"op":"reading-overview","targets":targets,
-                "expanded":selection.map(|selection| selection.target)})).await.ok()
-                .and_then(|value| serde_json::from_value(value).ok()).unwrap_or_else(|| vec![None; targets.len()]);
-            port.reading_overview(targets, selection, summaries);
+            let value = host.client.command(json!({"op":"reading-overview","targets":targets,
+                "expanded":selection.map(|selection| selection.target),"with_projection":true})).await.unwrap_or_default();
+            let projection = value["projection"].as_u64();
+            let summaries = serde_json::from_value(value["summaries"].clone()).unwrap_or_else(|_| vec![None; targets.len()]);
+            port.reading_overview(targets, selection, summaries, projection);
             if let Some(request) = port.reading_projection_work()
                 && let Ok(value) = host.client.command(json!({"op":"reading-open","target":request.selection.target,
                     "binding":request.binding,"point":request.through})).await
@@ -136,12 +137,98 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
             let result = search_action(&host, &port, &job).await;
             port.search_finish(generation, &job, result);
         }
+        if let Some((serial, selection, binding, action)) = port.reply_work() {
+            port.reply_finish(serial, selection, reply_action(&host, &port, selection, binding, action).await);
+        }
         tokio::time::sleep(if unsaved.is_empty() {
             Duration::from_millis(35)
         } else {
             Duration::from_millis(250)
         })
         .await;
+    }
+}
+
+async fn reply_action(host: &Host, port: &Port, selection: ReadingSelection, binding: u64, action: ReplyAction) -> Result<(u64, ReplyResult)> {
+    use kilogram_protocol::replies_v1::CapturedTarget;
+    let target = selection.target;
+    let request = match &action {
+        ReplyAction::Capture { event, version } => json!({"op":"reply-capture","target":target,"event":event,"version":version}),
+        ReplyAction::Draft { target: saved } => {
+            let reference = saved.reference();
+            json!({"op":"reply-capture","target":target,"event":artifact::hex(&reference.event),"version":reference.version})
+        }
+        ReplyAction::Preview { event } => json!({"op":"reply-preview","target":target,"binding":binding,"event":event}),
+        ReplyAction::Open { token } => json!({"op":"reply-open","target":target,"binding":binding,"token":token}),
+        ReplyAction::RefreshRoomFile { point } => {
+            ensure!(matches!((target, point), (ReadingTarget::Room(_), ReadingPoint::Room(_))), "Переписка изменилась");
+            json!({"op":"reading-open","target":target,"binding":binding,"point":point,"reply_projection":true})
+        }
+    };
+    let value = host.client.command(request).await?;
+    let projection = value["projection"].as_u64().context("Версия локальной истории")?;
+    let card = |text: &str, file: bool, version| -> Result<ReplyCard> {
+        ensure!(text.len() <= 4096, "Граница предпросмотра ответа");
+        Ok(ReplyCard { text: Zeroizing::new(text.to_owned()), file, version })
+    };
+    let result = match action {
+        ReplyAction::Capture { event, version } => {
+            let captured: CapturedTarget = serde_json::from_value(value["target"].clone())?;
+            ensure!(captured.reference().version == version && artifact::hex(&captured.reference().event) == event, "Исходное сообщение изменилось");
+            ReplyResult::Captured(captured, card(value["text"].as_str().context("Текст предпросмотра")?, value["file"] == true, version)?)
+        }
+        ReplyAction::Draft { target } => {
+            ensure!(serde_json::from_value::<CapturedTarget>(value["target"].clone())? == target,
+                "Состав или привязка изменились. Выберите сообщение для ответа заново.");
+            ReplyResult::Draft(target, card(value["text"].as_str().context("Текст предпросмотра")?,
+                value["file"] == true, target.reference().version)?)
+        }
+        ReplyAction::Preview { .. } if value["state"] == "unavailable" => ReplyResult::Preview(None),
+        ReplyAction::Preview { .. } => {
+            ensure!(value["state"] == "available", "Статус предпросмотра");
+            let token = value["token"].as_str().context("Переход к сообщению")?;
+            kilogram_runtime_ipc::ordered2::id(token)?;
+            let version = serde_json::from_value(value["version"].clone())?;
+            ReplyResult::Preview(Some((card(value["text"].as_str().context("Текст предпросмотра")?, value["file"] == true, version)?, token.to_owned())))
+        }
+        ReplyAction::Open { .. } | ReplyAction::RefreshRoomFile { .. } => {
+            let point: ReadingPoint = if let ReplyAction::RefreshRoomFile { point } = action {
+                point
+            } else {
+                serde_json::from_value(value["reply_point"].clone())?
+            };
+            ReplyResult::Open(point, reply_target_row(host, port, target, point, &action, &value).await?)
+        }
+    };
+    Ok((projection, result))
+}
+
+async fn reply_target_row(
+    host: &Host,
+    port: &Port,
+    target: ReadingTarget,
+    point: ReadingPoint,
+    action: &ReplyAction,
+    value: &Value,
+) -> Result<ReplyTargetRow> {
+    let event = artifact::hex(&point.event());
+    match (search_reading_page(host, port, target, value).await?, point) {
+        (ReadingPage::Direct { rows, .. }, ReadingPoint::Direct(_)) => {
+            let row = rows.into_iter().find(|row| row.event_id == event && row.reading_point == Some(point))
+                .context("Исходное сообщение недоступно")?;
+            ensure!(row.version.as_ref().is_none_or(|version| !version.retracted && !version.conflict),
+                "Исходное сообщение недоступно");
+            Ok(ReplyTargetRow::Direct(Box::new(row)))
+        }
+        (ReadingPage::Room(page), ReadingPoint::Room(_)) => {
+            let row = page.rows.into_iter().find(|row| row.id == event && row.reading_point == Some(point) && !row.waiting)
+                .context("Исходное сообщение недоступно")?;
+            ensure!(row.version.as_ref().is_none_or(|version| !version.retracted && !version.conflict)
+                && (!matches!(action, ReplyAction::RefreshRoomFile { .. }) || row.file.is_some()),
+                "Исходное сообщение недоступно");
+            Ok(ReplyTargetRow::Room(Box::new(row)))
+        }
+        _ => anyhow::bail!("Переписка изменилась"),
     }
 }
 
@@ -275,7 +362,7 @@ fn draft(host: &Host, group: &str) -> Result<Option<GroupDraft>> {
 async fn save(host: &Host, group: &str, edit: GroupEdit) -> Result<()> {
     let composer = host.composer()?;
     let group = group.to_owned();
-    tokio::task::spawn_blocking(move || composer.save_group(group, edit.stamp, edit.text)).await?
+    tokio::task::spawn_blocking(move || composer.save_group_value(group, edit.stamp, edit.text, edit.reply)).await?
 }
 
 async fn prepare_send(
@@ -540,7 +627,12 @@ enum SendMode {
 }
 
 async fn submit(host: &Host, group: &str, intent: GroupIntent, mode: SendMode) -> Result<String> {
-    let (mut command, submit_op, request_op) = if let Some(audience) = intent.channel_audience {
+    let (mut command, submit_op, request_op) = if let Some(captured) = intent.reply {
+        use kilogram_protocol::groups_v1 as group_wire;
+        let stamp = group_wire::digest(b"kg:reply-draft-stamp/v1", &group_wire::encode(&intent.stamp, 128)?);
+        (json!({"group":group,"head":intent.head,"stamp":artifact::hex(&stamp),"request":artifact::hex(&intent.request),
+            "captured":captured,"text":intent.text,"send":false}), "room-reply", "room-reply")
+    } else if let Some(audience) = intent.channel_audience {
         use kilogram_protocol::groups_v1 as group_wire;
         let stamp = group_wire::digest(b"channels/1/draft-stamp", &group_wire::encode(&intent.stamp, 128)?);
         (json!({"group":group,"audience":audience,"stamp":artifact::hex(&stamp),
@@ -551,11 +643,13 @@ async fn submit(host: &Host, group: &str, intent: GroupIntent, mode: SendMode) -
     };
     let submitted = if matches!(mode, SendMode::Submit) {
         command["op"] = json!(submit_op);
+        if intent.reply.is_some() { command["send"] = json!(true); }
         Some(host.client.command(command.clone()).await)
     } else {
         None
     };
     command["op"] = json!(request_op);
+    if intent.reply.is_some() { command["send"] = json!(false); }
     if intent.channel_audience.is_some() && matches!(mode, SendMode::Keep) {
         command["cancel"] = json!(true);
     }

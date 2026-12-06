@@ -444,6 +444,7 @@ pub struct HistoryRow {
     pub projection_update: bool,
     pub original_digest: Option<String>,
     pub reading_point: Option<kilogram_state::indexed_dialog::reading::Point>,
+    pub reply: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -706,6 +707,7 @@ pub struct DraftWrite {
     pub reference: DraftRef,
     pub revision: u64,
     pub text: Zeroizing<String>,
+    pub reply: Option<kilogram_protocol::replies_v1::CapturedTarget>,
 }
 #[derive(Clone)]
 pub struct OwnerView {

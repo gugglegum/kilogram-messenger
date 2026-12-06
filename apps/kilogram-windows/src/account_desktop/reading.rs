@@ -26,6 +26,7 @@ pub(super) struct ReadingUi {
     jump: Option<Point>,
     search_jump: Option<Point>,
     search_surface: bool,
+    reply_surface: bool,
     verified_direct_end: Option<Point>,
     pub direct: Option<Arc<VecDeque<HistoryRow>>>,
     pub room: Option<GroupPage>,
@@ -126,6 +127,10 @@ impl ReadingUi {
         self.summary().map(|summary| summary.binding)
     }
 
+    pub fn reply_projection(&self) -> Option<u64> {
+        self.view.projection
+    }
+
     pub fn search_surface(&mut self, preview: bool, reset_dwell: bool, jump: Option<Point>) {
         self.search_surface = preview;
         if reset_dwell {
@@ -135,10 +140,18 @@ impl ReadingUi {
         }
     }
 
+    pub fn reply_surface(&mut self, open: bool) {
+        if self.reply_surface != open {
+            self.reply_surface = open;
+            self.visible.clear();
+            self.visible_since.clear();
+        }
+    }
+
     pub fn visible(&mut self, ui: &egui::Ui, response: &egui::Response, point: Option<Point>) {
         let Some(point) = point else { return };
         let jump = if self.search_surface { &mut self.search_jump } else { &mut self.jump };
-        if *jump == Some(point) {
+        if !self.reply_surface && *jump == Some(point) {
             response.scroll_to_me(Some(egui::Align::TOP));
             *jump = None;
             self.visible_since.clear();
@@ -174,7 +187,7 @@ impl ReadingUi {
         let shown = summary.exact.iter().copied().filter(|(_, event)| elapsed(event)).collect::<Vec<_>>();
         let change = if !shown.is_empty() {
             Some(Change::Visible(shown))
-        } else if !self.search_surface {
+        } else if !self.search_surface && !self.reply_surface {
             self.visible.first().filter(|point| Some(**point) != summary.anchor && elapsed(&point.event()))
                 .map(|&point| Change::Park { expected: summary.anchor_revision, point })
         } else {
@@ -238,6 +251,7 @@ impl ReadingUi {
             {
                 old.version.clone_from(&update.version);
                 old.edit.clone_from(&update.edit);
+                old.reply = update.reply;
                 old.projection_generation = update.projection_generation;
             }
         }
@@ -402,7 +416,7 @@ impl AccountDesktopApp {
         let allowed = focused && !self.closing && !self.close_prompt && !self.add_open
             && !self.help_open && !self.decision_open && !self.scope_recovery_open && !self.scope_invite_open
             && self.file_picker.is_none() && self.file_export.is_none() && self.problem.is_none()
-            && self.groups.reading_uncovered() && self.revisions.reading_uncovered();
+            && self.groups.reading_uncovered(self.frame) && self.revisions.reading_uncovered();
         if let Some(handle) = &self.handle {
             self.reading.update_visibility(handle, ctx, allowed);
         }

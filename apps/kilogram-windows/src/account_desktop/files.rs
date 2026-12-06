@@ -20,6 +20,95 @@ impl ExportSelection {
     }
 }
 
+pub(super) struct DirectFileRow<'a> {
+    pub handle: Option<&'a AppHandle>,
+    pub target: Option<&'a PresentedTarget>,
+    pub status: Option<&'a FileStatus>,
+    pub search: &'a search::SearchUi,
+    pub reading: &'a mut reading::ReadingUi,
+    pub picker: &'a mut Option<Picker>,
+    pub problem: &'a mut Option<String>,
+    #[cfg(debug_assertions)]
+    pub qualification: &'a mut Option<qualification::Qualification>,
+}
+
+impl DirectFileRow<'_> {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        row: &HistoryRow,
+        file: &HistoryAttachment,
+        enabled: bool,
+        isolated: bool,
+    ) {
+        #[cfg(not(debug_assertions))]
+        let _ = isolated;
+        ui.push_id(("attachment", &row.event_id), |ui| {
+            ui.vertical(|ui| {
+                ui.set_max_width(ui.available_width().min(520.0));
+                ui.horizontal_wrapped(|ui| {
+                    let name = ui.add(egui::Label::new(safe(&file.name)).wrap());
+                    let name = self.search.highlight(ui, name, row.reading_point);
+                    self.reading.visible(ui, &name, row.reading_point);
+                    let _ = &name;
+                    #[cfg(debug_assertions)]
+                    if let Some(q) = self.qualification.as_mut() {
+                        q.message(ui, row, &name);
+                        if isolated { q.record("reply-target", &name); }
+                    }
+                    ui.small(size_label(file.size));
+                });
+                let (Some(handle), Some(target)) = (self.handle, self.target) else {
+                    return;
+                };
+                let card = self.status.and_then(|view| view.records.iter().find(|card| card.event.as_deref() == Some(&row.event_id)));
+                let state = card.map(|card| card.state.as_str());
+                let can_save = matches!(state, Some("verified" | "delivered" | "in-flight" | "peer-verified"));
+                let can_download = !can_save && row.incoming && self.status.is_some_and(|view| view.supported);
+                if let Some(message) = match state {
+                    Some("peer-verified") => Some("Собеседник подтвердил проверку файла"),
+                    Some("verified") if card.is_some_and(|card| card.verification_reported) =>
+                        Some("Файл проверен. Подтверждение принято отправителем"),
+                    Some("verified") => Some("Файл проверен. Подтверждение ещё отправляется"),
+                    Some("unavailable") => Some("У собеседника сейчас нет доступной копии"),
+                    Some("storage-error") => Some("Не удалось записать часть файла. Проверьте свободное место перед продолжением."),
+                    Some("storage-cleanup") => Some("Запись прервана, неполная часть осталась. После устранения ошибки скачивание можно продолжить."),
+                    Some("storage-integrity") => Some("Проверка части файла не прошла. Можно удалить локальную копию и скачать файл заново."),
+                    _ => None,
+                } {
+                    ui.add(egui::Label::new(egui::RichText::new(message).small()).wrap());
+                }
+                if can_download && let Some(chunks) = card.and_then(|card| card.chunks) {
+                    ui.small(format!("Проверено частей: {chunks}"));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if can_save {
+                        let save = ui.add_enabled(enabled, egui::Button::new("Сохранить как…"));
+                        qualify_widget!((*self), &format!("file-save:{}", row.event_id), save);
+                        if save.clicked() {
+                            *self.picker = Some(Picker::Export(target.clone(), row.clone()));
+                        }
+                    } else if can_download {
+                        let downloading = state == Some("downloading");
+                        let pull = ui.add_enabled(enabled, egui::Button::new(if downloading { "Приостановить" } else { "Скачать" }));
+                        qualify_widget!((*self), &format!("file-download:{}", row.event_id), pull);
+                        if pull.clicked() && let Err(error) = handle.download_file(target, row, downloading) {
+                            *self.problem = Some(error.to_string());
+                        }
+                    }
+                    if let Some(card) = card.filter(|card| matches!(card.state.as_str(), "delivered" | "peer-verified" | "verified" | "paused" | "unavailable" | "storage-error" | "storage-cleanup" | "storage-integrity")) {
+                        let remove = ui.add_enabled_ui(enabled, |ui| copy_removal(ui, card)).inner;
+                        qualify_widget!((*self), &format!("file-remove:{}", card.object), remove);
+                        if remove.clicked() && let Err(error) = handle.retire_file(target, card) {
+                            *self.problem = Some(error.to_string());
+                        }
+                    }
+                });
+            });
+        });
+    }
+}
+
 pub(super) fn size_label(size: u64) -> String {
     if size < 1024 {
         format!("{size} Б")

@@ -388,6 +388,9 @@ pub enum RuntimeOperation {
     },
     QueueRevision { context: u8, fence: RuntimeFence, revision: HistoryRevision },
     RetireRevision { context: u8, fence: RuntimeFence, request: [u8; 16], sequence: u64 },
+    QueueReply { context: u8, fence: RuntimeFence, request: [u8; 16], reply: HistoryReply },
+    RetireReply { context: u8, fence: RuntimeFence, request: [u8; 16], sequence: u64 },
+    QueueReplyRevision { context: u8, fence: RuntimeFence, revision: HistoryRevision },
 }
 
 /// Owns the exclusive profile lock; never exposes a writable component vault.
@@ -705,7 +708,7 @@ impl<
             Namespace::Runtime | Namespace::RuntimeProfile
         ) || !matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15
+            RootLayout::Runtime6 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16
         ) {
             return Err(Error::Bound("runtime metadata purpose"));
         }

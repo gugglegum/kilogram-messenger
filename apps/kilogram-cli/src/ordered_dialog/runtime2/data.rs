@@ -1,5 +1,6 @@
 use super::*;
 use kilogram_protocol::attachments_v1::{FILE_KIND, FileEvent1, FileScope};
+use kilogram_protocol::replies_v1 as replies;
 use kilogram_protocol::revisions_v1 as revisions;
 use kilogram_ratchet::ordered_v2::{self as guard, Seen, SeenObservation};
 use native::Native2;
@@ -130,16 +131,15 @@ impl Owner2 {
         } = input;
         let g = private.guard()?;
         let n = g.own().next;
-        let (text, attachment, revision) = match body {
-            db::HistoryBody::Text(text) => (text, None, None),
-            db::HistoryBody::File(file) => (String::new(), Some(file), None),
-            db::HistoryBody::Revision(revision) => (String::new(), None, Some(revision)),
+        let (kind, text, attachment, revision, reply) = match body {
+            db::HistoryBody::Text(text) => (3, text, None, None, None),
+            db::HistoryBody::File(file) => (FILE_KIND, String::new(), Some(file), None, None),
+            db::HistoryBody::Revision(revision) => (revisions::DIRECT_KIND, String::new(), None, Some(revision), None),
+            db::HistoryBody::Reply(reply) => (replies::DIRECT_KIND, String::new(), None, None, Some(reply)),
+            db::HistoryBody::ReplyRevision(revision) => (replies::DIRECT_REVISION_KIND, String::new(), None, Some(revision), None),
         };
-        ensure!(n > 0 || attachment.is_none() && revision.is_none(), "Application requires completed genesis");
-        let kind = if n == 0 { s.head.role + 1 }
-            else if attachment.is_some() { FILE_KIND }
-            else if revision.is_some() { revisions::DIRECT_KIND }
-            else { 3 };
+        ensure!(n > 0 || kind == 3, "Application requires completed genesis");
+        let kind = if n == 0 { s.head.role + 1 } else { kind };
         if n == 0 {
             let id = if s.head.role == 0 {
                 selected.proof().proof().offer_id()
@@ -201,7 +201,8 @@ impl Owner2 {
                 self.verify_file_event(s, &file)?;
                 (*file.payload()).clone()
             }
-            revisions::DIRECT_KIND => a([b(revision.as_ref().context("missing revision body")?.as_bytes())]),
+            revisions::DIRECT_KIND | replies::DIRECT_REVISION_KIND => a([b(revision.as_ref().context("missing revision body")?.as_bytes())]),
+            replies::DIRECT_KIND => reply.as_ref().context("missing reply body")?.reply()?.value()?,
             _ => a([b(text.as_bytes())]),
         });
         let plain = Zeroizing::new(wire::inner2(&core, (*payload).clone())?);
@@ -272,6 +273,7 @@ impl Owner2 {
                 receiver_receipt: None,
                 attachment,
                 revision,
+                reply,
             },
         ))
     }
@@ -337,6 +339,10 @@ impl Owner2 {
             db::HistoryBody::File(db::HistoryAttachment::from_event(&file)?)
         } else if meta.kind == revisions::DIRECT_KIND {
             db::HistoryBody::Revision(db::HistoryRevision::from_bytes(payload.value().fields(1)?[0].bytes()?.to_vec())?)
+        } else if meta.kind == replies::DIRECT_REVISION_KIND {
+            db::HistoryBody::ReplyRevision(db::HistoryRevision::from_bytes(payload.value().fields(1)?[0].bytes()?.to_vec())?)
+        } else if meta.kind == replies::DIRECT_KIND {
+            db::HistoryBody::Reply(db::HistoryReply::from_reply(&replies::Text::parse(payload.value())?)?)
         } else if meta.kind == 3 {
             db::HistoryBody::Text(payload.value().fields(1)?[0].text()?.to_owned())
         } else {
@@ -447,21 +453,39 @@ impl Owner2 {
         }
         let mut items = self.repository.queue(c, 0, count)?;
         ensure!(items.len() == count, "queue batch cardinality");
-        if let Some(position) = items.iter().position(|item| matches!(item.body, db::HistoryBody::Revision(_))) {
+        if let Some(position) = items.iter().position(|item| matches!(item.body,
+            db::HistoryBody::Revision(_) | db::HistoryBody::ReplyRevision(_) | db::HistoryBody::Reply(_))) {
             if position == 0 {
-                let db::HistoryBody::Revision(body) = &items[0].body else { unreachable!() };
-                let revision = body.revision()?;
-                let chain = self.repository.revision_chain(db::revisions::Location::Contact(c), revision.original.event)?
-                    .unwrap_or(db::revisions::Chain::new(revision.original, None)?);
-                let active_scope = s.head.dialog.zip(s.head.epoch).map(|(dialog, epoch)|
-                    revisions::Scope::Direct { context:s.head.context, dialog, epoch });
-                if active_scope != Some(revision.original.scope) || !chain.may_extend(&revision, None) {
-                    self.commit(&s, db::RuntimeOperation::RetireRevision {
-                        context: c, fence: s.fence(now()?), request: items[0].request, sequence: items[0].sequence,
-                    }, Purpose2::Local, (0, 0))?;
-                    return Ok(true);
+                let item = &items[0];
+                match &item.body {
+                    db::HistoryBody::Reply(reply) => {
+                        if self.repository.direct_reply_target(c, reply.reply()?.target, true)?.is_none() {
+                            self.commit(&s, db::RuntimeOperation::RetireReply {
+                                context: c, fence: s.fence(now()?), request: item.request, sequence: item.sequence,
+                            }, Purpose2::Local, (0, 0))?;
+                            return Ok(true);
+                        }
+                        self.current_reply_support(&s, &current)?;
+                    }
+                    db::HistoryBody::Revision(body) | db::HistoryBody::ReplyRevision(body) => {
+                        let revision = body.revision()?;
+                        let chain = self.repository.revision_chain(db::revisions::Location::Contact(c), revision.original.event)?
+                            .unwrap_or(db::revisions::Chain::new(revision.original, None)?);
+                        let active_scope = s.head.dialog.zip(s.head.epoch).map(|(dialog, epoch)|
+                            revisions::Scope::Direct { context:s.head.context, dialog, epoch });
+                        if active_scope != Some(revision.original.scope) || !chain.may_extend(&revision, None) {
+                            self.commit(&s, db::RuntimeOperation::RetireRevision {
+                                context: c, fence: s.fence(now()?), request: item.request, sequence: item.sequence,
+                            }, Purpose2::Local, (0, 0))?;
+                            return Ok(true);
+                        }
+                        self.current_revision_support(&s, &current)?;
+                        if matches!(item.body, db::HistoryBody::ReplyRevision(_)) {
+                            self.current_reply_support(&s, &current)?;
+                        }
+                    }
+                    _ => unreachable!("typed materialization selection"),
                 }
-                self.current_revision_support(&s, &current)?;
                 items.truncate(1);
             } else {
                 items.truncate(position);
@@ -583,11 +607,17 @@ impl Owner2 {
         );
         let selected = self.selected(&s)?;
         let event = wire::ParsedEvent2::parse(&raw)?;
-        if event.core().kind == revisions::DIRECT_KIND {
+        if replies::is_revision_kind(event.core().kind) {
             ensure!(self.leases[context_index(c)].as_ref().is_some_and(|lease| {
                 super::group_transfer::supports_revisions(&lease.connection)
             }), "Revision requires its negotiated ALPN");
             self.current_revision_support(&s, &current)?;
+        }
+        if matches!(event.core().kind, replies::DIRECT_KIND | replies::DIRECT_REVISION_KIND) {
+            ensure!(self.leases[context_index(c)].as_ref().is_some_and(|lease| {
+                super::group_transfer::supports_replies(&lease.connection)
+            }), "Reply requires its negotiated ALPN");
+            self.current_reply_support(&s, &current)?;
         }
         ensure!(
             event.core().role == 1 - s.head.role && wire::is_user_event(event.core().kind) && event.core().n > 0,
@@ -638,7 +668,9 @@ impl Owner2 {
             Purpose2::Peer,
             (0, 0),
         )?;
-        if event.core().kind == 3 && db::scoped_context_index(c).is_some() {
+        if matches!(event.core().kind, 3 | replies::DIRECT_KIND | replies::DIRECT_REVISION_KIND)
+            && db::scoped_context_index(c).is_some()
+        {
             self.scoped_text_turn = Some(ScopedTextTurn::Receive(c));
         }
         let pending = self.repository.repair_state(c)?;
@@ -749,10 +781,11 @@ impl Owner2 {
                     self.context_device(c)?,
                 )?;
                 receipt.clone().verify(&verified, &selected, own)?;
-                let (text, attachment, revision) = match body {
-                    db::HistoryBody::Text(text) => (text, None, None),
-                    db::HistoryBody::File(file) => (String::new(), Some(file), None),
-                    db::HistoryBody::Revision(revision) => (String::new(), None, Some(revision)),
+                let (text, attachment, revision, reply) = match body {
+                    db::HistoryBody::Text(text) => (text, None, None, None),
+                    db::HistoryBody::File(file) => (String::new(), Some(file), None, None),
+                    db::HistoryBody::Revision(revision) | db::HistoryBody::ReplyRevision(revision) => (String::new(), None, Some(revision), None),
+                    db::HistoryBody::Reply(reply) => (String::new(), None, None, Some(reply)),
                 };
                 rows.push(db::HistoryReadable2 {
                     source: pending.body,
@@ -762,6 +795,7 @@ impl Owner2 {
                     receiver_receipt: Some(receipt.raw().to_vec()),
                     attachment,
                     revision,
+                    reply,
                 });
                 events.push((event, private.guard()?.clone()));
             }

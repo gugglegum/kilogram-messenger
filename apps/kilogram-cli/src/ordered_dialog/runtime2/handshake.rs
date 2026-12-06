@@ -441,6 +441,7 @@ impl Owner2 {
             row: db::HistoryReadable2 {
                 attachment: None,
                 revision: None,
+                reply: None,
                 source: raw,
                 text: String::new(),
                 auth: auth(&[&originals[peer]]),

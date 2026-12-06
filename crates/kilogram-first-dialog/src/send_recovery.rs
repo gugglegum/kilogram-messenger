@@ -8,6 +8,12 @@ use zeroize::Zeroizing;
 
 pub type IpcResult<T> = Result<T, MessageError2>;
 
+pub(super) enum OriginalStatus {
+    UnknownRequest,
+    Accepted(RequestStatus2),
+    Terminal,
+}
+
 pub(super) trait SendRuntime {
     fn operation(&self) -> Option<&OperationControl> {
         None
@@ -18,6 +24,12 @@ pub(super) trait SendRuntime {
     }
     fn lookup(&mut self, slot: u8, request: [u8; 16]) -> IpcResult<Option<RequestStatus2>>;
     fn send(&mut self, slot: u8, request: [u8; 16], text: &str) -> IpcResult<SendReceipt2>;
+    fn lookup_original(&mut self, intent: &Intent) -> IpcResult<OriginalStatus> {
+        Ok(self.lookup(intent.slot, intent.request)?.map_or(OriginalStatus::UnknownRequest, OriginalStatus::Accepted))
+    }
+    fn send_original(&mut self, intent: &Intent) -> IpcResult<SendReceipt2> {
+        self.send(intent.slot, intent.request, &intent.text)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +77,7 @@ pub enum RequestState {
     Queued,
     Materialized,
     Delivered,
+    Refused,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -184,7 +197,7 @@ impl Recovery {
     }
 
     pub(super) fn projection(&self) -> Projection {
-        let draft_clear_pending = self.clear_pending();
+        let draft_clear_pending = self.clear_pending() || self.reply_waiting_for_event();
         let progress = if draft_clear_pending {
             if self
                 .known
@@ -238,6 +251,7 @@ impl Recovery {
                             && saved.context == item.context
                             && saved.request == item.request
                             && saved.text == item.text.as_str()
+                            && saved.capture == item.capture
                     })
                 }) =>
             {
@@ -374,7 +388,7 @@ impl Recovery {
                     return Err("context_conflict");
                 }
                 if let RequestOperation::Send(text) = operation {
-                    return Err(if intent.text == text.as_str() {
+                    return Err(if intent.text == text.as_str() && intent.capture == capture {
                         "request_known"
                     } else {
                         "text_conflict"
@@ -440,7 +454,11 @@ impl Recovery {
             return Err("invalid_text");
         }
         if let Some(intent) = self.pending()? {
-            if intent.request == request && intent.text != text.as_str() {
+            if intent.request == request
+                && (intent.text != text.as_str()
+                    || capture.as_ref().is_some_and(|capture| capture.reply.is_some()
+                        && intent.capture.as_ref() != Some(capture)))
+            {
                 return Err("text_conflict");
             }
         }
@@ -478,6 +496,7 @@ impl Recovery {
             Progress::Queued => RequestState::Queued,
             Progress::Materialized => RequestState::Materialized,
             Progress::Delivered => RequestState::Delivered,
+            Progress::DraftRejected if self.is_reply() => RequestState::Refused,
             Progress::Conflict => return Err("request_conflict"),
             _ => return Err("storage_blocked"),
         };
@@ -485,8 +504,27 @@ impl Recovery {
             state,
             protected: Some(self.protected),
             event_id: self.event.map(|event| super::artifact::hex(&event)),
-            draft_clear_pending: false,
+            draft_clear_pending: self.reply_waiting_for_event(),
         })
+    }
+    fn is_reply(&self) -> bool {
+        self.item.as_ref().and_then(|item| item.capture.as_ref()).is_some_and(|capture| capture.reply.is_some())
+    }
+
+    fn reply_waiting_for_event(&self) -> bool {
+        self.is_reply() && self.protected && self.progress == Progress::Queued
+    }
+
+    fn retire_reply(&mut self, intent: &Intent) {
+        if self.store.as_ref().is_ok_and(|store| store.retire_reply(intent).is_ok()) {
+            self.known = None;
+            self.event = None;
+            self.busy = false;
+            self.protected = false;
+            self.progress = Progress::DraftRejected;
+        } else {
+            self.progress = Progress::StorageBlocked;
+        }
     }
     fn clear_pending(&self) -> bool {
         matches!(self.progress, Progress::StorageBlocked)
@@ -564,20 +602,27 @@ impl Recovery {
             self.progress = Progress::StorageBlocked;
             return;
         }
-        match runtime.lookup(intent.slot, intent.request) {
-            Ok(Some(status)) => self.accept(intent, status, runtime.operation()),
-            Ok(None) if self.known.is_some() || matches!(intent.phase, Phase::Accepted { .. }) => {
+        match runtime.lookup_original(&intent) {
+            Ok(OriginalStatus::Accepted(status)) => self.accept(intent, status, runtime.operation()),
+            Ok(OriginalStatus::Terminal) => self.retire_reply(&intent),
+            Ok(OriginalStatus::UnknownRequest) if self.known.is_some() || matches!(intent.phase, Phase::Accepted { .. }) => {
                 self.block_conflict(&mut intent);
             }
-            Ok(None) if retry => self.dispatch(runtime, intent),
-            Ok(None) => self.progress = Progress::RetryAvailable,
+            Ok(OriginalStatus::UnknownRequest) if retry => self.dispatch(runtime, intent),
+            Ok(OriginalStatus::UnknownRequest) => self.progress = Progress::RetryAvailable,
+            Err(MessageError2::RequestIdConflict) => self.block_conflict(&mut intent),
             Err(_) => self.progress = Progress::Unconfirmed,
         }
     }
 
     fn dispatch(&mut self, runtime: &mut impl SendRuntime, mut intent: Intent) {
-        match runtime.send(intent.slot, intent.request, &intent.text) {
+        match runtime.send_original(&intent) {
             Ok(receipt) => {
+                if receipt.event.is_none() && intent.capture.as_ref().is_some_and(|capture| capture.reply.is_some()) {
+                    self.known = Some((intent.request, receipt));
+                    self.progress = Progress::Queued;
+                    return;
+                }
                 if let Some(op) = runtime.operation() {
                     let mut report = RequestReport::from_status(Some(RequestStatus2 {
                         receipt,
@@ -627,6 +672,7 @@ impl Recovery {
                 }
             }
             Err(MessageError2::RequestIdConflict) => self.block_conflict(&mut intent),
+            Err(MessageError2::InvalidInput) if self.is_reply() => self.retire_reply(&intent),
             Err(_) => self.progress = Progress::Unconfirmed,
         }
     }
@@ -657,6 +703,10 @@ impl Recovery {
         }
         self.known = Some((intent.request, status.receipt));
         self.event = status.receipt.event;
+        if status.delivery == Delivery2::Queued && intent.capture.as_ref().is_some_and(|capture| capture.reply.is_some()) {
+            self.progress = Progress::Queued;
+            return;
+        }
         let Ok(store) = &self.store else {
             return;
         };

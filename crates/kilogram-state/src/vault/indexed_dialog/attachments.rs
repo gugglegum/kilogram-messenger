@@ -264,6 +264,7 @@ pub enum AttachmentChange {
         discard_failed: bool,
         discard_error: Option<i32>,
     },
+    SaveReplyFeature { context: u8, proof: Vec<u8> },
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -483,6 +484,12 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                     return Err(Error::Conflict);
                 }
                 return self.put(key(context, b"revision-proof/v1")?, &proof, 0, false);
+            }
+            AttachmentChange::SaveReplyFeature { context, proof } => {
+                if !self.root.layout.replies() || proof.is_empty() || proof.len() > 1024 {
+                    return Err(Error::Conflict);
+                }
+                return self.put(key(context, b"reply-proof/v1")?, &proof, 0, false);
             }
             AttachmentChange::SaveFeature { context, id, proof } => {
                 if proof.len() > 1024 || id == [0; 32] {
@@ -1070,5 +1077,10 @@ impl RuntimeRepository {
             return Ok(None);
         }
         self.read_attachment(|work| work.get(key(context, b"revision-proof/v1")?))
+    }
+
+    pub fn reply_feature(&self, context: u8) -> Result<Option<Vec<u8>>> {
+        if !self.store.root.layout.replies() { return Ok(None); }
+        self.read_attachment(|work| work.get(key(context, b"reply-proof/v1")?))
     }
 }

@@ -12,6 +12,7 @@ const HEADER_CHANNELS: &[u8; 11] = b"\x0cKGOD2CH\0\x00\x01";
 const HEADER_REVISIONS: &[u8; 11] = b"\x0dKGOD2RV\0\x00\x01";
 const HEADER_SCOPED: &[u8; 11] = b"\x0eKGOD2SI\0\x00\x01";
 const HEADER_READING: &[u8; 11] = b"\x0fKGOD2RD\0\x00\x01";
+const HEADER_REPLIES: &[u8; 11] = b"\x10KGOD2RY\0\x00\x01";
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct ContactsRoot {
@@ -31,6 +32,7 @@ pub(super) struct ContactsRoot {
     pub scoped_upgrade: Option<groups::GroupsUpgrade>,
     pub scoped: Option<Box<scoped_contacts::ScopedDirectory>>,
     pub reading_upgrade: Option<groups::GroupsUpgrade>,
+    pub replies_upgrade: Option<groups::GroupsUpgrade>,
 }
 impl ContactsRoot {
     pub fn empty(context_quotas: [u64; 2]) -> Self {
@@ -49,6 +51,7 @@ impl ContactsRoot {
             scoped_upgrade: None,
             scoped: None,
             reading_upgrade: None,
+            replies_upgrade: None,
         }
     }
 }
@@ -213,6 +216,7 @@ impl Root {
         let mut out = Zeroizing::new(Vec::with_capacity(16 * 1024));
         out.extend(match self.layout {
             RootLayout::RuntimeReading15 => HEADER_READING,
+            RootLayout::RuntimeReplies16 => HEADER_REPLIES,
             RootLayout::RuntimeScoped14 => HEADER_SCOPED,
             RootLayout::RuntimeRevisions13 => HEADER_REVISIONS,
             RootLayout::RuntimeChannels12 => HEADER_CHANNELS,
@@ -323,6 +327,11 @@ impl Root {
             out.extend(upgrade.source_digest);
             out.extend(upgrade.token);
         }
+        if let Some(upgrade) = &contacts.replies_upgrade {
+            out.extend(upgrade.source_generation.to_be_bytes());
+            out.extend(upgrade.source_digest);
+            out.extend(upgrade.token);
+        }
         out
     }
     pub(super) fn decode_contacts(raw: &[u8]) -> Result<Self> {
@@ -335,6 +344,7 @@ impl Root {
             raw if raw == HEADER_CHANNELS => RootLayout::RuntimeChannels12,
             raw if raw == HEADER_REVISIONS => RootLayout::RuntimeRevisions13,
             raw if raw == HEADER_READING => RootLayout::RuntimeReading15,
+            raw if raw == HEADER_REPLIES => RootLayout::RuntimeReplies16,
             raw if raw == HEADER_SCOPED => RootLayout::RuntimeScoped14,
             _ => return Err(Error::Integrity("contacts anchor version")),
         };
@@ -500,6 +510,15 @@ impl Root {
         } else {
             None
         };
+        let replies_upgrade = if layout.replies() {
+            let source_generation = r.u64()?;
+            if source_generation >= generation {
+                return Err(Error::Integrity("replies anchor predecessor"));
+            }
+            Some(groups::GroupsUpgrade { source_generation, source_digest: r.id()?, token: r.id()? })
+        } else {
+            None
+        };
         r.end()?;
         let result = Self {
             layout,
@@ -529,6 +548,7 @@ impl Root {
                 scoped_upgrade,
                 scoped,
                 reading_upgrade,
+                replies_upgrade,
             })),
         };
         result.check_contacts()?;
@@ -610,6 +630,16 @@ impl Root {
             })
         {
             return Err(Error::Integrity("reading anchor predecessor"));
+        }
+        if self.layout.replies() != extension.replies_upgrade.is_some()
+            || extension.replies_upgrade.as_ref().is_some_and(|upgrade| {
+                upgrade.source_generation > self.generation || upgrade.source_digest == [0; 32]
+                    || upgrade.token == [0; 32] || extension.reading_upgrade.as_ref().is_none_or(|old| {
+                        old.source_generation >= upgrade.source_generation
+                    })
+            })
+        {
+            return Err(Error::Integrity("replies anchor predecessor"));
         }
         if let Some(scoped) = &extension.scoped {
             scoped.validate(&extension.directory)?;

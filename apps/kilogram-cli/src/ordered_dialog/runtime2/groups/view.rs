@@ -243,21 +243,19 @@ impl Owner2 {
             let index = start + offset;
             let consumed = if forward { index + 1 } else { index };
             let header = row.event.header();
-            if matches!(row.event, Application::Revision(_)) {
+            if row.event.is_revision() {
                 boundary = consumed;
                 continue;
             }
-            let text = match &row.event {
-                Application::Text(event) => event.data.text.as_str(),
-                Application::File(_) | Application::Revision(_) => "",
-            };
+            let text = row.event.text().unwrap_or_default();
             let file = if matches!(&row.event, Application::File(_)) {
                 Some(self.group_file_card(&record, *id, &copies)?)
             } else {
                 None
             };
-            let (version, edit) = if matches!(row.event, Application::Text(_)) {
-                (self.group_version_projection(&record, *id)?, self.group_version_target(&record, *id)?)
+            let reply = matches!(row.event, Application::Reply(_));
+            let (version, edit) = if row.event.text().is_some() {
+                (self.group_version_projection(&record, *id, reply)?, self.group_version_target(&record, *id)?)
             } else {
                 (Value::Null, Value::Null)
             };
@@ -272,6 +270,9 @@ impl Owner2 {
                     json!({"peer":identity(*peer),"state":state,"wire":wire.map(|debt|hex(&debt.wire_id))})
                 }).collect::<Vec<_>>()
             });
+            if reply {
+                json["reply"] = json!(version["retracted"] != true && version["conflict"] != true);
+            }
             let mut bytes = serde_json::to_vec(&json)?.len() + 1;
             if rows.is_empty() && bytes > 40 * 1024 && (json["version"]["text"].is_string() || json["version"]["retracted"] == true) {
                 json["text"] = json!("");

@@ -9,27 +9,44 @@ fn fixture() -> Result<AppHandle> {
 }
 
 fn fixture_with_repaint(repaint: Arc<dyn Fn() + Send + Sync>) -> Result<AppHandle> {
-    let port = Arc::new(Port::new(repaint));
-    let (mut ui, ingress) = Ui::channel(false);
-    ui.desktop = Some(port.clone());
-    ui.prompts.defer_presentation();
-    Ok(AppHandle {
-        port,
-        ingress,
-        ui,
-        worker: None,
-        // An unassigned, unlimited Job cannot terminate this test harness.
-        job: ShellJob {
-            #[cfg(windows)]
-            job: win32job::Job::create()?,
-            released: true,
-        },
-        joined: Some(Ok(())),
-        drain_started: None,
-        finished: false,
-        final_report: None,
-        panicked: false,
-    })
+    AppHandle::fixture_with_repaint(repaint)
+}
+
+pub(crate) fn assert_delayed_reply_response(
+    target: kilogram_state::indexed_dialog::reading::Target,
+    summary: kilogram_state::indexed_dialog::reading::Summary,
+    event: [u8; 32],
+    value: &Value,
+) -> Result<()> {
+    let handle = fixture()?;
+    let first = ReadingSelection { target, generation: 1 };
+    let returned = ReadingSelection { target, generation: 3 };
+    let action = ReplyAction::Preview { event: artifact::hex(&event) };
+    let projection = value["projection"].as_u64().context("Actual Owner reply projection")?;
+    let token = value["token"].as_str().context("Actual Owner reply token")?.to_owned();
+    let response = ReplyResult::Preview(Some((ReplyCard {
+        text: Zeroizing::new(value["text"].as_str().context("Actual Owner preview")?.to_owned()),
+        file: value["file"] == true,
+        version: serde_json::from_value(value["version"].clone())?,
+    }, token.clone())));
+    handle.reading_select(Some(first));
+    handle.reply_select(Some(first));
+    handle.port.reading_overview(vec![target], Some(first), vec![Some(summary.clone())], Some(projection));
+    let retained = handle.reply_submit(first, summary.binding, action.clone())?;
+    ensure!(handle.port.reply_work().is_some_and(|job| job.0 == retained));
+    handle.reading_select(None);
+    handle.reply_select(None);
+    handle.reading_select(Some(returned));
+    handle.reply_select(Some(returned));
+    handle.port.reading_overview(vec![target], Some(returned), vec![Some(summary.clone())], Some(projection));
+    let requested = handle.reply_submit(returned, summary.binding, action)?;
+    handle.port.reply_finish(retained, first, Ok((projection, response.clone())));
+    ensure!(handle.reply_result(requested, returned).is_none());
+    ensure!(handle.port.reply_work().is_some_and(|job| job.0 == requested));
+    handle.port.reply_finish(requested, returned, Ok((projection, response)));
+    ensure!(matches!(handle.reply_result(requested, returned), Some((Some(epoch), ReplyResult::Preview(Some((_, issued)))))
+        if epoch == projection && issued == token));
+    Ok(())
 }
 
 pub(crate) fn assert_delayed_search_replies(

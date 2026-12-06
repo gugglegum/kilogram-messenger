@@ -33,15 +33,26 @@ impl ProjectionValue {
         Ok(out)
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        profiled!(ProjectionDecode, Self::decode_fields(raw).map(|(projection, _)| projection))
+        profiled!(ProjectionDecode, Self::decode_fields(raw).map(|(projection, _, _)| projection))
     }
 
     pub(super) fn encode_revision(binding: &[u8], revision: &super::HistoryRevision) -> Result<Vec<u8>> {
+        Self::encode_typed(7, binding, revision.as_bytes())
+    }
+
+    pub(super) fn encode_reply(binding: &[u8], reply: &super::HistoryReply) -> Result<Vec<u8>> {
+        Self::encode_typed(8, binding, reply.as_bytes())
+    }
+
+    pub(super) fn encode_reply_revision(binding: &[u8], revision: &super::HistoryRevision) -> Result<Vec<u8>> {
+        Self::encode_typed(9, binding, revision.as_bytes())
+    }
+
+    fn encode_typed(version: u8, binding: &[u8], body: &[u8]) -> Result<Vec<u8>> {
         if binding.len() > 2304 {
-            return Err(Error::Bound("revision projection binding"));
+            return Err(Error::Bound("typed projection binding"));
         }
-        let body = revision.as_bytes();
-        let mut out = vec![7];
+        let mut out = vec![version];
         out.extend((body.len() as u16).to_be_bytes());
         out.extend(body);
         out.extend((binding.len() as u16).to_be_bytes());
@@ -49,18 +60,19 @@ impl ProjectionValue {
         Ok(out)
     }
 
-    pub(super) fn decode_fields(raw: &[u8]) -> Result<(Self, Option<super::HistoryRevision>)> {
+    pub(super) fn decode_fields(raw: &[u8]) -> Result<(Self, Option<super::HistoryRevision>, Option<super::HistoryReply>)> {
         let mut r = Reader::new(raw);
         let version = r.byte()?;
         let len = usize::from(r.u16()?);
-        if len > if version == 7 { kilogram_protocol::revisions_v1::MAX_BODY } else { 4096 } {
+        if len > if matches!(version, 7 | 9) { kilogram_protocol::revisions_v1::MAX_BODY } else { 4096 } {
             return Err(Error::Integrity("projection text bound"));
         }
         let body = r.take(len)?;
-        let (text, attachment, revision) = match version {
-            5 => (std::str::from_utf8(body).map_err(|_| Error::Integrity("projection UTF8"))?.to_owned(), None, None),
-            6 => (String::new(), Some(super::HistoryAttachment::from_bytes(body.to_vec())?), None),
-            7 => (String::new(), None, Some(super::HistoryRevision::from_bytes(body.to_vec())?)),
+        let (text, attachment, revision, reply) = match version {
+            5 => (std::str::from_utf8(body).map_err(|_| Error::Integrity("projection UTF8"))?.to_owned(), None, None, None),
+            6 => (String::new(), Some(super::HistoryAttachment::from_bytes(body.to_vec())?), None, None),
+            7 | 9 => (String::new(), None, Some(super::HistoryRevision::from_bytes(body.to_vec())?), None),
+            8 => (String::new(), None, None, Some(super::HistoryReply::from_bytes(body.to_vec())?)),
             _ => return Err(Error::Integrity("projection version")),
         };
         let len = usize::from(r.u16()?);
@@ -69,7 +81,13 @@ impl ProjectionValue {
         }
         let binding = r.take(len)?.to_vec();
         r.end()?;
-        Ok((Self { text, binding, attachment }, revision))
+        if matches!(version, 7 | 9) {
+            let bound = super::history_types::Binding::decode(&binding)?;
+            if (version == 9) != (bound.kind == kilogram_protocol::replies_v1::DIRECT_REVISION_KIND) {
+                return Err(Error::Integrity("reply revision projection kind"));
+            }
+        }
+        Ok((Self { text, binding, attachment }, revision, reply))
     }
 }
 pub const MAX_VALUE: usize = 512 * 1024;

@@ -1,4 +1,5 @@
 use super::*;
+use kilogram_protocol::replies_v1::CapturedTarget;
 use zeroize::Zeroizing;
 
 mod attachments;
@@ -9,6 +10,8 @@ pub(super) struct GroupUi {
     projection: Option<GroupsView>,
     title: Option<(String, bool, bool)>,
     buffers: BTreeMap<String, Zeroizing<String>>,
+    reply_targets: BTreeMap<String, CapturedTarget>,
+    draft_revisions: BTreeMap<String, u64>,
     dirty: BTreeMap<String, Option<DraftStamp>>,
     shown_draft: Option<DraftStamp>,
     gesture_draft: Option<DraftStamp>,
@@ -20,8 +23,45 @@ pub(super) struct GroupUi {
 }
 
 impl GroupUi {
-    pub(super) fn reading_uncovered(&self) -> bool {
-        self.title.is_none() && self.confirmation.is_none() && self.archive_confirmation.is_none() && self.export.is_none()
+    pub(super) fn reply_gesture(&self, shown: &PresentedGroup) -> Option<PresentedGroup> {
+        self.gesture.clone()
+            .filter(|target| target.card.id == shown.card.id && target.card.head == shown.card.head)
+    }
+
+    pub fn reply_head(&self) -> Option<kilogram_protocol::groups_v1::Head> {
+        let selected = self.selected.as_ref()?;
+        self.shown.as_ref().filter(|shown| &shown.card.id == selected).map(|shown| shown.card.head)
+    }
+
+    pub fn reply_target(&self, id: &str) -> Option<CapturedTarget> {
+        self.reply_targets.get(id).copied()
+    }
+
+    pub fn reply_draft_version(&self, id: &str) -> (Option<DraftStamp>, u64) {
+        (self.shown_draft, self.draft_revisions.get(id).copied().unwrap_or(0))
+    }
+
+    fn draft_changed(&mut self, id: &str) {
+        let revision = self.draft_revisions.entry(id.to_owned()).or_default();
+        *revision = revision.saturating_add(1);
+        self.dirty.insert(id.to_owned(), None);
+    }
+
+    pub fn set_reply(&mut self, id: &str, target: Option<CapturedTarget>) {
+        if self.reply_targets.get(id).copied() == target { return; }
+        if let Some(target) = target {
+            self.reply_targets.insert(id.to_owned(), target);
+        } else {
+            self.reply_targets.remove(id);
+        }
+        self.draft_changed(id);
+    }
+
+    pub(super) fn reading_uncovered(&self, frame: u64) -> bool {
+        self.title.is_none()
+            && self.confirmation.is_none()
+            && self.archive_confirmation.is_none()
+            && !self.export.as_ref().is_some_and(|save| save.prompt_visible(frame))
     }
 
     pub(super) fn reset_selection(&mut self) {
@@ -79,7 +119,7 @@ fn draft_acknowledged(actual: DraftStamp, expected: DraftStamp) -> bool {
         && actual.revision >= expected.revision
 }
 
-fn member_label(view: &AccountView, peer: &GroupIdentity) -> String {
+pub(super) fn member_label(view: &AccountView, peer: &GroupIdentity) -> String {
     let label = if view.account.as_ref() == Some(&peer.account) {
         "Вы"
     } else {
@@ -269,18 +309,17 @@ impl AccountDesktopApp {
             return;
         };
         let groups = self.group_projection();
-        let shown = self
+        let current = self
             .handle
             .as_ref()
-            .and_then(|handle| handle.present_group(&id, self.frame).ok())
-            .or_else(|| {
-                // Keep drawing during a contended read. The action still
-                // needs the current AppHandle selection and Owner epoch.
-                self.groups.shown.clone().filter(|old| old.card.id == id)
-            });
-        if shown.is_some() {
-            self.groups.shown.clone_from(&shown);
+            .and_then(|handle| handle.present_group(&id, self.frame).ok());
+        if let Some(shown) = &current {
+            self.groups.reconcile_export(&shown.card.id, shown.card.head.id, &shown.card.exports);
+            self.groups.shown = current.clone();
         }
+        // Keep drawing during a contended read. The action still needs the
+        // current AppHandle selection and Owner epoch.
+        let shown = current.or_else(|| self.groups.shown.clone().filter(|old| old.card.id == id));
         egui::CentralPanel::default().show(ctx, |ui| {
             let (Some(groups), Some(shown)) = (groups, shown) else {
                 ui.label("Читаю группу…");
@@ -349,6 +388,12 @@ impl AccountDesktopApp {
                 qualify_widget!(self, "conversation-details-close", close);
             }
             self.details_open = details;
+            if self.room_reply_overlay(ui, view, &shown, enabled) {
+                self.last_editor = None;
+                return;
+            }
+            let reply_actions = self.reply_actions_allowed();
+            let reply_capture = reply_actions && card.phase == GroupPhase::Active && (!channel || card.is_creator);
             if card.phase == GroupPhase::Active && (!channel || card.is_creator) {
                 workspace::composer(ui, &id, |ui| self.group_editor(ui, view, &shown, enabled));
             }
@@ -409,10 +454,14 @@ impl AccountDesktopApp {
                                 };
                                 ui.add(egui::Label::new(egui::RichText::new(author).small().strong()).truncate())
                                     .on_hover_text(&row.author);
+                                if row.reply {
+                                    self.replies.chip(ui, &row.id, self.handle.as_ref(), &self.reading, reply_actions,
+                                        #[cfg(debug_assertions)] &mut self.qualification);
+                                }
+                                let text = revisions::visible_text(&row.text, row.version.as_ref());
                                 if let Some(file) = &row.file {
                                     self.group_file_row(ui, view, &shown, &row.id, file, enabled, row.reading_point);
                                 } else {
-                                    let text = revisions::visible_text(&row.text, row.version.as_ref());
                                     if revision_offer.is_none() {
                                         revision_offer = self.revisions.shown_offer(&row.id, row.edit.as_ref(), text);
                                     }
@@ -424,9 +473,11 @@ impl AccountDesktopApp {
                                     if let Some(q) = &mut self.qualification {
                                         q.message_text(ui, text, &row.id, &response);
                                     }
-                                    if enabled && let Some(action) = revisions::row_actions(
+                                }
+                                if enabled && let Some(action) = revisions::row_actions(
                                         ui, egui::Id::new((&id, self.navigation_epoch, card.head.id)),
                                         &row.id, text, row.version.as_ref(), row.edit.as_ref(),
+                                        replies::version(&row.id, row.file.is_some(), row.version.as_ref(), reply_capture && !row.waiting),
                                         #[cfg(debug_assertions)] &mut self.qualification,
                                     ) {
                                         let room = if channel { "Канал" } else { "Группа" };
@@ -439,7 +490,6 @@ impl AccountDesktopApp {
                                                 &format!("{room} · {}", card.title),
                                                 &format!("Получатели текущего состава · {audience}"));
                                         }
-                                    }
                                 }
                                 if row.waiting { ui.small("Ждём предыдущие сообщения"); }
                                 for delivery in &row.delivery {
@@ -743,6 +793,18 @@ impl AccountDesktopApp {
             .filter(|snapshot| snapshot.available);
         let draft =
             snapshot.and_then(|snapshot| snapshot.groups.iter().find(|slot| &slot.group == id));
+        if !self.groups.dirty.contains_key(id) {
+            if let Some(target) = draft.and_then(|draft| draft.reply) {
+                self.groups.reply_targets.insert(id.clone(), target);
+            } else if draft.is_some() {
+                self.groups.reply_targets.remove(id);
+            }
+        }
+        if let Some(target) = self.groups.reply_targets.get(id).copied() {
+            let cancel = self.replies.composer(ui, target, enabled && snapshot.is_some());
+            qualify_widget!(self, "reply-cancel", cancel);
+            if cancel.clicked() { self.groups.set_reply(id, None); }
+        }
         let buffer = self.groups.buffers.entry(id.clone()).or_default();
         if let Some(draft) = draft {
             if !self.groups.dirty.contains_key(id) && draft.text.as_str() != buffer.as_str() {
@@ -764,13 +826,12 @@ impl AccountDesktopApp {
                 )
             }).inner;
         qualify_widget!(self, "group-editor", editor);
-        if editor.changed() {
-            self.groups.dirty.insert(id.clone(), None);
-        }
+        let body = buffer.clone();
+        if editor.changed() { self.groups.draft_changed(id); }
         if self.groups.dirty.get(id) == Some(&None)
             && let Some(handle) = &self.handle
         {
-            match handle.save_group_draft(shown, buffer.clone()) {
+            match handle.save_group_draft_value(shown, body.clone(), self.groups.reply_targets.get(id).copied()) {
                 Ok(stamp) => {
                     self.groups.dirty.insert(id.clone(), Some(stamp));
                 }
@@ -795,7 +856,10 @@ impl AccountDesktopApp {
             .copied()
             .unwrap_or_else(|| draft.map(|slot| slot.stamp));
         self.groups.shown_draft = stamp;
-        let has_text = !buffer.trim().is_empty();
+        let has_text = !body.trim().is_empty();
+        let reply_size_ok = !self.groups.reply_targets.contains_key(id)
+            || body.len() <= kilogram_protocol::replies_v1::MAX_TEXT;
+        if !reply_size_ok { ui.small("Текст с ответом превышает 3840 байт. Сократите его или уберите ссылку."); }
         let message = ui.horizontal_wrapped(|ui| {
             let message = ui.add_enabled(
                 enabled
@@ -803,6 +867,7 @@ impl AccountDesktopApp {
                     && draft.is_none_or(|slot| slot.pending.is_none())
                     && stamp.is_some()
                     && has_text
+                    && reply_size_ok
                     && shown.card.members.len() > 1,
                 egui::Button::new(if channel { "Опубликовать" } else { "Отправить" }),
             );
@@ -862,20 +927,29 @@ impl AccountDesktopApp {
     }
 
     fn submit_group(&mut self, shown: &PresentedGroup, action: GroupAction) {
+        self.enqueue_group(shown, action);
+    }
+
+    fn enqueue_group(&mut self, shown: &PresentedGroup, action: GroupAction) -> bool {
         if self.input_consumed {
-            return;
+            return false;
         }
         let Some(gesture) = &self.groups.gesture else {
-            return;
+            return false;
         };
         if gesture.card.id != shown.card.id || gesture.card.head != shown.card.head {
-            return;
+            return false;
         }
         self.input_consumed = true;
-        if let Some(handle) = &self.handle
-            && let Err(error) = handle.group_action(gesture, action)
-        {
-            self.problem = Some(error.to_string());
+        let Some(handle) = &self.handle else {
+            return false;
+        };
+        match handle.group_action(gesture, action) {
+            Ok(()) => true,
+            Err(error) => {
+                self.problem = Some(error.to_string());
+                false
+            }
         }
     }
 }

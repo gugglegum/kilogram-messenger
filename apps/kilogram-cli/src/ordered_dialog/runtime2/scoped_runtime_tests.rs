@@ -15,6 +15,8 @@ mod disclosure;
 mod reading;
 #[path = "scoped_runtime_progress_tests.rs"]
 mod progress;
+#[path = "scoped_runtime_reply_tests.rs"]
+mod replies;
 
 struct TestRoot {
     root: AccountRootState,
@@ -459,6 +461,10 @@ async fn online_scoped_accounts_with(mesh: bool, another_pair: bool) -> Result<O
 }
 
 async fn online_scoped_accounts_config(mesh: bool, another_pair: bool, reading: bool) -> Result<OnlineScoped> {
+    online_scoped_accounts_features(mesh, another_pair, reading, false).await
+}
+
+async fn online_scoped_accounts_features(mesh: bool, another_pair: bool, reading: bool, replies: bool) -> Result<OnlineScoped> {
     ensure!(!mesh || another_pair, "Mesh requires the other scoped pair");
     let dir = tempfile::tempdir()?;
     let route = kilogram_transport_iroh::ordered2::RouteConfig2 {
@@ -480,6 +486,9 @@ async fn online_scoped_accounts_config(mesh: bool, another_pair: bool, reading: 
     if reading {
         for (index, account) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
             reading::initialize(&mut account.owner.repository, 230 + index as u8)?;
+            if replies {
+                self::replies::initialize(&mut account.owner.repository, 245 + index as u8)?;
+            }
         }
     }
     let mut owners = Vec::new();
@@ -498,7 +507,7 @@ async fn online_scoped_accounts_config(mesh: bool, another_pair: bool, reading: 
         let endpoint =
             transport::bind_account_revisions(&route.clone().into(), false, false, true, true)
                 .await?;
-        transport::enable_scoped_identity(&endpoint, false, false, true, true);
+        transport::enable_scoped_identity(&endpoint, false, false, true, true, replies);
         let values = enabled
             .iter()
             .map(|&c| owner.rotate_locator(c, [120 + node as u8; 32], &endpoint.addr()))

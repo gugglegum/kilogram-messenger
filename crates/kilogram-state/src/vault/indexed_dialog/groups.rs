@@ -206,10 +206,12 @@ pub enum Application {
     Text(group::Signed<group::Event>),
     File(group::Signed<files::FileEvent>),
     Revision(group::Signed<kilogram_protocol::revisions_v1::Event>),
+    Reply(group::Signed<kilogram_protocol::replies_v1::Event>),
+    ReplyRevision(group::Signed<kilogram_protocol::revisions_v1::Event>),
 }
 
 #[derive(Clone, Copy)]
-enum HistoryKind { Text, File, Revision }
+enum HistoryKind { Text, File, Revision, Reply, ReplyRevision }
 
 #[derive(Clone, Copy)]
 pub struct EventHeader<'a> {
@@ -246,11 +248,21 @@ impl Application {
                 previous: event.data.previous,
                 parents: &event.data.parents,
             },
-            Self::Revision(event) => EventHeader {
+            Self::Revision(event) | Self::ReplyRevision(event) => EventHeader {
                 group: event.data.group,
                 head: event.data.head,
                 member: event.data.member,
                 request: event.data.revision.request,
+                author: event.author,
+                sequence: event.data.sequence,
+                previous: event.data.previous,
+                parents: &event.data.parents,
+            },
+            Self::Reply(event) => EventHeader {
+                group: event.data.group,
+                head: event.data.head,
+                member: event.data.member,
+                request: event.data.request,
                 author: event.author,
                 sequence: event.data.sequence,
                 previous: event.data.previous,
@@ -263,7 +275,8 @@ impl Application {
         match self {
             Self::Text(event) => group::event_id(event),
             Self::File(event) => files::event_id(event),
-            Self::Revision(event) => kilogram_protocol::revisions_v1::Event::id(event),
+            Self::Revision(event) | Self::ReplyRevision(event) => kilogram_protocol::revisions_v1::Event::id(event),
+            Self::Reply(event) => kilogram_protocol::replies_v1::event_id(event),
         }
     }
 
@@ -272,6 +285,20 @@ impl Application {
             Self::Text(_) => HistoryKind::Text,
             Self::File(_) => HistoryKind::File,
             Self::Revision(_) => HistoryKind::Revision,
+            Self::Reply(_) => HistoryKind::Reply,
+            Self::ReplyRevision(_) => HistoryKind::ReplyRevision,
+        }
+    }
+
+    pub fn is_revision(&self) -> bool {
+        matches!(self, Self::Revision(_) | Self::ReplyRevision(_))
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(event) => Some(&event.data.text),
+            Self::Reply(event) => Some(&event.data.text.body),
+            _ => None,
         }
     }
 }
@@ -318,9 +345,15 @@ impl History {
                 let row: LegacyHistory<group::Event> = decode(raw)?;
                 (Application::Text(row.event), row.height, row.waiting, row.deliveries)
             }
-            HistoryKind::Revision => {
+            HistoryKind::Revision | HistoryKind::ReplyRevision => {
                 let row: LegacyHistory<kilogram_protocol::revisions_v1::Event> = decode(raw)?;
-                (Application::Revision(row.event), row.height, row.waiting, row.deliveries)
+                let event = if matches!(kind, HistoryKind::Revision) { Application::Revision(row.event) }
+                    else { Application::ReplyRevision(row.event) };
+                (event, row.height, row.waiting, row.deliveries)
+            }
+            HistoryKind::Reply => {
+                let row: LegacyHistory<kilogram_protocol::replies_v1::Event> = decode(raw)?;
+                (Application::Reply(row.event), row.height, row.waiting, row.deliveries)
             }
         };
         Ok(Self { event, height, waiting, deliveries })
@@ -454,6 +487,8 @@ fn history_key(id: Id, event: Id, kind: HistoryKind) -> Result<Key> {
         HistoryKind::Text => event,
         HistoryKind::File => group::digest(b"vault-file-history-v1", &event),
         HistoryKind::Revision => group::digest(b"vault-revision-history-v1", &event),
+        HistoryKind::Reply => group::digest(b"vault-reply-history-v1", &event),
+        HistoryKind::ReplyRevision => group::digest(b"vault-reply-revision-history-v1", &event),
     };
     scoped(Namespace::GroupHistory, id, event)
 }
@@ -589,7 +624,7 @@ impl RuntimeRepository {
             ids.iter()
                 .map(|event| {
                     let (_, row) = work.application_history(id, *event)?.ok_or(Error::Conflict)?;
-                    if matches!(row.event, Application::Revision(_)) {
+                    if row.event.is_revision() {
                         return Ok((row, HistoryOrigin::Unknown));
                     }
                     // A local original and its request receipt are committed together.
@@ -665,7 +700,8 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             .and_then(|bytes| decode(&bytes))
     }
     pub(super) fn application_history(&mut self, group: Id, event: Id) -> Result<Option<(Key, History)>> {
-        for kind in [HistoryKind::Text, HistoryKind::File, HistoryKind::Revision] {
+        for kind in [HistoryKind::Text, HistoryKind::File, HistoryKind::Revision, HistoryKind::Reply, HistoryKind::ReplyRevision] {
+            if matches!(kind, HistoryKind::Reply | HistoryKind::ReplyRevision) && !self.root.layout.replies() { break; }
             let key = history_key(group, event, kind)?;
             if let Some(raw) = self.get(key)? {
                 let row = History::decode(&raw, kind)?;
@@ -994,6 +1030,14 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                         record.genesis.data.creator.device, kilogram_protocol::revisions_v1::CHANNEL_EVENT,
                         group::MAX_APPLICATION,
                     ),
+                    Application::Reply(event) => event.verify(
+                        record.genesis.data.creator.device, kilogram_protocol::replies_v1::CHANNEL_EVENT,
+                        group::MAX_APPLICATION,
+                    ),
+                    Application::ReplyRevision(event) => event.verify(
+                        record.genesis.data.creator.device, kilogram_protocol::replies_v1::CHANNEL_REVISION,
+                        group::MAX_APPLICATION,
+                    ),
                 };
                 let already_stored = self.application_history(record.id(), row.event.id()
                     .map_err(|_| Error::Integrity("channel event ID"))?)?.is_some();
@@ -1033,6 +1077,17 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 return Err(Error::Bound("group event"));
             }
             let event_id = event.event.id().map_err(|_| Error::Bound("group event ID"))?;
+            if matches!(&event.event, Application::Reply(_) | Application::ReplyRevision(_)) && !self.root.layout.replies() {
+                return Err(Error::UnsupportedRuntimeProfile);
+            }
+            if let Application::Reply(reply) = &event.event {
+                reply.data.text.value().map_err(|_| Error::Bound("group reply body"))?;
+                if !matches!(reply.data.text.target.scope, kilogram_protocol::replies_v1::Scope::Room { .. })
+                    || reply.data.text.target.event == event_id
+                {
+                    return Err(Error::Conflict);
+                }
+            }
             self.track_application_original(event, event_id)?;
             let position = Position {
                 epoch: header.head.epoch,
@@ -1049,7 +1104,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             let destination = history_key(id, event_id, event.event.kind())?;
             let previous = self.application_history(id, event_id)?;
             if self.root.layout.reading() && !event.waiting
-                && matches!(event.event, Application::Text(_) | Application::File(_))
+                && !event.event.is_revision()
                 && previous.as_ref().is_none_or(|(_, row)| row.waiting)
                 && !operation.request.as_ref().is_some_and(|request| request.event == event_id)
             {
@@ -1057,12 +1112,12 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             }
             if self.root.layout.supports_revisions() && previous.is_none()
                 && header.head == operation.record.head
-                && matches!(event.event, Application::Text(_) | Application::Revision(_))
+                && !matches!(event.event, Application::File(_))
             {
                 let tag = self.group_revision_tag(&operation.record)?;
                 self.keep_revision_roster(id, header.head, &tag)?;
             }
-            if let Application::Revision(revision) = &event.event
+            if let Application::Revision(revision) | Application::ReplyRevision(revision) = &event.event
                 && previous.as_ref().is_none_or(|(_, row)| row.waiting)
             {
                 let location = super::revisions::Location::Group(id);
@@ -1074,7 +1129,8 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 self.require_revisions(location, stream)?;
                 if !event.waiting {
                     let local = operation.request.as_ref().is_some_and(|request| request.event == event_id);
-                    let outcome = self.apply_group_revision(&operation.record, revision, event_id, local)?;
+                    let reply_revision = matches!(event.event, Application::ReplyRevision(_));
+                    let outcome = self.apply_group_revision_kind(&operation.record, revision, event_id, local, reply_revision)?;
                     self.remember_revision_outcome(location, event_id, outcome)?;
                 }
             }
@@ -1112,7 +1168,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             {
                 return Err(Error::Conflict);
             }
-            if matches!(previous.event, Application::Revision(_)) {
+            if previous.event.is_revision() {
                 self.remember_revision_outcome(super::revisions::Location::Group(id), event,
                     super::revisions::Outcome::Inapplicable)?;
                 // The old OpenMLS epoch cannot unlock this dependency. Keep

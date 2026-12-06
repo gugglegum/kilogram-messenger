@@ -69,6 +69,7 @@ fn credit_context(action: &CreditAction) -> u8 {
         CreditAction::Queue { context, .. }
         | CreditAction::QueueFile { context, .. }
         | CreditAction::QueueRevision { context, .. }
+        | CreditAction::QueueReply { context, .. }
         | CreditAction::Grant { context, .. }
         | CreditAction::CancelGrant { context, .. }
         | CreditAction::Refill { context, .. }
@@ -423,6 +424,14 @@ impl<
                 if !self.root.layout.supports_revisions() { return Err(Error::UnsupportedRuntimeProfile); }
                 return self.history_enqueue(c, heads.view, request, HistoryBody::Revision(revision));
             }
+            HistoryOperation::QueueReply { request, reply } => {
+                if !self.root.layout.replies() { return Err(Error::UnsupportedRuntimeProfile); }
+                return self.history_enqueue(c, heads.view, request, HistoryBody::Reply(reply));
+            }
+            HistoryOperation::QueueReplyRevision { request, revision } => {
+                if !self.root.layout.replies() { return Err(Error::UnsupportedRuntimeProfile); }
+                return self.history_enqueue(c, heads.view, request, HistoryBody::ReplyRevision(revision));
+            }
             HistoryOperation::AcceptPending(pending) => {
                 if pending.scope != identity.init.scope {
                     return Err(Error::Conflict);
@@ -581,7 +590,8 @@ impl<
             HistoryBody::File(body) => CreditAction::QueueFile {
                 context: c, sequence, id, body,
             },
-            HistoryBody::Revision(body) => CreditAction::QueueRevision { context: c, sequence, id, body },
+            HistoryBody::Revision(body) | HistoryBody::ReplyRevision(body) => CreditAction::QueueRevision { context: c, sequence, id, body },
+            HistoryBody::Reply(body) => CreditAction::QueueReply { context: c, sequence, id, body },
         });
         self.history_execute(plan)
     }
@@ -618,6 +628,11 @@ impl<
                 return Err(Error::Conflict);
             }
             if row.kind == 4 && !self.root.layout.supports_attachments() {
+                return Err(Error::UnsupportedRuntimeProfile);
+            }
+            if matches!(row.kind, kilogram_protocol::replies_v1::DIRECT_KIND | kilogram_protocol::replies_v1::DIRECT_REVISION_KIND)
+                && !self.root.layout.replies()
+            {
                 return Err(Error::UnsupportedRuntimeProfile);
             }
             let id = row.event_id()?;
@@ -710,9 +725,10 @@ impl<
                 let corresponding = match &body {
                     HistoryBody::Text(text) => row.revision.is_none() && row.attachment.is_none() && *text == row.text,
                     HistoryBody::File(file) => row.revision.is_none() && row.text.is_empty() && row.attachment.as_ref() == Some(file),
-                    HistoryBody::Revision(revision) => row.revision.as_ref() == Some(revision),
+                    HistoryBody::Revision(revision) | HistoryBody::ReplyRevision(revision) => row.revision.as_ref() == Some(revision),
+                    HistoryBody::Reply(reply) => row.reply.as_ref() == Some(reply),
                 };
-                if request.event.is_some() || !corresponding {
+                if request.event.is_some() || body.kind() != binding.kind || !corresponding {
                     return Err(Error::Conflict);
                 }
                 let first = Key::ordinal(c, Namespace::Queue, queue_start)?;
@@ -759,8 +775,14 @@ impl<
             }
             p.put(event_key, row.source)?;
             let binding_bytes = binding.encode()?;
-            let projection = if let Some(revision) = &row.revision {
-                ProjectionValue::encode_revision(&binding_bytes, revision)?
+            let projection = if let Some(reply) = &row.reply {
+                ProjectionValue::encode_reply(&binding_bytes, reply)?
+            } else if let Some(revision) = &row.revision {
+                if row.kind == kilogram_protocol::replies_v1::DIRECT_REVISION_KIND {
+                    ProjectionValue::encode_reply_revision(&binding_bytes, revision)?
+                } else {
+                    ProjectionValue::encode_revision(&binding_bytes, revision)?
+                }
             } else {
                 ProjectionValue {
                     text: row.text,
@@ -967,7 +989,7 @@ impl<
                     return Err(Error::Conflict);
                 }
             }
-            let (projection, revision) = ProjectionValue::decode_fields(
+            let (projection, revision, reply) = ProjectionValue::decode_fields(
                 p.puts
                     .get(&Key::hash(c, Namespace::Projection, row.event)?)
                     .ok_or(Error::Conflict)?,
@@ -1003,10 +1025,12 @@ impl<
                             .get(&Key::request(c, binding.request)?)
                             .ok_or(Error::Conflict)?,
                     )?;
-                    let projected = match (&projection.attachment, &revision) {
-                        (_, Some(revision)) => HistoryBody::Revision(revision.clone()),
-                        (Some(file), None) => HistoryBody::File(file.clone()),
-                        (None, None) => HistoryBody::Text(projection.text.clone()),
+                    let projected = match (projection.attachment, revision, reply) {
+                        (_, Some(revision), _) if binding.kind == kilogram_protocol::replies_v1::DIRECT_REVISION_KIND => HistoryBody::ReplyRevision(revision),
+                        (_, Some(revision), _) => HistoryBody::Revision(revision),
+                        (_, _, Some(reply)) => HistoryBody::Reply(reply),
+                        (Some(file), _, _) => HistoryBody::File(file),
+                        _ => HistoryBody::Text(projection.text),
                     };
                     if !is_user_event(binding.kind)
                         || row.role != identity.init.own_role
@@ -1096,7 +1120,7 @@ impl<
                     action,
                     CreditAction::Materialize { .. } | CreditAction::Readable { .. }
                 ),
-                Purpose::Queue => matches!(action, CreditAction::Queue { .. } | CreditAction::QueueFile { .. } | CreditAction::QueueRevision { .. }),
+                Purpose::Queue => matches!(action, CreditAction::Queue { .. } | CreditAction::QueueFile { .. } | CreditAction::QueueRevision { .. } | CreditAction::QueueReply { .. }),
                 Purpose::Pending => matches!(
                     action,
                     CreditAction::Pending { .. } | CreditAction::CapturePending { .. }

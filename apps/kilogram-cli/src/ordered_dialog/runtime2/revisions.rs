@@ -14,8 +14,9 @@ impl Owner2 {
         let Some((receipt, body)) = self.repository.request_body(c, intent.request)? else {
             return Ok(json!({"state":"absent"}));
         };
+        let original = db::HistoryRevision::from_revision(intent)?;
         ensure!(
-            body == db::HistoryBody::Revision(db::HistoryRevision::from_revision(intent)?),
+            matches!(body, db::HistoryBody::Revision(saved) | db::HistoryBody::ReplyRevision(saved) if saved == original),
             "Идентификатор редакции уже связан с другим запросом"
         );
         let terminal = self.repository.revision_terminal(c, intent.request)?;
@@ -46,13 +47,18 @@ impl Owner2 {
         }
         let (snapshot, current) = self.require(c, false)?;
         self.current_revision_support(&snapshot, &current)?;
+        let reply = self.repository.history_point(c, intent.original.event)?.is_some_and(|row| row.reply.is_some());
+        let revision = db::HistoryRevision::from_revision(&intent)?;
+        let fence = snapshot.fence(now()?);
+        let operation = if reply {
+            self.current_reply_support(&snapshot, &current)?;
+            db::RuntimeOperation::QueueReplyRevision { context: c, fence, revision }
+        } else {
+            db::RuntimeOperation::QueueRevision { context: c, fence, revision }
+        };
         self.commit(
             &snapshot,
-            db::RuntimeOperation::QueueRevision {
-                context: c,
-                fence: snapshot.fence(now()?),
-                revision: db::HistoryRevision::from_revision(&intent)?,
-            },
+            operation,
             Purpose2::Local,
             (0, 0),
         )?;

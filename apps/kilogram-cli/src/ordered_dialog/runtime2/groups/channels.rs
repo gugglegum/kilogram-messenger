@@ -290,12 +290,82 @@ impl Owner2 {
         Ok(Some(receipt.event))
     }
 
+    pub(in crate::ordered_dialog::runtime2) fn channel_reply_request(
+        &self, id: Id, audience: Audience, request: group::RequestId, stamp: Id,
+        text: &kilogram_protocol::replies_v1::Text,
+    ) -> Result<Option<Id>> {
+        use kilogram_protocol::replies_v1 as replies;
+        let Some(receipt) = self.repository.group_request(id, request)? else { return Ok(None); };
+        let original = self.repository.channel_original_intent(id, request)?.context("Намерение ответа недоступно")?;
+        let content = ContentIntent::Reply { draft_stamp: stamp, body_digest: group::digest(replies::CHANNEL_EVENT, &text.encode()?) };
+        ensure!(original.audience == audience && original.channel == id && original.request == request
+            && original.content == content && original.digest()? == receipt.intent,
+            "Идентификатор ответа уже связан с другим запросом");
+        Ok(Some(receipt.event))
+    }
+
+    pub(in crate::ordered_dialog::runtime2) fn cancel_channel_reply(
+        &mut self, record: &Record, audience: Audience, request: group::RequestId, stamp: Id,
+        text: &kilogram_protocol::replies_v1::Text,
+    ) -> Result<()> {
+        if let Some(saved) = self.channel_state(record)?.intents.into_iter().find(|entry| entry.request == request) {
+            let content = ContentIntent::Reply { draft_stamp: stamp,
+                body_digest: group::digest(kilogram_protocol::replies_v1::CHANNEL_EVENT, &text.encode()?) };
+            ensure!(saved.audience == audience && saved.content == content, "Идентификатор ответа уже связан с другим запросом");
+            self.change_channel_intent(saved.clone(), None, true)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::ordered_dialog::runtime2) fn publish_channel_reply(
+        &mut self, id: Id, audience: Audience, request: group::RequestId, stamp: Id,
+        text: kilogram_protocol::replies_v1::Text,
+    ) -> Result<Id> {
+        use kilogram_protocol::replies_v1 as replies;
+        if let Some(event) = self.channel_reply_request(id, audience, request, stamp, &text)? {
+            return Ok(event);
+        }
+        let record = self.repository.group_record(id)?.context("Канал недоступен")?;
+        let local = record.local.as_ref().filter(|leaf| leaf.data.peer == record.genesis.data.creator)
+            .context("Публиковать может только издатель")?.clone();
+        ensure!(record.kind()? == Kind::Channel && record.phase == Phase::Active
+            && self.channel_audience(&record)? == audience, "Состав канала изменился");
+        self.room_reply_target(&record, record.head, text.target, true)?
+            .context("Исходное сообщение или его версия недоступны для ответа")?;
+        let roster: Vec<_> = record.roster.iter().map(|leaf| leaf.data.peer).collect();
+        let mut reply_gate = self.room_audience(&record, &roster, Some(local.data.peer))?;
+        self.reply_audience(&record, &roster, &mut reply_gate)?;
+        let intent = PublicationIntent {
+            channel: id, publisher_leaf: local.data.id, audience, request,
+            content: ContentIntent::Reply { draft_stamp: stamp, body_digest: group::digest(replies::CHANNEL_EVENT, &text.encode()?) },
+        };
+        let digest = intent.digest()?;
+        self.remember_channel_publication(&record, intent, None)?;
+        let (mut change, work, mut epoch, peers) = self.begin_channel_publish(record, audience, &local)?;
+        if let Some(gate) = &mut change.publication_gate {
+            gate.expires = gate.expires.min(reply_gate.expires);
+            gate.not_before = gate.not_before.max(reply_gate.not_before);
+        }
+        let (sequence, previous) = next_position(&epoch)?;
+        let signed = Signed::new(&self.group_signer(id)?, replies::CHANNEL_EVENT, replies::Event {
+            group: id, head: epoch.head, member: local.data.id, request, sequence,
+            previous, parents: Default::default(), text,
+        }, group::MAX_APPLICATION)?;
+        let ciphertext = work.encrypt_reply(&local, &signed)?;
+        let event = self.finish_channel_publish(&mut change, &mut epoch, &work, audience, digest,
+            Application::Reply(signed), ciphertext, &peers, PublicationKind::Reply)?;
+        self.save_group(change)?;
+        Ok(event)
+    }
+
     pub(super) fn publish_channel_revision(
         &mut self,
         record: Record,
         local: &Signed<group::Leaf>,
         revision: kilogram_protocol::revisions_v1::Revision,
         audience: Audience,
+        reply_revision: bool,
+        prior_gate: PublicationGate,
     ) -> Result<Id> {
         use kilogram_protocol::revisions_v1 as revisions;
         let publication = PublicationIntent {
@@ -303,20 +373,28 @@ impl Owner2 {
             publisher_leaf: local.data.id,
             audience,
             request: revision.request,
-            content: ContentIntent::Revision { intent: revision.intent()? },
+            content: if reply_revision { ContentIntent::ReplyRevision { intent: revision.intent()? } }
+                else { ContentIntent::Revision { intent: revision.intent()? } },
         };
         let digest = publication.digest()?;
         self.remember_channel_publication(&record, publication, None)?;
         let (mut change, work, mut epoch, peers) = self.begin_channel_publish(record, audience, local)?;
+        if let Some(gate) = &mut change.publication_gate {
+            gate.expires = gate.expires.min(prior_gate.expires);
+            gate.not_before = gate.not_before.max(prior_gate.not_before);
+        }
         let (sequence, previous) = next_position(&epoch)?;
-        let signed = Signed::new(&self.group_signer(change.apply.record.id())?, revisions::CHANNEL_EVENT, revisions::Event {
+        let domain = if reply_revision { kilogram_protocol::replies_v1::CHANNEL_REVISION } else { revisions::CHANNEL_EVENT };
+        let signed = Signed::new(&self.group_signer(change.apply.record.id())?, domain, revisions::Event {
             group: change.apply.record.id(), head: epoch.head, member: local.data.id,
             sequence, previous, parents: Default::default(), revision,
         }, group::MAX_APPLICATION)?;
         let ciphertext = work.encrypt_revision(local, &signed)?;
+        let (application, kind) = if reply_revision { (Application::ReplyRevision(signed), PublicationKind::ReplyRevision) }
+            else { (Application::Revision(signed), PublicationKind::Revision) };
         let event = self.finish_channel_publish(
             &mut change, &mut epoch, &work, audience, digest,
-            Application::Revision(signed), ciphertext, &peers, PublicationKind::Revision,
+            application, ciphertext, &peers, kind,
         )?;
         self.save_group(change)?;
         Ok(event)
@@ -343,7 +421,9 @@ impl Owner2 {
 
     pub(super) fn cancel_channel_revision(&mut self, record: &Record, revision: &kilogram_protocol::revisions_v1::Revision) -> Result<()> {
         if let Some(saved) = self.channel_state(record)?.intents.iter().find(|intent|intent.request == revision.request).cloned() {
-            ensure!(Some(saved.audience) == revision.audience && saved.content == (ContentIntent::Revision { intent:revision.intent()? }),
+            let digest = revision.intent()?;
+            let same = matches!(saved.content, ContentIntent::Revision { intent } | ContentIntent::ReplyRevision { intent } if intent == digest);
+            ensure!(Some(saved.audience) == revision.audience && same,
                 "Идентификатор редакции уже связан с другим запросом");
             self.change_channel_intent(saved, None, true)?;
         }
@@ -1121,7 +1201,13 @@ impl Owner2 {
                 Application::File(event)
             }
             PublicationKind::Revision => {
-                Application::Revision(work.decrypt_revision(publisher, body.head, ciphertext, true)?)
+                Application::Revision(work.decrypt_revision(publisher, body.head, ciphertext, true, false)?)
+            }
+            PublicationKind::Reply => {
+                Application::Reply(work.decrypt_reply(publisher, body.head, ciphertext, true)?)
+            }
+            PublicationKind::ReplyRevision => {
+                Application::ReplyRevision(work.decrypt_revision(publisher, body.head, ciphertext, true, true)?)
             }
         };
         let opened = event.header();

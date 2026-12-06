@@ -12,7 +12,7 @@ pub use types::*;
 mod session;
 pub use session::AppHandle;
 #[cfg(test)]
-pub(crate) use session::assert_delayed_search_replies;
+pub(crate) use session::{assert_delayed_reply_response, assert_delayed_search_replies};
 #[path = "desktop/drafts.rs"]
 mod drafts;
 #[path = "desktop/files.rs"]
@@ -29,6 +29,11 @@ pub use revisions::{RevisionAction, RevisionSelection, VersionPage};
 pub(super) use revisions::RevisionCommand;
 #[path = "desktop/reading.rs"]
 mod reading;
+#[path = "desktop/replies.rs"]
+mod replies;
+pub use replies::{ReplyAction, ReplyCard, ReplyResult, ReplyTargetRow};
+#[cfg(all(debug_assertions, feature = "verification-scoped-fixture"))]
+pub use replies::ReplyTestPort;
 pub use reading::{ReadingPage, ReadingRoomProjection, ReadingSelection, ReadingView};
 pub(super) use reading::ReadingWork;
 #[path = "desktop/search.rs"]
@@ -51,6 +56,7 @@ pub(in crate::peer_chat) struct Port {
     groups: Mutex<groups::GroupPort>,
     revisions: Mutex<revisions::RevisionPort>,
     reading: Mutex<reading::ReadingPort>,
+    replies: Mutex<replies::ReplyPort>,
     search: Mutex<search::SearchPort>,
 }
 struct State {
@@ -134,6 +140,7 @@ impl Port {
             groups: Mutex::new(groups::GroupPort::default()),
             revisions: Mutex::new(revisions::RevisionPort::default()),
             reading: Mutex::new(reading::ReadingPort::default()),
+            replies: Mutex::new(replies::ReplyPort::default()),
             search: Mutex::new(search::SearchPort::default()),
             state: Mutex::new(State {
                 next: 0,
@@ -818,6 +825,7 @@ impl Port {
                                 Some("delivered") => SendState::Delivered,
                                 Some("retry_available") => SendState::RetryAvailable,
                                 Some("unknown") => SendState::NotFound,
+                                Some("refused") => SendState::Refused,
                                 _ => SendState::Unconfirmed,
                             };
                             let update = SendUpdate {
@@ -1018,6 +1026,7 @@ impl Port {
             Progress::Materialized => SendState::Materialized,
             Progress::Delivered => SendState::Delivered,
             Progress::RetryAvailable => SendState::RetryAvailable,
+            Progress::DraftRejected if item.capture.as_ref().is_some_and(|capture| capture.reply.is_some()) => SendState::Refused,
             Progress::Conflict | Progress::StorageBlocked => SendState::Blocked,
             _ => SendState::Unconfirmed,
         };
@@ -1162,5 +1171,6 @@ fn history_row(value: &Value, role: u64) -> Result<HistoryRow> {
         projection_update: value["projection_update"].as_bool().unwrap_or(false),
         original_digest: value["original_digest"].as_str().map(str::to_owned),
         reading_point: serde_json::from_value(value["reading_point"].clone())?,
+        reply: value["reply"] == true,
     })
 }

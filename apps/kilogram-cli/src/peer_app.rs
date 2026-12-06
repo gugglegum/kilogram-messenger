@@ -8,12 +8,15 @@ pub use crate::peer_chat::desktop::{
     GroupAction, GroupCard, GroupDelivery, GroupExport, GroupFile, GroupFileAction, GroupIdentity, GroupImport, GroupInvitation, GroupMember, GroupPage, GroupPhase, GroupRoute, GroupRow, GroupsView, PresentedGroup,
     MessageVersion, RevisionAction, RevisionSelection, VersionPage,
     ReadingPage, ReadingRoomProjection, ReadingSelection, ReadingView,
+    ReplyAction, ReplyCard, ReplyResult, ReplyTargetRow,
     SearchPreview, SearchProgress, SearchView,
     ScopedUpgradeAction, ScopedUpgradeView, ScopedInviteAction, ScopedInviteView, ScopedLink, ScopedRecoveryStatus,
     ScopedAdvanceAction, ScopedAdvanceView,
     ScopedDisclosureAction, ScopedDisclosureChoice, ScopedDisclosureEntry, ScopedDisclosureView,
 };
 pub use crate::ordered_dialog::runtime2::scoped_recovery::Operation as ScopedRecoveryOperation;
+#[cfg(all(debug_assertions, feature = "verification-scoped-fixture"))]
+pub use crate::peer_chat::desktop::ReplyTestPort;
 use anyhow::{Result, ensure};
 pub use kilogram_protocol::groups_v1::Delivery as GroupDeliveryState;
 pub use kilogram_state::indexed_dialog::revisions::HistoryDisposition;

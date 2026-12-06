@@ -1725,7 +1725,7 @@ fn message_revisions_openmls_vault_reopens_gap_and_converges_edit_retract_siblin
             if retracted { assert!(row["text"].is_null()); }
             else { assert_eq!(row["text"], "Новая версия 👩‍💻"); }
         }
-        assert_eq!(continuing.group_version_projection(&record(&continuing, id)?, original_id)?["event"], hex(&original_id));
+        assert_eq!(continuing.group_version_projection(&record(&continuing, id)?, original_id, false)?["event"], hex(&original_id));
         println!("MESSAGE_REVISIONS_OPENMLS retract_first={retract_first} causal_gap_reopen=true authenticated_siblings=true duplicate_no_commit=true");
     }
     Ok(())
@@ -1747,6 +1747,172 @@ fn install_channel(
     change.channel.state = Some(channels::initial_channel(&change.apply.record)?);
     change.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
     owner.save_group(change)
+}
+
+#[test]
+fn reply_room_revision_projects_authenticated_original_and_keeps_neighbors() -> Result<()> {
+    use kilogram_protocol::{group_files_v1::LeafIdentity, replies_v1 as reply, revisions_v1 as rev};
+    for kind in [Kind::Group, Kind::Channel] {
+        let channel_room = kind == Kind::Channel;
+        let dir = disposable()?;
+        let a = Member::new(dir.path(), "reply-author", 83)?;
+        let b = Member::new(dir.path(), "reply-reader", 84)?;
+        let home = dir.path().join("reader");
+        let mut sender = a.owner(&dir.path().join("author"), true)?;
+        let mut reader = b.owner(&home, true)?;
+        for owner in [&mut sender, &mut reader] {
+            revision_layout(owner)?;
+            reading_room_layout(owner)?;
+            let layout = owner.repository.replies_layout()?;
+            let token = [242; 32];
+            owner.repository.account_commit(layout.generation, token, db::AccountOperation::InitializeReplies(store::GroupsUpgrade {
+                source_generation: layout.generation, source_digest: layout.digest, token,
+            }), &mut || Ok(()))?;
+        }
+        let alice = peer(&a.credential()?);
+        let bob = peer(&b.credential()?);
+        let id = [229; 32];
+        let genesis = Signed::new(&a.device, if channel_room { channel::GENESIS } else { group::GENESIS },
+            group::Genesis { group: id, title: "Typed reply history".into(), creator: alice }, 1024)?;
+        let author = WorkingMls::empty(id);
+        let member = WorkingMls::empty(id);
+        let own = author.create_leaf_in(&a.device, alice, [1; 32], [0; 32], kind.leaf(true))?;
+        let remote = member.create_leaf_in(&b.device, bob, [2; 32], [5; 32], kind.leaf(false))?;
+        author.create(&own)?;
+        let (head, _, welcome) = author.add(&own, &remote, &member.key_package(&remote)?)?;
+        let roster = group::Roster::new(vec![own.clone(), remote.clone()])?;
+        member.welcome(&welcome, alice, &remote, head, &roster)?;
+        if channel_room {
+            install_channel(&mut sender, &genesis, head, &roster, own.clone(), &author)?;
+            install_channel(&mut reader, &genesis, head, &roster, remote, &member)?;
+        } else {
+            install(&mut sender, &genesis, head, own.clone(), roster.clone(), &author)?;
+            install(&mut reader, &genesis, head, remote, roster, &member)?;
+        }
+        let audience = reader.repository.revision_roster(id, head)?.context("original roster")?.audience;
+        let issued = now()?;
+        let packet = |event: Application| -> Result<(Id, Packet)> {
+            let event_id = event.id()?;
+            let header = event.header();
+            let (ciphertext, publication) = match &event {
+                Application::Text(text) => (author.encrypt(&own, text)?, channel::PublicationKind::Text),
+                Application::Reply(text) => (author.encrypt_reply(&own, text)?, channel::PublicationKind::Reply),
+                Application::Revision(revision) => (author.encrypt_revision(&own, revision)?, channel::PublicationKind::Revision),
+                Application::ReplyRevision(revision) => (author.encrypt_revision(&own, revision)?, channel::PublicationKind::ReplyRevision),
+                Application::File(_) => anyhow::bail!("Text history fixture"),
+            };
+            let ciphertext = group::Limited::new(ciphertext)?;
+            let payload = if channel_room {
+                Payload::ChannelPublication { header: Signed::new(&a.device, channel::HEADER, channel::PublicationHeader {
+                    channel: id, head, publisher_leaf: own.data.id, audience, request: header.request,
+                    kind: publication, sequence: header.sequence, previous: header.previous, event: event_id,
+                    issued, expires: issued + group::DELIVERY_TTL,
+                }, group::MAX_APPLICATION)?, ciphertext }
+            } else {
+                match publication {
+                    channel::PublicationKind::Text => Payload::Text { event: event_id, ciphertext },
+                    channel::PublicationKind::Reply => Payload::Reply { event: event_id, ciphertext },
+                    channel::PublicationKind::Revision => Payload::Revision { event: event_id, ciphertext },
+                    channel::PublicationKind::ReplyRevision => Payload::ReplyRevision { event: event_id, ciphertext },
+                    _ => anyhow::bail!("Unexpected publication"),
+                }
+            };
+            Ok((event_id, sender.group_packet(id, head, [0; 32], payload)?))
+        };
+        let plain = |sequence, previous, body: &str| Signed::new(&a.device,
+            if channel_room { channel::PUBLICATION } else { group::EVENT },
+            group::Event { group: id, head, member: own.data.id, request: [sequence as u8; 16],
+                sequence, previous, parents: Default::default(), text: body.into() }, group::MAX_APPLICATION);
+        let (original, initial) = packet(Application::Text(plain(1, None, "Original target")?))?;
+        assert!(reader.group_ingest_from(alice, initial)?.is_some());
+        let (neighbor, next) = packet(Application::Text(plain(2, Some(original), "Unrelated neighbor")?))?;
+        assert!(reader.group_ingest_from(alice, next)?.is_some());
+        let reference = reply::Reference { scope: reply::Scope::Room { head }, event: original, version: reply::Version::OriginalText };
+        let request = [3; 16];
+        let (answer, answer_packet) = packet(Application::Reply(Signed::new(&a.device,
+            if channel_room { reply::CHANNEL_EVENT } else { reply::GROUP_EVENT },
+            reply::Event { group: id, head, member: own.data.id, request, sequence: 3, previous: Some(neighbor),
+                parents: Default::default(), text: reply::Text { target: reference, body: "Original reply".into() } },
+            group::MAX_APPLICATION)?))?;
+        let subject = rev::Original {
+            scope: if channel_room { rev::Scope::Channel { id, head } } else { rev::Scope::Group { id, head } },
+            event: answer, author: rev::Author::Member(LeafIdentity::from_leaf(&own)?), audience: Some(audience),
+        };
+        let derivative = |sequence: u32, previous, predecessor, version, operation, typed| {
+            let domain = match (channel_room, typed) {
+                (true, true) => reply::CHANNEL_REVISION,
+                (false, true) => reply::GROUP_REVISION,
+                (true, false) => rev::CHANNEL_EVENT,
+                (false, false) => rev::GROUP_EVENT,
+            };
+            let signed = Signed::new(&a.device, domain, rev::Event {
+                group: id, head, member: own.data.id, sequence, previous: Some(previous), parents: Default::default(),
+                revision: rev::Revision { original: subject, predecessor, version, request: [sequence as u8; 16],
+                    edit_stamp: [sequence as u8; 32], audience: Some(audience), operation },
+            }, group::MAX_APPLICATION)?;
+            packet(if typed { Application::ReplyRevision(signed) } else { Application::Revision(signed) })
+        };
+        let (edit, edit_packet) = derivative(4, answer, answer, 1, rev::Operation::Edit("Edited reply".into()), true)?;
+        if !channel_room {
+            let gap = reader.group_ingest_from(alice, edit_packet.clone())?.context("pending reply derivative")?;
+            assert!(matches!(gap.data.payload, Payload::Receipt { delivery: Delivery::AwaitingParent, .. }));
+            let audit = reader.group_revision_audit(id, edit)?;
+            assert_eq!(audit["waiting_for_history"], true);
+            assert_eq!(audit["reply_revision"], true);
+            drop(reader);
+            reader = b.owner(&home, false)?;
+            assert_eq!(reader.group_revision_audit(id, edit)?, audit);
+        }
+        assert!(reader.group_ingest_from(alice, answer_packet)?.is_some());
+        assert!(reader.group_ingest_from(alice, edit_packet)?.is_some());
+        let check_page = |reader: &Owner2, expected: Id, text: Option<&str>, retracted: bool, conflict: bool| -> Result<()> {
+            let page = reader.group_page(id, None)?;
+            let rows = page["rows"].as_array().context("room rows")?;
+            let row = rows.iter().find(|row| row["id"] == hex(&answer)).context("reply row")?;
+            assert_eq!(row["request"], hex(&request));
+            assert_eq!(row["version"]["event"], hex(&expected));
+            assert_eq!(row["version"]["text"].as_str(), text);
+            assert_eq!(row["version"]["retracted"], retracted);
+            assert_eq!(row["version"]["conflict"], conflict);
+            assert_eq!(row["reply"], !retracted && !conflict);
+            assert!(rows.iter().any(|row| row["id"] == hex(&neighbor) && row["text"] == "Unrelated neighbor"));
+            let stored = reader.repository.group_event(id, answer)?.context("original reply")?;
+            assert!(matches!(stored.event, Application::Reply(signed) if signed.data.request == request && signed.data.text.target == reference));
+            Ok(())
+        };
+        check_page(&reader, edit, Some("Edited reply"), false, false)?;
+        println!("REPLY_ROOM_EDIT {kind:?} original={} edit={} request={}", hex(&answer), hex(&edit), hex(&request));
+        assert!(reader.group_version_projection(&record(&reader, id)?, answer, false).is_err());
+        let history = reader.group_version_history(id, answer, 0, None)?;
+        assert_eq!(history["versions"][1]["text"], "Edited reply");
+        let audit = reader.group_revision_audit(id, edit)?;
+        assert_eq!(audit["source"]["data"]["revision"]["original"]["event"], serde_json::json!(answer));
+        assert_eq!(audit["waiting_for_history"], false);
+        let (retract, retract_packet) = derivative(5, edit, edit, 2, rev::Operation::Retract, true)?;
+        assert!(reader.group_ingest_from(alice, retract_packet)?.is_some());
+        check_page(&reader, retract, None, true, false)?;
+        assert_eq!(reader.group_revision_audit(id, retract)?["reply_revision"], true);
+        drop(reader);
+        let mut reader = b.owner(&home, false)?;
+        check_page(&reader, retract, None, true, false)?;
+        assert_eq!(reader.group_version_history(id, answer, 0, None)?["versions"][1]["event"], hex(&edit));
+        let (wrong, wrong_packet) = derivative(6, retract, edit, 2, rev::Operation::Edit("Wrong domain".into()), false)?;
+        let generation = reader.repository.generation();
+        assert!(reader.group_ingest_from(alice, wrong_packet).is_err());
+        assert_eq!(reader.repository.generation(), generation);
+        assert!(reader.repository.group_event(id, wrong)?.is_none());
+        let (sibling, sibling_packet) = derivative(6, retract, edit, 2, rev::Operation::Edit("Authentic fork".into()), true)?;
+        assert!(reader.group_ingest_from(alice, sibling_packet)?.is_some());
+        check_page(&reader, edit, Some("Edited reply"), false, true)?;
+        let proof = reader.group_version_history(id, answer, 0, None)?;
+        let cursor = kilogram_runtime_ipc::ordered2::id(proof["cursor"].as_str().context("fork history cursor")?)?;
+        let last = reader.group_version_history(id, answer, 2, Some(cursor))?;
+        assert!(last["versions"].as_array().context("fork versions")?.iter()
+            .any(|row| row["event"] == hex(&sibling) && row["history_disposition"] == "conflict_evidence"));
+        println!("REPLY_ROOM_REOPEN {kind:?} reply={} edit={} retract={} sibling={} wrong_kind_atomic=true neighbor=true",
+            hex(&answer), hex(&edit), hex(&retract), hex(&sibling));
+    }
+    Ok(())
 }
 
 #[test]
@@ -1805,7 +1971,7 @@ fn mls_maximum_retained_conflict(search: bool) -> Result<()> {
             let (ciphertext, publication) = match &event {
                 Application::Text(text) => (author.encrypt(&own, text)?, channel::PublicationKind::Text),
                 Application::Revision(revision) => (author.encrypt_revision(&own, revision)?, channel::PublicationKind::Revision),
-                Application::File(_) => anyhow::bail!("Text history fixture"),
+                Application::File(_) | Application::Reply(_) | Application::ReplyRevision(_) => anyhow::bail!("Text history fixture"),
             };
             let ciphertext = group::Limited::new(ciphertext)?;
             let payload = if is_channel {
@@ -1922,7 +2088,7 @@ fn mls_maximum_retained_conflict(search: bool) -> Result<()> {
             reader.search_status(&captured.token)?;
             println!("LOCAL_SEARCH_NO_CHANGE {kind:?} authenticated_unretained_sibling=true current_session=true");
         }
-        assert_eq!(reader.group_version_projection(&record(&reader, id)?, original_id)?["event"], hex(&predecessor));
+        assert_eq!(reader.group_version_projection(&record(&reader, id)?, original_id, false)?["event"], hex(&predecessor));
         assert!(reader.group_version_history(id, original_id, 2, stale).is_err());
         let first = reader.group_version_history(id, original_id, 0, None)?;
         assert!(reader.group_version_history(id, other, 2, page::cursor(&first)?).is_err());

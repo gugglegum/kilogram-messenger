@@ -27,7 +27,18 @@ pub(super) fn supports_channels(connection: &Connection) -> bool {
 
 pub(super) fn supports_revisions(connection: &Connection) -> bool {
     connection.alpn() == kilogram_protocol::revisions_v1::ALPN
-        || connection.alpn() == wire::SCOPED_DIRECT_ALPN
+        || scoped_protocol(connection)
+        || supports_replies(connection)
+}
+
+pub(super) fn supports_replies(connection: &Connection) -> bool {
+    use kilogram_protocol::replies_v1;
+    let protocol = connection.alpn();
+    protocol == replies_v1::ALPN || protocol == replies_v1::SCOPED_ALPN
+}
+
+pub(super) fn scoped_protocol(connection: &Connection) -> bool {
+    connection.alpn() == wire::SCOPED_DIRECT_ALPN || connection.alpn() == kilogram_protocol::replies_v1::SCOPED_ALPN
 }
 
 fn live(link: &Link2) -> Result<()> {
@@ -182,7 +193,7 @@ pub(super) async fn run(
             _ = direct_turns.notified() => (),
         }
         live(link)?;
-        if connection.alpn() == wire::SCOPED_DIRECT_ALPN {
+        if scoped_protocol(connection) {
             // Stagger turns across active scoped connections. A notification
             // from Direct can otherwise wake multiple competing turns at once.
             let delay = 25 + u64::from(link.binding[scoped_turn % link.binding.len()] % 128);

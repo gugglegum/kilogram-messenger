@@ -595,16 +595,30 @@ pub(super) async fn run(
     })();
     let result = async {
         let catalogue = initialized?;
-        let composer_available = host.composer()?.snapshot().is_some_and(|snapshot| snapshot.available);
+        let composer = host.composer()?;
+        let snapshot = composer.snapshot();
+        let composer_available = snapshot.as_ref().is_some_and(|snapshot| snapshot.available);
+        let replies_ready = profile.header.replies.as_ref().is_some_and(|reply| reply.ready);
+        // An open failure has no document generation and the worker retains its
+        // error until the next process start. A readable or still-loading store
+        // must continue to verify its revision-draft token before normal startup.
+        let history_only = replies_ready && snapshot.as_ref().is_some_and(|snapshot| {
+            !snapshot.loading && !snapshot.available && snapshot.generation == 0
+        });
         prepare_attachments(&host.client, &mut profile, composer_available).await?;
-        prepare_groups(&host.client, &mut profile, host.composer()?, composer_available).await?;
+        prepare_groups(&host.client, &mut profile, composer.clone(), composer_available).await?;
         if profile.header.groups.as_ref().is_some_and(|group| group.ready) {
             prepare_group_files(&host.client, &mut profile).await?;
             prepare_channels(&host.client, &mut profile).await?;
-            prepare_revisions(&host.client, &mut profile, host.composer()?).await?;
+            prepare_revisions(&host.client, &mut profile, composer, history_only).await?;
             if composer_available || profile.header.scoped_identity.is_some() {
                 prepare_scoped_identity(&host.client, &mut profile).await?;
                 prepare_reading(&host.client, &mut profile).await?;
+                if composer_available || replies_ready {
+                    prepare_replies(&host.client, &mut profile).await?;
+                } else {
+                    ensure!(profile.header.replies.is_none(), "Replies initialization requires available protected composer");
+                }
                 host.scoped_enabled.store(true, Ordering::Release);
             }
         }
@@ -789,7 +803,8 @@ async fn prepare_channels(client: &Client3, profile: &mut Profile) -> Result<()>
 }
 
 async fn prepare_revisions(client: &Client3, profile: &mut Profile,
-    composer: kilogram_first_dialog::composer::Handle) -> Result<()> {
+    composer: kilogram_first_dialog::composer::Handle, history_only: bool,
+) -> Result<()> {
     let layout = client.command(json!({"op":"revisions-layout"})).await?;
     let pending = match profile.header.revisions.clone() {
         Some(header) => header,
@@ -804,10 +819,13 @@ async fn prepare_revisions(client: &Client3, profile: &mut Profile,
     let expected = json!({"source_generation":pending.source_generation,"source_digest":pending.source_digest,"token":pending.token});
     if pending.ready {
         ensure!(layout["upgrade"] == expected, "Message revisions profile/DB fence mismatch");
-        let token = pending.token.clone();
-        tokio::task::spawn_blocking(move || composer.initialize_revisions(token)).await??;
+        if !history_only {
+            let token = pending.token.clone();
+            tokio::task::spawn_blocking(move || composer.initialize_revisions(token)).await??;
+        }
         return Ok(());
     }
+    ensure!(!history_only, "Pending message revisions require the protected composer");
     let completed = client.command(json!({"op":"initialize-revisions","token":pending.token})).await?;
     ensure!(completed["upgrade"] == expected, "Message revisions initialization readback mismatch");
     let token = pending.token.clone();
@@ -865,6 +883,32 @@ async fn prepare_reading(client: &Client3, profile: &mut Profile) -> Result<()> 
     #[cfg(debug_assertions)]
     interrupt_account_upgrade(profile, "KILOGRAM_TEST_READING_INIT_STOP", "reading", "vault-written")?;
     profile.finish_reading(&pending)
+}
+
+async fn prepare_replies(client: &Client3, profile: &mut Profile) -> Result<()> {
+    let layout = client.command(json!({"op":"replies-layout"})).await?;
+    let pending = match profile.header.replies.clone() {
+        Some(header) => header,
+        None => {
+            ensure!(layout["upgrade"].is_null(), "Missing replies profile fence");
+            profile.begin_replies(
+                layout["generation"].as_u64().context("Replies predecessor generation")?,
+                layout["digest"].as_str().context("Replies predecessor digest")?.to_owned(),
+            )?
+        }
+    };
+    let expected = json!({"source_generation":pending.source_generation,"source_digest":pending.source_digest,"token":pending.token});
+    if pending.ready {
+        ensure!(layout["upgrade"] == expected, "Replies profile/DB fence mismatch");
+        return Ok(());
+    }
+    #[cfg(debug_assertions)]
+    interrupt_account_upgrade(profile, "KILOGRAM_TEST_REPLIES_INIT_STOP", "replies", "profile-written")?;
+    let completed = client.command(json!({"op":"initialize-replies","token":pending.token})).await?;
+    ensure!(completed["upgrade"] == expected, "Replies initialization readback mismatch");
+    #[cfg(debug_assertions)]
+    interrupt_account_upgrade(profile, "KILOGRAM_TEST_REPLIES_INIT_STOP", "replies", "vault-written")?;
+    profile.finish_replies(&pending)
 }
 
 #[cfg(debug_assertions)]

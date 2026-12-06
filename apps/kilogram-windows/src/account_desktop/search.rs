@@ -53,6 +53,9 @@ impl egui::TextBuffer for QueryInput {
 }
 
 impl SearchUi {
+    pub fn reply_surface(&self) -> (bool, Option<u64>) {
+        (self.open, self.preview().map(|preview| preview.serial))
+    }
     fn editor_id(&self) -> egui::Id {
         egui::Id::new(("local-search-query", self.selection.map(|s| s.generation)))
     }
@@ -181,8 +184,9 @@ impl AccountDesktopApp {
             && self.file_picker.is_none()
             && self.file_export.is_none()
             && self.problem.is_none()
-            && self.groups.reading_uncovered()
+            && self.groups.reading_uncovered(self.frame)
             && self.revisions.reading_uncovered()
+            && !self.replies.is_open()
     }
 
     fn show_search(&mut self, ctx: &egui::Context) {

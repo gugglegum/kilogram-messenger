@@ -140,11 +140,17 @@ impl AppHandle {
         revision: u64,
         text: Zeroizing<String>,
     ) -> Result<()> {
+        self.save_draft_value(reference, revision, text, None)
+    }
+
+    pub fn save_draft_value(&self, reference: &DraftRef, revision: u64, text: Zeroizing<String>,
+        reply: Option<kilogram_protocol::replies_v1::CapturedTarget>) -> Result<()> {
         self.validate_draft(reference)?;
-        self.port.composer_handle()?.save(
+        self.port.composer_handle()?.save_value(
             reference.binding.clone(),
             reference.stamp(revision),
             text,
+            reply,
         )
     }
     pub fn flush_drafts(&self, writes: Vec<DraftWrite>) -> Result<Ticket> {
@@ -161,6 +167,7 @@ impl AppHandle {
                 binding: w.reference.binding,
                 stamp,
                 text: w.text,
+                reply: w.reply,
             });
         }
         handle.begin_flush_edits(edits)
@@ -208,6 +215,7 @@ impl AppHandle {
         self.scope(&target.offer.scope)?;
         ensure!(
             source.reference.binding.is_none()
+                && source.reply.is_none() && destination.reply.is_none()
                 && target.frame != 0
                 && self.ui.prompts.selection.is_current(&target.offer.target),
             "Переписка не показана; перенос не выполнен"
@@ -235,6 +243,7 @@ impl AppHandle {
             Capture {
                 binding: binding.clone(),
                 stamp: destination_stamp,
+                reply: None,
             },
             destination.text,
         )
@@ -244,6 +253,7 @@ impl AppHandle {
         binding: &decision::selection::Binding,
         revision: u64,
         text: &str,
+        reply: Option<kilogram_protocol::replies_v1::CapturedTarget>,
     ) -> Result<Capture> {
         let stable = binding.draft_binding();
         let state = self.port.lock_send_presentation()?;
@@ -261,7 +271,7 @@ impl AppHandle {
             "Черновик другого адресата"
         );
         ensure!(
-            revision > slot.stamp.revision || revision == slot.stamp.revision && slot.text == text,
+            revision > slot.stamp.revision || revision == slot.stamp.revision && slot.text == text && slot.reply == reply,
             "Текст изменился или уже сохранён как отправка; новый запрос не создан"
         );
         Ok(Capture {
@@ -270,6 +280,7 @@ impl AppHandle {
                 revision,
                 ..slot.stamp
             },
+            reply,
         })
     }
 }

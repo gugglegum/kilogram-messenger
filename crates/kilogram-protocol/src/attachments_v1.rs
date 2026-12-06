@@ -98,6 +98,7 @@ pub enum FileFrameHeader {
     GroupAckStored(group_file::PartRequest),
     ChannelFeature(Vec<u8>),
     RevisionFeature(Vec<u8>),
+    ReplyFeature(Vec<u8>),
 }
 
 const VERIFIED_SIGN: &[u8] = b"kg:od2:file-verified/v1\0";
@@ -202,6 +203,8 @@ impl FileFrameHeader {
             Self::ChannelFeature(_) => return Err(Error::Invalid("channel feature frame length")),
             Self::RevisionFeature(raw) if raw.len() <= PROOF_CAP => (13, b(raw)),
             Self::RevisionFeature(_) => return Err(Error::Invalid("revision feature frame length")),
+            Self::ReplyFeature(raw) if raw.len() <= PROOF_CAP => (14, b(raw)),
+            Self::ReplyFeature(_) => return Err(Error::Invalid("reply feature frame length")),
         };
         Ok(a([u(VERSION), u(tag), body]))
     }
@@ -245,6 +248,7 @@ impl FileFrameHeader {
             11 => Self::GroupAckStored(parse_group_request(&fields[2])?),
             12 => Self::ChannelFeature(fields[2].bytes()?.to_vec()),
             13 => Self::RevisionFeature(fields[2].bytes()?.to_vec()),
+            14 => Self::ReplyFeature(fields[2].bytes()?.to_vec()),
             _ => return Err(Error::Invalid("file frame kind")),
         };
         frame.value()?;
@@ -299,7 +303,7 @@ pub struct FeatureClaims {
 }
 
 impl FeatureClaims {
-    fn value(self) -> Value {
+    fn value(self, kind: FeatureKind) -> Value {
         a([
             u(VERSION),
             b(self.context),
@@ -308,14 +312,14 @@ impl FeatureClaims {
             b(self.mode),
             b(self.consent),
             a(self.certificates.map(b)),
-            a([u(MAX_SIZE), u(CHUNK_SIZE as u64), u(MAX_MANIFEST as u64)]),
+            a(kind.limits().map(u)),
             u(self.not_before),
             u(self.expires),
             b(self.negotiation_binding),
         ])
     }
 
-    fn parse(value: &Value) -> Result<Self> {
+    fn parse(value: &Value, kind: FeatureKind) -> Result<Self> {
         let fields = value.fields(11)?;
         let certs = fields[6].fields(2)?;
         let limits = fields[7].fields(3)?;
@@ -331,7 +335,7 @@ impl FeatureClaims {
             negotiation_binding: fields[10].fixed()?,
         };
         if fields[0].uint()? != VERSION
-            || limits != [u(MAX_SIZE), u(CHUNK_SIZE as u64), u(MAX_MANIFEST as u64)]
+            || limits != kind.limits().map(u)
             || claims.not_before >= claims.expires
             || claims.certificates[0] == claims.certificates[1]
         {
@@ -358,6 +362,18 @@ pub enum FeatureKind {
     Group,
     Channel,
     Revision,
+    Reply,
+}
+
+impl FeatureKind {
+    fn limits(self) -> [u64; 3] {
+        if self == Self::Reply {
+            use crate::replies_v1;
+            [replies_v1::MAX_TEXT as u64, replies_v1::MAX_BODY as u64, replies_v1::MAX_REFERENCE as u64]
+        } else {
+            [MAX_SIZE, CHUNK_SIZE as u64, MAX_MANIFEST as u64]
+        }
+    }
 }
 
 impl FileFeatureProof1 {
@@ -384,7 +400,7 @@ impl FileFeatureProof1 {
     pub fn encode(&self) -> Result<Vec<u8>> {
         Ok(encode(
             &a([
-                self.claims.value(),
+                self.claims.value(self.kind),
                 a(self
                     .signatures
                     .iter()
@@ -408,7 +424,7 @@ impl FileFeatureProof1 {
         let signatures = fields[1].fields(2)?;
         let signature = |role: usize| signatures[role].option()?.map(Value::fixed).transpose();
         Ok(Self {
-            claims: FeatureClaims::parse(&fields[0])?,
+            claims: FeatureClaims::parse(&fields[0], kind)?,
             signatures: [signature(0)?, signature(1)?],
             kind,
         })
@@ -424,8 +440,9 @@ impl FileFeatureProof1 {
                 FeatureKind::Group => b"kg:group:file-support/v1\0",
                 FeatureKind::Channel => b"kg:channel:support/v1\0",
                 FeatureKind::Revision => b"kg:revision:support/v1\0",
+                FeatureKind::Reply => b"kg:od2:reply-support/v1\0",
             },
-            &a([u(role as u64), self.claims.value()]),
+            &a([u(role as u64), self.claims.value(self.kind)]),
             PROOF_CAP,
         )?)
     }
@@ -454,6 +471,7 @@ impl FileFeatureProof1 {
             FeatureKind::Group => b"kg:group:file-support-id/v1\0",
             FeatureKind::Channel => b"kg:channel:support-id/v1\0",
             FeatureKind::Revision => b"kg:revision:support-id/v1\0",
+            FeatureKind::Reply => b"kg:od2:reply-support-id/v1\0",
         };
         Ok(hash(label, &self.encode()?))
     }

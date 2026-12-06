@@ -4,6 +4,7 @@ use zeroize::{Zeroize, Zeroizing};
 #[derive(Default)]
 pub(super) struct Draft {
     pub text: Zeroizing<String>,
+    pub reply: Option<kilogram_protocol::replies_v1::CapturedTarget>,
     pub revision: u64,
     pub rejected: bool,
     pub reference: Option<kilogram_cli::peer_app::DraftRef>,
@@ -87,10 +88,25 @@ impl Draft {
     pub fn clear_revision(&mut self, revision: u64) {
         if self.revision == revision && self.revision != u64::MAX {
             self.text.zeroize();
+            self.reply = None;
             self.revision += 1;
+        }
+    }
+    pub fn set_reply(&mut self, reply: Option<kilogram_protocol::replies_v1::CapturedTarget>) {
+        if self.reply != reply {
+            if let Some(revision) = self.revision.checked_add(1) {
+                self.reply = reply;
+                self.revision = revision;
+            } else {
+                self.save_problem = Some("Счётчик черновика исчерпан; ответ остаётся в окне".into());
+            }
         }
     }
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
+    }
+
+    pub fn has_value(&self) -> bool {
+        !self.is_empty() || self.reply.is_some()
     }
 }

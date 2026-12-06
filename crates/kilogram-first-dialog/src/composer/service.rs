@@ -11,6 +11,7 @@ pub struct Edit {
     pub binding: Option<ContextBinding>,
     pub stamp: Stamp,
     pub text: Zeroizing<String>,
+    pub reply: Option<kilogram_protocol::replies_v1::CapturedTarget>,
 }
 impl Edit {
     fn key(&self) -> &str {
@@ -67,7 +68,7 @@ enum Action {
     },
     Flush(Vec<(Option<ContextBinding>, Stamp)>),
     InitializeGroups(String),
-    SaveGroup { group: String, stamp: Stamp, text: Zeroizing<String> },
+    SaveGroup { group: String, stamp: Stamp, text: Zeroizing<String>, reply: Option<kilogram_protocol::replies_v1::CapturedTarget> },
     PrepareGroup { group: String, intent: GroupIntent },
     FinishGroup { group: String, intent: GroupIntent, receipt: Option<[u8; 32]> },
     RetireGroup { group: String, stamp: Option<Stamp> },
@@ -78,6 +79,7 @@ enum Action {
     PrepareEdit { key: String, original: OriginalRevision },
     FinishEdit { key: String, original: OriginalRevision, resolution: RevisionResolution },
     CloseEdit { key: String, stamp: Stamp },
+    RetireReplyOriginal { relationship: String, intent: send_intent::Intent },
 }
 enum Reply {
     Done,
@@ -398,7 +400,12 @@ impl Handle {
     }
 
     pub fn save_group(&self, group: String, stamp: Stamp, text: Zeroizing<String>) -> Result<()> {
-        self.call(Action::SaveGroup { group, stamp, text }).map(|_| ())
+        self.save_group_value(group, stamp, text, None)
+    }
+
+    pub fn save_group_value(&self, group: String, stamp: Stamp, text: Zeroizing<String>,
+        reply: Option<kilogram_protocol::replies_v1::CapturedTarget>) -> Result<()> {
+        self.call(Action::SaveGroup { group, stamp, text, reply }).map(|_| ())
     }
 
     pub fn initialize_revisions(&self, migration: String) -> Result<()> {
@@ -448,11 +455,17 @@ impl Handle {
         stamp: Stamp,
         text: Zeroizing<String>,
     ) -> Result<()> {
+        self.save_value(binding, stamp, text, None)
+    }
+
+    pub fn save_value(&self, binding: Option<ContextBinding>, stamp: Stamp, text: Zeroizing<String>,
+        reply: Option<kilogram_protocol::replies_v1::CapturedTarget>) -> Result<()> {
         ensure!(text.len() <= BODY_CAP, "Draft4096 byte bound");
         let edit = Edit {
             binding,
             stamp,
             text,
+            reply,
         };
         let key = edit.key().to_owned();
         let capacity = {
@@ -483,7 +496,8 @@ impl Handle {
             ensure!(
                 prior.stamp.store == stamp.store
                     && prior.stamp.slot == stamp.slot
-                    && prior.stamp.revision <= stamp.revision,
+                    && (prior.stamp.revision < stamp.revision
+                        || prior.stamp.revision == stamp.revision && prior.text == edit.text && prior.reply == edit.reply),
                 "Stale draft mailbox edit"
             );
         }
@@ -567,6 +581,10 @@ impl Handle {
             intent: intent.clone(),
         })
         .map(|_| ())
+    }
+
+    pub(crate) fn retire_reply_original(&self, relationship: &str, intent: &send_intent::Intent) -> Result<()> {
+        self.call(Action::RetireReplyOriginal { relationship: relationship.into(), intent: intent.clone() }).map(|_| ())
     }
 }
 fn publish(
@@ -711,16 +729,21 @@ fn slot_mut<'a>(
 }
 fn save(doc: &mut Document, edit: &Edit) -> Result<()> {
     ensure!(edit.text.len() <= BODY_CAP, "Draft body bound");
+    if let Some(reply) = edit.reply {
+        ensure!(edit.binding.is_some() && matches!(reply, kilogram_protocol::replies_v1::CapturedTarget::Direct { .. }), "Reply draft scope");
+        reply.reference().check()?;
+    }
     let slot = slot_mut(doc, &edit.binding, edit.stamp)?;
     ensure!(
         edit.stamp.revision > slot.stamp.revision
             || edit.stamp.revision == slot.stamp.revision
-                && slot.text.as_str() == edit.text.as_str(),
+                && slot.text.as_str() == edit.text.as_str() && slot.reply == edit.reply,
         "Stale draft revision"
     );
     if edit.stamp.revision > slot.stamp.revision {
         slot.text.zeroize();
         slot.text = edit.text.as_str().to_owned();
+        slot.reply = edit.reply;
         slot.stamp.revision = edit.stamp.revision;
     }
     Ok(())
@@ -802,9 +825,13 @@ fn run(
                 })?;
                 Ok(Reply::Done)
             }
-            Action::SaveGroup { group, stamp, text } => {
+            Action::SaveGroup { group, stamp, text, reply } => {
                 canonical(&group)?;
                 ensure!(text.len() <= GROUP_BODY_CAP, "Group draft size");
+                if let Some(reply) = reply {
+                    ensure!(matches!(reply, kilogram_protocol::replies_v1::CapturedTarget::Room { .. }), "Room reply draft scope");
+                    reply.reference().check()?;
+                }
                 w.update(|doc| {
                     ensure!(stamp.store == doc.epoch && stamp.slot != [0;16] && stamp.revision != 0,
                         "Group draft stamp");
@@ -812,18 +839,19 @@ fn run(
                     if let Some(slot) = slots.get_mut(&group) {
                         ensure!(slot.stamp.slot == stamp.slot, "Group draft slot changed");
                         if slot.stamp.revision == stamp.revision {
-                            ensure!(slot.text == *text, "Conflicting group draft edit");
+                            ensure!(slot.text == *text && slot.reply == reply, "Conflicting group draft edit");
                         }
                         if slot.stamp.revision < stamp.revision {
                             slot.stamp = stamp;
                             slot.text.zeroize();
                             slot.text = text.as_str().to_owned();
+                            slot.reply = reply;
                         }
                     } else {
                         ensure!(slots.len() < GROUP_DRAFT_LIMIT, "Group draft capacity");
                         slots.insert(group.clone(), GroupDraft {
                             group, stamp,
-                            text: text.as_str().to_owned(), pending: None, accepted_revision: 0,
+                            text: text.as_str().to_owned(), pending: None, reply, accepted_revision: 0,
                         });
                     }
                     Ok(())
@@ -839,7 +867,7 @@ fn run(
                         ensure!(slot.stamp.store == intent.stamp.store && slot.stamp.slot == intent.stamp.slot
                             && slot.stamp.revision >= intent.stamp.revision
                             && slot.accepted_revision < intent.stamp.revision
-                            && (slot.stamp.revision != intent.stamp.revision || slot.text == intent.text),
+                            && (slot.stamp.revision != intent.stamp.revision || (slot.text == intent.text && slot.reply == intent.reply)),
                             "Captured group draft changed");
                         slot.pending = Some(intent);
                     }
@@ -858,6 +886,7 @@ fn run(
                             slot.stamp.revision = slot.stamp.revision.checked_add(1).context("Group draft revision")?;
                             slot.text.zeroize();
                             slot.text.clear();
+                            slot.reply = None;
                         }
                     }
                     slot.pending = None;
@@ -931,6 +960,7 @@ fn run(
                                 },
                                 text: String::new(),
                                 clear: None,
+                                reply: None,
                             },
                         );
                     }
@@ -965,6 +995,7 @@ fn run(
                             binding: Some(c.binding.clone()),
                             stamp: c.stamp,
                             text: Zeroizing::new(proposed.text.clone()),
+                            reply: c.reply,
                         };
                         let current = slot_mut(doc, &edit.binding, edit.stamp)?;
                         if current.stamp.revision <= c.stamp.revision {
@@ -1012,8 +1043,9 @@ fn run(
                                 slot.stamp.revision >= c.stamp.revision,
                                 "Original draft fence"
                             );
-                            if slot.stamp.revision == c.stamp.revision {
+                            if slot.stamp.revision == c.stamp.revision && slot.reply == c.reply {
                                 slot.text.zeroize();
+                                slot.reply = None;
                             }
                             slot.clear = Some(ClearReceipt {
                                 request: intent.request,
@@ -1022,6 +1054,15 @@ fn run(
                         }
                     }
                     doc.originals.insert(relationship, next);
+                    Ok(())
+                })?;
+                Ok(Reply::Done)
+            }
+            Action::RetireReplyOriginal { relationship, intent } => {
+                w.update(|doc| {
+                    ensure!(intent.capture.as_ref().is_some_and(|capture| capture.reply.is_some())
+                        && doc.originals.get(&relationship) == Some(&intent), "Terminal reply original changed");
+                    doc.originals.remove(&relationship);
                     Ok(())
                 })?;
                 Ok(Reply::Done)
@@ -1071,6 +1112,7 @@ fn run(
                         .checked_add(1)
                         .context("Draft revision exhausted")?;
                     s.text.zeroize();
+                    s.reply = None;
                     Ok(())
                 })?;
                 Ok(Reply::Done)

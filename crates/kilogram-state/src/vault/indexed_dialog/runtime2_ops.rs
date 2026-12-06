@@ -179,6 +179,9 @@ impl RuntimeOperation {
             | Self::QueueFile { context, fence, .. }
             | Self::QueueRevision { context, fence, .. }
             | Self::RetireRevision { context, fence, .. }
+            | Self::QueueReply { context, fence, .. }
+            | Self::QueueReplyRevision { context, fence, .. }
+            | Self::RetireReply { context, fence, .. }
             | Self::Materialize { context, fence, .. }
             | Self::AcceptPending { context, fence, .. }
             | Self::Drain { context, fence, .. }
@@ -283,6 +286,8 @@ impl<
             HistoryBody::Text(text) => HistoryOperation::QueueAccept { request, text },
             HistoryBody::File(attachment) => HistoryOperation::QueueAttachment { request, attachment },
             HistoryBody::Revision(revision) => HistoryOperation::QueueRevision { request, revision },
+            HistoryBody::Reply(reply) => HistoryOperation::QueueReply { request, reply },
+            HistoryBody::ReplyRevision(revision) => HistoryOperation::QueueReplyRevision { request, revision },
         };
         self.history_apply(c, operation)
     }
@@ -364,6 +369,8 @@ impl<
             // staged successor has endorsed an exact, fully drained frontier.
             if !retry && matches!(op, RuntimeOperation::Queue { .. }
                 | RuntimeOperation::QueueFile { .. } | RuntimeOperation::QueueRevision { .. }
+                | RuntimeOperation::QueueReply { .. } | RuntimeOperation::QueueReplyRevision { .. }
+                | RuntimeOperation::RetireReply { .. }
                 | RuntimeOperation::RetireRevision { .. } | RuntimeOperation::Materialize { .. }
                 | RuntimeOperation::AcceptPending { .. } | RuntimeOperation::Drain { .. }
                 | RuntimeOperation::RenewConsent { .. }) && self.scoped_advance_pending(c)?
@@ -500,6 +507,21 @@ impl<
             RuntimeOperation::RetireRevision { context, request, .. } => {
                 if self.terminal_revision(*context, *request)?.is_none() {
                     return Err(Error::Integrity("terminal revision retry"));
+                }
+            }
+            RuntimeOperation::QueueReply { context, request, reply, .. } => {
+                if self.runtime_request(*context, *request)?.is_none_or(|(_, old)| old != HistoryBody::Reply(reply.clone())) {
+                    return Err(Error::Integrity("reply queue retry"));
+                }
+            }
+            RuntimeOperation::QueueReplyRevision { context, revision, .. } => {
+                if self.runtime_request(*context, revision.revision()?.request)?.is_none_or(|(_, old)| old != HistoryBody::ReplyRevision(revision.clone())) {
+                    return Err(Error::Integrity("reply revision queue retry"));
+                }
+            }
+            RuntimeOperation::RetireReply { context, request, .. } => {
+                if self.terminal_reply(*context, *request)?.is_none() {
+                    return Err(Error::Integrity("terminal reply retry"));
                 }
             }
             RuntimeOperation::PrepareOffer {
@@ -990,6 +1012,27 @@ impl<
                 Self::rt_active(&h)?;
                 self.retire_direct_revision(c, &h, request, sequence)?;
             }
+            RuntimeOperation::QueueReply { request, reply, .. } => {
+                Self::rt_active(&h)?;
+                if self.runtime_request(c, request)?.is_none() {
+                    self.check_direct_reply_target(c, &spec, &h, reply.reply()?.target, true)?.ok_or(Error::Conflict)?;
+                }
+                self.runtime_queue_body(c, h.role, request, HistoryBody::Reply(reply))?;
+            }
+            RuntimeOperation::RetireReply { request, sequence, .. } => {
+                Self::rt_active(&h)?;
+                self.retire_direct_reply(c, &spec, &h, request, sequence)?;
+            }
+            RuntimeOperation::QueueReplyRevision { revision, .. } => {
+                Self::rt_active(&h)?;
+                if !self.root.layout.replies() { return Err(Error::UnsupportedRuntimeProfile); }
+                let intent = revision.revision()?;
+                if self.runtime_request(c, intent.request)?.is_none() {
+                    if !self.check_direct_revision_kind(c, &spec, &h, &intent, h.role, true)? { return Err(Error::Conflict); }
+                    self.reserve_direct_revision(c, &intent)?;
+                }
+                self.runtime_queue_body(c, h.role, intent.request, HistoryBody::ReplyRevision(revision))?;
+            }
             RuntimeOperation::Materialize { rows, native, .. }
             | RuntimeOperation::Drain { rows, native, .. } => {
                 Self::rt_active(&h)?;
@@ -1016,10 +1059,11 @@ impl<
                     }
                     if let Some(revision) = &row.revision {
                         let intent = revision.revision()?;
-                        if intent.request != e.request || e.kind != kilogram_protocol::revisions_v1::DIRECT_KIND {
+                        if intent.request != e.request || !kilogram_protocol::replies_v1::is_revision_kind(e.kind) {
                             return Err(Error::Conflict);
                         }
-                        let available = self.check_direct_revision(c, &spec, &h, &intent, role)?;
+                        let reply_revision = e.kind == kilogram_protocol::replies_v1::DIRECT_REVISION_KIND;
+                        let available = self.check_direct_revision_kind(c, &spec, &h, &intent, role, reply_revision)?;
                         self.require_revisions(super::revisions::Location::Contact(c), [0; 32])?;
                         let location = super::revisions::Location::Contact(c);
                         let outcome = if available {

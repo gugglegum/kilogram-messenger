@@ -339,7 +339,7 @@ impl RuntimeRepository {
         self.read_groups(|work| {
             let (_, heads) = work.history_view(context)?;
             match work.history_projection(context, event, &heads.view)? {
-                Some((_, HistoryBody::Revision(payload))) => Ok(Some(payload.revision()?)),
+                Some((_, HistoryBody::Revision(payload) | HistoryBody::ReplyRevision(payload))) => Ok(Some(payload.revision()?)),
                 _ => Ok(None),
             }
         })
@@ -602,14 +602,15 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             let (_, row) = self
                 .application_history(record.id(), id)?
                 .ok_or(Error::Integrity("waiting revision source"))?;
-            let groups::Application::Revision(signed) = row.event else {
+            let reply_revision = matches!(row.event, groups::Application::ReplyRevision(_));
+            let (groups::Application::Revision(signed) | groups::Application::ReplyRevision(signed)) = row.event else {
                 return Err(Error::Integrity("waiting revision kind"));
             };
             let outcome =
                 if signed.data.head != record.head || record.phase != groups::Phase::Active {
                     Outcome::Inapplicable
                 } else {
-                    match self.apply_group_revision(record, &signed, id, false) {
+                    match self.apply_group_revision_kind(record, &signed, id, false, reply_revision) {
                         Err(Error::Conflict) => Outcome::Inapplicable,
                         other => other?,
                     }
@@ -734,30 +735,36 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         Ok(None)
     }
 
-    pub(super) fn apply_group_revision(
+    pub(super) fn apply_group_revision_kind(
         &mut self,
         record: &groups::Record,
         event: &group::Signed<wire::Event>,
         id: Id,
         local: bool,
+        reply_revision: bool,
     ) -> Result<Outcome> {
-        if !self.root.layout.supports_revisions() {
+        use kilogram_protocol::replies_v1;
+        if !self.root.layout.supports_revisions() || reply_revision && !self.root.layout.replies() {
             return Err(Error::UnsupportedRuntimeProfile);
         }
         let channel = record.kind()? == kilogram_protocol::channels_v1::Kind::Channel;
         let location = Location::Group(record.id());
         let revision = &event.data.revision;
         event.data.check(channel).map_err(|_| Error::Conflict)?;
+        if reply_revision && matches!(&revision.operation, wire::Operation::Edit(text) if text.len() > replies_v1::MAX_TEXT) {
+            return Err(Error::Conflict);
+        }
         let wire::Author::Member(author) = revision.original.author else {
             return Err(Error::Conflict);
         };
         event
             .verify(
                 author.peer.device,
-                if channel {
-                    wire::CHANNEL_EVENT
-                } else {
-                    wire::GROUP_EVENT
+                match (channel, reply_revision) {
+                    (true, true) => replies_v1::CHANNEL_REVISION,
+                    (false, true) => replies_v1::GROUP_REVISION,
+                    (true, false) => wire::CHANNEL_EVENT,
+                    (false, false) => wire::GROUP_EVENT,
                 },
                 group::MAX_APPLICATION,
             )
@@ -803,27 +810,30 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 Ok(Outcome::Waiting)
             };
         }
-        let groups::Application::Text(original) = original.event else {
+        if original.event.text().is_none()
+            || matches!(original.event, groups::Application::Reply(_)) != reply_revision
+        {
             return Err(Error::Conflict);
-        };
+        }
+        let original = original.event.header();
         let expected = if channel {
             wire::Scope::Channel {
                 id: record.id(),
-                head: original.data.head,
+                head: original.head,
             }
         } else {
             wire::Scope::Group {
                 id: record.id(),
-                head: original.data.head,
+                head: original.head,
             }
         };
         if expected != revision.original.scope
-            || original.data.member != author.member
+            || original.member != author.member
             || original.author != author.peer.device
         {
             return Err(Error::Conflict);
         }
-        let Some(base) = self.resolve_revision_roster(record, original.data.head)? else {
+        let Some(base) = self.resolve_revision_roster(record, original.head)? else {
             return if local {
                 Err(Error::Conflict)
             } else {
@@ -833,7 +843,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         if !base.members.contains(&author) || revision.original.audience != Some(base.audience) {
             return Err(Error::Conflict);
         }
-        self.keep_revision_roster(record.id(), original.data.head, &base)?;
+        self.keep_revision_roster(record.id(), original.head, &base)?;
         self.apply_revision_version(location, id, revision, Some(base), Some(current), local)
     }
 
@@ -873,7 +883,20 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         revision: &wire::Revision,
         role: u8,
     ) -> Result<bool> {
+        self.check_direct_revision_kind(c, spec, head, revision, role, false)
+    }
+
+    pub(super) fn check_direct_revision_kind(
+        &mut self,
+        c: u8,
+        spec: &RuntimeContextSpec,
+        head: &RuntimeHead,
+        revision: &wire::Revision,
+        role: u8,
+        reply_revision: bool,
+    ) -> Result<bool> {
         use kilogram_protocol::ordered_dialog_v2::ParsedCredentialBundle;
+        use kilogram_protocol::replies_v1;
         revision.check().map_err(|_| Error::Conflict)?;
         let context = self.root.context_id(c)?;
         let dialog = head.dialog.ok_or(Error::Conflict)?;
@@ -903,11 +926,13 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             return Err(Error::Conflict);
         }
         let (_, heads) = self.history_view(c)?;
-        if self
-            .history_projection(c, revision.original.event, &heads.view)?
-            .is_none()
-        {
+        let Some((binding, _)) = self.history_projection(c, revision.original.event, &heads.view)? else {
             return Ok(false);
+        };
+        if (binding.kind == replies_v1::DIRECT_KIND) != reply_revision
+            || reply_revision && matches!(&revision.operation, wire::Operation::Edit(text) if text.len() > replies_v1::MAX_TEXT)
+        {
+            return Err(Error::Conflict);
         }
         if self.direct_revision_original(c, revision.original.event)? != Some(revision.original) {
             return Err(Error::Conflict);
@@ -918,12 +943,12 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
     fn direct_revision_original(&mut self, c: u8, event: Id) -> Result<Option<wire::Original>> {
         use kilogram_protocol::ordered_dialog_v2::ParsedCredentialBundle;
         let (_, heads) = self.history_view(c)?;
-        let Some((binding, HistoryBody::Text(_))) =
+        let Some((binding, HistoryBody::Text(_) | HistoryBody::Reply(_))) =
             self.history_projection(c, event, &heads.view)?
         else {
             return Ok(None);
         };
-        if binding.kind != 3 || binding.format != 2 {
+        if binding.format != 2 {
             return Ok(None);
         }
         let raw = self
@@ -974,13 +999,14 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 break;
             }
             let (_, heads) = self.history_view(c)?;
-            let Some((binding, HistoryBody::Revision(payload))) =
+            let Some((binding, HistoryBody::Revision(payload) | HistoryBody::ReplyRevision(payload))) =
                 self.history_projection(c, id, &heads.view)?
             else {
                 return Err(Error::Integrity("waiting direct revision source"));
             };
             let intent = payload.revision()?;
-            let outcome = match self.check_direct_revision(c, spec, head, &intent, binding.role) {
+            let outcome = match self.check_direct_revision_kind(c, spec, head, &intent, binding.role,
+                binding.kind == kilogram_protocol::replies_v1::DIRECT_REVISION_KIND) {
                 Ok(true) => {
                     self.apply_revision_version(location, id, &intent, None, None, false)?
                 }
@@ -1057,7 +1083,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         if self.terminal_revision(c, request)?.is_some() {
             return Ok(());
         }
-        let Some((receipt, HistoryBody::Revision(payload))) = self.runtime_request(c, request)?
+        let Some((receipt, HistoryBody::Revision(payload) | HistoryBody::ReplyRevision(payload))) = self.runtime_request(c, request)?
         else {
             return Err(Error::Conflict);
         };

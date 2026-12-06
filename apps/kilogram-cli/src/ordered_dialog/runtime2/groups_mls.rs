@@ -463,6 +463,29 @@ impl WorkingMls {
         self.encrypt_application(own, event.data.scope.origin, &data)
     }
 
+    pub fn encrypt_reply(
+        &self, own: &group::Signed<group::Leaf>, event: &group::Signed<kilogram_protocol::replies_v1::Event>,
+    ) -> Result<Vec<u8>> {
+        event.data.text.value()?;
+        let data = Zeroizing::new(group::encode(event, group::MAX_APPLICATION)?);
+        self.encrypt_application(own, event.data.head, &data)
+    }
+
+    pub fn decrypt_reply(
+        &self, sender: &group::Signed<group::Leaf>, expected: group::Head, bytes: &[u8], channel: bool,
+    ) -> Result<group::Signed<kilogram_protocol::replies_v1::Event>> {
+        use kilogram_protocol::replies_v1 as replies;
+        let data = self.decrypt_application(sender, expected, bytes)?;
+        let event: group::Signed<replies::Event> = group::decode(&data, group::MAX_APPLICATION)?;
+        let domain = if channel { replies::CHANNEL_EVENT } else { replies::GROUP_EVENT };
+        event.verify(sender.data.peer.device, domain, group::MAX_APPLICATION)?;
+        event.data.text.value()?;
+        ensure!(event.data.group == self.id && event.data.head == expected
+            && event.data.member == sender.data.id && matches!(event.data.text.target.scope, replies::Scope::Room { .. }),
+            "Signed reply scope");
+        Ok(event)
+    }
+
     pub fn encrypt_revision(
         &self,
         own: &group::Signed<group::Leaf>,
@@ -473,17 +496,24 @@ impl WorkingMls {
     }
 
     pub fn decrypt_revision(
-        &self, sender: &group::Signed<group::Leaf>, expected: group::Head, bytes: &[u8], channel: bool,
+        &self, sender: &group::Signed<group::Leaf>, expected: group::Head, bytes: &[u8], channel: bool, reply: bool,
     ) -> Result<group::Signed<kilogram_protocol::revisions_v1::Event>> {
-        use kilogram_protocol::{group_files_v1::LeafIdentity, revisions_v1 as revisions};
+        use kilogram_protocol::{group_files_v1::LeafIdentity, replies_v1 as replies, revisions_v1 as revisions};
         let data = self.decrypt_application(sender, expected, bytes)?;
         let event: group::Signed<revisions::Event> = group::decode(&data, group::MAX_APPLICATION)?;
         event.verify(
             sender.data.peer.device,
-            if channel { revisions::CHANNEL_EVENT } else { revisions::GROUP_EVENT },
+            match (channel, reply) {
+                (true, true) => replies::CHANNEL_REVISION,
+                (false, true) => replies::GROUP_REVISION,
+                (true, false) => revisions::CHANNEL_EVENT,
+                (false, false) => revisions::GROUP_EVENT,
+            },
             group::MAX_APPLICATION,
         )?;
         event.data.check(channel)?;
+        ensure!(!reply || !matches!(&event.data.revision.operation,
+            revisions::Operation::Edit(text) if text.len() > replies::MAX_TEXT), "Reply revision text cap");
         ensure!(event.data.group == self.id && event.data.head == expected
             && event.data.member == sender.data.id
             && event.data.revision.original.author == revisions::Author::Member(LeafIdentity::from_leaf(sender)?),

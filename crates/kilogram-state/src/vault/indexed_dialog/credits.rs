@@ -66,6 +66,7 @@ pub enum CreditAction {
         body: HistoryAttachment,
     },
     QueueRevision { context: u8, sequence: u64, id: Id, body: HistoryRevision },
+    QueueReply { context: u8, sequence: u64, id: Id, body: HistoryReply },
 }
 impl CreditAction {
     pub(super) fn input_bound(&self) -> Result<usize> {
@@ -83,6 +84,7 @@ impl CreditAction {
                 body.as_bytes().len()
             }
             Self::QueueRevision { body, .. } => body.as_bytes().len(),
+            Self::QueueReply { body, .. } => body.as_bytes().len(),
             Self::Pending { body, .. } => {
                 if body.len() > 16 * 1024 {
                     return Err(Error::Bound("pending input"));
@@ -678,6 +680,10 @@ pub(super) fn apply<
             }
             write_queue_ticket(w, c, sequence, id, body.as_bytes().to_vec())?;
         }
+        CreditAction::QueueReply { context: c, sequence, id, body } => {
+            if !w.root.layout.replies() { return Err(Error::UnsupportedRuntimeProfile); }
+            write_queue_ticket(w, c, sequence, id, body.as_bytes().to_vec())?;
+        }
         CreditAction::Grant {
             context: c,
             id,
@@ -810,8 +816,12 @@ pub(super) fn apply<
             let bytes = w
                 .get(Key::hash(c, Namespace::Projection, event)?)?
                 .ok_or(Error::Integrity("materialized projection missing"))?;
-            let (projection, revision) = ProjectionValue::decode_fields(&bytes)?;
-            let prepared_body = revision.as_ref().map_or_else(||projection.body_bytes(), HistoryRevision::as_bytes);
+            let (projection, revision, reply) = ProjectionValue::decode_fields(&bytes)?;
+            let prepared_body = match (revision.as_ref(), reply.as_ref()) {
+                (Some(revision), _) => revision.as_bytes(),
+                (_, Some(reply)) => reply.as_bytes(),
+                _ => projection.body_bytes(),
+            };
             if prepared_body != queued.body {
                 return Err(Error::Conflict);
             }

@@ -385,6 +385,23 @@ pub enum Payload {
     ScopedDisclosure {
         control: Limited<u8, MAX_CONTROL>,
     },
+    Reply {
+        event: Id,
+        ciphertext: Limited<u8, MAX_APPLICATION>,
+    },
+    ReplyRevision {
+        event: Id,
+        ciphertext: Limited<u8, MAX_APPLICATION>,
+    },
+}
+
+impl Payload {
+    pub fn requires_replies(&self) -> bool {
+        use crate::channels_v1::PublicationKind;
+        matches!(self, Self::Reply { .. } | Self::ReplyRevision { .. })
+            || matches!(self, Self::ChannelPublication { header, .. }
+                if matches!(header.data.kind, PublicationKind::Reply | PublicationKind::ReplyRevision))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

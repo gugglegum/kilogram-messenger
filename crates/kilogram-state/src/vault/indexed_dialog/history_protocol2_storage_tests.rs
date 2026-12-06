@@ -321,6 +321,7 @@ impl Fixture {
         HistoryReadable2 {
             attachment: None,
             revision: None,
+            reply: None,
             source: s.raw(),
             text: if s.n == 0 {
                 String::new()

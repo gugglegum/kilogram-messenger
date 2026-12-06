@@ -144,6 +144,8 @@ pub enum ContentIntent {
         descriptor_digest: Id,
     },
     Revision { intent: Id },
+    Reply { draft_stamp: Id, body_digest: Id },
+    ReplyRevision { intent: Id },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -151,6 +153,8 @@ pub enum PublicationKind {
     Text,
     File,
     Revision,
+    Reply,
+    ReplyRevision,
 }
 
 /// This signature can be verified without opening the MLS message. A reader

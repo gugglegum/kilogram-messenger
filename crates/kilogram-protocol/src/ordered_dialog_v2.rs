@@ -8,6 +8,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::attachments_v1::{self, FILE_KIND, FileEvent1};
+use crate::replies_v1 as replies;
 use crate::revisions_v1 as revisions;
 
 mod authority;
@@ -138,7 +139,7 @@ pub fn parse_expected(value: &Value) -> Result<Expected> {
     })
 }
 pub fn is_user_event(kind: u8) -> bool {
-    matches!(kind, 3 | FILE_KIND | revisions::DIRECT_KIND)
+    matches!(kind, 3 | FILE_KIND | revisions::DIRECT_KIND | replies::DIRECT_KIND | replies::DIRECT_REVISION_KIND)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -183,7 +184,7 @@ impl Core2 {
         require(
             f[0].uint()? == 2
                 && f[5].uint()? <= 1
-                && (1..=u64::from(revisions::DIRECT_KIND)).contains(&f[9].uint()?),
+                && (1..=u64::from(replies::DIRECT_REVISION_KIND)).contains(&f[9].uint()?),
             "Core version/role/kind",
         )?;
         let sid = f[4].bytes()?;
@@ -462,7 +463,14 @@ fn validate_payload(core: &Core2, payload: &Value) -> Result<()> {
         FILE_KIND => {
             FileEvent1::parse_payload(payload, core.c)?;
         }
-        revisions::DIRECT_KIND => {
+        replies::DIRECT_KIND => {
+            let reply = replies::Text::parse(payload)?;
+            require(
+                reply.target.scope == (replies::Scope::Direct { dialog: core.d, epoch: core.e }),
+                "reply scope",
+            )?;
+        }
+        revisions::DIRECT_KIND | replies::DIRECT_REVISION_KIND => {
             let revision = revisions::Revision::decode(payload.fields(1)?[0].bytes()?)
                 .map_err(|_| Error::Invalid("revision payload"))?;
             require(
@@ -470,7 +478,9 @@ fn validate_payload(core: &Core2, payload: &Value) -> Result<()> {
                     context: core.c,
                     dialog: core.d,
                     epoch: core.e,
-                } && revision.request == core.request,
+                } && revision.request == core.request
+                    && (core.kind != replies::DIRECT_REVISION_KIND
+                        || !matches!(&revision.operation, revisions::Operation::Edit(text) if text.len() > replies::MAX_TEXT)),
                 "revision context and request",
             )?;
         }

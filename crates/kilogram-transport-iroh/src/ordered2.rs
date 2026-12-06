@@ -346,9 +346,13 @@ fn alpns(existing: bool, files: bool, group_files: bool, channels: bool, revisio
     list
 }
 
-pub fn enable_scoped_identity(endpoint: &Endpoint, files: bool, group_files: bool, channels: bool, revisions: bool) {
+pub fn enable_scoped_identity(endpoint: &Endpoint, files: bool, group_files: bool, channels: bool, revisions: bool, replies: bool) {
     let mut protocols = alpns(false, files, group_files, channels, revisions);
     protocols.insert(0, wire::SCOPED_DIRECT_ALPN.to_vec());
+    if replies {
+        protocols.insert(0, kilogram_protocol::replies_v1::ALPN.to_vec());
+        protocols.insert(0, kilogram_protocol::replies_v1::SCOPED_ALPN.to_vec());
+    }
     endpoint.set_alpns(protocols);
 }
 async fn bind_alpns(
@@ -405,8 +409,9 @@ pub fn binding(connection: &Connection, local: Id, dialer: bool) -> Result<Id> {
     let groups = protocol == kilogram_protocol::groups_v1::ALPN
         || protocol == kilogram_protocol::group_files_v1::ALPN
         || protocol == kilogram_protocol::channels_v1::ALPN
-        || protocol == kilogram_protocol::revisions_v1::ALPN;
-    let scoped = protocol == wire::SCOPED_DIRECT_ALPN;
+        || protocol == kilogram_protocol::revisions_v1::ALPN
+        || protocol == kilogram_protocol::replies_v1::ALPN;
+    let scoped = protocol == wire::SCOPED_DIRECT_ALPN || protocol == kilogram_protocol::replies_v1::SCOPED_ALPN;
     ensure!(protocol == wire::ALPN || protocol == kilogram_protocol::attachments_v1::ALPN || scoped
         || groups, "unsupported OD2 ALPN");
     let remote = *connection.remote_id().as_bytes();

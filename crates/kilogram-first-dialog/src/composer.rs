@@ -84,6 +84,8 @@ pub struct Stamp {
 pub struct Capture {
     pub binding: ContextBinding,
     pub stamp: Stamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<kilogram_protocol::replies_v1::CapturedTarget>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,6 +101,8 @@ pub struct Slot {
     pub stamp: Stamp,
     pub text: String,
     pub clear: Option<ClearReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<kilogram_protocol::replies_v1::CapturedTarget>,
 }
 impl Slot {
     pub fn key(&self) -> &str {
@@ -218,6 +222,8 @@ pub struct GroupDraft {
     pub stamp: Stamp,
     pub text: String,
     pub pending: Option<GroupIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<kilogram_protocol::replies_v1::CapturedTarget>,
     #[serde(default)]
     accepted_revision: u64,
 }
@@ -231,6 +237,8 @@ pub struct GroupIntent {
     pub channel_audience: Option<kilogram_protocol::channels_v1::Audience>,
     pub request: [u8; 16],
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<kilogram_protocol::replies_v1::CapturedTarget>,
 }
 
 impl Drop for GroupDraft {
@@ -391,6 +399,7 @@ pub(crate) fn initialize(
             },
             text: String::new(),
             clear: None,
+            reply: None,
         },
     );
     let doc = Document {

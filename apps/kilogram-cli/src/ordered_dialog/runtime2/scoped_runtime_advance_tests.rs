@@ -394,7 +394,7 @@ pub(super) async fn reopen_receiver(actors: &mut Accounts, peer_lanes: [u8; 2], 
     let base = actors._dir.path().join("b");
     let repository = db::RuntimeRepository::open(StateDirectoryLock::acquire(base.join("data"))?, expected, db::Config::default())?;
     let endpoint = transport::bind_account_revisions(&route, false, false, true, true).await?;
-    transport::enable_scoped_identity(&endpoint, false, false, true, true);
+    transport::enable_scoped_identity(&endpoint, false, false, true, true, false);
     assert_ne!(endpoint.id(), former_endpoint);
     let mut owner = Owner2::new(repository, route, lanes.to_vec())?;
     owner.start_files(&base)?;

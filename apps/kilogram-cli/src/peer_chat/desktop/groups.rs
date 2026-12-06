@@ -143,6 +143,8 @@ pub struct GroupRow {
     pub version: Option<MessageVersion>,
     #[serde(default)]
     pub edit: Option<kilogram_first_dialog::composer::EditTarget>,
+    #[serde(default)]
+    pub reply: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -321,6 +323,7 @@ pub(in crate::peer_chat) enum GroupCommand {
 pub(in crate::peer_chat) struct GroupEdit {
     pub stamp: Stamp,
     pub text: Zeroizing<String>,
+    pub reply: Option<kilogram_protocol::replies_v1::CapturedTarget>,
 }
 
 #[derive(Default)]
@@ -500,16 +503,20 @@ impl AppHandle {
                     slot.stamp.slot == edit.stamp.slot && slot.stamp.revision < edit.stamp.revision
                 })
             });
-            let (current, text) = if let Some(edit) = local {
-                (edit.stamp, edit.text.as_str())
+            let (current, text, reply) = if let Some(edit) = local {
+                (edit.stamp, edit.text.as_str(), edit.reply)
             } else {
                 let slot = draft.as_ref().context("Групповой черновик недоступен")?;
-                (slot.stamp, slot.text.as_str())
+                (slot.stamp, slot.text.as_str(), slot.reply)
             };
             ensure!(
                 stamp == current && !text.trim().is_empty(),
                 "Показанный черновик изменился"
             );
+            if let Some(reply) = reply {
+                ensure!(text.len() <= kilogram_protocol::replies_v1::MAX_TEXT, "Ответ больше3840 байт");
+                reply.reference().check()?;
+            }
             let mut request = [0; 16];
             getrandom::fill(&mut request)
                 .map_err(|_| anyhow::anyhow!("Идентификатор отправки недоступен"))?;
@@ -520,6 +527,7 @@ impl AppHandle {
                 channel_audience: shown.card.channel_audience,
                 request,
                 text: text.to_owned(),
+                reply,
             };
             state.enqueue(GroupCommand::Send(shown.clone(), intent))
         } else {
@@ -544,6 +552,11 @@ impl AppHandle {
         shown: &PresentedGroup,
         text: Zeroizing<String>,
     ) -> Result<Stamp> {
+        self.save_group_draft_value(shown, text, None)
+    }
+
+    pub fn save_group_draft_value(&self, shown: &PresentedGroup, text: Zeroizing<String>,
+        reply: Option<kilogram_protocol::replies_v1::CapturedTarget>) -> Result<Stamp> {
         self.scope(&shown.scope)?;
         ensure!(
             text.len() <= kilogram_protocol::groups_v1::MAX_TEXT,
@@ -597,7 +610,7 @@ impl AppHandle {
             .revision
             .checked_add(2)
             .context("Граница версий черновика")?;
-        let edit = GroupEdit { stamp, text };
+        let edit = GroupEdit { stamp, text, reply };
         state.latest.insert(id.clone(), edit.clone());
         state.edits.insert(id.clone(), edit);
         Ok(stamp)

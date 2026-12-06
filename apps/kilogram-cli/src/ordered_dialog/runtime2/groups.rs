@@ -14,6 +14,7 @@ mod view;
 mod files;
 mod channels;
 mod revisions;
+mod replies;
 mod scoped;
 
 #[cfg_attr(test, derive(Clone))]
@@ -822,13 +823,19 @@ impl Owner2 {
         request: group::RequestId,
         text: String,
     ) -> Result<Id> {
+        self.send_group_application(id, head, request, replies::GroupText::Plain(text))
+    }
+
+    fn send_group_application(
+        &mut self, id: Id, head: Head, request: group::RequestId, text: replies::GroupText,
+    ) -> Result<Id> {
         let record = self
             .repository
             .group_record(id)?
             .context("Группа недоступна")?;
         ensure!(record.kind()? == Kind::Group, "Публикации канала требуют намерение канала");
         ensure!(record.phase != Phase::Retiring, "Идёт удаление архива");
-        let intent = send_intent_digest(head, &text);
+        let intent = text.digest(head)?;
         if let Some(receipt) = self.repository.group_request(id, request)? {
             ensure!(
                 receipt.intent == intent,
@@ -841,7 +848,7 @@ impl Owner2 {
             "Для отправки нужен текущий состав группы"
         );
         ensure!(
-            !text.trim().is_empty() && text.len() <= group::MAX_TEXT,
+            !text.body().trim().is_empty() && text.body().len() <= group::MAX_TEXT,
             "Сообщение пустое или слишком длинное"
         );
         ensure!(
@@ -872,9 +879,15 @@ impl Owner2 {
             .map(|leaf| leaf.data.peer)
             .collect();
         let roster: Vec<_> = record.roster.iter().map(|leaf| leaf.data.peer).collect();
-        let gate = self.room_audience(&record, &roster, None).map_err(|error| {
+        let mut gate = self.room_audience(&record, &roster, None).map_err(|error| {
             anyhow::anyhow!("Групповая отправка требует действующих разрешений: {error:#}")
         })?;
+        let reply = matches!(text, replies::GroupText::Reply(_));
+        if let replies::GroupText::Reply(reply) = &text {
+            self.room_reply_target(&record, record.head, reply.target, true)?
+                .context("Исходное сообщение или его версия недоступны для ответа")?;
+            self.reply_audience(&record, &roster, &mut gate)?;
+        }
         let work = self.group_protect(id)?;
         let previous = record
             .frontier
@@ -892,7 +905,9 @@ impl Owner2 {
                 .map(|entry| entry.event)
                 .collect(),
         )?;
-        let event = Signed::new(
+        let (event, payload) = match text {
+            replies::GroupText::Plain(text) => {
+                let event = Signed::new(
             &self.group_signer(id)?,
             group::EVENT,
             group::Event {
@@ -906,22 +921,32 @@ impl Owner2 {
                 text,
             },
             group::MAX_APPLICATION,
-        )?;
-        let event_id = group::event_id(&event)?;
-        let ciphertext = group::Limited::new(work.encrypt(&own, &event)?)?;
+                )?;
+                let event_id = group::event_id(&event)?;
+                let ciphertext = group::Limited::new(work.encrypt(&own, &event)?)?;
+                (Application::Text(event), Payload::Text { event: event_id, ciphertext })
+            }
+            replies::GroupText::Reply(text) => {
+                use kilogram_protocol::replies_v1 as reply;
+                let event = Signed::new(&self.group_signer(id)?, reply::GROUP_EVENT, reply::Event {
+                    group: id, head, member: own.data.id, request, sequence: seq,
+                    previous: previous.map(|entry| entry.event), parents, text,
+                }, group::MAX_APPLICATION)?;
+                let event_id = reply::event_id(&event)?;
+                let ciphertext = group::Limited::new(work.encrypt_reply(&own, &event)?)?;
+                (Application::Reply(event), Payload::Reply { event: event_id, ciphertext })
+            }
+        };
+        let event_id = event.id()?;
         let packet = self.group_packet(
             id,
             head,
             [0; 32],
-            Payload::Text {
-                event: event_id,
-                ciphertext,
-            },
+            payload,
         )?;
         let scoped = Kind::genesis_mode(&record.genesis)?.1;
         let mut next = Change::edit(record)?;
-        if scoped { next.publication_gate = Some(gate); }
-        let event = Application::Text(event);
+        if scoped || reply { next.publication_gate = Some(gate); }
         let height = self
             .group_event_height(id, event.header())?
             .context("Исходная история группы неполна")?;

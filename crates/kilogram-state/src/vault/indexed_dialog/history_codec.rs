@@ -46,6 +46,8 @@ struct JsonRow<'a> {
     text: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     attachment: Option<&'a HistoryAttachmentView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply: Option<&'a kilogram_protocol::replies_v1::Reference>,
 }
 #[derive(Serialize)]
 struct JsonPage<'a> {
@@ -66,6 +68,7 @@ pub(super) fn row_json_bytes(row: &super::HistoryRow) -> Result<usize> {
         request: hex(&row.request),
         text: &row.text,
         attachment: row.attachment.as_ref(),
+        reply: row.reply.as_ref(),
     })
     .map(|raw| raw.len())
     .map_err(|_| Error::Bound("history JSON row"))
@@ -108,6 +111,12 @@ impl HistoryPage {
                 bytes(&mut out, &attachment.attachment);
                 bytes(&mut out, attachment.name.as_bytes());
                 head(&mut out, 0, attachment.size);
+            } else if let Some(target) = row.reply {
+                let encoded = kilogram_protocol::replies_v1::Text { target, body: row.text.clone() }
+                    .encode().map_err(|_| Error::Bound("history CBOR reply"))?;
+                head(&mut out, 4, 2);
+                head(&mut out, 0, u64::from(kilogram_protocol::replies_v1::DIRECT_KIND));
+                bytes(&mut out, &encoded);
             } else {
                 bytes(&mut out, row.text.as_bytes());
             }
@@ -136,6 +145,7 @@ impl HistoryPage {
                     request: hex(&row.request),
                     text: &row.text,
                     attachment: row.attachment.as_ref(),
+                    reply: row.reply.as_ref(),
                 })
                 .collect(),
         };

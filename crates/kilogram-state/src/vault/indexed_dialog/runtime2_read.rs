@@ -135,7 +135,7 @@ impl RuntimeRepository {
     ) -> Result<Option<(HistoryRequestOutcome, String)>> {
         self.request_body(c, request)?.map(|(outcome, body)| match body {
             HistoryBody::Text(text) => Ok((outcome, text)),
-            HistoryBody::File(_) | HistoryBody::Revision(_) => Err(Error::Conflict),
+            _ => Err(Error::Conflict),
         }).transpose()
     }
     pub fn request_body(&mut self, c: u8, request: [u8; 16]) -> Result<Option<(HistoryRequestOutcome, HistoryBody)>> {

@@ -137,6 +137,8 @@ pub struct Header {
     pub scoped_identity: Option<GroupHeader>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reading: Option<GroupHeader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replies: Option<GroupHeader>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -163,7 +165,7 @@ pub struct Profile {
 }
 impl Profile {
     pub fn supports_header_version(version: u64) -> bool {
-        (2..=10).contains(&version)
+        (2..=11).contains(&version)
     }
 
     pub fn acquire(home: &Path) -> Result<Self> {
@@ -207,6 +209,7 @@ impl Profile {
                 revisions: None,
                 scoped_identity: None,
                 reading: None,
+                replies: None,
             };
             model::write(&file, &serde_json::to_vec_pretty(&header)?, false)?;
             header
@@ -253,6 +256,7 @@ impl Profile {
             revisions: None,
             scoped_identity: None,
             reading: None,
+            replies: None,
         };
         Self::validate(&setup.home, &header)?;
         // Same retained file object; the v2 fence PRECEDES the DB conversion.
@@ -337,13 +341,21 @@ impl Profile {
                 "Scoped identity predecessor"
             );
         }
-        ensure!((h.version == 10) == h.reading.is_some(), "Account reading version fence");
+        ensure!((h.version >= 10) == h.reading.is_some(), "Account reading version fence");
         if let Some(reading) = &h.reading {
             artifact::canonical_id(&reading.source_digest)?;
             artifact::canonical_id(&reading.token)?;
             ensure!(h.scoped_identity.as_ref().is_some_and(|scoped| {
                 scoped.ready && scoped.source_generation < reading.source_generation
             }), "Reading initialization predecessor");
+        }
+        ensure!((h.version == 11) == h.replies.is_some(), "Account replies version fence");
+        if let Some(replies) = &h.replies {
+            artifact::canonical_id(&replies.source_digest)?;
+            artifact::canonical_id(&replies.token)?;
+            ensure!(h.reading.as_ref().is_some_and(|reading| {
+                reading.ready && reading.source_generation < replies.source_generation
+            }), "Replies initialization predecessor");
         }
         artifact::canonical_id(&h.local_id)?;
         ensure!(
@@ -531,6 +543,26 @@ impl Profile {
         let mut ready = pending.clone();
         ready.ready = true;
         next.reading = Some(ready);
+        self.persist(next)
+    }
+
+    pub fn begin_replies(&mut self, source_generation: u64, source_digest: String) -> Result<GroupHeader> {
+        ensure!(self.header.version == 10 && self.header.reading.as_ref().is_some_and(|reading| reading.ready),
+            "Replies initialization predecessor");
+        let pending = GroupHeader { source_generation, source_digest, token: artifact::id()?, ready: false };
+        let mut next = self.header.clone();
+        next.version = 11;
+        next.replies = Some(pending.clone());
+        self.persist(next)?;
+        Ok(pending)
+    }
+
+    pub fn finish_replies(&mut self, pending: &GroupHeader) -> Result<()> {
+        ensure!(!pending.ready && self.header.replies.as_ref() == Some(pending), "Replies initialization changed");
+        let mut next = self.header.clone();
+        let mut ready = pending.clone();
+        ready.ready = true;
+        next.replies = Some(ready);
         self.persist(next)
     }
     pub fn persist(&mut self, next: Header) -> Result<()> {

@@ -410,6 +410,7 @@ async fn run_once(home: PathBuf, local: &Arc<Mutex<Local>>, ui: &Ui) -> Result<b
 pub(super) fn send_notice(value: &Value) -> &'static str {
     match value["state"].as_str() {
         Some("delivered") => "Доставлено на устройство собеседника.",
+        Some("refused") => "Не принято в очередь. Текст остаётся в черновике.",
         Some("queued" | "materialized") => {
             "Сохранено на вашем устройстве. Доставка выполняется автоматически; повторять сообщение не нужно."
         }

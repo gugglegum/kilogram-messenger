@@ -23,6 +23,7 @@ pub enum ReadingPage {
 
 #[derive(Clone, Default)]
 pub struct ReadingView {
+    pub projection: Option<u64>,
     pub summaries: Arc<BTreeMap<Target, Option<Summary>>>,
     pub selection: Option<ReadingSelection>,
     pub expanded: Option<ReadingSelection>,
@@ -148,15 +149,16 @@ impl Port {
     }
 
     pub(in crate::peer_chat) fn reading_overview(
-        &self, targets: Vec<Target>, selection: Option<ReadingSelection>, summaries: Vec<Option<Summary>>,
+        &self, targets: Vec<Target>, selection: Option<ReadingSelection>, summaries: Vec<Option<Summary>>, projection: Option<u64>,
     ) {
         if targets.len() != summaries.len() { return; }
         if let Ok(mut state) = self.reading.lock() {
             if selection != state.view.selection { return; }
             let incoming = targets.into_iter().zip(summaries).collect();
-            if *state.view.summaries == incoming && state.view.expanded == selection { return; }
+            if *state.view.summaries == incoming && state.view.expanded == selection && state.view.projection == projection { return; }
             state.view.summaries = Arc::new(incoming);
             state.view.expanded = selection;
+            state.view.projection = projection;
             drop(state);
             (self.repaint)();
         }

@@ -232,12 +232,31 @@ impl Owner2 {
         references: Option<window::RefPermit2>,
     ) -> Result<Dispatch2> {
         let _timing = timing::span(timing::Metric::FrameSign);
-        let (_, _) = self.require(link.c, true)?;
+        let (snapshot, current) = self.require(link.c, true)?;
         let lease = self.leases[context_index(link.c)].as_ref().context("lease")?;
         ensure!(
             lease.generation == link.generation && lease.binding == link.binding,
             "stale dispatch generation"
         );
+        let events = match kind {
+            wire::FrameKind::Deliver => Some(&body.fields(7)?[6]),
+            wire::FrameKind::PrefixResp => Some(&body.fields(11)?[9]),
+            _ => None,
+        };
+        if let Some(events) = events {
+            for entry in wire::tagged_items(events, wire::MAX_EVENT)? {
+                if entry.format == 2 {
+                    let event = wire::ParsedEvent2::parse(&entry.raw)?;
+                    if matches!(event.core().kind,
+                        kilogram_protocol::replies_v1::DIRECT_KIND | kilogram_protocol::replies_v1::DIRECT_REVISION_KIND)
+                    {
+                        ensure!(super::group_transfer::supports_replies(&lease.connection), "Reply replay requires negotiated support");
+                        self.current_reply_support(&snapshot, &current)?;
+                        break;
+                    }
+                }
+            }
+        }
         let body = wire::FrameBody2::parse(kind, &wire::encode(&body, wire::MAX_WIRE - 4)?)?;
         let frame = wire::ParsedFrame2::sign(body, link.binding, request, self.context_device(link.c)?)?;
         let peer = wire::ParsedRuntimeLocator2::parse(

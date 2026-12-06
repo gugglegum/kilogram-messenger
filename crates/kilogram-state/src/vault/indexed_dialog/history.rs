@@ -473,13 +473,16 @@ impl<
         let Some(raw) = self.hget(Key::hash(c, Namespace::Projection, id)?)? else {
             return Ok(None);
         };
-        let (projection, revision) = ProjectionValue::decode_fields(&raw)?;
+        use kilogram_protocol::replies_v1 as replies;
+        let (projection, revision, reply) = ProjectionValue::decode_fields(&raw)?;
         let binding = Binding::decode(&projection.binding)?;
         if binding.view != *view || !kilogram_protocol::ordered_dialog_v2::is_user_event(binding.kind) && !projection.text.is_empty()
             || (binding.kind == 4) != projection.attachment.is_some()
             || (binding.kind == 4 && !self.root.layout.supports_attachments())
-            || (binding.kind == kilogram_protocol::revisions_v1::DIRECT_KIND) != revision.is_some()
+            || replies::is_revision_kind(binding.kind) != revision.is_some()
             || revision.is_some() && !self.root.layout.supports_revisions()
+            || (binding.kind == replies::DIRECT_KIND) != reply.is_some()
+            || matches!(binding.kind, replies::DIRECT_KIND | replies::DIRECT_REVISION_KIND) && !self.root.layout.replies()
         {
             return Err(Error::Integrity("history projection view/kind"));
         }
@@ -487,10 +490,12 @@ impl<
             let source = self.hrequired(Key::hash(c, Namespace::Event, id)?)?;
             self.history2_source_check(c, id, &binding, &source)?;
         }
-        let body = match (projection.attachment, revision) {
-            (Some(attachment), _) => HistoryBody::File(attachment),
-            (_, Some(revision)) => HistoryBody::Revision(revision),
-            (None, None) => HistoryBody::Text(projection.text),
+        let body = match (projection.attachment, revision, reply) {
+            (Some(attachment), _, _) => HistoryBody::File(attachment),
+            (_, Some(revision), _) if binding.kind == replies::DIRECT_REVISION_KIND => HistoryBody::ReplyRevision(revision),
+            (_, Some(revision), _) => HistoryBody::Revision(revision),
+            (_, _, Some(reply)) => HistoryBody::Reply(reply),
+            _ => HistoryBody::Text(projection.text),
         };
         Ok(Some((binding, body)))
     }
@@ -568,8 +573,8 @@ impl<
                 return Err(Error::Integrity("history parent mapping"));
             }
         }
-        let (text, attachment) = match body {
-            HistoryBody::Text(text) => (text, None),
+        let (text, attachment, reply) = match body {
+            HistoryBody::Text(text) => (text, None, None),
             HistoryBody::File(file) => {
                 let event = file.event(self.root.context_id(c)?)?;
                 let descriptor = event.descriptor;
@@ -577,9 +582,13 @@ impl<
                     attachment: descriptor.attachment_id,
                     name: descriptor.metadata.name().to_owned(),
                     size: descriptor.metadata.size(),
-                }))
+                }), None)
             }
-            HistoryBody::Revision(_) => (String::new(), None),
+            HistoryBody::Revision(_) | HistoryBody::ReplyRevision(_) => (String::new(), None, None),
+            HistoryBody::Reply(reply) => {
+                let reply = reply.reply()?;
+                (reply.body, None, Some(reply.target))
+            }
         };
         let row = HistoryRow {
             id,
@@ -589,7 +598,8 @@ impl<
             request: binding.request,
             text,
             attachment,
-            revision: binding.kind == kilogram_protocol::revisions_v1::DIRECT_KIND,
+            revision: kilogram_protocol::replies_v1::is_revision_kind(binding.kind),
+            reply,
         };
         Ok(Candidate { row, binding })
     }
@@ -623,10 +633,18 @@ impl<
                 &self.hrequired(Key::hash(c, Namespace::Event, event)?)?,
             )?;
             body
-        } else if record.kind == kilogram_protocol::revisions_v1::DIRECT_KIND
+        } else if kilogram_protocol::replies_v1::is_revision_kind(record.kind)
             && let Some(terminal) = self.terminal_revision(c, request)?
         {
-            HistoryBody::Revision(terminal)
+            if record.kind == kilogram_protocol::replies_v1::DIRECT_REVISION_KIND {
+                HistoryBody::ReplyRevision(terminal)
+            } else {
+                HistoryBody::Revision(terminal)
+            }
+        } else if record.kind == kilogram_protocol::replies_v1::DIRECT_KIND
+            && let Some(terminal) = self.terminal_reply(c, request)?
+        {
+            HistoryBody::Reply(terminal)
         } else {
             let raw = self.hrequired(Key::ordinal(c, Namespace::Queue, record.queue)?)?;
             let (id, body) = credits::history_ticket(&raw, 1)?;
@@ -639,6 +657,10 @@ impl<
                 HistoryBody::File(HistoryAttachment::from_bytes(body)?)
             } else if record.kind == kilogram_protocol::revisions_v1::DIRECT_KIND && self.root.layout.supports_revisions() {
                 HistoryBody::Revision(HistoryRevision::from_bytes(body)?)
+            } else if record.kind == kilogram_protocol::replies_v1::DIRECT_KIND && self.root.layout.replies() {
+                HistoryBody::Reply(HistoryReply::from_bytes(body)?)
+            } else if record.kind == kilogram_protocol::replies_v1::DIRECT_REVISION_KIND && self.root.layout.replies() {
+                HistoryBody::ReplyRevision(HistoryRevision::from_bytes(body)?)
             } else if record.kind == 3 {
                 HistoryBody::Text(String::from_utf8(body).map_err(|_| Error::Integrity("history Queue text"))?)
             } else {
@@ -734,7 +756,8 @@ pub(super) fn decode_global_request(raw: &[u8]) -> Result<GlobalRequestBinding> 
         let version = reader.byte()?;
         let kind = reader.byte()?;
         if !matches!(version, 1..=3)
-            || !(matches!(kind, kilogram_protocol::attachments_v1::FILE_KIND | kilogram_protocol::revisions_v1::DIRECT_KIND)
+            || !(matches!(kind, kilogram_protocol::attachments_v1::FILE_KIND | kilogram_protocol::revisions_v1::DIRECT_KIND
+                | kilogram_protocol::replies_v1::DIRECT_KIND | kilogram_protocol::replies_v1::DIRECT_REVISION_KIND)
                 || version >= 2 && kind == 3
                 || version == 2 && kind == scoped_contacts::PAIR_REQUEST_KIND)
         {

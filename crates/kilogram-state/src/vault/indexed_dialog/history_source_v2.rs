@@ -224,10 +224,11 @@ pub(in crate::vault::indexed_dialog) fn read_event2(raw: &[u8]) -> Result<EventF
     yes(f[1].end - f[1].start <= 2048, "Core2 cap")?;
     let h = f[2].fields(3)?;
     f[4].fixed::<64>()?;
+    let kind = u8::try_from(c[9].uint()?).map_err(|_| Error::Integrity("Core/header fields"))?;
     yes(
         c[0].uint()? == 2
             && c[5].uint()? <= 1
-            && (1..=u64::from(kilogram_protocol::revisions_v1::DIRECT_KIND)).contains(&c[9].uint()?)
+            && (matches!(kind, 1 | 2) || kilogram_protocol::ordered_dialog_v2::is_user_event(kind))
             && h[0].uint()? <= 1,
         "Core/header fields",
     )?;
@@ -237,7 +238,6 @@ pub(in crate::vault::indexed_dialog) fn read_event2(raw: &[u8]) -> Result<EventF
     )?;
     let role = c[5].uint()? as u8;
     let n = c[6].uint()?;
-    let kind = c[9].uint()? as u8;
     let previous = c[7].id_opt()?;
     let parents = c[11]
         .list()?

@@ -405,7 +405,7 @@ async fn admit_a(
         handle.call(move |owner| dial_peer(owner, c)).await?;
     let deadline = hint_deadline.map_or(deadline, |end| deadline.min(end));
     handle.diagnostics.stage(c, DialStage::Connect);
-    let (enable_files, fenced, enable_groups, enable_group_files, enable_channels, enable_revisions, revision_required) = handle.call(move |owner| {
+    let (enable_files, fenced, enable_groups, enable_group_files, enable_channels, enable_revisions, revision_required, enable_replies) = handle.call(move |owner| {
         let groups = owner.repository.groups_layout().is_ok_and(|layout| layout.upgrade.is_some());
         let files = owner.files.is_some();
         let group_files = files && groups && c % 2 == 0
@@ -414,12 +414,22 @@ async fn admit_a(
         let revisions = owner.repository.revisions_layout().is_ok_and(|layout| layout.upgrade.is_some());
         let revision_required = owner.repository.revisions_required(db::revisions::Location::Contact(c), [0; 32])?;
         ensure!(!revision_required || revisions, "Message revisions profile is not Ready");
-        Ok((files, owner.repository.file_feature_id(c)?.is_some(), groups && c % 2 == 0, group_files, channels, revisions, revision_required))
+        let replies = owner.repository.replies_layout()?.upgrade.is_some();
+        Ok((files, owner.repository.file_feature_id(c)?.is_some(), groups && c % 2 == 0, group_files, channels, revisions, revision_required, replies))
     }).await?;
     let connection = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline.min(Instant::now() + Duration::from_secs(15))),
         async {
-            if db::scoped_context_index(c).is_some() {
+            let scoped = db::scoped_context_index(c).is_some();
+            if enable_replies {
+                let protocol = if scoped { kilogram_protocol::replies_v1::SCOPED_ALPN } else { kilogram_protocol::replies_v1::ALPN };
+                match endpoint.connect(remote.clone(), protocol).await {
+                    Ok(connection) => return Ok(connection),
+                    Err(error) if unsupported_files_alpn(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if scoped {
                 return endpoint.connect(remote, wire::SCOPED_DIRECT_ALPN).await;
             }
             if enable_revisions {
@@ -560,10 +570,13 @@ async fn admit_b(
         .call(move |owner| {
             let c = owner.slot(id)?;
             ensure!(
-                (conn.alpn() == wire::SCOPED_DIRECT_ALPN) == db::scoped_context_index(c).is_some(),
+                group_transfer::scoped_protocol(&conn) == db::scoped_context_index(c).is_some(),
                 "Negotiated identity mode does not match the wire context"
             );
             ensure!(group_transfer::supports_files(&conn) || owner.repository.file_feature_id(c)?.is_none(), "File-enabled context requires its negotiated ALPN");
+            if group_transfer::supports_replies(&conn) {
+                ensure!(owner.repository.replies_layout()?.upgrade.is_some(), "Replies profile is not Ready");
+            }
             let revisions = group_transfer::supports_revisions(&conn);
             if revisions {
                 ensure!(owner.repository.revisions_layout()?.upgrade.is_some(), "Message revisions profile is not Ready");
@@ -1559,16 +1572,17 @@ async fn outbound_with_handshake(
                     eprintln!("ack_trace_negotiate_end c={c}");
                     Ok::<_, anyhow::Error>(())
                 };
-                if !resumed {
+                let parallel_negotiation = resumed || group_transfer::supports_replies(&connection);
+                if !parallel_negotiation {
                     negotiate().await?;
                 }
                 let pull = file_transfer::pull(handle, &connection, &link);
                 let rooms = group_transfer::run(handle, &connection, &link, &group_turn_ready);
-                // A resumed Direct session can drain its persisted receipts
-                // immediately. Optional file features have their own bounded
-                // negotiation and still gate both auxiliary workers.
+                // Ready Direct sessions can exchange ordinary text and
+                // receipts while Reply and file features negotiate. The
+                // auxiliary workers still start only after their proofs.
                 let auxiliary = async {
-                    if resumed {
+                    if parallel_negotiation {
                         negotiate().await?;
                     }
                     tokio::try_join!(pull, rooms)?;

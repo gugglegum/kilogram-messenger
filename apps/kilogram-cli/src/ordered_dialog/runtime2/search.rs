@@ -365,10 +365,14 @@ impl Owner2 {
         );
         let event = position.event;
         match row.event {
-            Application::Revision(_) => Ok(None),
+            Application::Revision(_) | Application::ReplyRevision(_) => Ok(None),
             Application::Text(text) => {
-                let version = self.group_version_projection(record, event)?;
+                let version = self.group_version_projection(record, event, false)?;
                 projected_hit(event, &text.data.text, needle, &version)
+            }
+            Application::Reply(reply) => {
+                let version = self.group_version_projection(record, event, true)?;
+                projected_hit(event, &reply.data.text.body, needle, &version)
             }
             Application::File(_) => {
                 let (_, descriptor) = self.group_file_descriptor(record.id(), event)?;

@@ -105,6 +105,7 @@ pub(super) enum RowAction {
         retract: bool,
     },
     History(String),
+    Reply(String, kilogram_protocol::replies_v1::Version),
 }
 
 pub(super) fn visible_text<'a>(original: &'a str, version: Option<&'a MessageVersion>) -> &'a str {
@@ -256,6 +257,7 @@ pub(super) fn row_actions(
     text: &str,
     version: Option<&MessageVersion>,
     edit: Option<&EditTarget>,
+    reply: Option<kilogram_protocol::replies_v1::Version>,
     #[cfg(debug_assertions)] qualification: &mut Option<qualification::Qualification>,
 ) -> Option<RowAction> {
     if let Some(version) = version {
@@ -266,18 +268,31 @@ pub(super) fn row_actions(
         }
     }
     let mut action = None;
-    if version.is_some() || edit.is_some() {
+    if version.is_some() || edit.is_some() || reply.is_some() {
         let menu_id = message_menu_id(selection, event, version, edit);
         ui.push_id(menu_id, |ui| {
             let menu = ui.menu_button("⋯", |ui| {
-                let history = ui.small_button("История изменений");
-                #[cfg(debug_assertions)]
-                if let Some(q) = qualification.as_mut() {
-                    q.record(format!("revision-history:{event}"), &history);
+                if let Some(version) = reply {
+                    let reply = ui.small_button("Ответить");
+                    #[cfg(debug_assertions)]
+                    if let Some(q) = qualification.as_mut() {
+                        q.record(format!("reply-select:{event}"), &reply);
+                    }
+                    if reply.clicked() {
+                        action = Some(RowAction::Reply(event.to_owned(), version));
+                        ui.close();
+                    }
                 }
-                if history.clicked() {
-                    action = Some(RowAction::History(event.to_owned()));
-                    ui.close();
+                if version.is_some() || edit.is_some() {
+                    let history = ui.small_button("История изменений");
+                    #[cfg(debug_assertions)]
+                    if let Some(q) = qualification.as_mut() {
+                        q.record(format!("revision-history:{event}"), &history);
+                    }
+                    if history.clicked() {
+                        action = Some(RowAction::History(event.to_owned()));
+                        ui.close();
+                    }
                 }
                 if let Some(edit) = edit {
                     let modify = ui.add_enabled(
@@ -350,6 +365,7 @@ impl AccountDesktopApp {
             return;
         }
         match action {
+            RowAction::Reply(event, version) => self.reply_capture(event, version),
             RowAction::Open {
                 target,
                 text,

@@ -71,6 +71,7 @@ pub(super) fn prepared(
     let mut row = PreparedReadable {
         attachment: None,
         revision: None,
+        reply: None,
         scope,
         format: 1,
         source: Vec::new(),
@@ -419,6 +420,7 @@ fn history_codecs_exact_maxima_and_strict_roundtrips() -> TestResult {
     let row = HistoryRow {
         attachment: None,
         revision: false,
+        reply: None,
         id: [255; 32],
         role: 1,
         ordinal: u64::MAX,
@@ -1245,6 +1247,7 @@ fn history_private_selection_errors_on_blocked_remaining_and_selects_min_eligibl
     let row = |id, role| HistoryRow {
         attachment: None,
         revision: false,
+        reply: None,
         id: [id; 32],
         role,
         ordinal: 1,

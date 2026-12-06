@@ -416,6 +416,12 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
 }
 
 impl RuntimeRepository {
+    pub fn replies_layout(&self) -> Result<groups::Layout> {
+        let mut layout = self.reading_layout()?;
+        layout.upgrade = self.store.root.contacts.as_ref().and_then(|root| root.replies_upgrade.clone());
+        Ok(layout)
+    }
+
     pub fn reading_layout(&self) -> Result<groups::Layout> {
         let mut layout = self.scoped_identity_layout()?;
         layout.upgrade = self.store.root.contacts.as_ref().and_then(|r| r.reading_upgrade.clone());

@@ -138,7 +138,9 @@ impl Owner2 {
                     continue;
                 }
                 if let Some(packet) = self.channel_outgoing_for(&record, target, wall)? {
-                    return Ok(Some(packet));
+                    if self.room_reply_route(context, &packet.data.payload)? {
+                        return Ok(Some(packet));
+                    }
                 }
                 continue;
             }
@@ -190,6 +192,7 @@ impl Owner2 {
                 continue;
             };
             let packet = self.repository.group_packet(record.id(), debt.wire_id)?;
+            if !self.room_reply_route(context, &packet.data.payload)? { continue; }
             if let Some(event) = debt.event
                 && let Some(mut history) = self.repository.group_event(record.id(), event)?
                 && let Some((_, state)) = history
@@ -237,6 +240,7 @@ impl Owner2 {
         let revision_protocol = self.leases[context_index(link.c)].as_ref().is_some_and(|lease| {
             super::super::group_transfer::supports_revisions(&lease.connection)
         });
+        ensure!(self.room_reply_route(link.c, &packet.data.payload)?, "Reply requires a current negotiated room carrier");
         let location = db::revisions::Location::Group(packet.data.group);
         if !revision_protocol {
             ensure!(!matches!(&packet.data.payload, Payload::Revision { .. }) &&
@@ -305,7 +309,8 @@ impl Owner2 {
         ensure!(
             target == own.device
                 || target == [0; 32]
-                    && matches!(payload, Payload::Text { .. } | Payload::File { .. } | Payload::Revision { .. } | Payload::Advance(_)
+                    && matches!(payload, Payload::Text { .. } | Payload::File { .. } | Payload::Revision { .. }
+                        | Payload::Reply { .. } | Payload::ReplyRevision { .. } | Payload::Advance(_)
                         | Payload::ChannelPublication { .. }),
             "Group frame recipient"
         );
@@ -326,7 +331,8 @@ impl Owner2 {
                 | Payload::ChannelWindowExhausted(_)
             );
             ensure!(!publisher_only || from == publisher, "Only the publisher may issue this channel frame");
-            ensure!(!matches!(payload, Payload::Readiness { .. } | Payload::Text { .. } | Payload::File { .. } | Payload::Revision { .. }),
+            ensure!(!matches!(payload, Payload::Readiness { .. } | Payload::Text { .. } | Payload::File { .. }
+                | Payload::Revision { .. } | Payload::Reply { .. } | Payload::ReplyRevision { .. }),
                 "Group-only frame in a channel");
             if let Payload::ChannelCursor(cursor) = &payload {
                 ensure!(cursor.head == head, "Channel cursor and frame head differ");
@@ -705,10 +711,12 @@ impl Owner2 {
                             self.retain_group_transition(&mut next, transition)?;
                         }
                     }
-                    Payload::Text {
-                        event: event_id,
-                        ciphertext,
-                    } => {
+                    application @ (Payload::Text { .. } | Payload::Reply { .. }) => {
+                        let (reply, event_id, ciphertext) = match application {
+                            Payload::Text { event, ciphertext } => (false, event, ciphertext),
+                            Payload::Reply { event, ciphertext } => (true, event, ciphertext),
+                            _ => unreachable!("group text payload dispatch"),
+                        };
                         let record = &next.apply.record;
                         ensure!(
                             record.phase == Phase::Active,
@@ -727,7 +735,8 @@ impl Owner2 {
                             delivery = Delivery::EpochChanged;
                         } else if let Some(existing) = self.repository.group_event(id, event_id)? {
                             ensure!(
-                                matches!(&existing.event, Application::Text(_))
+                                (if reply { matches!(&existing.event, Application::Reply(_)) }
+                                    else { matches!(&existing.event, Application::Text(_)) })
                                     && existing.event.header().author == from.device
                                     && existing.event.header().head == head,
                                 "Group event ID/author"
@@ -740,14 +749,16 @@ impl Owner2 {
                         } else {
                             let work = self.group_protect(id)?;
                             let domain = if kind == Kind::Channel { channel::PUBLICATION } else { group::EVENT };
-                            let opened = work.decrypt_in(sender, head, &ciphertext, domain)?;
-                            ensure!(group::event_id(&opened)? == event_id, "Group event digest");
+                            let opened = if reply { Application::Reply(work.decrypt_reply(sender, head, &ciphertext, false)?) }
+                                else { Application::Text(work.decrypt_in(sender, head, &ciphertext, domain)?) };
+                            ensure!(opened.id()? == event_id, "Group event digest");
+                            let text = opened.text().context("Group application text")?;
                             ensure!(
-                                !opened.data.text.trim().is_empty()
-                                    && opened.data.text.len() <= group::MAX_TEXT,
+                                !text.trim().is_empty() && text.len() <= group::MAX_TEXT,
                                 "Group application text limit"
                             );
-                            if self.repository.group_sequence(&opened.data)?.is_some() {
+                            let application_header = opened.header();
+                            if self.repository.group_sequence_at(id, head, application_header.member, application_header.sequence)?.is_some() {
                                 next.apply.record.phase = Phase::Conflict;
                                 self.save_group(next)?;
                                 anyhow::bail!("Conflicting signed group event sequence");
@@ -755,20 +766,19 @@ impl Owner2 {
                             if let Some(frontier) = record
                                 .frontier
                                 .iter()
-                                .find(|entry| entry.member == opened.data.member)
+                                .find(|entry| entry.member == application_header.member)
                             {
                                 ensure!(
-                                    opened.data.sequence > frontier.sequence,
+                                    application_header.sequence > frontier.sequence,
                                     "Group author sequence replay"
                                 );
                                 ensure!(
-                                    opened.data.sequence - frontier.sequence <= 64,
+                                    application_header.sequence - frontier.sequence <= 64,
                                     "Group author gap limit"
                                 );
                             } else {
-                                ensure!(opened.data.sequence <= 64, "Group first sequence bound");
+                                ensure!(application_header.sequence <= 64, "Group first sequence bound");
                             }
-                            let opened = Application::Text(opened);
                             let height = self.group_event_height(id, opened.header())?;
                             delivery = if height.is_some() {
                                 Delivery::Stored
@@ -785,7 +795,11 @@ impl Owner2 {
                         event = Some(id);
                     }
                     Payload::Revision { event: revision_id, ciphertext } => {
-                        delivery = self.receive_group_revision(&mut next, from, head, revision_id, &ciphertext)?;
+                        delivery = self.receive_group_revision(&mut next, from, head, revision_id, &ciphertext, false)?;
+                        event = Some(revision_id);
+                    }
+                    Payload::ReplyRevision { event: revision_id, ciphertext } => {
+                        delivery = self.receive_group_revision(&mut next, from, head, revision_id, &ciphertext, true)?;
                         event = Some(revision_id);
                     }
                     Payload::ChannelPublication { header, ciphertext } => {

@@ -899,7 +899,9 @@ impl AccountDesktopApp {
         let extension = json!({
             "closing":self.closing,"draft_saving":self.draft_close.is_some()||self.close_after_draft_action,"draft_reconciling":self.draft_close_reconciling,"draft_close_error":self.draft_close_error,"draft_flush_confirmed":self.draft_flush_confirmed,"draft_explicit_unsaved":self.draft_explicit_unsaved,
             "composer_available":view.composers.as_ref().is_some_and(|s|s.available),"composer_loading":view.composers.as_ref().is_some_and(|s|s.loading),"composer_problem":view.composers.as_ref().and_then(|s|s.problem.clone()),
-            "drafts":self.drafts.iter().map(|(key,d)|json!({"context":key,"revision":d.revision,"saved":view.composers.as_ref().is_some_and(|s|s.available)&&d.save_problem.is_none()&&d.reference.is_some()&&d.acknowledged==Some(d.revision),"status":d.status(),"bytes":d.text.len(),"text":d.text.as_str()})).collect::<Vec<_>>(),
+            "drafts":self.drafts.iter().map(|(key,d)|json!({"context":key,"revision":d.revision,"saved":view.composers.as_ref().is_some_and(|s|s.available)&&d.save_problem.is_none()&&d.reference.is_some()&&d.acknowledged==Some(d.revision),"status":d.status(),"bytes":d.text.len(),"text":d.text.as_str(),
+                "reply_target":d.reply.map(|target|kilogram_first_dialog::artifact::hex(&target.reference().event)),
+                "reply_version":d.reply.map(|target|target.reference().version)})).collect::<Vec<_>>(),
             "unbound_draft":{"revision":self.unbound.revision,"saved":view.composers.as_ref().is_some_and(|s|s.available)&&self.unbound.save_problem.is_none()&&self.unbound.reference.is_some()&&self.unbound.acknowledged==Some(self.unbound.revision),"text":self.unbound.text.as_str()}});
         if let (Some(base), Some(extra)) = (snapshot.as_object_mut(), extension.as_object()) {
             base.extend(extra.clone());
@@ -934,10 +936,13 @@ impl AccountDesktopApp {
         snapshot["group_selection"] = json!(self.groups.selected);
         snapshot["reading"] = self.reading.qualification_view();
         snapshot["search"] = self.search.qualification_view();
+        snapshot["reply"] = self.replies.qualification_view();
         snapshot["modeled_reading_observation"] = json!(q.reading_observation());
         snapshot["groups"] = json!(self.handle.as_ref().and_then(AppHandle::groups));
         snapshot["group_drafts"] = json!(view.composers.iter().flat_map(|snapshot| &snapshot.groups).map(|draft| json!({
             "group":draft.group,"stamp":draft.stamp,"text":draft.text,
+            "reply_target":draft.reply.map(|target|kilogram_first_dialog::artifact::hex(&target.reference().event)),
+            "reply_version":draft.reply.map(|target|target.reference().version),
             "pending":draft.pending.as_ref().map(|intent|json!({"head":intent.head,"request":intent.request,"stamp":intent.stamp}))
         })).collect::<Vec<_>>());
         snapshot["revision_retraction"] = json!(self.revisions.retraction_preview());
@@ -953,7 +958,7 @@ impl AccountDesktopApp {
 
 fn attachment_history_row(row: &HistoryRow) -> Value {
     let mut value = json!({"event_id":row.event_id,"request_id":row.request_id,"role":row.role,
-        "ordinal":row.ordinal,"incoming":row.incoming,"text":row.text.as_str(),"version":row.version});
+        "ordinal":row.ordinal,"incoming":row.incoming,"text":row.text.as_str(),"version":row.version,"reply":row.reply});
     if let Some(file) = &row.attachment {
         value["attachment"] = json!({"id":file.id,"name":file.name,"size":file.size});
     }

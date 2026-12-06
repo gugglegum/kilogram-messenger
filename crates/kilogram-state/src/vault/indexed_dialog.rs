@@ -30,6 +30,7 @@ mod contacts_runtime;
 mod scoped_contacts;
 pub mod groups;
 pub mod reading;
+pub mod replies;
 pub mod revisions;
 pub mod group_attachments;
 pub use contacts_runtime::*;
@@ -79,7 +80,7 @@ pub use history::protocol2::{
 };
 pub use history::{HistoryPage, HistoryPosition};
 pub use history_cursor::HistoryCursor;
-pub use history_types::HistoryRevision;
+pub use history_types::{HistoryReply, HistoryRevision};
 pub use history_types::{
     HistoryAttachment, HistoryAttachmentView, HistoryAuth, HistoryBody, HistoryCapture, HistoryExtras, HistoryInit, HistoryNativeTransition,
     HistoryOperation, HistoryParent, HistoryPending, HistoryReadStats, HistoryRepair,
@@ -326,6 +327,7 @@ enum RootLayout {
     RuntimeRevisions13,
     RuntimeScoped14,
     RuntimeReading15,
+    RuntimeReplies16,
 }
 impl RootLayout {
     fn is_contacts(self) -> bool {
@@ -353,11 +355,15 @@ impl RootLayout {
     }
 
     fn scoped(self) -> bool {
-        matches!(self, Self::RuntimeScoped14 | Self::RuntimeReading15)
+        matches!(self, Self::RuntimeScoped14) || self.reading()
     }
 
     fn reading(self) -> bool {
-        self == Self::RuntimeReading15
+        matches!(self, Self::RuntimeReading15 | Self::RuntimeReplies16)
+    }
+
+    fn replies(self) -> bool {
+        self == Self::RuntimeReplies16
     }
 }
 
@@ -387,7 +393,7 @@ impl Root {
             RootLayout::Component5 => out.push(5),
             RootLayout::Runtime6 => out.extend_from_slice(b"\x06KGOD2RT\0\x00\x01"),
             RootLayout::Migrated7 => out.extend_from_slice(b"\x07KGOD2MG\0\x00\x01"),
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 => return self.encode_contacts(),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 => return self.encode_contacts(),
         }
         for id in [
             self.incarnation,
@@ -415,7 +421,7 @@ impl Root {
         if raw.len() > 32 * 1024 {
             return Err(Error::Integrity("anchor cap"));
         }
-        if matches!(raw.first(), Some(8..=15)) {
+        if matches!(raw.first(), Some(8..=16)) {
             return Self::decode_contacts(raw);
         }
         let mut r = Reader::new(raw);
@@ -536,7 +542,7 @@ impl Root {
                     return Err(Error::Integrity("migrated root layout"));
                 }
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 => return Err(Error::UnsupportedRuntimeProfile),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 => return Err(Error::UnsupportedRuntimeProfile),
         }
         let (used, reserved) = self.totals()?;
         for c in 0..2 {
@@ -1093,7 +1099,7 @@ impl IndexedDialogVault {
             RootLayout::Runtime6 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 => {
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
             RootLayout::Migrated7 => {
@@ -1266,7 +1272,7 @@ impl IndexedDialogVault {
         // retain a separate 32 MiB arena while this single writer is in flight.
         let runtime_buffers = if matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15
+            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16
         ) {
             32 * 1024 * 1024
         } else {

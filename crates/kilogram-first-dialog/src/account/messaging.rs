@@ -1,7 +1,8 @@
 //! Reuse the existing protected intent/reconciliation state machine for one
 //! relationship. This object owns no runtime, keys or selected UI target.
 use super::*;
-use crate::send_recovery::{Projection, Recovery, RequestOperation, RequestResult, SendRuntime};
+use crate::send_recovery::{OriginalStatus, Projection, Recovery, RequestOperation, RequestResult, SendRuntime};
+use crate::send_intent::Intent;
 use kilogram_runtime_ipc::{
     account3::{Client3, ContextRef3, Profile3Document},
     ordered2::{
@@ -50,8 +51,50 @@ impl ScopedRuntime {
     fn command(&self, command: Value) -> std::result::Result<Value, MessageError2> {
         self.client.blocking(command).map_err(unavailable)
     }
+
+    fn reply_status(&self, original: &Intent, send: bool) -> std::result::Result<OriginalStatus, MessageError2> {
+        let captured = original.capture.as_ref().and_then(|capture| capture.reply).ok_or(MessageError2::InvalidInput)?;
+        let target = self.target(original.slot).map_err(|_| MessageError2::InvalidInput)?;
+        let value = self.command(json!({"op":"direct-reply","target":target,
+            "captured":captured,"request":artifact::hex(&original.request),"text":original.text,"send":send}))?;
+        let state = value["state"].as_str().ok_or(MessageError2::InvalidReply)?;
+        match state {
+            "absent" => return Ok(OriginalStatus::UnknownRequest),
+            "terminal" => return Ok(OriginalStatus::Terminal),
+            "refused" if send => return Err(MessageError2::InvalidInput),
+            "queued" | "event" => {}
+            _ => return Err(MessageError2::InvalidReply),
+        }
+        let event = value["event"].as_str().map(kilogram_runtime_ipc::ordered2::id).transpose()
+            .map_err(|_| MessageError2::InvalidReply)?;
+        let delivery = match (value["delivery"].as_u64(), event) {
+            (Some(0), None) if state == "queued" => Delivery2::Queued,
+            (Some(1), Some(_)) if state == "event" => Delivery2::Materialized,
+            (Some(2), Some(_)) if state == "event" => Delivery2::Delivered,
+            _ => return Err(MessageError2::InvalidReply),
+        };
+        let queue_sequence = value["queue_sequence"].as_u64().filter(|sequence| *sequence > 0)
+            .ok_or(MessageError2::InvalidReply)?;
+        Ok(OriginalStatus::Accepted(RequestStatus2 { receipt: SendReceipt2 { queue_sequence, event }, delivery }))
+    }
 }
 impl SendRuntime for ScopedRuntime {
+    fn lookup_original(&mut self, original: &Intent) -> std::result::Result<OriginalStatus, MessageError2> {
+        if original.capture.as_ref().is_some_and(|capture| capture.reply.is_some()) {
+            return self.reply_status(original, false);
+        }
+        Ok(self.lookup(original.slot, original.request)?.map_or(OriginalStatus::UnknownRequest, OriginalStatus::Accepted))
+    }
+
+    fn send_original(&mut self, original: &Intent) -> std::result::Result<SendReceipt2, MessageError2> {
+        if original.capture.as_ref().is_some_and(|capture| capture.reply.is_some()) {
+            return match self.reply_status(original, true)? {
+                OriginalStatus::Accepted(status) => Ok(status.receipt),
+                _ => Err(MessageError2::Unavailable),
+            };
+        }
+        self.send(original.slot, original.request, &original.text)
+    }
     fn check_send(&mut self, slot: u8) -> std::result::Result<(), MessageError2> {
         let target = self.target(slot).map_err(|_| MessageError2::InvalidInput)?;
         if let Some(peer) = &self.captured_peer {

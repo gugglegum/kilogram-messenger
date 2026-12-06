@@ -594,6 +594,13 @@ impl IntentBackend {
             Self::Account(s) => s.handle.remove(&s.relationship, intent),
         }
     }
+
+    pub fn retire_reply(&self, intent: &Intent) -> Result<()> {
+        match self {
+            Self::Legacy(_) => anyhow::bail!("Legacy journal cannot protect a reply"),
+            Self::Account(s) => s.handle.retire_reply_original(&s.relationship, intent),
+        }
+    }
 }
 
 pub fn valid_text(text: &str) -> bool {

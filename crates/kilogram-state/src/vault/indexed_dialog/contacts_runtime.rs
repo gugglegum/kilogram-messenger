@@ -139,6 +139,7 @@ pub enum AccountOperation {
     ScopedQuotaFixture { context: u8, reserve: bool },
     InitializeReading(groups::GroupsUpgrade),
     Reading(reading::Mark),
+    InitializeReplies(groups::GroupsUpgrade),
 }
 #[derive(Clone, Serialize)]
 pub enum RelationshipTransition {
@@ -746,6 +747,18 @@ impl<
         Ok(())
     }
     pub(super) fn account_check(&mut self, op: &AccountOperation, retry: bool) -> Result<()> {
+        if let AccountOperation::InitializeReplies(upgrade) = op {
+            let contacts = self.root.contacts.as_ref().ok_or(Error::UnsupportedRuntimeProfile)?;
+            let valid = if retry {
+                self.root.layout.replies() && contacts.replies_upgrade.as_ref() == Some(upgrade)
+            } else {
+                self.root.layout == RootLayout::RuntimeReading15
+                    && upgrade.source_generation == self.root.generation
+                    && upgrade.source_digest == *blake3::hash(&self.root.encode()).as_bytes()
+                    && upgrade.token != [0; 32]
+            };
+            return if valid { Ok(()) } else { Err(Error::Conflict) };
+        }
         if let AccountOperation::InitializeReading(upgrade) = op {
             let contacts = self.root.contacts.as_ref().ok_or(Error::UnsupportedRuntimeProfile)?;
             return if if retry {
@@ -795,7 +808,7 @@ impl<
         }
         match op {
             AccountOperation::InitializeAttachments(_) | AccountOperation::InitializeScopedIdentity(_)
-            | AccountOperation::InitializeReading(_) => Err(Error::Conflict),
+            | AccountOperation::InitializeReading(_) | AccountOperation::InitializeReplies(_) => Err(Error::Conflict),
             AccountOperation::Reading(mark) => self.reading_validate(mark),
             AccountOperation::PrepareScopedPair(candidate, keys) => self.check_scoped_prepare(candidate, keys),
             AccountOperation::RecordScopedCutover { card, slot, decision, wall } => {
@@ -1132,6 +1145,11 @@ impl<
                 self.initialize_reading()
             }
             AccountOperation::Reading(mark) => self.reading_apply(mark),
+            AccountOperation::InitializeReplies(upgrade) => {
+                self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?.replies_upgrade = Some(upgrade);
+                self.root.layout = RootLayout::RuntimeReplies16;
+                Ok(())
+            }
             AccountOperation::InitializeScopedIdentity(upgrade) => {
                 let contacts = self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?;
                 contacts.scoped_upgrade = Some(upgrade);

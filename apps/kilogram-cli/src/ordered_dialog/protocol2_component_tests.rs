@@ -285,6 +285,7 @@ impl Node {
         let row = db::HistoryReadable2 {
             attachment: None,
             revision: None,
+            reply: None,
             source: event.raw().to_vec(),
             text,
             auth,

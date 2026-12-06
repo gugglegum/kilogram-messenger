@@ -3,6 +3,13 @@ use db::revisions::{Chain, Location, RosterTag};
 use kilogram_protocol::{group_files_v1::LeafIdentity, revisions_v1 as rev};
 use serde_json::{Value, json};
 
+fn revision_source(application: &Application, reply: bool) -> Result<&Signed<rev::Event>> {
+    match (application, reply) {
+        (Application::Revision(signed), false) | (Application::ReplyRevision(signed), true) => Ok(signed),
+        _ => anyhow::bail!("Incorrect revision history kind"),
+    }
+}
+
 impl Owner2 {
     pub(in crate::ordered_dialog::runtime2) fn group_revision_audit(
         &self,
@@ -17,11 +24,15 @@ impl Owner2 {
         let Some(row) = self.repository.group_event(id, event)? else {
             return Ok(Value::Null);
         };
-        let Application::Revision(signed) = row.event else {
-            anyhow::bail!("Нужна типизированная редакция");
-        };
+        let reply = matches!(row.event, Application::ReplyRevision(_));
+        let signed = revision_source(&row.event, reply)?;
+        ensure!(signed.data.group == id && rev::Event::id(signed)? == event, "Источник версии изменился");
+        if let Some(original) = self.repository.group_event(id, signed.data.revision.original.event)? {
+            ensure!(original.event.text().is_some()
+                && matches!(original.event, Application::Reply(_)) == reply, "Incorrect revision history kind");
+        }
         Ok(
-            json!({"event":hex(&event),"source":signed,"waiting_for_history":row.waiting,
+            json!({"event":hex(&event),"source":signed,"reply_revision":reply,"waiting_for_history":row.waiting,
             "dependency_unavailable":self.repository.revision_is_unavailable(Location::Group(id),event)?}),
         )
     }
@@ -60,7 +71,8 @@ impl Owner2 {
             .group_event(id, receipt.event)?
             .context("Missing revision original")?;
         ensure!(
-            matches!(row.event, Application::Revision(ref event) if &event.data.revision == revision),
+            matches!(row.event, Application::Revision(ref event) | Application::ReplyRevision(ref event)
+                if &event.data.revision == revision),
             "Идентификатор редакции уже связан с другим запросом"
         );
         Ok(Some(receipt.event))
@@ -76,27 +88,26 @@ impl Owner2 {
             .group_event(record.id(), event)?
             .context("Исходное сообщение недоступно")?;
         ensure!(!row.waiting, "Исходное сообщение ещё ожидает историю");
-        let Application::Text(text) = row.event else {
-            anyhow::bail!("Редактировать и отзывать можно только исходные текстовые сообщения");
-        };
+        ensure!(row.event.text().is_some(), "Редактировать и отзывать можно только исходные текстовые сообщения");
+        let text = row.event.header();
         let tag = self
             .repository
-            .revision_roster(record.id(), text.data.head)?
+            .revision_roster(record.id(), text.head)?
             .context("Не удалось подтвердить исходный состав")?;
         let leaf = tag
             .members
             .iter()
-            .find(|leaf| leaf.member == text.data.member && leaf.peer.device == text.author)
+            .find(|leaf| leaf.member == text.member && leaf.peer.device == text.author)
             .copied()
             .context("Не удалось подтвердить исходный лист автора")?;
         let scope = match record.kind()? {
             Kind::Group => rev::Scope::Group {
                 id: record.id(),
-                head: text.data.head,
+                head: text.head,
             },
             Kind::Channel => rev::Scope::Channel {
                 id: record.id(),
-                head: text.data.head,
+                head: text.head,
             },
         };
         Ok((
@@ -205,6 +216,12 @@ impl Owner2 {
             .clone();
         let kind = record.kind()?;
         let (original, base) = self.group_revision_subject(&record, revision.original.event)?;
+        let reply_revision = matches!(self.repository.group_event(id, original.event)?.map(|row| row.event),
+            Some(Application::Reply(_)));
+        if reply_revision {
+            ensure!(!matches!(&revision.operation, rev::Operation::Edit(text) if text.len() > kilogram_protocol::replies_v1::MAX_TEXT),
+                "Ответ слишком длинный");
+        }
         let own = self.group_self_for(&record)?;
         ensure!(
             original == revision.original
@@ -228,11 +245,14 @@ impl Owner2 {
             chain.may_extend(&revision, Some(&tag)),
             "Версия или аудитория сообщения изменилась"
         );
-        if kind == Kind::Channel {
-            self.author_revision_gate(&record)?;
-            return self.publish_channel_revision(record, &local, revision, tag.audience);
+        let mut gate = self.author_revision_gate(&record)?;
+        if reply_revision {
+            let roster: Vec<_> = record.roster.iter().map(|leaf| leaf.data.peer).collect();
+            self.reply_audience(&record, &roster, &mut gate)?;
         }
-        let gate = self.author_revision_gate(&record)?;
+        if kind == Kind::Channel {
+            return self.publish_channel_revision(record, &local, revision, tag.audience, reply_revision, gate);
+        }
 
         ensure!(
             record.events.len() + record.gaps.len() < store::HISTORY_LIMIT,
@@ -268,7 +288,7 @@ impl Owner2 {
         let intent = revision.intent()?;
         let signed = Signed::new(
             &self.group_signer(id)?,
-            rev::GROUP_EVENT,
+            if reply_revision { kilogram_protocol::replies_v1::GROUP_REVISION } else { rev::GROUP_EVENT },
             rev::Event {
                 group: id,
                 head: captured,
@@ -287,7 +307,7 @@ impl Owner2 {
             id,
             captured,
             [0; 32],
-            Payload::Revision { event, ciphertext },
+            if reply_revision { Payload::ReplyRevision { event, ciphertext } } else { Payload::Revision { event, ciphertext } },
         )?;
         let targets: Vec<_> = record
             .roster
@@ -297,7 +317,7 @@ impl Owner2 {
             .collect();
         let mut next = Change::edit(record)?;
         next.publication_gate = Some(gate);
-        let application = Application::Revision(signed);
+        let application = if reply_revision { Application::ReplyRevision(signed) } else { Application::Revision(signed) };
         let height = self
             .group_event_height(id, application.header())?
             .context("История группы неполна")?;
@@ -331,6 +351,7 @@ impl Owner2 {
         head: Head,
         id: Id,
         ciphertext: &[u8],
+        reply_revision: bool,
     ) -> Result<Delivery> {
         let record = &change.apply.record;
         ensure!(
@@ -351,8 +372,9 @@ impl Owner2 {
         }
         if let Some(existing) = self.repository.group_event(record.id(), id)? {
             ensure!(
-                matches!(existing.event, Application::Revision(ref event)
-                if event.author == from.device && event.data.head == head),
+                matches!(existing.event, Application::ReplyRevision(_)) == reply_revision
+                    && matches!(existing.event, Application::Revision(ref event) | Application::ReplyRevision(ref event)
+                    if event.author == from.device && event.data.head == head),
                 "Revision ID/author"
             );
             return Ok(if existing.waiting {
@@ -362,9 +384,9 @@ impl Owner2 {
             });
         }
         let work = self.group_protect(record.id())?;
-        let signed = work.decrypt_revision(sender, head, ciphertext, false)?;
+        let signed = work.decrypt_revision(sender, head, ciphertext, false, reply_revision)?;
         ensure!(rev::Event::id(&signed)? == id, "Group revision digest");
-        let application = Application::Revision(signed);
+        let application = if reply_revision { Application::ReplyRevision(signed) } else { Application::Revision(signed) };
         self.check_group_application_sequence(record, application.header())?;
         let height = self.group_event_height(record.id(), application.header())?;
         store_event(change, id, application, height, Default::default())?;
@@ -376,7 +398,7 @@ impl Owner2 {
         })
     }
 
-    pub(in crate::ordered_dialog::runtime2) fn group_version_projection(&self, record: &Record, event: Id) -> Result<Value> {
+    pub(in crate::ordered_dialog::runtime2) fn group_version_projection(&self, record: &Record, event: Id, reply: bool) -> Result<Value> {
         let Some(chain) = self
             .repository
             .revision_chain(Location::Group(record.id()), event)?
@@ -389,11 +411,14 @@ impl Owner2 {
                 .repository
                 .group_event(record.id(), node.event)?
                 .context("Missing revision history")?;
-            let Application::Revision(event) = row.event else {
-                anyhow::bail!("Incorrect revision history kind");
-            };
-            match event.data.revision.operation {
-                rev::Operation::Edit(text) => Some(text),
+            let signed = revision_source(&row.event, reply)?;
+            let revision = &signed.data.revision;
+            ensure!(!row.waiting && revision.original == chain.original
+                && revision.predecessor == node.predecessor && revision.version == node.version
+                && matches!(revision.operation, rev::Operation::Retract) == node.retracted,
+                "Источник версии изменился");
+            match &revision.operation {
+                rev::Operation::Edit(text) => Some(text.to_owned()),
                 rev::Operation::Retract => None,
             }
         } else {
@@ -458,9 +483,8 @@ impl Owner2 {
             .repository
             .group_event(id, event)?
             .context("Исходное сообщение недоступно")?;
-        let Application::Text(original) = row.event else {
-            anyhow::bail!("Нужна исходная текстовая строка");
-        };
+        let original = row.event.text().context("Нужна исходная текстовая строка")?;
+        let reply = matches!(row.event, Application::Reply(_));
         let location = Location::Group(id);
         let chain = self.repository.revision_chain(location, event)?;
         super::super::revisions::check_version_cursor(
@@ -475,7 +499,7 @@ impl Owner2 {
         ensure!(offset < length, "Страница редакций изменилась");
         let mut rows = Vec::new();
         if offset == 0 {
-            rows.push(json!({"event":hex(&event),"version":0,"text":original.data.text,"retracted":false}));
+            rows.push(json!({"event":hex(&event),"version":0,"text":original,"retracted":false}));
         }
         if let Some(chain) = &chain {
             for node in chain
@@ -487,9 +511,7 @@ impl Owner2 {
                     .repository
                     .group_event(id, node.event)?
                     .context("Версия недоступна")?;
-                let Application::Revision(signed) = row.event else {
-                    anyhow::bail!("Недопустимый вид версии");
-                };
+                let signed = revision_source(&row.event, reply)?;
                 ensure!(!row.waiting && node.matches(&chain.original, &signed.data.revision), "Источник версии изменился");
                 let delivery = (!row.deliveries.is_empty()).then(|| json!({
                     "stored": row.deliveries.iter().filter(|(_, s)| *s == Delivery::Stored).count(),

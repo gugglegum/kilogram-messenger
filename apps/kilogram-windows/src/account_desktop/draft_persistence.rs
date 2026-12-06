@@ -60,6 +60,7 @@ impl AccountDesktopApp {
                 let Ok(reference) = handle.draft_reference(slot) else { continue; };
                 if draft.revision == 0 || draft.acknowledged == Some(draft.revision) {
                     draft.text = Zeroizing::new(slot.text.clone());
+                    draft.reply = slot.reply;
                     draft.revision = slot.stamp.revision;
                     draft.acknowledged = Some(draft.revision);
                     draft.queued = Some(draft.revision);
@@ -78,8 +79,8 @@ impl AccountDesktopApp {
             }
             if draft.reference.is_none() {
                 if draft.revision != 0
-                    && draft.text.as_str() != slot.text.as_str()
-                    && !slot.text.is_empty()
+                    && (draft.text.as_str() != slot.text.as_str() || draft.reply != slot.reply)
+                    && (!slot.text.is_empty() || slot.reply.is_some())
                 {
                     draft.save_problem =
                         Some("Сохранённый черновик не заменён новым текстом из окна".into());
@@ -90,6 +91,7 @@ impl AccountDesktopApp {
                 };
                 if draft.revision == 0 {
                     draft.text = Zeroizing::new(slot.text.clone());
+                    draft.reply = slot.reply;
                     draft.revision = slot.stamp.revision;
                     draft.acknowledged = Some(draft.revision);
                     draft.queued = Some(draft.revision);
@@ -118,16 +120,18 @@ impl AccountDesktopApp {
                 && current == clear.stamp
                 && slot.stamp == current
                 && slot.text.is_empty()
+                && slot.reply.is_none()
                 && self
                     .pending
                     .get(&key)
                     .is_some_and(|p| p.reference().confirms_draft_clear(clear))
             {
                 draft.text.zeroize();
+                draft.reply = None;
                 draft.acknowledged = Some(draft.revision);
                 draft.queued = Some(draft.revision);
                 draft.save_problem = None;
-            } else if slot.stamp == current && slot.text.as_str() == draft.text.as_str() {
+            } else if slot.stamp == current && slot.text.as_str() == draft.text.as_str() && slot.reply == draft.reply {
                 draft.acknowledged = Some(draft.revision);
                 draft.queued = Some(draft.revision);
                 draft.save_problem = None;
@@ -138,6 +142,7 @@ impl AccountDesktopApp {
                 // canonical result of our serialized discard/transfer, also
                 // after exact-successor reconciliation of its lost reply.
                 draft.text = Zeroizing::new(slot.text.clone());
+                draft.reply = slot.reply;
                 draft.revision = slot.stamp.revision;
                 draft.acknowledged = Some(draft.revision);
                 draft.queued = Some(draft.revision);
@@ -166,7 +171,7 @@ impl AccountDesktopApp {
             if draft.acknowledged == Some(draft.revision) || draft.queued == Some(draft.revision) {
                 continue;
             }
-            match handle.save_draft(reference, draft.revision, draft.text.clone()) {
+            match handle.save_draft_value(reference, draft.revision, draft.text.clone(), draft.reply) {
                 Ok(()) => {
                     draft.queued = Some(draft.revision);
                     draft.save_problem = None;
@@ -182,6 +187,7 @@ impl AccountDesktopApp {
             })?,
             revision: draft.revision,
             text: draft.text.clone(),
+            reply: draft.reply,
         })
     }
     pub(super) fn start_transfer(&mut self, key: &str) {
@@ -304,7 +310,7 @@ impl AccountDesktopApp {
             let handle = self.handle.as_ref().ok_or("Аккаунт не открыт")?;
             let write = Self::write(draft)?;
             handle
-                .save_draft(&write.reference, write.revision, write.text)
+                .save_draft_value(&write.reference, write.revision, write.text, write.reply)
                 .map_err(|e| e.to_string())?;
             let ticket = handle
                 .retire_dormant_draft(&write.reference, write.revision)
@@ -340,7 +346,7 @@ impl AccountDesktopApp {
             // Commit the currently displayed edit before exact deletion. Both
             // operations stay in the same service; no plaintext temp/export.
             handle
-                .save_draft(&write.reference, write.revision, write.text)
+                .save_draft_value(&write.reference, write.revision, write.text, write.reply)
                 .map_err(|e| e.to_string())?;
             let ticket = handle
                 .discard_draft(&write.reference, write.revision)
@@ -400,6 +406,7 @@ impl AccountDesktopApp {
                                     && expected.slot == slot.stamp.slot
                                 {
                                     draft.text = Zeroizing::new(slot.text.clone());
+                                    draft.reply = slot.reply;
                                     draft.revision = slot.stamp.revision;
                                     draft.acknowledged = Some(draft.revision);
                                     draft.queued = Some(draft.revision);
@@ -475,7 +482,7 @@ impl AccountDesktopApp {
             && self
                 .drafts
                 .values()
-                .all(|d| d.reference.is_none() && d.is_empty())
+                .all(|d| d.reference.is_none() && !d.has_value())
         {
             self.initiate_close();
             return;
@@ -486,7 +493,7 @@ impl AccountDesktopApp {
             for draft in std::iter::once(&self.unbound).chain(self.drafts.values()) {
                 if draft.reference.is_some() {
                     writes.push(Self::write(draft)?);
-                } else if !draft.is_empty() {
+                } else if draft.has_value() {
                     return Err("Есть текст только в окне; его сохранение не подтверждено".into());
                 }
             }
@@ -516,7 +523,7 @@ impl AccountDesktopApp {
                 if draft.reference.is_some() {
                     draft.acknowledged != Some(draft.revision) || draft.save_problem.is_some()
                 } else {
-                    !draft.is_empty()
+                    draft.has_value()
                 }
             })
     }

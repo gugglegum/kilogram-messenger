@@ -275,6 +275,7 @@ pub struct Owner2 {
     pub(super) credential_cache: std::collections::VecDeque<(Id, wire::RootVerifiedCredential)>,
     pub(super) needs_reopen: bool,
     pub(super) search: super::search::SearchState,
+    pub(super) reply_preview: Option<super::replies::Preview>,
     pending_commit: Option<(Id, (u64, u64))>,
     pub(super) exported: [Option<Id>; MAX_CONTEXTS],
     used_faults: std::collections::BTreeSet<String>,
@@ -428,6 +429,7 @@ impl Owner2 {
             credential_cache: std::collections::VecDeque::new(),
             needs_reopen: false,
             search: Default::default(),
+            reply_preview: None,
             pending_commit: None,
             exported: std::array::from_fn(|_| None),
             used_faults: std::collections::BTreeSet::new(),
@@ -721,6 +723,27 @@ impl Owner2 {
         } else {
             Some(self.current(s, now()?)?)
         };
+        let reply_operation = match &op {
+            db::RuntimeOperation::QueueReply { .. } | db::RuntimeOperation::QueueReplyRevision { .. } => true,
+            db::RuntimeOperation::Materialize { rows, .. } | db::RuntimeOperation::Drain { rows, .. } => {
+                let mut uses_reply = false;
+                for row in rows {
+                    if row.reply.is_some() || (row.revision.is_some() && wire::ParsedEvent2::parse(&row.source)?.core().kind
+                        == kilogram_protocol::replies_v1::DIRECT_REVISION_KIND)
+                    {
+                        uses_reply = true;
+                        break;
+                    }
+                }
+                uses_reply
+            }
+            _ => false,
+        };
+        let reply_deadline = if reply_operation {
+            Some(self.current_reply_support(s, verified.as_ref().context("Current reply policy")?)?)
+        } else {
+            None
+        };
         let name = match &op {
             db::RuntimeOperation::InstallContext { .. } => "InstallContext",
             db::RuntimeOperation::PinAuthority { .. } => "PinAuthority",
@@ -736,6 +759,9 @@ impl Owner2 {
             db::RuntimeOperation::QueueFile { .. } => "QueueFile",
             db::RuntimeOperation::QueueRevision { .. } => "QueueRevision",
             db::RuntimeOperation::RetireRevision { .. } => "RetireRevision",
+            db::RuntimeOperation::QueueReply { .. } => "QueueReply",
+            db::RuntimeOperation::QueueReplyRevision { .. } => "QueueReplyRevision",
+            db::RuntimeOperation::RetireReply { .. } => "RetireReply",
             db::RuntimeOperation::Materialize { .. } => "Materialize",
             db::RuntimeOperation::AcceptPending { .. } => "AcceptPending",
             db::RuntimeOperation::Drain { .. } => "Drain",
@@ -759,9 +785,11 @@ impl Owner2 {
         let committed_wall = op.captured_wall().unwrap_or(s.profile.wall_high_water);
         let local_currentness_gate = (db::scoped_context_index(s.context_ordinal).is_some()
             && !is_import) || match &op {
-            db::RuntimeOperation::QueueRevision { .. } | db::RuntimeOperation::RetireRevision { .. } => true,
+            db::RuntimeOperation::QueueRevision { .. } | db::RuntimeOperation::RetireRevision { .. }
+                | db::RuntimeOperation::QueueReply { .. } | db::RuntimeOperation::QueueReplyRevision { .. }
+                | db::RuntimeOperation::RetireReply { .. } => true,
             db::RuntimeOperation::Materialize { rows, .. } | db::RuntimeOperation::Drain { rows, .. } => {
-                rows.iter().any(|row| row.revision.is_some())
+                rows.iter().any(|row| row.revision.is_some() || row.reply.is_some())
             }
             _ => false,
         };
@@ -804,6 +832,9 @@ impl Owner2 {
                     .ok_or(db::Error::PolicyRejected("current verification"))?
                     .check_time(s, wall)
                     .map_err(|_| db::Error::PolicyRejected("current policy/time"))?;
+                if reply_deadline.is_some_and(|expires| wall >= expires) {
+                    return Err(db::Error::PolicyRejected("Reply permission expired"));
+                }
                 if let Purpose2::DiscoveryLocator { expires } = purpose
                     && wall >= expires
                 {
@@ -929,6 +960,7 @@ impl Owner2 {
     }
     pub(super) fn recover(&mut self) -> Result<()> {
         self.search.invalidate();
+        self.reply_preview = None;
         self.publication_valid.store(false, Ordering::Release);
         self.invalidate();
         self.close_discovery_pair();

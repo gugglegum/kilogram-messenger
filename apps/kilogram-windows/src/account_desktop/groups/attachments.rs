@@ -10,6 +10,42 @@ pub(super) struct SaveSelection {
     object: String,
     revision: u64,
     path: PathBuf,
+    prompt_frame: Option<u64>,
+}
+
+impl SaveSelection {
+    fn in_room(&self, group: &str, head: [u8; 32]) -> bool {
+        self.group == group && self.head == head
+    }
+
+    fn matches(&self, export: &GroupExport) -> bool {
+        self.id == export.id && self.path.as_path() == std::path::Path::new(&export.destination)
+    }
+
+    pub(super) fn prompt_visible(&self, frame: u64) -> bool {
+        self.prompt_frame.is_some_and(|shown| shown == frame || shown.checked_add(1) == Some(frame))
+    }
+}
+
+impl GroupUi {
+    pub(super) fn reconcile_export(&mut self, group: &str, head: [u8; 32], exports: &[GroupExport]) {
+        let Some(save) = self.export.as_mut().filter(|save| save.in_room(group, head)) else {
+            return;
+        };
+        // A missing or unrelated row may be an earlier catalogue snapshot.
+        // Only a terminal result for this consent can discard the selection.
+        match exports.iter().find(|row| save.matches(row)).and_then(|row| row.result.as_str()) {
+            Some("Saved" | "Refused" | "Cancelled") => self.export = None,
+            Some("Conflict") => {}
+            _ => save.prompt_frame = None,
+        }
+    }
+
+    fn dismiss_export(&mut self, group: &str, head: [u8; 32], id: &str, enqueued: bool) {
+        if enqueued && self.export.as_ref().is_some_and(|save| save.in_room(group, head) && save.id == id) {
+            self.export = None;
+        }
+    }
 }
 
 fn request(original: Option<&str>) -> anyhow::Result<[u8; 16]> {
@@ -64,13 +100,14 @@ impl AccountDesktopApp {
                     object: object.clone(),
                     revision,
                     path,
+                    prompt_frame: None,
                 })
             }
             Err(error) => self.problem = Some(error.to_string()),
         }
     }
 
-    pub(super) fn group_file_row(
+    pub(in crate::account_desktop) fn group_file_row(
         &mut self,
         ui: &mut egui::Ui,
         view: &AccountView,
@@ -84,6 +121,10 @@ impl AccountDesktopApp {
         let label = self.search.highlight(ui, label, reading_point);
         self.reading.visible(ui, &label, reading_point);
         qualify_widget!(self, format!("group-file:{event}"), label);
+        #[cfg(debug_assertions)]
+        if self.replies.is_open() {
+            qualify_widget!(self, "reply-target", label);
+        }
         let status = match file.status.as_str() {
             "downloading" => format!(
                 "Скачано {} из {} · ждём автора",
@@ -170,8 +211,8 @@ impl AccountDesktopApp {
             }
         });
         if let Some(selection) = self.groups.export.clone().filter(|save| {
-            save.group == shown.card.id && save.head == shown.card.head.id && save.event == event
-        }) && let Some(export) = shown.card.exports.iter().find(|row| row.id == selection.id)
+            save.in_room(&shown.card.id, shown.card.head.id) && save.event == event
+        }) && let Some(export) = shown.card.exports.iter().find(|row| selection.matches(row))
             && export.result == "Conflict"
         {
             ui.small(format!(
@@ -180,13 +221,25 @@ impl AccountDesktopApp {
             ));
             let exact = file.revision == selection.revision.checked_add(1)
                 && file.object.as_ref() == Some(&selection.object);
-            let replace = ui.add_enabled(enabled && exact, egui::Button::new("Заменить файл"));
+            let (replace, keep) = ui.push_id((
+                "group-export-consent", &selection.group, selection.head, &selection.event,
+                &selection.object, &selection.id, selection.revision, &selection.path,
+            ), |ui| (
+                ui.add_enabled(enabled && exact, egui::Button::new("Заменить файл")),
+                ui.add_enabled(enabled, egui::Button::new("Сохранить прежний файл")),
+            )).inner;
             qualify_widget!(self, format!("group-replace:{event}"), replace);
+            qualify_widget!(self, format!("group-keep:{event}"), keep);
+            if (ui.is_rect_visible(replace.rect) || ui.is_rect_visible(keep.rect))
+                && let Some(save) = self.groups.export.as_mut()
+            {
+                save.prompt_frame = Some(self.frame);
+            }
             if replace.clicked() {
                 match kilogram_first_dialog::artifact::id() {
                     Ok(id) => {
                         let revision = file.revision.unwrap_or(selection.revision);
-                        self.submit_group(
+                        if self.enqueue_group(
                             shown,
                             GroupAction::File(GroupFileAction::Export {
                                 event: event.into(),
@@ -196,25 +249,26 @@ impl AccountDesktopApp {
                                 path: selection.path.clone(),
                                 conflict: Some(selection.id.clone()),
                             }),
-                        );
-                        self.groups.export = Some(SaveSelection {
-                            id,
-                            revision,
-                            ..selection
-                        });
+                        ) {
+                            self.groups.export = Some(SaveSelection {
+                                id,
+                                revision,
+                                prompt_frame: None,
+                                ..selection
+                            });
+                        }
                     }
                     Err(error) => self.problem = Some(error.to_string()),
                 }
-            }
-            if ui.button("Сохранить прежний файл").clicked() {
-                self.groups.export = None;
-                self.submit_group(
+            } else if keep.clicked() {
+                let accepted = self.enqueue_group(
                     shown,
                     GroupAction::File(GroupFileAction::ExportAcknowledge {
-                        id: selection.id,
+                        id: selection.id.clone(),
                         manual: false,
                     }),
                 );
+                self.groups.dismiss_export(&shown.card.id, shown.card.head.id, &selection.id, accepted);
             }
         }
     }
@@ -245,7 +299,7 @@ impl AccountDesktopApp {
         }
     }
 
-    pub(super) fn group_file_operations(
+    pub(in crate::account_desktop) fn group_file_operations(
         &mut self,
         ui: &mut egui::Ui,
         view: &AccountView,
@@ -349,7 +403,8 @@ impl AccountDesktopApp {
                     .groups
                     .export
                     .as_ref()
-                    .is_some_and(|save| save.id == export.id)
+                    .is_some_and(|save| save.in_room(&shown.card.id, shown.card.head.id)
+                        && save.matches(export) && save.prompt_visible(self.frame))
             {
                 continue;
             }
@@ -363,7 +418,7 @@ impl AccountDesktopApp {
                 }
                 _ => ("Сохранение прервано", false),
             }, |status| (status, true));
-            ui.horizontal_wrapped(|ui| {
+            ui.push_id(("room-export", &shown.card.id, shown.card.head.id, &export.id), |ui| ui.horizontal_wrapped(|ui| {
                 let label = ui.small(format!("{} · {status}", safe(&export.destination)));
                 qualify_widget!(self, format!("group-export:{}", export.id), label);
                 if let Some(name) = export
@@ -413,16 +468,17 @@ impl AccountDesktopApp {
                     );
                     qualify_widget!(self, format!("group-resolve-export:{}", export.id), close);
                     if close.clicked() {
-                        self.submit_group(
+                        let accepted = self.enqueue_group(
                             shown,
                             GroupAction::File(GroupFileAction::ExportAcknowledge {
                                 id: export.id.clone(),
                                 manual,
                             }),
                         );
+                        self.groups.dismiss_export(&shown.card.id, shown.card.head.id, &export.id, accepted);
                     }
                 }
-            });
+            }));
         }
     }
 
@@ -493,5 +549,77 @@ impl AccountDesktopApp {
             });
             qualify_widget!(self, format!("group-forward:{object}"), menu.response);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selection(id: &str, path: &str) -> SaveSelection {
+        SaveSelection {
+            id: id.into(),
+            group: "room".into(),
+            head: [3; 32],
+            event: "event".into(),
+            object: "object".into(),
+            revision: 4,
+            path: path.into(),
+            prompt_frame: None,
+        }
+    }
+
+    fn result(id: &str, path: &str, status: &str) -> GroupExport {
+        GroupExport {
+            id: id.into(),
+            destination: path.into(),
+            result: serde_json::json!(status),
+            state: status.into(),
+            can_check: status == "Unknown",
+            can_discard: false,
+            temporary_name: None,
+            os_error: None,
+        }
+    }
+
+    #[test]
+    fn room_export_prompt_lifecycle_is_exact() {
+        let head = [3; 32];
+        let old_saved = result("old", "first.bin", "Saved");
+        let conflict = result("current", "second.bin", "Conflict");
+        let mut group = GroupUi { export: Some(selection("current", "second.bin")), ..Default::default() };
+
+        group.reconcile_export("room", head, std::slice::from_ref(&old_saved));
+        assert!(group.reading_uncovered(8));
+        assert!(group.export.as_ref().is_some_and(|save| save.matches(&conflict)));
+
+        group.reconcile_export("room", head, &[result("current", "second.bin", "Pending")]);
+        assert!(group.reading_uncovered(9) && group.export.is_some());
+        group.reconcile_export("room", head, &[result("current", "second.bin", "Unknown")]);
+        assert!(group.reading_uncovered(10) && group.export.is_some());
+
+        if let Some(save) = &mut group.export {
+            save.prompt_frame = Some(11);
+        }
+        group.reconcile_export("room", head, &[old_saved, conflict.clone()]);
+        group.dismiss_export("room", head, "old", true);
+        group.dismiss_export("room", [4; 32], "current", true);
+        group.dismiss_export("room", head, "current", false);
+        assert!(!group.reading_uncovered(12));
+        assert!(group.reading_uncovered(13));
+        assert!(group.export.as_ref().is_some_and(|save| save.matches(&conflict)
+            && save.event == "event" && save.object == "object" && save.revision == 4));
+
+        group.dismiss_export("room", head, "current", true);
+        assert!(group.export.is_none() && group.reading_uncovered(12));
+
+        for state in ["Saved", "Cancelled", "Refused"] {
+            group.export = Some(selection("new", "third.bin"));
+            group.reconcile_export("room", head, &[result("new", "older-path.bin", state)]);
+            assert!(group.export.is_some());
+            group.reconcile_export("room", head, &[result("new", "third.bin", state)]);
+            assert!(group.export.is_none() && group.reading_uncovered(14));
+        }
+        println!("ROOM_EXPORT_PROMPT exact_terminal=true late_old_retained_new=true refused_dismiss_retained=true keep_prior=true pending_unknown=true");
     }
 }

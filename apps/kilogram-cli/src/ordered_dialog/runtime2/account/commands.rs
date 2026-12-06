@@ -42,9 +42,20 @@ enum Command {
     InitializeScopedIdentity { token: String },
     ReadingLayout,
     InitializeReading { token: String },
-    ReadingOverview { targets: Vec<db::reading::Target>, expanded: Option<db::reading::Target> },
+    RepliesLayout,
+    InitializeReplies { token: String },
+    ReadingOverview { targets: Vec<db::reading::Target>, expanded: Option<db::reading::Target>,
+        #[serde(default)] with_projection: bool },
     ReadingMark { operation: String, mark: db::reading::Mark },
-    ReadingOpen { target: db::reading::Target, binding: u64, point: db::reading::Point },
+    ReadingOpen { target: db::reading::Target, binding: u64, point: db::reading::Point,
+        #[serde(default)] reply_projection: bool },
+    ReplyCapture { target: db::reading::Target, event: String, version: kilogram_protocol::replies_v1::Version },
+    ReplyPreview { target: db::reading::Target, binding: u64, event: String },
+    ReplyOpen { target: db::reading::Target, binding: u64, token: String },
+    DirectReply { target: ContextRef3, request: String, captured: kilogram_protocol::replies_v1::CapturedTarget, text: String, send: bool },
+    RoomReply { group: String, head: kilogram_protocol::groups_v1::Head, request: String,
+        captured: kilogram_protocol::replies_v1::CapturedTarget, stamp: String, text: String, send: bool,
+        #[serde(default)] cancel: bool },
     SearchBegin { target: db::reading::Target, query: String },
     SearchStep {
         token: String,
@@ -617,7 +628,7 @@ fn execute(
             match owner.repository.request_body(c, request)? {
                 None => Ok(json!({"state":"absent"})),
                 Some((outcome, db::HistoryBody::File(_))) => Ok(json!({"state":"queued","event":outcome.event.map(|event|hex(&event))})),
-                Some((_, db::HistoryBody::Text(_) | db::HistoryBody::Revision(_))) => anyhow::bail!("File request kind conflict"),
+                Some(_) => anyhow::bail!("File request kind conflict"),
             }
         }
         Command::AttachmentLayout => attachment_layout(&mut owner.repository),
@@ -699,9 +710,23 @@ fn execute(
             }
             group_layout_json(owner.repository.reading_layout()?)
         }
-        Command::ReadingOverview { targets, expanded } => {
+        Command::RepliesLayout => group_layout_json(owner.repository.replies_layout()?),
+        Command::InitializeReplies { token } => {
+            ensure!(!owner.account_network_requested, "Replies conversion at account startup only");
+            let header = Profile::read_header(&doc.home)?.replies.context("Missing replies initialization")?;
+            ensure!(!header.ready && header.token == token, "Exact replies initialization token");
+            let upgrade = groups_upgrade(&header)?;
+            if owner.repository.replies_layout()?.upgrade.as_ref() != Some(&upgrade) {
+                commit_pair(owner, &token, Some(header.source_generation), db::AccountOperation::InitializeReplies(upgrade))?;
+            }
+            group_layout_json(owner.repository.replies_layout()?)
+        }
+        Command::ReadingOverview { targets, expanded, with_projection } => {
             ensure!(targets.iter().collect::<std::collections::BTreeSet<_>>().len() == targets.len(), "Duplicate reading targets");
-            Ok(json!(owner.repository.reading_summaries(&targets, expanded)?))
+            let summaries = owner.repository.reading_summaries(&targets, expanded)?;
+            Ok(if with_projection {
+                json!({"summaries":summaries,"projection":owner.repository.projection_generation()})
+            } else { json!(summaries) })
         }
         Command::ReadingMark { operation, mark } => {
             let target = mark.target;
@@ -714,7 +739,61 @@ fn execute(
             result?;
             Ok(json!(owner.repository.reading_summaries(&[target], Some(target))?.pop().flatten()))
         }
-        Command::ReadingOpen { target, binding, point } => reading_open(owner, target, binding, point),
+        Command::ReadingOpen { target, binding, point, reply_projection } => {
+            let mut page = reading_open(owner, target, binding, point)?;
+            if reply_projection {
+                page["projection"] = json!(owner.repository.projection_generation());
+            }
+            Ok(page)
+        }
+        Command::ReplyCapture { target, event, version } => {
+            let mut captured = owner.capture_reply_target(target, parse_id(&event)?, version)?;
+            captured["projection"] = json!(owner.repository.projection_generation());
+            Ok(captured)
+        }
+        Command::ReplyPreview { target, binding, event } => owner.preview_reply(target, binding, parse_id(&event)?),
+        Command::ReplyOpen { target, binding, token } => {
+            let point = owner.reply_preview_point(target, binding, parse_id(&token)?)?;
+            let mut page = reading_open(owner, target, binding, point)?;
+            page["reply_point"] = json!(point);
+            page["projection"] = json!(owner.repository.projection_generation());
+            page["at_end"] = json!(true);
+            Ok(page)
+        }
+        Command::DirectReply { target, request, captured, text, send } => {
+            let c = resolve(owner, &target)?;
+            let request = group_request_id(&request)?;
+            if send { owner.queue_direct_reply(c, request, captured, text) }
+            else { owner.direct_reply_status(c, request, &kilogram_protocol::replies_v1::Text { target: captured.reference(), body: text }) }
+        }
+        Command::RoomReply { group, head, request, captured, stamp, text, send, cancel } => {
+            use kilogram_protocol::{channels_v1::{Audience, Kind}, group_files_v1::LeafIdentity, replies_v1 as replies};
+            let replies::CapturedTarget::Room { reference, audience, leaf } = captured else { anyhow::bail!("Вид переписки изменился"); };
+            let id = parse_id(&group)?;
+            let request = group_request_id(&request)?;
+            let stamp = parse_id(&stamp)?;
+            let body = replies::Text { target: reference, body: text };
+            let record = owner.repository.group_record(id)?.context("Переписка недоступна")?;
+            let kind = record.kind()?;
+            let found = match kind {
+                Kind::Group => owner.group_reply_status(id, head, request, body.clone())?,
+                Kind::Channel => owner.channel_reply_request(id, audience, request, stamp, &body)?,
+            };
+            if cancel && found.is_none() && kind == Kind::Channel {
+                owner.cancel_channel_reply(&record, audience, request, stamp, &body)?;
+            }
+            if !send || found.is_some() { return Ok(json!({"event":found.map(|event|hex(&event))})); }
+            let local = record.local.as_ref().context("Действующее участие недоступно")?;
+            ensure!(LeafIdentity::from_leaf(local)? == leaf, "Лист участия изменился");
+            let event = match kind {
+                Kind::Group => {
+                    ensure!(Audience::new(record.head.id, &record.roster)? == audience, "Состав группы изменился");
+                    owner.send_group_reply(id, head, request, body)?
+                }
+                Kind::Channel => owner.publish_channel_reply(id, audience, request, stamp, body)?,
+            };
+            Ok(json!({"event":hex(&event)}))
+        }
         Command::SearchBegin { target, query } => owner.search_begin(target, &query),
         Command::SearchStep { token, step, next_page, #[cfg(debug_assertions)] measure } => {
             #[cfg(debug_assertions)]
@@ -1063,6 +1142,11 @@ fn execute(
         }
         Command::NetworkStart => {
             let profile = Profile::read_header(&doc.home)?;
+            match (profile.replies.as_ref(), owner.repository.replies_layout()?.upgrade) {
+                (Some(replies), Some(marker)) => ensure!(replies.ready && groups_upgrade(replies)? == marker, "Replies profile has not reached Ready"),
+                (None, None) => (),
+                _ => anyhow::bail!("Replies profile/DB fence mismatch"),
+            }
             match (profile.reading.as_ref(), owner.repository.reading_layout().ok().and_then(|layout| layout.upgrade)) {
                 (Some(reading), Some(marker)) => ensure!(reading.ready && groups_upgrade(reading)? == marker, "Reading profile has not reached Ready"),
                 (None, None) => (),
@@ -1413,7 +1497,7 @@ fn execute(
             let id = kilogram_first_dialog::artifact::unhex(&request, 16)?
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("Request ID"))?;
-            let status = owner.repository.request(c, id)?;
+            let status = owner.repository.request_body(c, id)?;
             let delivery = owner.repository.request_delivery(c, id)?;
             Ok(match status {
                 Some((s, _)) => {
@@ -1670,6 +1754,9 @@ fn history_response(owner: &mut owner::Owner2, c: u8, target: &ContextRef3,
             let digest = projected.then(||blake3::hash(row.text.as_bytes()).to_hex().to_string());
             let mut value = history_row_value(row);
             if !version.is_null() {
+                if version["retracted"] == true || version["conflict"] == true {
+                    if let Some(fields) = value.as_object_mut() { fields.remove("reply"); }
+                }
                 if limit == 1 && (version["text"].is_string() || version["retracted"] == true) { value["text"] = json!(""); }
                 value["version"] = version;
             }
@@ -1696,6 +1783,7 @@ fn history_row_value(row: db::HistoryRow) -> Json {
         value["attachment"] = json!({"id":hex(&file.attachment),"name":file.name,"size":file.size});
     }
     if row.revision { value["kind"] = json!("revision"); }
+    if row.reply.is_some() { value["reply"] = json!(true); }
     value
 }
 
