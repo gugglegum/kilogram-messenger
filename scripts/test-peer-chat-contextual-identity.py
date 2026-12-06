@@ -531,9 +531,10 @@ def finish_legacy_offline(reader, card, previous, debt):
     return {"text": arrived, "file": attachment, "export": files.same_file(source, saved)}
 
 
-def join_scoped_room(author, reader, contact_label, card):
+def join_scoped_room(author, reader, contact_label, card, before_repeat=None):
     groups = load_driver("groups")
     identifier = card["id"]
+    expected_members = len(card["members"]) + 1
     groups.open_group(author, identifier)
     selected_contact = contact(author.inspect(), contact_label)
     invite = "group-invite:" + selected_contact["relationship"]
@@ -542,19 +543,36 @@ def join_scoped_room(author, reader, contact_label, card):
         author.inspect()
     if not author.widget(invite):
         author.click("group-invite-list")
-    author.click(invite)
-    admitted = author.wait(lambda view: (selected := groups.group(view, identifier))
-                           and selected["invitation"], 60)
+    def request_invitation():
+        author.click(invite)
+        return author.wait(lambda view: (selected := groups.group(view, identifier))
+                           and (selected["invitation"] or before_repeat and
+                                "Сначала завершите текущее приглашение" in (view["groups"]["notice"] or "")), 60)
+
+    admitted = request_invitation()
+    if not groups.group(admitted, identifier)["invitation"]:
+        # The Owner explicitly refused before creating a new invitation. Allow
+        # the previous signed admission to settle through its ordinary carrier.
+        before_repeat()
+        group = groups.group(author.inspect(), identifier)
+        assert group["head"] == card["head"] and len(group["members"]) == len(card["members"])
+        if not author.widget(invite):
+            if not author.widget("conversation-details-close"):
+                author.click("conversation-details")
+            author.click("group-invite-list")
+        admitted = request_invitation()
     invitation = groups.group(admitted, identifier)["invitation"]
-    incoming = groups.wait_group(reader, identifier, "Invited", 1)
-    assert incoming["scoped"] and incoming["invitation"]["audience"] == [card["creator"]]
+    assert invitation is not None, admitted["groups"]["notice"]
+    prior_roster = [member["peer"] for member in card["members"]]
+    incoming = groups.wait_group(reader, identifier, "Invited", len(prior_roster))
+    assert incoming["scoped"] and incoming["invitation"]["audience"] == prior_roster
     assert incoming["invitation"]["id"] == invitation["id"] and incoming["invitation"]["expires"] == invitation["expires"]
     groups.open_group(reader, identifier)
     reader.click("group-accept")
-    groups.wait_group(reader, identifier, "Joining", 1)
+    groups.wait_group(reader, identifier, "Joining", len(prior_roster))
     author.click("scoped-room-confirm-candidate")
-    active = groups.wait_group(author, identifier, count=2)
-    other = groups.wait_group(reader, identifier, count=2)
+    active = groups.wait_group(author, identifier, count=expected_members)
+    other = groups.wait_group(reader, identifier, count=expected_members)
     assert active["head"] == other["head"] and active["members"] != other["members"]
     assert [member["peer"] for member in active["members"]] == [member["peer"] for member in other["members"]]
     assert all(member["peer"]["account"] not in (author.inspect()["account"], reader.inspect()["account"])

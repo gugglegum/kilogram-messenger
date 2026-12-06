@@ -25,6 +25,7 @@ pub(super) struct ReplyUi {
     pending: Option<PendingReply>,
     preview: Option<(String, Option<(ReplyCard, String)>)>,
     open: Option<(ReadingPoint, ReplyTargetRow)>,
+    open_serial: Option<u64>,
     room_file_refresh_at: Option<Instant>,
     captured: Option<(CapturedTarget, ReplyCard)>,
     loaded_draft: Option<CapturedTarget>,
@@ -407,6 +408,7 @@ impl AccountDesktopApp {
                     _ => None,
                 };
                 self.replies.open = Some((point, row));
+                self.replies.open_serial = Some(pending.serial);
                 self.reading.reply_surface(true);
             }
             (ReplyAction::RefreshRoomFile { point }, ReplyResult::Open(returned, row))
@@ -493,6 +495,11 @@ impl AccountDesktopApp {
                         row.edit.as_ref(), row.reading_point, selection.as_ref().filter(|_| enabled),
                         label, &format!("Получатель · {label}"));
                 }
+                let can_react = enabled && app.reply_actions_allowed();
+                reactions::show(ui, app.handle.as_ref(), &app.reading, &mut app.reactions,
+                    reactions::surface(app.navigation_epoch, app.search.preview().map(|preview| preview.serial), app.replies.open_serial),
+                    &row.event_id, version(&row.event_id, row.attachment.is_some(), row.version.as_ref(), true),
+                    can_react, #[cfg(debug_assertions)] &mut app.qualification);
             });
         })
     }
@@ -526,6 +533,11 @@ impl AccountDesktopApp {
                         row.reading_point, selection.as_ref().filter(|_| enabled), &shown.card.title,
                         &format!("Получатели текущего состава · {audience}"));
                 }
+                let can_react = enabled && app.reply_actions_allowed();
+                reactions::show(ui, app.handle.as_ref(), &app.reading, &mut app.reactions,
+                    reactions::surface(app.navigation_epoch, app.search.preview().map(|preview| preview.serial), app.replies.open_serial),
+                    &row.id, version(&row.id, row.file.is_some(), row.version.as_ref(), !row.waiting),
+                    can_react, #[cfg(debug_assertions)] &mut app.qualification);
             });
         })
     }

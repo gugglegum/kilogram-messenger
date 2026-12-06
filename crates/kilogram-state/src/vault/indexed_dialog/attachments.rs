@@ -265,6 +265,7 @@ pub enum AttachmentChange {
         discard_error: Option<i32>,
     },
     SaveReplyFeature { context: u8, proof: Vec<u8> },
+    SaveReactionFeature { context: u8, proof: Vec<u8> },
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -490,6 +491,12 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                     return Err(Error::Conflict);
                 }
                 return self.put(key(context, b"reply-proof/v1")?, &proof, 0, false);
+            }
+            AttachmentChange::SaveReactionFeature { context, proof } => {
+                if !self.root.layout.reactions() || proof.is_empty() || proof.len() > 1024 {
+                    return Err(Error::Conflict);
+                }
+                return self.put(key(context, b"reaction-proof/v1")?, &proof, 0, false);
             }
             AttachmentChange::SaveFeature { context, id, proof } => {
                 if proof.len() > 1024 || id == [0; 32] {
@@ -1082,5 +1089,10 @@ impl RuntimeRepository {
     pub fn reply_feature(&self, context: u8) -> Result<Option<Vec<u8>>> {
         if !self.store.root.layout.replies() { return Ok(None); }
         self.read_attachment(|work| work.get(key(context, b"reply-proof/v1")?))
+    }
+
+    pub fn reaction_feature(&self, context: u8) -> Result<Option<Vec<u8>>> {
+        if !self.store.root.layout.reactions() { return Ok(None); }
+        self.read_attachment(|work| work.get(key(context, b"reaction-proof/v1")?))
     }
 }

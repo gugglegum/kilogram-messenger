@@ -616,6 +616,9 @@ pub(super) async fn run(
                 prepare_reading(&host.client, &mut profile).await?;
                 if composer_available || replies_ready {
                     prepare_replies(&host.client, &mut profile).await?;
+                    if composer_available || profile.header.reactions.is_some() {
+                        prepare_reactions(&host.client, &mut profile).await?;
+                    }
                 } else {
                     ensure!(profile.header.replies.is_none(), "Replies initialization requires available protected composer");
                 }
@@ -909,6 +912,32 @@ async fn prepare_replies(client: &Client3, profile: &mut Profile) -> Result<()> 
     #[cfg(debug_assertions)]
     interrupt_account_upgrade(profile, "KILOGRAM_TEST_REPLIES_INIT_STOP", "replies", "vault-written")?;
     profile.finish_replies(&pending)
+}
+
+async fn prepare_reactions(client: &Client3, profile: &mut Profile) -> Result<()> {
+    let layout = client.command(json!({"op":"reactions-layout"})).await?;
+    let pending = match profile.header.reactions.clone() {
+        Some(header) => header,
+        None => {
+            ensure!(layout["upgrade"].is_null(), "Missing reactions profile fence");
+            profile.begin_reactions(
+                layout["generation"].as_u64().context("Reactions predecessor generation")?,
+                layout["digest"].as_str().context("Reactions predecessor digest")?.to_owned(),
+            )?
+        }
+    };
+    let expected = json!({"source_generation":pending.source_generation,"source_digest":pending.source_digest,"token":pending.token});
+    if pending.ready {
+        ensure!(layout["upgrade"] == expected, "Reactions profile/DB fence mismatch");
+        return Ok(());
+    }
+    #[cfg(debug_assertions)]
+    interrupt_account_upgrade(profile, "KILOGRAM_TEST_REACTIONS_INIT_STOP", "reactions", "profile-written")?;
+    let completed = client.command(json!({"op":"initialize-reactions","token":pending.token})).await?;
+    ensure!(completed["upgrade"] == expected, "Reactions initialization readback mismatch");
+    #[cfg(debug_assertions)]
+    interrupt_account_upgrade(profile, "KILOGRAM_TEST_REACTIONS_INIT_STOP", "reactions", "vault-written")?;
+    profile.finish_reactions(&pending)
 }
 
 #[cfg(debug_assertions)]

@@ -237,14 +237,14 @@ def exercise(fixture):
     historical_group_origin(fixture, reopened, b, group)
 
 
-def create_room(author, reader, title, channel):
+def create_room(author, reader, title, channel, contact_label="Борис"):
     author.click("scoped-channel-new" if channel else "scoped-group-new")
     author.text("group-title", title)
     author.click("group-create")
     def card(view):
         return next((row for row in (view.get("groups") or {}).get("groups", []) if row["title"] == title), None)
     created = card(author.wait(card, 30))
-    SCOPED["join_scoped_room"](author, reader, "Борис", created)
+    SCOPED["join_scoped_room"](author, reader, contact_label, created)
     return created["id"]
 
 

@@ -72,6 +72,7 @@ pub(super) fn prepared(
         attachment: None,
         revision: None,
         reply: None,
+        reaction: None,
         scope,
         format: 1,
         source: Vec::new(),

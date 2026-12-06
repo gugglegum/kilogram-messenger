@@ -8,6 +8,7 @@ pub struct DirectTarget {
     pub point: reading::DirectPoint,
     pub text: String,
     pub file: bool,
+    pub source_ordinal: u64,
 }
 
 impl RuntimeRepository {
@@ -169,7 +170,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             before,
         };
         self.reading_direct_cursor(c, point)?;
-        Ok(Some(DirectTarget { point, text, file }))
+        Ok(Some(DirectTarget { point, text, file, source_ordinal: event.n }))
     }
 
     pub(super) fn terminal_reply(

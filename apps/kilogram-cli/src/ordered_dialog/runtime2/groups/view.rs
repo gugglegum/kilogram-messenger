@@ -21,6 +21,13 @@ impl Owner2 {
         let directory = &account.directory;
         let clock_floor = self.group_clock_floor(account.wall_high_water);
         let deadline_wall = now().ok().filter(|wall| *wall >= clock_floor);
+        if let Some(wall) = deadline_wall {
+            if let Err(error) = self.reconcile_reaction_projection(wall) {
+                if self.diagnostics.enabled() {
+                    eprintln!("reaction_maintenance_unavailable {error}");
+                }
+            }
+        }
         let mut cards = Vec::new();
         let mut repaired_revision_dependencies = false;
         let copies = self.repository.group_file_copies()?;
@@ -29,6 +36,9 @@ impl Owner2 {
                 && let Some(updated) = self.reconcile_group_deadlines(&record, wall)?
             {
                 record = updated;
+            }
+            if deadline_wall.is_some() {
+                self.reconcile_room_reactions(&record)?;
             }
             let location = db::revisions::Location::Group(record.id());
             let (mut waiting_revisions, mut unavailable_revisions) = self.repository.revision_counts(location)?;
@@ -243,7 +253,7 @@ impl Owner2 {
             let index = start + offset;
             let consumed = if forward { index + 1 } else { index };
             let header = row.event.header();
-            if row.event.is_revision() {
+            if row.event.is_hidden() {
                 boundary = consumed;
                 continue;
             }

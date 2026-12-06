@@ -474,7 +474,7 @@ fn run_fixture(terminal_only: bool) -> Result<()> {
                 .block_on(async {
                     let OnlineScoped {
                         mut actors, slots, ..
-                    } = online_scoped_accounts_features(false, false, true, true).await?;
+                    } = online_scoped_accounts_features(false, false, true, true, false).await?;
                     let result = async {
                         direct(&actors, slots[0][0], slots[1][0], slots[1][1], terminal_only).await?;
                         if !terminal_only {

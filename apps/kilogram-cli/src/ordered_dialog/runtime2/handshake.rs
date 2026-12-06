@@ -442,6 +442,7 @@ impl Owner2 {
                 attachment: None,
                 revision: None,
                 reply: None,
+                reaction: None,
                 source: raw,
                 text: String::new(),
                 auth: auth(&[&originals[peer]]),

@@ -208,10 +208,11 @@ pub enum Application {
     Revision(group::Signed<kilogram_protocol::revisions_v1::Event>),
     Reply(group::Signed<kilogram_protocol::replies_v1::Event>),
     ReplyRevision(group::Signed<kilogram_protocol::revisions_v1::Event>),
+    Reaction(group::Signed<kilogram_protocol::reactions_v1::GroupEvent>),
 }
 
 #[derive(Clone, Copy)]
-enum HistoryKind { Text, File, Revision, Reply, ReplyRevision }
+enum HistoryKind { Text, File, Revision, Reply, ReplyRevision, Reaction }
 
 #[derive(Clone, Copy)]
 pub struct EventHeader<'a> {
@@ -258,6 +259,16 @@ impl Application {
                 previous: event.data.previous,
                 parents: &event.data.parents,
             },
+            Self::Reaction(event) => EventHeader {
+                group: event.data.group,
+                head: event.data.head,
+                member: event.data.member,
+                request: event.data.request,
+                author: event.author,
+                sequence: event.data.sequence,
+                previous: event.data.previous,
+                parents: &event.data.parents,
+            },
             Self::Reply(event) => EventHeader {
                 group: event.data.group,
                 head: event.data.head,
@@ -277,6 +288,7 @@ impl Application {
             Self::File(event) => files::event_id(event),
             Self::Revision(event) | Self::ReplyRevision(event) => kilogram_protocol::revisions_v1::Event::id(event),
             Self::Reply(event) => kilogram_protocol::replies_v1::event_id(event),
+            Self::Reaction(event) => kilogram_protocol::reactions_v1::GroupEvent::id(event),
         }
     }
 
@@ -287,11 +299,16 @@ impl Application {
             Self::Revision(_) => HistoryKind::Revision,
             Self::Reply(_) => HistoryKind::Reply,
             Self::ReplyRevision(_) => HistoryKind::ReplyRevision,
+            Self::Reaction(_) => HistoryKind::Reaction,
         }
     }
 
     pub fn is_revision(&self) -> bool {
         matches!(self, Self::Revision(_) | Self::ReplyRevision(_))
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.is_revision() || matches!(self, Self::Reaction(_))
     }
 
     pub fn text(&self) -> Option<&str> {
@@ -351,6 +368,10 @@ impl History {
                     else { Application::ReplyRevision(row.event) };
                 (event, row.height, row.waiting, row.deliveries)
             }
+            HistoryKind::Reaction => {
+                let row: LegacyHistory<kilogram_protocol::reactions_v1::GroupEvent> = decode(raw)?;
+                (Application::Reaction(row.event), row.height, row.waiting, row.deliveries)
+            }
             HistoryKind::Reply => {
                 let row: LegacyHistory<kilogram_protocol::replies_v1::Event> = decode(raw)?;
                 (Application::Reply(row.event), row.height, row.waiting, row.deliveries)
@@ -379,6 +400,8 @@ pub struct HistoryDelivery {
     pub event: Id,
     pub target: group::Peer,
     pub result: group::Delivery,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<kilogram_protocol::reactions_v1::Effect>,
 }
 
 #[derive(Clone, Serialize)]
@@ -489,6 +512,7 @@ fn history_key(id: Id, event: Id, kind: HistoryKind) -> Result<Key> {
         HistoryKind::Revision => group::digest(b"vault-revision-history-v1", &event),
         HistoryKind::Reply => group::digest(b"vault-reply-history-v1", &event),
         HistoryKind::ReplyRevision => group::digest(b"vault-reply-revision-history-v1", &event),
+        HistoryKind::Reaction => group::digest(b"vault-reaction-history-v1", &event),
     };
     scoped(Namespace::GroupHistory, id, event)
 }
@@ -624,7 +648,7 @@ impl RuntimeRepository {
             ids.iter()
                 .map(|event| {
                     let (_, row) = work.application_history(id, *event)?.ok_or(Error::Conflict)?;
-                    if row.event.is_revision() {
+                    if row.event.is_hidden() {
                         return Ok((row, HistoryOrigin::Unknown));
                     }
                     // A local original and its request receipt are committed together.
@@ -700,7 +724,8 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             .and_then(|bytes| decode(&bytes))
     }
     pub(super) fn application_history(&mut self, group: Id, event: Id) -> Result<Option<(Key, History)>> {
-        for kind in [HistoryKind::Text, HistoryKind::File, HistoryKind::Revision, HistoryKind::Reply, HistoryKind::ReplyRevision] {
+        for kind in [HistoryKind::Text, HistoryKind::File, HistoryKind::Revision, HistoryKind::Reply, HistoryKind::ReplyRevision, HistoryKind::Reaction] {
+            if matches!(kind, HistoryKind::Reaction) && !self.root.layout.reactions() { break; }
             if matches!(kind, HistoryKind::Reply | HistoryKind::ReplyRevision) && !self.root.layout.replies() { break; }
             let key = history_key(group, event, kind)?;
             if let Some(raw) = self.get(key)? {
@@ -712,6 +737,15 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             }
         }
         Ok(None)
+    }
+
+    pub(super) fn check_room_request_not_claimed(&mut self, request: group::RequestId) -> Result<()> {
+        for id in self.group_ids()?.into_vec() {
+            if self.get(request_key(id, request)?)?.is_some() {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn group_ids(&mut self) -> Result<group::Limited<Id, RECORD_LIMIT>> {
@@ -1022,6 +1056,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 .find(|leaf| leaf.data.peer == record.genesis.data.creator);
             for row in &operation.history {
                 let signature = match &row.event {
+                    Application::Reaction(_) => return Err(Error::Conflict),
                     Application::Text(event) => event.verify(record.genesis.data.creator.device,
                         kilogram_protocol::channels_v1::PUBLICATION, group::MAX_APPLICATION),
                     Application::File(event) => files::FileEvent::verify_channel_author(
@@ -1080,6 +1115,51 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             if matches!(&event.event, Application::Reply(_) | Application::ReplyRevision(_)) && !self.root.layout.replies() {
                 return Err(Error::UnsupportedRuntimeProfile);
             }
+            if let Application::Reaction(reaction) = &event.event {
+                if !self.root.layout.reactions()
+                    || operation.record.kind()? != kilogram_protocol::channels_v1::Kind::Group {
+                    return Err(Error::UnsupportedRuntimeProfile);
+                }
+                let record = &operation.record;
+                let leaf = record.roster.iter().find(|leaf| leaf.data.id == header.member)
+                    .ok_or(Error::Conflict)?;
+                if header.head != record.head || reaction.verify(leaf.data.peer.device,
+                    kilogram_protocol::reactions_v1::GROUP_EVENT, kilogram_protocol::reactions_v1::MAX_APPLICATION).is_err()
+                {
+                    return Err(Error::Conflict);
+                }
+                let tag = self.group_revision_tag(record)?;
+                let prior = self.application_history(id, event_id)?;
+                if !event.waiting && prior.as_ref().is_none_or(|(_, row)| row.waiting) {
+                    let domain = super::reactions::room_domain(record, &tag)?;
+                    let actor = super::reactions::room_actor(leaf)?;
+                    let valid = self.check_room_reaction_target(record, &tag, reaction.data.body.intent)?;
+                    let local = operation.request.as_ref().is_some_and(|request| request.event == event_id);
+                    if local {
+                        let desired = self.reaction_outcome(header.request)?.ok_or(Error::Conflict)?;
+                        if desired.state != super::reactions::RequestState::Desired
+                            || desired.command.slot.actor != actor || desired.command.slot.domain != domain
+                            || desired.command.intent != reaction.data.body.intent || !valid {
+                            return Err(Error::Conflict);
+                        }
+                    }
+                    let slot = super::reactions::OwnSlot { domain, actor, target: reaction.data.body.intent.target };
+                    let before = self.has_reaction_selection(slot)?;
+                    let effect = self.apply_reaction(domain, actor, Some(header.head), header.request, event_id, reaction.data.body, valid)?;
+                    if effect == kilogram_protocol::reactions_v1::Effect::Applied {
+                        self.update_group_clear_reserve(record, before, reaction.data.body.intent.choice.is_some())?;
+                    }
+                    if local {
+                        use super::reactions::RequestState;
+                        let state = if event.unconfirmed() == 0 {
+                            RequestState::Delivered(event_id)
+                        } else {
+                            RequestState::Materialized(event_id)
+                        };
+                        self.set_reaction_request_state(header.request, state)?;
+                    }
+                }
+            }
             if let Application::Reply(reply) = &event.event {
                 reply.data.text.value().map_err(|_| Error::Bound("group reply body"))?;
                 if !matches!(reply.data.text.target.scope, kilogram_protocol::replies_v1::Scope::Room { .. })
@@ -1104,7 +1184,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             let destination = history_key(id, event_id, event.event.kind())?;
             let previous = self.application_history(id, event_id)?;
             if self.root.layout.reading() && !event.waiting
-                && !event.event.is_revision()
+                && !event.event.is_hidden()
                 && previous.as_ref().is_none_or(|(_, row)| row.waiting)
                 && !operation.request.as_ref().is_some_and(|request| request.event == event_id)
             {
@@ -1211,7 +1291,19 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             if row.is_none() || self.get(destination)?.is_some() {
                 return Err(Error::Conflict);
             }
+            if self.root.layout.reactions()
+                && !row.is_some_and(|row| matches!(&row.event, Application::Reaction(_)))
+                && self.reaction_outcome(request.id)?.is_some()
+            {
+                return Err(Error::Conflict);
+            }
             self.put(destination, &encode(&request)?, 0, true)?;
+        }
+        if self.root.layout.reactions() && operation.record.kind()? == kilogram_protocol::channels_v1::Kind::Group
+            && operation.record.events.len() + operation.record.gaps.len()
+                + usize::from(self.group_clear_count(&operation.record)?) > HISTORY_LIMIT
+        {
+            return Err(Error::Quota);
         }
         self.reading_arrivals_room(&operation.record, operation.before.is_none(), reading_points)?;
         for update in operation.delivery {
@@ -1223,7 +1315,8 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 .iter_mut()
                 .find(|(peer, _)| *peer == update.target)
                 .ok_or(Error::Conflict)?;
-            if operation.record.kind()? == kilogram_protocol::channels_v1::Kind::Channel
+            if matches!(&row.event, Application::Reaction(_))
+                || operation.record.kind()? == kilogram_protocol::channels_v1::Kind::Channel
                 || !(*state == group::Delivery::Unknown
                 && matches!(
                     update.result,
@@ -1239,6 +1332,25 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 .ok_or(Error::Integrity("group delivery count underflow"))?
                 .checked_add(row.unconfirmed())
                 .ok_or(Error::Bound("group delivery count"))?;
+            if let Some(effect) = update.effect {
+                if update.result != group::Delivery::Stored || !matches!(&row.event, Application::Reaction(_)) {
+                    return Err(Error::Conflict);
+                }
+                self.save_peer_reaction_effect(row.event.header().request, update.event, update.target.device, effect)?;
+            }
+            if matches!(&row.event, Application::Reaction(_)) && row.deliveries.iter().all(|(_, result)| {
+                matches!(result, group::Delivery::Stored | group::Delivery::EpochChanged | group::Delivery::Expired)
+            }) {
+                let header = row.event.header();
+                let terminal = if row.deliveries.iter().all(|(_, result)| *result == group::Delivery::Stored) {
+                    super::reactions::RequestState::Delivered(update.event)
+                } else {
+                    super::reactions::RequestState::RetiredOriginal(update.event)
+                };
+                if self.reaction_outcome(header.request)?.is_some() {
+                    self.set_reaction_request_state(header.request, terminal)?;
+                }
+            }
             self.put(destination, &encode(&row)?, 0, true)?;
         }
         for packet in &operation.enqueue {

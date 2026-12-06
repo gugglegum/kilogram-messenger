@@ -52,6 +52,7 @@ pub(crate) mod scoped_disclosure;
 mod policy;
 mod public_import;
 mod resources;
+mod reactions;
 mod revisions;
 mod replies;
 pub(crate) mod search;

@@ -286,6 +286,7 @@ impl Node {
             attachment: None,
             revision: None,
             reply: None,
+            reaction: None,
             source: event.raw().to_vec(),
             text,
             auth,

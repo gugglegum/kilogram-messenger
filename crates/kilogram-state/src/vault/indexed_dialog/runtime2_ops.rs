@@ -181,6 +181,7 @@ impl RuntimeOperation {
             | Self::RetireRevision { context, fence, .. }
             | Self::QueueReply { context, fence, .. }
             | Self::QueueReplyRevision { context, fence, .. }
+            | Self::QueueReaction { context, fence, .. } | Self::RetireReaction { context, fence, .. }
             | Self::RetireReply { context, fence, .. }
             | Self::Materialize { context, fence, .. }
             | Self::AcceptPending { context, fence, .. }
@@ -232,6 +233,12 @@ impl<
     }
 
     fn runtime_queue_body(&mut self, c: u8, role: u8, request: [u8; 16], body: HistoryBody) -> Result<()> {
+        if self.root.layout.reactions()
+            && !matches!(&body, HistoryBody::Reaction(_))
+            && self.reaction_outcome(request)?.is_some()
+        {
+            return Err(Error::Conflict);
+        }
         let context = self.root.context_id(c)?;
         let digest = body.digest(context)?;
         let incarnation = self.root.scoped_incarnation(c)?;
@@ -287,6 +294,7 @@ impl<
             HistoryBody::File(attachment) => HistoryOperation::QueueAttachment { request, attachment },
             HistoryBody::Revision(revision) => HistoryOperation::QueueRevision { request, revision },
             HistoryBody::Reply(reply) => HistoryOperation::QueueReply { request, reply },
+            HistoryBody::Reaction(reaction) => HistoryOperation::QueueReaction { request, reaction },
             HistoryBody::ReplyRevision(revision) => HistoryOperation::QueueReplyRevision { request, revision },
         };
         self.history_apply(c, operation)
@@ -370,7 +378,7 @@ impl<
             if !retry && matches!(op, RuntimeOperation::Queue { .. }
                 | RuntimeOperation::QueueFile { .. } | RuntimeOperation::QueueRevision { .. }
                 | RuntimeOperation::QueueReply { .. } | RuntimeOperation::QueueReplyRevision { .. }
-                | RuntimeOperation::RetireReply { .. }
+                | RuntimeOperation::RetireReply { .. } | RuntimeOperation::QueueReaction { .. } | RuntimeOperation::RetireReaction { .. }
                 | RuntimeOperation::RetireRevision { .. } | RuntimeOperation::Materialize { .. }
                 | RuntimeOperation::AcceptPending { .. } | RuntimeOperation::Drain { .. }
                 | RuntimeOperation::RenewConsent { .. }) && self.scoped_advance_pending(c)?
@@ -517,6 +525,17 @@ impl<
             RuntimeOperation::QueueReplyRevision { context, revision, .. } => {
                 if self.runtime_request(*context, revision.revision()?.request)?.is_none_or(|(_, old)| old != HistoryBody::ReplyRevision(revision.clone())) {
                     return Err(Error::Integrity("reply revision queue retry"));
+                }
+            }
+            RuntimeOperation::QueueReaction { context, request, intent, .. } => {
+                let expected = HistoryBody::Reaction(HistoryReaction::from_intent(intent)?);
+                if self.runtime_request(*context, *request)?.is_none_or(|(_, body)| body != expected) {
+                    return Err(Error::Conflict);
+                }
+            }
+            RuntimeOperation::RetireReaction { request, .. } => {
+                if self.reaction_outcome(*request)?.is_none_or(|outcome| outcome.state != super::reactions::RequestState::Retired) {
+                    return Err(Error::Conflict);
                 }
             }
             RuntimeOperation::RetireReply { context, request, .. } => {
@@ -1019,6 +1038,30 @@ impl<
                 }
                 self.runtime_queue_body(c, h.role, request, HistoryBody::Reply(reply))?;
             }
+            RuntimeOperation::QueueReaction { request, intent, .. } => {
+                Self::rt_active(&h)?;
+                let domain = super::reactions::direct_domain(&spec, &h)?;
+                let outcome = self.reaction_outcome(request)?.ok_or(Error::Conflict)?;
+                if outcome.command.slot.domain != domain || outcome.command.slot.actor != spec.certs[usize::from(h.role)]
+                    || outcome.command.intent != intent || outcome.state != super::reactions::RequestState::Desired
+                    || !self.check_direct_reaction_target(c, &spec, &h, intent)? {
+                    return Err(Error::Conflict);
+                }
+                self.runtime_queue_body(c, h.role, request, HistoryBody::Reaction(HistoryReaction::from_intent(&intent)?))?;
+                self.set_reaction_request_state(request, super::reactions::RequestState::Queued)?;
+            }
+            RuntimeOperation::RetireReaction { request, sequence, .. } => {
+                Self::rt_active(&h)?;
+                let Some((receipt, HistoryBody::Reaction(reaction))) = self.runtime_request(c, request)? else {
+                    return Err(Error::Conflict);
+                };
+                if receipt.event.is_some() || receipt.queue_sequence != sequence
+                    || self.check_direct_reaction_target(c, &spec, &h, reaction.intent()?)? {
+                    return Err(Error::Conflict);
+                }
+                self.remove(Key::ordinal(c, Namespace::Queue, sequence)?)?;
+                self.set_reaction_request_state(request, super::reactions::RequestState::Retired)?;
+            }
             RuntimeOperation::RetireReply { request, sequence, .. } => {
                 Self::rt_active(&h)?;
                 self.retire_direct_reply(c, &spec, &h, request, sequence)?;
@@ -1056,6 +1099,21 @@ impl<
                             .next_author_sequence
                             .checked_add(1)
                             .ok_or(Error::Bound("author sequence"))?;
+                    }
+                    if let Some(reaction) = row.reaction {
+                        if e.kind != kilogram_protocol::reactions_v1::DIRECT_KIND {
+                            return Err(Error::Conflict);
+                        }
+                        let domain = super::reactions::direct_domain(&spec, &h)?;
+                        let actor = spec.certs[usize::from(role)];
+                        let valid = self.check_direct_reaction_target(c, &spec, &h, reaction.intent)?;
+                        if sending && !valid {
+                            return Err(Error::Conflict);
+                        }
+                        self.apply_reaction(domain, actor, None, e.request, e.id, reaction, valid)?;
+                        if sending {
+                            self.set_reaction_request_state(e.request, super::reactions::RequestState::Materialized(e.id))?;
+                        }
                     }
                     if let Some(revision) = &row.revision {
                         let intent = revision.revision()?;
@@ -1120,6 +1178,10 @@ impl<
             RuntimeOperation::Acknowledge { raw, auth, .. } => {
                 Self::rt_active(&h)?;
                 let before = self.root.roots.clone();
+                let reaction = if self.root.layout.reactions() {
+                    let fields = history::protocol2::source::read_receipt2(&raw)?;
+                    self.reaction_request_for_event(fields.event)?.map(|request| (request, fields.event))
+                } else { None };
                 self.history2_apply(
                     c,
                     HistoryProtocol2Operation::Acknowledge {
@@ -1130,6 +1192,9 @@ impl<
                 )?;
                 if self.root.roots == before {
                     return Ok(());
+                }
+                if let Some((request, event)) = reaction {
+                    self.set_reaction_request_state(request, super::reactions::RequestState::Delivered(event))?;
                 }
             }
             RuntimeOperation::Repair { repair, .. } => {

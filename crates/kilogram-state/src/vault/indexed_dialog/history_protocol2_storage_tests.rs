@@ -322,6 +322,7 @@ impl Fixture {
             attachment: None,
             revision: None,
             reply: None,
+            reaction: None,
             source: s.raw(),
             text: if s.n == 0 {
                 String::new()

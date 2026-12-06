@@ -73,6 +73,8 @@ pub struct PreparedReadable {
     pub revision: Option<HistoryRevision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply: Option<HistoryReply>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<HistoryReaction>,
 }
 
 /// A checked, canonical private FileEvent payload. Dropping this value clears the
@@ -125,6 +127,36 @@ pub enum HistoryBody {
     Revision(HistoryRevision),
     Reply(HistoryReply),
     ReplyRevision(HistoryRevision),
+    Reaction(HistoryReaction),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct HistoryReaction(Vec<u8>);
+
+impl HistoryReaction {
+    pub fn from_intent(intent: &kilogram_protocol::reactions_v1::Intent) -> Result<Self> {
+        intent.check().map_err(|_| Error::Bound("reaction intent"))?;
+        kilogram_protocol::groups_v1::encode(intent, kilogram_protocol::reactions_v1::MAX_BODY)
+            .map(Self).map_err(|_| Error::Bound("reaction intent"))
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        let result = Self(bytes);
+        result.intent()?;
+        Ok(result)
+    }
+
+    pub fn intent(&self) -> Result<kilogram_protocol::reactions_v1::Intent> {
+        let intent: kilogram_protocol::reactions_v1::Intent = kilogram_protocol::groups_v1::decode(&self.0, kilogram_protocol::reactions_v1::MAX_BODY)
+            .map_err(|_| Error::Integrity("reaction intent"))?;
+        intent.check().map_err(|_| Error::Integrity("reaction intent"))?;
+        Ok(intent)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize)]
@@ -210,6 +242,7 @@ impl HistoryBody {
             Self::File(attachment) => attachment.as_bytes(),
             Self::Revision(revision) | Self::ReplyRevision(revision) => revision.as_bytes(),
             Self::Reply(reply) => reply.as_bytes(),
+            Self::Reaction(reaction) => reaction.as_bytes(),
         }
     }
     pub(super) fn digest(&self, context: Id) -> Result<Id> {
@@ -218,6 +251,7 @@ impl HistoryBody {
             Self::File(attachment) => attachment.event(context)?.descriptor.digest()
                 .map_err(|_| Error::Integrity("file history descriptor digest")),
             Self::Revision(revision) => Ok(hash_parts(b"kg:history2:revision-body\0", &[&context, revision.as_bytes()])),
+            Self::Reaction(reaction) => Ok(hash_parts(b"kg:history2:reaction-body\0", &[&context,reaction.as_bytes()])),
             Self::Reply(reply) => Ok(hash_parts(b"kg:history2:reply-body\0", &[&context, reply.as_bytes()])),
             Self::ReplyRevision(revision) => Ok(hash_parts(b"kg:history2:reply-revision-body\0", &[&context, revision.as_bytes()])),
         }
@@ -228,6 +262,7 @@ impl HistoryBody {
             Self::Text(_) => 3,
             Self::File(_) => kilogram_protocol::attachments_v1::FILE_KIND,
             Self::Revision(_) => kilogram_protocol::revisions_v1::DIRECT_KIND,
+            Self::Reaction(_) => kilogram_protocol::reactions_v1::DIRECT_KIND,
             Self::Reply(_) => kilogram_protocol::replies_v1::DIRECT_KIND,
             Self::ReplyRevision(_) => kilogram_protocol::replies_v1::DIRECT_REVISION_KIND,
         }
@@ -262,6 +297,11 @@ impl PreparedReadable {
             || self.reply.is_some() && !self.text.is_empty()
         {
             return Err(Error::Integrity("history reply kind and body"));
+        }
+        if (self.kind == kilogram_protocol::reactions_v1::DIRECT_KIND) != self.reaction.is_some()
+            || self.reaction.is_some() && !self.text.is_empty()
+        {
+            return Err(Error::Integrity("history reaction kind and body"));
         }
         validate_scope(&self.scope)?;
         self.event_id()?;
@@ -365,6 +405,7 @@ pub enum HistoryOperation {
     QueueRevision { request: [u8; 16], revision: HistoryRevision },
     QueueReply { request: [u8; 16], reply: HistoryReply },
     QueueReplyRevision { request: [u8; 16], revision: HistoryRevision },
+    QueueReaction { request: [u8; 16], reaction: HistoryReaction },
 }
 impl HistoryOperation {
     pub(super) fn check_bound(&self) -> Result<()> {
@@ -393,7 +434,7 @@ impl HistoryOperation {
                     return Err(Error::Bound("history queue text"));
                 }
             }
-            Self::QueueAttachment { .. } => () ,
+            Self::QueueAttachment { .. } | Self::QueueReaction { .. } => (),
             Self::QueueRevision { .. } | Self::QueueReply { .. } | Self::QueueReplyRevision { .. } => (),
             Self::AcceptPending(p) => {
                 validate_scope(&p.scope)?;
@@ -758,6 +799,7 @@ impl RequestRecord {
             kilogram_protocol::revisions_v1::DIRECT_KIND => b"HRQ3",
             kilogram_protocol::replies_v1::DIRECT_KIND => b"HRQ4",
             kilogram_protocol::replies_v1::DIRECT_REVISION_KIND => b"HRQ5",
+            kilogram_protocol::reactions_v1::DIRECT_KIND => b"HRQ6",
             _ => b"HRQ1",
         }.to_vec();
         out.push(u8::from(self.event.is_some()));
@@ -775,6 +817,7 @@ impl RequestRecord {
             b"HRQ3" => kilogram_protocol::revisions_v1::DIRECT_KIND,
             b"HRQ4" => kilogram_protocol::replies_v1::DIRECT_KIND,
             b"HRQ5" => kilogram_protocol::replies_v1::DIRECT_REVISION_KIND,
+            b"HRQ6" => kilogram_protocol::reactions_v1::DIRECT_KIND,
             _ => return Err(Error::Integrity("history Request codec")),
         };
         let state = r.byte()?;

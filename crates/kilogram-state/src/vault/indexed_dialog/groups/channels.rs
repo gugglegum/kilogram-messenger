@@ -89,6 +89,8 @@ pub struct ChannelApply {
     pub state: Option<ChannelState>,
     pub epochs: group::Limited<ChannelEpoch, 2>,
     pub windows: Option<ChannelWindows>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<crate::indexed_dialog::reactions::ChannelChange>,
 }
 
 pub type ChannelWindows = group::Limited<channel::WindowExhausted, { group::MEMBERS - 1 }>;
@@ -382,6 +384,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 self.remove(key)?;
             }
         }
+        self.apply_channel_reaction(&operation.record, prior.as_ref(), change.reaction)?;
         self.group_apply(operation)
     }
 

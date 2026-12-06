@@ -24,6 +24,8 @@ pub enum FrameKind {
     Accept,
     Select,
     Committed,
+    ReactionStatusQuery,
+    ReactionStatusReply,
 }
 impl TryFrom<u64> for FrameKind {
     type Error = Error;
@@ -50,6 +52,8 @@ impl TryFrom<u64> for FrameKind {
             19 => Self::Accept,
             20 => Self::Select,
             21 => Self::Committed,
+            22 => Self::ReactionStatusQuery,
+            23 => Self::ReactionStatusReply,
             _ => return Err(Error::Invalid("Frame kind")),
         })
     }
@@ -287,6 +291,8 @@ fn validate_body(k: FrameKind, v: &Value) -> Result<()> {
         Head => 9,
         Propose => 2,
         Accept | Select | Committed => 1,
+        ReactionStatusQuery => 6,
+        ReactionStatusReply => 7,
     };
     let f = v.fields(count)?;
     match k {
@@ -436,6 +442,14 @@ fn validate_body(k: FrameKind, v: &Value) -> Result<()> {
         }
         Accept | Select | Committed => {
             ParsedControl2::parse(f[0].bytes()?)?.require_kind(k as u8)?;
+        }
+        ReactionStatusQuery | ReactionStatusReply => {
+            scope(f)?;
+            f[4].fixed::<16>()?;
+            f[5].fixed::<32>()?;
+            if k == ReactionStatusReply {
+                require(f[6].uint()? <= 7, "reaction status")?;
+            }
         }
     }
     Ok(())

@@ -375,6 +375,17 @@ async fn sender_debt(handle: &Handle2, c: u8, event: Id) -> Result<Option<u8>> {
 
 #[cfg(feature = "verification-scoped-fixture")]
 pub(super) async fn reopen_receiver(actors: &mut Accounts, peer_lanes: [u8; 2], lanes: [u8; 2]) -> Result<()> {
+    reopen_receiver_with_applications(actors, peer_lanes, lanes, false, false).await
+}
+
+#[cfg(feature = "verification-scoped-fixture")]
+pub(super) async fn reopen_receiver_with_applications(
+    actors: &mut Accounts,
+    peer_lanes: [u8; 2],
+    lanes: [u8; 2],
+    replies: bool,
+    reactions: bool,
+) -> Result<()> {
     let node = 1;
     let (expected, route) = actors.handles[node].call(|o| {
         let owner = o.repository.account_profile()?;
@@ -394,7 +405,7 @@ pub(super) async fn reopen_receiver(actors: &mut Accounts, peer_lanes: [u8; 2], 
     let base = actors._dir.path().join("b");
     let repository = db::RuntimeRepository::open(StateDirectoryLock::acquire(base.join("data"))?, expected, db::Config::default())?;
     let endpoint = transport::bind_account_revisions(&route, false, false, true, true).await?;
-    transport::enable_scoped_identity(&endpoint, false, false, true, true, false);
+    transport::enable_scoped_identity(&endpoint, false, false, true, true, replies, reactions);
     assert_ne!(endpoint.id(), former_endpoint);
     let mut owner = Owner2::new(repository, route, lanes.to_vec())?;
     owner.start_files(&base)?;

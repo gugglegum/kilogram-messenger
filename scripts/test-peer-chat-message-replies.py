@@ -51,11 +51,32 @@ def open_search_row(window, event, text):
     return page
 
 
+def click_reply_preview(window, tag, reading):
+    widget = window.ready_widget(tag)
+    view = SEARCH["command"](window, "click", widget=tag, id=widget["id"])
+    current = window.widget(tag)
+    if current and current["id"] == widget["id"] and current["clicked"]:
+        return
+
+    # Applying incoming history can replace the preview widget between pointer
+    # down and release. Only repeat a gesture consumed by the old widget.
+    assert current and current["id"] != widget["id"] and current["enabled"] and current["eligible_center"]
+    assert view["qualification_interaction"]["clicked"] in (None, widget["id"])
+    reply = view["reply"]
+    assert not reply["waiting"] and all(reply[key] is None for key in ("preview", "open", "notice"))
+    current_reading = view["reading"]["selected"]
+    assert current_reading is not None
+    assert all(current_reading[key] == reading[key] for key in ("target", "binding", "anchor", "anchor_revision"))
+    SEARCH["command"](window, "click", widget=tag, id=current["id"])
+    observed = window.widget(tag)
+    assert observed and observed["id"] == current["id"] and observed["clicked"]
+
+
 def open_target(window, reply, original, excerpt, version, *, verify_reading=False, on_card=None):
     tag = "reply-preview:" + reply
     reveal(window, tag)
     before = window.wait(lambda view: view["reading"]["selected"] is not None, 35)["reading"]["selected"]
-    window.click(tag)
+    click_reply_preview(window, tag, before)
     shown = window.wait(lambda view: (shown := view["reply"]["preview"])
                         and shown["reply"] == reply and shown["verified"], 30)["reply"]["preview"]
     assert shown["text"] == excerpt and shown["version"] == version, shown

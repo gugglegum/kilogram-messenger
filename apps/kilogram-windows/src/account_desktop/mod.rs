@@ -40,6 +40,7 @@ mod draft_persistence;
 mod workspace;
 mod reading;
 mod search;
+mod reactions;
 mod replies;
 use draft_persistence::DraftAction;
 
@@ -284,6 +285,7 @@ pub(crate) struct AccountDesktopApp {
     reading: reading::ReadingUi,
     search: search::SearchUi,
     replies: replies::ReplyUi,
+    reactions: reactions::ReactionUi,
     pending: BTreeMap<String, SendPresentation>,
     contact_rects: Vec<(egui::Rect, egui::LayerId, ChoiceRef)>,
     displayed_contacts: Vec<String>,
@@ -422,6 +424,7 @@ impl AccountDesktopApp {
             reading: reading::ReadingUi::default(),
             search: search::SearchUi::default(),
             replies: replies::ReplyUi::default(),
+            reactions: reactions::ReactionUi::default(),
             pending: BTreeMap::new(),
             contact_rects: Vec::new(),
             displayed_contacts: Vec::new(),
@@ -1431,6 +1434,7 @@ impl AccountDesktopApp {
             let parked = self.reading.direct.clone();
             let displayed = preview.as_ref().or(parked.as_deref()).unwrap_or(&history.rows);
             let search_serial = self.search.preview().map(|preview| preview.serial);
+            let reaction_surface = reactions::surface(self.navigation_epoch, search_serial, None);
             let scroll_id = search_serial.map_or_else(|| key.clone(), |serial| format!("search-{key}-{serial}"));
             let out = history_scroller(&scroll_id,ui.available_height(), preview.is_none() && self.reading.stick_to_end(verified_end)).show(ui,|ui|{
                 for row in displayed {
@@ -1458,6 +1462,9 @@ impl AccountDesktopApp {
                                 replies::version(&row.event_id, true, None, reply_actions),
                                 #[cfg(debug_assertions)] &mut self.qualification,
                             ) { revision_row = Some(action); }
+                            reactions::show(ui, self.handle.as_ref(), &self.reading, &mut self.reactions, reaction_surface, &row.event_id,
+                                replies::version(&row.event_id, true, None, true), reply_actions,
+                                #[cfg(debug_assertions)] &mut self.qualification);
                             return;
                         }
                         let text = revisions::visible_text(row.text.as_str(), row.version.as_ref());
@@ -1477,6 +1484,10 @@ impl AccountDesktopApp {
                             replies::version(&row.event_id, false, row.version.as_ref(), reply_actions),
                             #[cfg(debug_assertions)] &mut self.qualification,
                         ) { revision_row = Some(action); }
+                        // The asynchronous reaction summary must not move this row's action popup.
+                        reactions::show(ui, self.handle.as_ref(), &self.reading, &mut self.reactions, reaction_surface, &row.event_id,
+                            replies::version(&row.event_id, false, row.version.as_ref(), true), reply_actions,
+                            #[cfg(debug_assertions)] &mut self.qualification);
                     });
                 }
                 if preview.is_none() {

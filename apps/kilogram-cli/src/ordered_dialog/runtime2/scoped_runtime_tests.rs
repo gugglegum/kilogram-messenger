@@ -17,6 +17,17 @@ mod reading;
 mod progress;
 #[path = "scoped_runtime_reply_tests.rs"]
 mod replies;
+#[path = "scoped_runtime_reaction_tests.rs"]
+mod reactions;
+
+pub(super) fn initialize_reaction_fixture(repository: &mut db::RuntimeRepository, index: u8) -> Result<()> {
+    // The Legacy wire contexts remain installed. Only the account layout
+    // advances through the prerequisite used by the desktop migration.
+    initialize_scoped_layout(repository, 226 + index)?;
+    reading::initialize(repository, 230 + index)?;
+    replies::initialize(repository, 245 + index)?;
+    reactions::initialize(repository, 251 + index)
+}
 
 struct TestRoot {
     root: AccountRootState,
@@ -53,8 +64,17 @@ fn account(path: &std::path::Path, tag: u8, route: &transport::RouteConfig2) -> 
         db::Config::default(),
     )?;
     initialize_test_revisions(&mut repository)?;
+    initialize_scoped_layout(&mut repository, tag + 1)?;
+    Ok(TestRoot {
+        root,
+        certificate,
+        owner: Owner2::new(repository, route.clone().into(), Vec::new())?,
+    })
+}
+
+fn initialize_scoped_layout(repository: &mut db::RuntimeRepository, marker: u8) -> Result<()> {
     let layout = repository.scoped_identity_layout()?;
-    let token = [tag + 1; 32];
+    let token = [marker; 32];
     repository.account_commit(
         layout.generation,
         token,
@@ -65,11 +85,7 @@ fn account(path: &std::path::Path, tag: u8, route: &transport::RouteConfig2) -> 
         }),
         &mut || Ok(()),
     )?;
-    Ok(TestRoot {
-        root,
-        certificate,
-        owner: Owner2::new(repository, route.clone().into(), Vec::new())?,
-    })
+    Ok(())
 }
 
 fn install_pair(
@@ -461,10 +477,10 @@ async fn online_scoped_accounts_with(mesh: bool, another_pair: bool) -> Result<O
 }
 
 async fn online_scoped_accounts_config(mesh: bool, another_pair: bool, reading: bool) -> Result<OnlineScoped> {
-    online_scoped_accounts_features(mesh, another_pair, reading, false).await
+    online_scoped_accounts_features(mesh, another_pair, reading, false, false).await
 }
 
-async fn online_scoped_accounts_features(mesh: bool, another_pair: bool, reading: bool, replies: bool) -> Result<OnlineScoped> {
+async fn online_scoped_accounts_features(mesh: bool, another_pair: bool, reading: bool, replies: bool, reactions: bool) -> Result<OnlineScoped> {
     ensure!(!mesh || another_pair, "Mesh requires the other scoped pair");
     let dir = tempfile::tempdir()?;
     let route = kilogram_transport_iroh::ordered2::RouteConfig2 {
@@ -489,6 +505,9 @@ async fn online_scoped_accounts_features(mesh: bool, another_pair: bool, reading
             if replies {
                 self::replies::initialize(&mut account.owner.repository, 245 + index as u8)?;
             }
+            if reactions {
+                self::reactions::initialize(&mut account.owner.repository, 251 + index as u8)?;
+            }
         }
     }
     let mut owners = Vec::new();
@@ -507,7 +526,7 @@ async fn online_scoped_accounts_features(mesh: bool, another_pair: bool, reading
         let endpoint =
             transport::bind_account_revisions(&route.clone().into(), false, false, true, true)
                 .await?;
-        transport::enable_scoped_identity(&endpoint, false, false, true, true, replies);
+        transport::enable_scoped_identity(&endpoint, false, false, true, true, replies, reactions);
         let values = enabled
             .iter()
             .map(|&c| owner.rotate_locator(c, [120 + node as u8; 32], &endpoint.addr()))

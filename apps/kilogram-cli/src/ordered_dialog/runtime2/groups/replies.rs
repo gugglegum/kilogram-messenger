@@ -108,7 +108,7 @@ impl Owner2 {
             return Ok(None);
         };
         let header = row.event.header();
-        if row.waiting || row.height == 0 || header.head != head || row.event.is_revision() {
+        if row.waiting || row.height == 0 || header.head != head || row.event.is_hidden() {
             return Ok(None);
         }
         let channel = record.kind()? == Kind::Channel;

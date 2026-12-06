@@ -1,7 +1,8 @@
 use super::*;
 use crate::ordered_dialog::runtime2::group_presenter_barrier;
 use crate::peer_chat::desktop::{GroupAction, GroupCommand, GroupEdit, GroupFileAction, GroupsView, PresentedGroup,
-    ReadingPage, ReadingSelection, ReadingWork, ReplyAction, ReplyCard, ReplyResult, ReplyTargetRow, SearchJob, SearchReply};
+    ReactionKey, ReactionWork, ReadingPage, ReadingSelection, ReadingWork, ReplyAction, ReplyCard,
+    ReplyResult, ReplyTargetRow, SearchJob, SearchReply};
 use kilogram_first_dialog::composer::{GroupDraft, GroupIntent};
 use kilogram_state::indexed_dialog::reading::{Point as ReadingPoint, Summary as ReadingSummary, Target as ReadingTarget};
 
@@ -140,12 +141,72 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
         if let Some((serial, selection, binding, action)) = port.reply_work() {
             port.reply_finish(serial, selection, reply_action(&host, &port, selection, binding, action).await);
         }
+        if let Some(job) = port.reaction_work() {
+            reaction_turn(&host, &port, job).await;
+        }
         tokio::time::sleep(if unsaved.is_empty() {
             Duration::from_millis(35)
         } else {
             Duration::from_millis(250)
         })
         .await;
+    }
+}
+
+async fn reaction_summary(host: &Host, key: &ReactionKey) -> Result<kilogram_state::indexed_dialog::reactions::Summary> {
+    let value = host.client.command(json!({"op":"reaction-summary","target":key.selection.target,
+        "binding":key.binding,"event":key.event,"version":key.version})).await?;
+    Ok(serde_json::from_value(value)?)
+}
+
+async fn reaction_turn(host: &Host, port: &Port, job: ReactionWork) {
+    match job {
+        ReactionWork::Summary(key) => {
+            match reaction_summary(host, &key).await {
+                Ok(summary) => port.reaction_finish(key, Some(summary), None, None, false),
+                Err(_) => port.reaction_finish(key, None, Some("Реакции недоступны".into()), None, false),
+            }
+        }
+        ReactionWork::Choose(key, choice) => {
+            if port.reading_catalogue().1 != Some(key.selection) {
+                port.reaction_finish(key, None, None, None, true);
+                return;
+            }
+            let capture = host.client.command(json!({"op":"reaction-capture","target":key.selection.target,
+                "binding":key.binding,"event":key.event,"version":key.version,"choice":choice})).await
+                .and_then(|capture| {
+                    let command = serde_json::from_value(capture["command"].clone())?;
+                    Ok((capture, command))
+                });
+            let (capture, command) = match capture {
+                Ok(capture) => capture,
+                Err(error) => {
+                    port.reaction_finish(key, None, Some(error.to_string()), None, true);
+                    return;
+                }
+            };
+            if let Err(error) = host.client.command(json!({"op":"reaction-submit", "capture":capture})).await {
+                reaction_readback(host, port, key, command, Some(error.to_string())).await;
+            } else {
+                let summary = reaction_summary(host, &key).await.ok();
+                port.reaction_finish(key, summary, None, None, true);
+            }
+        }
+        ReactionWork::Readback(key, command) => reaction_readback(host, port, key, command, None).await,
+    }
+}
+
+async fn reaction_readback(
+    host: &Host, port: &Port, key: ReactionKey,
+    command: kilogram_state::indexed_dialog::reactions::SetDesired, refusal: Option<String>,
+) {
+    match host.client.command(json!({"op":"reaction-readback", "command":command})).await {
+        Ok(value) if !value.is_null() => {
+            let summary = reaction_summary(host, &key).await.ok();
+            port.reaction_finish(key, summary, None, None, true);
+        }
+        Ok(_) => port.reaction_finish(key, None, refusal.or_else(|| Some("Реакция не сохранена".into())), None, true),
+        Err(_) => port.reaction_finish(key, None, Some("Проверяем сохранение реакции".into()), Some(command), true),
     }
 }
 

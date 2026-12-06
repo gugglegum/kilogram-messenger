@@ -74,6 +74,10 @@ impl Accounts {
     }
 
     async fn with_revisions(revisions: bool) -> Result<Self> {
+        Self::with_applications(revisions, false).await
+    }
+
+    async fn with_applications(revisions: bool, reactions: bool) -> Result<Self> {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.tmp/usable-peer-chat/native-accounts");
         std::fs::create_dir_all(&base)?;
@@ -188,8 +192,14 @@ impl Accounts {
             }
         }
         if revisions {
-            for repository in &mut repositories {
+            for (index, repository) in repositories.iter_mut().enumerate() {
                 initialize_test_revisions(repository)?;
+                #[cfg(windows)]
+                if reactions {
+                    scoped_runtime_tests::initialize_reaction_fixture(repository, index as u8)?;
+                }
+                #[cfg(not(windows))]
+                let _ = index;
             }
         }
         let route = kilogram_transport_iroh::ordered2::RouteConfig2 {
@@ -217,6 +227,9 @@ impl Accounts {
             } else {
                 transport::bind(&route).await?
             };
+            if reactions {
+                transport::enable_scoped_identity(&endpoint, false, false, true, true, true, true);
+            }
             let mut locators = Vec::new();
             for c in enabled {
                 locators.push(owner.rotate_locator(c, [90 + node as u8; 32], &endpoint.addr())?);

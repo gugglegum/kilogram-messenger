@@ -9,6 +9,20 @@ foreach($name in $names){if((Get-FileHash -LiteralPath (Join-Path $source $name)
 $inventoryPath=Join-Path (Split-Path $BuildReceipt -Parent) 'source-inventory.json'
 if((Get-FileHash -LiteralPath $inventoryPath).Hash.ToLowerInvariant() -cne $receipt.source_inventory_sha256){throw 'Source inventory receipt mismatch'}
 $inputs=Get-Content -LiteralPath $inventoryPath -Raw|ConvertFrom-Json
+$lockPath=Join-Path $repo 'Cargo.lock'
+if((Get-FileHash -LiteralPath $lockPath).Hash.ToLowerInvariant() -cne $inputs.'Cargo.lock'){throw 'Dependency lockfile differs from compiled inventory'}
+$lockText=Get-Content -LiteralPath $lockPath -Raw
+$fs4=[regex]::Match($lockText,'(?m)^name = "fs4"\r?\nversion = "([^"]+)"\r?\nsource = "[^"]+"\r?\nchecksum = "([0-9a-f]{64})"')
+if($lockText -match '(?m)^name = "fs4"\r?$'){
+    if(!$fs4.Success -or $fs4.Groups[1].Value -cne '1.1.0' -or
+        $fs4.Groups[2].Value -cne '7e72ed92b67c146290f88e9c89d60ca163ea417a446f61ffd7b72df3e7f1dfd5'){throw 'fs4 release differs from the dependency notice'}
+    $fs4Notice=Join-Path $PSScriptRoot 'peer-chat-notices/fs4-MIT.txt'
+    $fs4Bytes=[Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText($fs4Notice).Replace("`r`n","`n"))
+    $stream=[IO.MemoryStream]::new($fs4Bytes)
+    try { $fs4NoticeHash=(Get-FileHash -InputStream $stream).Hash.ToLowerInvariant() }
+    finally { $stream.Dispose() }
+    if($fs4NoticeHash -cne '7b63ecd5f1902af1b63729947373683c32745c16a10e8e6292e2e2dcd7e90ae0'){throw 'fs4 MIT notice differs from the verified release'}
+}
 $fontRoot=Join-Path $repo 'apps/kilogram-windows/assets/fonts'
 $fontFiles=@('NotoSansCJKsc-Regular.otf','NotoEmoji.ttf','OFL-CJK.txt','OFL-Emoji.txt','NOTICE.md','provenance.json')
 foreach($name in $fontFiles){$relative='apps/kilogram-windows/assets/fonts/'+$name;$pin=$inputs.PSObject.Properties[$relative];if(!$pin -or (Get-FileHash -LiteralPath (Join-Path $fontRoot $name)).Hash.ToLowerInvariant() -cne $pin.Value){throw 'Font/notice differs from compiled source inventory'}}
@@ -20,6 +34,7 @@ foreach($name in $names){[IO.File]::Copy((Join-Path $source $name),(Join-Path $a
 [IO.File]::Copy((Join-Path $repo 'ai-docs/usable-peer-chat-desktop-guide.md'),(Join-Path $kit 'README.md'),$false)
 $licenses=Join-Path $kit 'licenses/fonts';[void][IO.Directory]::CreateDirectory($licenses)
 foreach($name in @('OFL-CJK.txt','OFL-Emoji.txt','NOTICE.md','provenance.json')){[IO.File]::Copy((Join-Path $fontRoot $name),(Join-Path $licenses $name),$false)}
+if($fs4.Success){[IO.File]::WriteAllBytes((Join-Path $kit 'licenses/fs4-MIT.txt'),$fs4Bytes)}
 $chooserLicense='apps/kilogram-windows/assets/licenses/rfd-MIT.txt'
 $chooserPin=$inputs.PSObject.Properties[$chooserLicense]
 if($chooserPin){
@@ -53,6 +68,7 @@ $files=[ordered]@{};foreach($file in @(Get-ChildItem -LiteralPath $kit -File -Re
 $manifest=@{v=1;candidate=$true;build_receipt_sha256=(Get-FileHash -LiteralPath $BuildReceipt).Hash.ToLowerInvariant();source_inventory_sha256=$receipt.source_inventory_sha256;files=$files;embedded_fonts=$fontProvenance.fonts;font_loading='Unmodified bytes embedded in GUI; no runtime file/network/system-font lookup';accounts_keys_history_included=$false;manual_only=$true}
 if($chooserPin){$manifest.file_chooser=@{name='rfd';version='0.16.1';crate_sha256='f4fe518b6db89699d59862e4d1e3a0226316090f4e4ec09f7dd686be25634c7c';license='licenses/rfd-MIT.txt'}}
 if($groupLicensePin){$manifest.openmls=@{core='0.9.2';provider='0.6.0';license='licenses/OpenMLS-MIT.txt';upstream_license_blob='1f2a3262d0b84159455c08a64dc086027f43824c';tls_codec='0.5.0';tls_codec_license='licenses/tls-codec-MIT.txt';source_notices='licenses/THIRD-PARTY-NOTICES.md'}}
+if($fs4.Success){$manifest.fs4=@{version=$fs4.Groups[1].Value;crate_sha256=$fs4.Groups[2].Value;license='licenses/fs4-MIT.txt'}}
 $manifest|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $kit 'SHA256.json') -Encoding UTF8
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($kit,(Join-Path $Out 'Kilogram-Desktop.zip'))

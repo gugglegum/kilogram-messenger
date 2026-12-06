@@ -283,11 +283,8 @@ impl StorageBackend for Backend {
     }
 }
 
-// std has no safe cross-platform free-space API. Query the OS only at actual growth,
-// without adding a native dependency/unsafe code; no fallback on probe failure.
 #[cfg(windows)]
 fn free_space(root: &Path) -> io::Result<u64> {
-    use std::os::windows::process::CommandExt;
     use std::path::{Component, Prefix};
     let drive = match root.components().next() {
         Some(Component::Prefix(p)) => match p.kind() {
@@ -298,24 +295,8 @@ fn free_space(root: &Path) -> io::Result<u64> {
         },
         _ => return Err(io::Error::other("profile volume prefix missing")),
     };
-    let script = format!("[IO.DriveInfo]::new('{}').AvailableFreeSpace", drive);
-    let out = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &script,
-        ])
-        .creation_flags(0x0800_0000)
-        .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other("free space OS query failed"));
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .map_err(|_| io::Error::other("free space result"))
+    // This is the space available to the caller, including any user quota.
+    fs4::available_space(drive)
 }
 #[cfg(not(windows))]
 fn free_space(root: &Path) -> io::Result<u64> {

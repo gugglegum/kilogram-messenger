@@ -99,6 +99,7 @@ pub enum FileFrameHeader {
     ChannelFeature(Vec<u8>),
     RevisionFeature(Vec<u8>),
     ReplyFeature(Vec<u8>),
+    ReactionFeature(Vec<u8>),
 }
 
 const VERIFIED_SIGN: &[u8] = b"kg:od2:file-verified/v1\0";
@@ -204,6 +205,8 @@ impl FileFrameHeader {
             Self::RevisionFeature(raw) if raw.len() <= PROOF_CAP => (13, b(raw)),
             Self::RevisionFeature(_) => return Err(Error::Invalid("revision feature frame length")),
             Self::ReplyFeature(raw) if raw.len() <= PROOF_CAP => (14, b(raw)),
+            Self::ReactionFeature(raw) if raw.len() <= PROOF_CAP => (15, b(raw)),
+            Self::ReactionFeature(_) => return Err(Error::Invalid("reaction feature frame length")),
             Self::ReplyFeature(_) => return Err(Error::Invalid("reply feature frame length")),
         };
         Ok(a([u(VERSION), u(tag), body]))
@@ -249,6 +252,7 @@ impl FileFrameHeader {
             12 => Self::ChannelFeature(fields[2].bytes()?.to_vec()),
             13 => Self::RevisionFeature(fields[2].bytes()?.to_vec()),
             14 => Self::ReplyFeature(fields[2].bytes()?.to_vec()),
+            15 => Self::ReactionFeature(fields[2].bytes()?.to_vec()),
             _ => return Err(Error::Invalid("file frame kind")),
         };
         frame.value()?;
@@ -363,11 +367,15 @@ pub enum FeatureKind {
     Channel,
     Revision,
     Reply,
+    Reaction,
 }
 
 impl FeatureKind {
     fn limits(self) -> [u64; 3] {
-        if self == Self::Reply {
+        if self == Self::Reaction {
+            use crate::reactions_v1::*;
+            [MAX_BODY as u64, MAX_CIPHERTEXT as u64, MAX_PACKET as u64]
+        } else if self == Self::Reply {
             use crate::replies_v1;
             [replies_v1::MAX_TEXT as u64, replies_v1::MAX_BODY as u64, replies_v1::MAX_REFERENCE as u64]
         } else {
@@ -441,6 +449,7 @@ impl FileFeatureProof1 {
                 FeatureKind::Channel => b"kg:channel:support/v1\0",
                 FeatureKind::Revision => b"kg:revision:support/v1\0",
                 FeatureKind::Reply => b"kg:od2:reply-support/v1\0",
+                FeatureKind::Reaction => b"kg:od2:reaction-support/v1\0",
             },
             &a([u(role as u64), self.claims.value(self.kind)]),
             PROOF_CAP,
@@ -472,6 +481,7 @@ impl FileFeatureProof1 {
             FeatureKind::Channel => b"kg:channel:support-id/v1\0",
             FeatureKind::Revision => b"kg:revision:support-id/v1\0",
             FeatureKind::Reply => b"kg:od2:reply-support-id/v1\0",
+            FeatureKind::Reaction => b"kg:od2:reaction-support-id/v1\0",
         };
         Ok(hash(label, &self.encode()?))
     }

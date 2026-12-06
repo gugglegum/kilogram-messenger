@@ -393,9 +393,34 @@ pub enum Payload {
         event: Id,
         ciphertext: Limited<u8, MAX_APPLICATION>,
     },
+    Reaction {
+        event: Id,
+        ciphertext: Limited<u8, { crate::reactions_v1::MAX_CIPHERTEXT }>,
+    },
+    ChannelReaction {
+        event: Id,
+        step: u64,
+        ciphertext: Limited<u8, { crate::reactions_v1::MAX_CIPHERTEXT }>,
+    },
+    ReactionReceipt(crate::reactions_v1::Receipt),
+    ChannelReactionStatus {
+        event: Id,
+        wire_id: Id,
+        request: RequestId,
+    },
 }
 
 impl Payload {
+    pub fn requires_reactions(&self) -> bool {
+        matches!(
+            self,
+            Self::Reaction { .. }
+                | Self::ChannelReaction { .. }
+                | Self::ReactionReceipt(_)
+                | Self::ChannelReactionStatus { .. }
+        )
+    }
+
     pub fn requires_replies(&self) -> bool {
         use crate::channels_v1::PublicationKind;
         matches!(self, Self::Reply { .. } | Self::ReplyRevision { .. })

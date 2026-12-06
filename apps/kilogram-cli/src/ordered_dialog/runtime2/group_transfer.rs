@@ -34,11 +34,17 @@ pub(super) fn supports_revisions(connection: &Connection) -> bool {
 pub(super) fn supports_replies(connection: &Connection) -> bool {
     use kilogram_protocol::replies_v1;
     let protocol = connection.alpn();
-    protocol == replies_v1::ALPN || protocol == replies_v1::SCOPED_ALPN
+    protocol == replies_v1::ALPN || protocol == replies_v1::SCOPED_ALPN || supports_reactions(connection)
+}
+
+pub(super) fn supports_reactions(connection: &Connection) -> bool {
+    use kilogram_protocol::reactions_v1;
+    [reactions_v1::ALPN, reactions_v1::SCOPED_ALPN].contains(&connection.alpn())
 }
 
 pub(super) fn scoped_protocol(connection: &Connection) -> bool {
     connection.alpn() == wire::SCOPED_DIRECT_ALPN || connection.alpn() == kilogram_protocol::replies_v1::SCOPED_ALPN
+        || connection.alpn() == kilogram_protocol::reactions_v1::SCOPED_ALPN
 }
 
 fn live(link: &Link2) -> Result<()> {
@@ -82,7 +88,7 @@ async fn reply(receive: &mut RecvStream) -> Result<Option<Packet>> {
         packet.as_ref().is_none_or(|packet| matches!(
             packet.data.payload,
             Payload::Receipt { .. } | Payload::RelayAdvance(_) | Payload::DecisionEvidence(_)
-                | Payload::ScopedControl { .. }
+                | Payload::ScopedControl { .. } | Payload::ReactionReceipt(_)
         )),
         "Group reply type"
     );
@@ -104,10 +110,25 @@ async fn receive_packet(
     packet: Option<Packet>,
 ) -> Result<Option<Packet>> {
     if let Some(packet) = packet {
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        let is_reaction = packet.data.payload.requires_reactions();
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        let started = Instant::now();
         let owned = link.clone();
         let result = handle
             .call(move |owner| owner.group_ingest(&owned, packet))
             .await;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        if is_reaction {
+            eprintln!("reaction_room_ingress context={} elapsed_ms={} response={}",
+                link.c, started.elapsed().as_millis(),
+                match &result {
+                    Ok(Some(packet)) if matches!(packet.data.payload, Payload::ReactionReceipt(_)) => "typed-receipt",
+                    Ok(Some(_)) => "other",
+                    Ok(None) => "none",
+                    Err(_) => "refused",
+                });
+        }
         if let Err(error) = &result {
             handle.resources.group_failed();
             if handle.diagnostics.enabled() {
@@ -141,8 +162,10 @@ pub(super) async fn serve(
     let receipt = receive_packet(handle, link, incoming)
         .await
         .unwrap_or_default();
-    let send_pending = pending(handle, link).await.unwrap_or_default();
     write(&mut send, link, receipt.as_ref()).await?;
+    // Let the sender commit the receipt before a second Owner turn competes for
+    // time on this stream. Both packets still carry their own signed identities.
+    let send_pending = pending(handle, link).await.unwrap_or_default();
     write(&mut send, link, send_pending.as_ref()).await?;
     send.finish()?;
     let acknowledgement = reply(&mut recv).await?;
@@ -202,10 +225,14 @@ pub(super) async fn run(
             live(link)?;
         }
         let deadline = link.deadline.min(Instant::now() + Duration::from_secs(3));
-        let _ = tokio::time::timeout_at(
+        let _result = tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             exchange(handle, connection, link),
         )
         .await;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        if let Ok(Err(error)) = _result {
+            eprintln!("reaction_room_stream context={} {error:#}", link.c);
+        }
     }
 }

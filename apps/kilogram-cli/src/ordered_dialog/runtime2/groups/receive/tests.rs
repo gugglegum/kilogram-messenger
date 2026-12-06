@@ -1799,7 +1799,7 @@ fn reply_room_revision_projects_authenticated_original_and_keeps_neighbors() -> 
                 Application::Reply(text) => (author.encrypt_reply(&own, text)?, channel::PublicationKind::Reply),
                 Application::Revision(revision) => (author.encrypt_revision(&own, revision)?, channel::PublicationKind::Revision),
                 Application::ReplyRevision(revision) => (author.encrypt_revision(&own, revision)?, channel::PublicationKind::ReplyRevision),
-                Application::File(_) => anyhow::bail!("Text history fixture"),
+                Application::File(_) | Application::Reaction(_) => anyhow::bail!("Text history fixture"),
             };
             let ciphertext = group::Limited::new(ciphertext)?;
             let payload = if channel_room {
@@ -1971,7 +1971,8 @@ fn mls_maximum_retained_conflict(search: bool) -> Result<()> {
             let (ciphertext, publication) = match &event {
                 Application::Text(text) => (author.encrypt(&own, text)?, channel::PublicationKind::Text),
                 Application::Revision(revision) => (author.encrypt_revision(&own, revision)?, channel::PublicationKind::Revision),
-                Application::File(_) | Application::Reply(_) | Application::ReplyRevision(_) => anyhow::bail!("Text history fixture"),
+                Application::File(_) | Application::Reply(_) | Application::ReplyRevision(_)
+                | Application::Reaction(_) => anyhow::bail!("Text history fixture"),
             };
             let ciphertext = group::Limited::new(ciphertext)?;
             let payload = if is_channel {
@@ -2442,14 +2443,14 @@ fn closed_channel_exhausted_reader_reopens_and_leaves_through_dispatch() -> Resu
     install_channel(&mut publisher, &genesis, origin, &roster, al.clone(), &aw)?;
     install_channel(&mut reader, &genesis, origin, &roster, bl.clone(), &bw)?;
     install_channel(&mut sibling, &genesis, origin, &roster, cl.clone(), &cw)?;
-    let old_cursor = reader.channel_outgoing_for(&record(&reader, id)?, alice, now()?)?
+    let old_cursor = reader.channel_outgoing_for(&record(&reader, id)?, alice, now()?, None)?
         .context("Reader cursor")?;
     publisher.group_ingest_from(bob, old_cursor.clone())?;
     drop(reader);
     for step in 1..=65 {
         let prior = record(&publisher, id)?;
         let parent = prior.head;
-        let cursor = sibling.channel_outgoing_for(&record(&sibling, id)?, alice, now()?)?
+        let cursor = sibling.channel_outgoing_for(&record(&sibling, id)?, alice, now()?, None)?
             .context("Continuing reader cursor")?;
         publisher.group_ingest_from(carol, cursor)?;
         let (head, commit) = aw.rotate(&al, parent, &roster)?;
@@ -2464,18 +2465,18 @@ fn closed_channel_exhausted_reader_reopens_and_leaves_through_dispatch() -> Resu
         change.apply.secrets = SecretChange::Replace(aw.snapshot()?.to_vec());
         publisher.save_group(change)?;
         for expected_prefix in [true, false] {
-            let frame = publisher.channel_outgoing_for(&record(&publisher, id)?, carol, now()?)?
+            let frame = publisher.channel_outgoing_for(&record(&publisher, id)?, carol, now()?, None)?
                 .context("Continuing reader turn")?;
             assert_eq!(matches!(frame.data.payload, Payload::ChannelPrefix(_)), expected_prefix);
             sibling.group_ingest_from(alice, frame)?;
-            let cursor = sibling.channel_outgoing_for(&record(&sibling, id)?, alice, now()?)?
+            let cursor = sibling.channel_outgoing_for(&record(&sibling, id)?, alice, now()?, None)?
                 .context("Continuing reader progress")?;
             publisher.group_ingest_from(carol, cursor)?;
         }
         assert_eq!(record(&sibling, id)?.head, head);
         if step == 64 {
             assert!(publisher.repository.channel_windows(id)?.is_empty());
-            assert!(matches!(publisher.channel_outgoing_for(&record(&publisher, id)?, bob, now()?)?
+            assert!(matches!(publisher.channel_outgoing_for(&record(&publisher, id)?, bob, now()?, None)?
                 .context("Boundary still recoverable")?.data.payload, Payload::ChannelPrefix(_)));
         }
     }
@@ -2492,7 +2493,7 @@ fn closed_channel_exhausted_reader_reopens_and_leaves_through_dispatch() -> Resu
     let publisher_before = publisher.repository.generation();
     assert!(publisher.group_ingest_from(bob, old_cursor)?.is_none());
     assert_eq!(publisher.repository.generation(), publisher_before);
-    let notice = publisher.channel_outgoing_for(&record(&publisher, id)?, bob, now()?)?
+    let notice = publisher.channel_outgoing_for(&record(&publisher, id)?, bob, now()?, None)?
         .context("Publisher reopened window notice")?;
     assert_eq!(notice.data.payload, Payload::ChannelWindowExhausted(window));
     let forged = reader.group_packet(id, origin, bob.device, Payload::ChannelWindowExhausted(window))?;
@@ -2507,15 +2508,15 @@ fn closed_channel_exhausted_reader_reopens_and_leaves_through_dispatch() -> Resu
     let card = reader.group_view()?;
     assert_eq!(card["groups"][0]["channel_window_exhausted"], true);
     assert_eq!(record(&reader, id)?.phase, Phase::Active);
-    assert!(reader.channel_outgoing_for(&record(&reader, id)?, alice, now()?)?.is_none());
+    assert!(reader.channel_outgoing_for(&record(&reader, id)?, alice, now()?, None)?.is_none());
     let same_head = record(&publisher, id)?.head;
     assert_eq!(record(&sibling, id)?.head, same_head);
     assert!(sibling.repository.channel_windows(id)?.is_empty());
     reader.leave_group(id, origin)?;
-    let leave = reader.channel_outgoing_for(&record(&reader, id)?, alice, now()?)?.context("Explicit leave")?;
+    let leave = reader.channel_outgoing_for(&record(&reader, id)?, alice, now()?, None)?.context("Explicit leave")?;
     let receipt = publisher.group_ingest_from(bob, leave)?.context("Leave receipt")?;
     reader.group_ingest_from(alice, receipt)?;
-    let removed = publisher.channel_outgoing_for(&record(&publisher, id)?, bob, now()?)?
+    let removed = publisher.channel_outgoing_for(&record(&publisher, id)?, bob, now()?, None)?
         .context("Removal after explicit leave")?;
     reader.group_ingest_from(alice, removed)?;
     assert_eq!(record(&reader, id)?.phase, Phase::Removed);
@@ -2536,6 +2537,15 @@ fn closed_channel_exhausted_reader_reopens_and_leaves_through_dispatch() -> Resu
 
 #[test]
 fn closed_channel_prefix_early_decision_and_lost_reply_survive_reopen() -> Result<()> {
+    channel_prefix_replay(false)
+}
+
+#[test]
+fn message_reactions_channel_prior_head_receipt_and_absence() -> Result<()> {
+    channel_prefix_replay(true)
+}
+
+fn channel_prefix_replay(reactions: bool) -> Result<()> {
     use channel::{Audience, ContentIntent, PublicationHeader, PublicationIntent, PublicationKind};
     let dir = disposable()?;
     let a = Member::new(dir.path(), "channel-a-root", 51)?;
@@ -2544,8 +2554,24 @@ fn closed_channel_prefix_early_decision_and_lost_reply_survive_reopen() -> Resul
     let b_home = dir.path().join("channel-b");
     let mut publisher = a.owner(&a_home, true)?;
     let mut reader = b.owner(&b_home, true)?;
-    channel_layout(&mut publisher)?;
-    channel_layout(&mut reader)?;
+    for owner in [&mut publisher, &mut reader] {
+        if reactions {
+            revision_layout(owner)?;
+            reading_room_layout(owner)?;
+            let layout = owner.repository.replies_layout()?;
+            let token = [242; 32];
+            owner.repository.account_commit(layout.generation, token, db::AccountOperation::InitializeReplies(store::GroupsUpgrade {
+                source_generation: layout.generation, source_digest: layout.digest, token,
+            }), &mut || Ok(()))?;
+            let layout = owner.repository.reactions_layout()?;
+            let token = [243; 32];
+            owner.repository.account_commit(layout.generation, token, db::AccountOperation::InitializeReactions(store::GroupsUpgrade {
+                source_generation: layout.generation, source_digest: layout.digest, token,
+            }), &mut || Ok(()))?;
+        } else {
+            channel_layout(owner)?;
+        }
+    }
     let id = [210; 32];
     let alice = peer(&a.credential()?);
     let bob = peer(&b.credential()?);
@@ -2795,11 +2821,11 @@ fn closed_channel_prefix_early_decision_and_lost_reply_survive_reopen() -> Resul
             .is_err()
     );
     let cursor = reader
-        .channel_outgoing_for(&record(&reader, id)?, alice, now()?)?
+        .channel_outgoing_for(&record(&reader, id)?, alice, now()?, None)?
         .context("No cursor")?;
     publisher.group_ingest_from(bob, cursor)?;
     let prefix = publisher
-        .channel_outgoing_for(&record(&publisher, id)?, bob, now()?)?
+        .channel_outgoing_for(&record(&publisher, id)?, bob, now()?, None)?
         .context("No prefix")?;
     assert!(matches!(prefix.data.payload, Payload::ChannelPrefix(_)));
     reader.group_ingest_from(alice, prefix)?;
@@ -2833,6 +2859,13 @@ fn closed_channel_prefix_early_decision_and_lost_reply_survive_reopen() -> Resul
     assert!(
         matches!(stored.data.payload, Payload::Receipt { wire_id, delivery: Delivery::Stored } if wire_id == wire)
     );
+    if reactions {
+        prior_head_reader_reactions(&mut publisher, &mut reader, id, parent, event, alice, bob)?;
+        drop(publisher);
+        drop(reader);
+        println!("REACTION_CHANNEL_LOCAL_OWNERS_DROPPED");
+        return Ok(());
+    }
     let before_skip = reader
         .repository
         .group_secrets(id)?
@@ -2902,5 +2935,97 @@ fn closed_channel_prefix_early_decision_and_lost_reply_survive_reopen() -> Resul
         parent.epoch,
         head.epoch
     );
+    Ok(())
+}
+
+fn prior_head_reader_reactions(
+    publisher: &mut Owner2,
+    reader: &mut Owner2,
+    id: Id,
+    original_head: Head,
+    original: Id,
+    alice: Peer,
+    bob: Peer,
+) -> Result<()> {
+    use db::reactions::{self as state, ChannelChange, OwnSlot, RequestState, SetDesired};
+    use kilogram_protocol::{reactions_v1 as react, replies_v1 as reply};
+    let target = reply::Reference { scope: reply::Scope::Room { head: original_head },
+        event: original, version: reply::Version::OriginalText };
+    for (number, received) in [(1, true), (2, false)] {
+        let reader_record = record(reader, id)?;
+        let head = reader_record.head;
+        let current = reader.repository.revision_roster(id, head)?.context("Channel membership tag")?;
+        let domain = state::room_domain(&reader_record, &current)?;
+        let reader_leaf = reader_record.local.as_ref().context("Current reader leaf")?;
+        let publisher_leaf = reader_record.roster.iter().find(|leaf| leaf.data.peer == alice)
+            .context("Current publisher leaf")?;
+        let slot = OwnSlot { domain, actor: state::room_actor(reader_leaf)?, target };
+        let request = [239 + number; 16];
+        let intent = react::Intent { target, position: react::Position::Channel { sequence: 1 },
+            audience: domain.audience()?, choice: Some(if received { react::Choice::Heart } else { react::Choice::Like }) };
+        let command = SetDesired { slot, request, intent,
+            expected: reader.repository.reaction_desired(slot)?.map_or(0, |row| row.revision) };
+        let generation = reader.repository.generation();
+        reader.repository.account_commit(generation, [235 + number; 32],
+            db::AccountOperation::ReactionIntent(command), &mut || Ok(()))?;
+        let step = reader.repository.reaction_next_step(domain, slot.actor)?;
+        let signed = Signed::new(&reader.group_signer(id)?, react::CHANNEL_EVENT,
+            react::ChannelEvent { channel: id, head, reader: reader_leaf.data.id,
+                publisher: publisher_leaf.data.id, request, body: react::Body { step, intent } },
+            react::MAX_APPLICATION)?;
+        let event = react::ChannelEvent::id(&signed)?;
+        let work = reader.group_protect(id)?;
+        let ciphertext = work.encrypt_reaction(reader_leaf, head, &signed)?;
+        let packet = reader.group_packet(id, head, alice.device, Payload::ChannelReaction { event, step, ciphertext })?;
+        let wire_id = group::frame_id(&packet)?;
+        let mut change = Change::edit(reader_record)?;
+        change.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
+        change.channel.reaction = Some(ChannelChange::Enqueue { event: signed, wire_id });
+        change.queue(packet.clone(), &[alice], None, false)?;
+        reader.save_group(change)?;
+        assert_eq!(reader.repository.reaction_request(request)?.context("Reader original")?.state,
+            RequestState::Materialized(event));
+        if received {
+            let lost = publisher.group_ingest_from(bob, packet)?.context("Lost exact receipt")?;
+            assert!(matches!(lost.data.payload, Payload::ReactionReceipt(receipt)
+                if receipt.event == event && receipt.request == request && receipt.wire_id == wire_id
+                    && receipt.effect == Some(react::Effect::Applied)));
+        }
+        let old = record(publisher, id)?;
+        assert_eq!(old.head, head);
+        let work = publisher.group_protect(id)?;
+        let local = old.local.as_ref().context("Rollover publisher leaf")?;
+        let (next, commit) = work.rotate(local, head, &old.roster)?;
+        let rollover = Signed::new(&publisher.group_signer(id)?, channel::ADVANCE,
+            group::Transition { group: id, parent: head, head: next, previous_roster: old.roster.clone(),
+                roster: old.roster.clone(), commit: group::Limited::new(commit)?, change: group::Change::ChannelRotate },
+            group::MAX_CONTROL)?;
+        let mut change = Change::edit(old)?;
+        publisher.seal_channel_epoch(&mut change, &group::Decision::Commit(rollover.clone()))?;
+        publisher.install_group_epoch(&mut change, &rollover.data)?;
+        publisher.retain_group_transition(&mut change, rollover.clone())?;
+        change.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
+        publisher.save_group(change)?;
+        let prefix = publisher.repository.channel_epoch(id, head)?.prefix.context("Published prefix")?;
+        reader.group_ingest_from(alice, publisher.group_packet(id, head, bob.device, Payload::ChannelPrefix(prefix))?)?;
+        reader.group_ingest_from(alice, publisher.group_packet(id, head, [0; 32], Payload::Advance(rollover))?)?;
+        assert_eq!(record(reader, id)?.head, next);
+        publisher.recover()?;
+        reader.recover()?;
+        let before = publisher.repository.group_secrets(id)?.context("Rollover state before exact readback")?;
+        let status = reader.group_packet(id, head, alice.device, Payload::ChannelReactionStatus { event, wire_id, request })?;
+        let answer = publisher.group_ingest_from(bob, status)?.context("Prior Head receipt or absence")?;
+        assert!(matches!(answer.data.payload, Payload::ReactionReceipt(receipt)
+            if receipt.event == event && receipt.wire_id == wire_id && receipt.request == request
+                && if received { receipt.delivery == Delivery::Stored && receipt.effect == Some(react::Effect::Applied) }
+                   else { receipt.delivery == Delivery::EpochChanged && receipt.effect.is_none() }));
+        assert_eq!(publisher.repository.group_secrets(id)?.context("Rollover state after exact readback")?.as_slice(),
+            before.as_slice());
+        reader.group_ingest_from(alice, answer)?;
+        let outcome = reader.repository.reaction_request(request)?.context("Exact old reaction result")?;
+        assert_eq!(outcome.state, if received { RequestState::Delivered(event) } else { RequestState::RetiredOriginal(event) });
+        println!("REACTION_CHANNEL_PRIOR_HEAD original={} reaction={} wire={} received={received} step={step} exact_readback=true",
+            hex(&original), hex(&event), hex(&wire_id));
+    }
     Ok(())
 }

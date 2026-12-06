@@ -67,6 +67,7 @@ pub enum CreditAction {
     },
     QueueRevision { context: u8, sequence: u64, id: Id, body: HistoryRevision },
     QueueReply { context: u8, sequence: u64, id: Id, body: HistoryReply },
+    QueueReaction { context: u8, sequence: u64, id: Id, body: HistoryReaction },
 }
 impl CreditAction {
     pub(super) fn input_bound(&self) -> Result<usize> {
@@ -85,6 +86,7 @@ impl CreditAction {
             }
             Self::QueueRevision { body, .. } => body.as_bytes().len(),
             Self::QueueReply { body, .. } => body.as_bytes().len(),
+            Self::QueueReaction { body, .. } => body.as_bytes().len(),
             Self::Pending { body, .. } => {
                 if body.len() > 16 * 1024 {
                     return Err(Error::Bound("pending input"));
@@ -684,6 +686,10 @@ pub(super) fn apply<
             if !w.root.layout.replies() { return Err(Error::UnsupportedRuntimeProfile); }
             write_queue_ticket(w, c, sequence, id, body.as_bytes().to_vec())?;
         }
+        CreditAction::QueueReaction { context: c, sequence, id, body } => {
+            if !w.root.layout.reactions() { return Err(Error::UnsupportedRuntimeProfile); }
+            write_queue_ticket(w, c, sequence, id, body.as_bytes().to_vec())?;
+        }
         CreditAction::Grant {
             context: c,
             id,
@@ -816,10 +822,11 @@ pub(super) fn apply<
             let bytes = w
                 .get(Key::hash(c, Namespace::Projection, event)?)?
                 .ok_or(Error::Integrity("materialized projection missing"))?;
-            let (projection, revision, reply) = ProjectionValue::decode_fields(&bytes)?;
-            let prepared_body = match (revision.as_ref(), reply.as_ref()) {
-                (Some(revision), _) => revision.as_bytes(),
-                (_, Some(reply)) => reply.as_bytes(),
+            let (projection, revision, reply, reaction) = ProjectionValue::decode_fields(&bytes)?;
+            let prepared_body = match (revision.as_ref(), reply.as_ref(), reaction.as_ref()) {
+                (_, _, Some(reaction)) => reaction.as_bytes(),
+                (Some(revision), _, _) => revision.as_bytes(),
+                (_, Some(reply), _) => reply.as_bytes(),
                 _ => projection.body_bytes(),
             };
             if prepared_body != queued.body {

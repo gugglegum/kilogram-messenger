@@ -292,6 +292,10 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             .map(|copy| copy.scope.group))
     }
 
+    pub(super) fn reaction_group_file(&mut self, id: Id, event: Id) -> Result<Option<FileRecord>> {
+        self.get(file_key(id, event)?)?.map(decode).transpose()
+    }
+
     pub(super) fn remove_group_file_history(&mut self, id: Id, event: Id) -> Result<()> {
         let destination = file_key(id, event)?;
         if self.get(destination)?.is_some() {

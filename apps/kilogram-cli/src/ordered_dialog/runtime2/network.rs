@@ -252,7 +252,10 @@ impl Owner2 {
                     {
                         ensure!(super::group_transfer::supports_replies(&lease.connection), "Reply replay requires negotiated support");
                         self.current_reply_support(&snapshot, &current)?;
-                        break;
+                    }
+                    if event.core().kind == kilogram_protocol::reactions_v1::DIRECT_KIND {
+                        ensure!(super::group_transfer::supports_reactions(&lease.connection), "Reaction replay requires negotiated support");
+                        self.current_reaction_support(&snapshot, &current)?;
                     }
                 }
             }
@@ -685,6 +688,9 @@ impl Owner2 {
         for r in &receipts {
             let parsed = wire::ParsedReceipt2::parse(&r.raw)?;
             let id = parsed.fields().receiver_auth;
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            eprintln!("ack_trace_selected c={c} queried={} n={} event={} receipt={}",
+                query.is_some(), parsed.fields().n, hex(&parsed.fields().event), hex(&parsed.id()));
             records
                 .entry(id)
                 .or_insert(self.repository.authority(c, id)?);
@@ -751,6 +757,10 @@ impl Owner2 {
         let references = self.window.reserve(c, count)?;
         let debt = self.repository.debt_page(c, 1, count)?;
         ensure!(debt.len() == count, "debt page cardinality");
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        for item in &debt {
+            eprintln!("ack_trace_query c={c} n={} event={}", item.ordinal, hex(&item.id));
+        }
         let mut body = scope(&selected)?;
         body.extend([
             u(u64::from(s.head.role)),

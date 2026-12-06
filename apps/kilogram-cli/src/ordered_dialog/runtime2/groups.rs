@@ -15,6 +15,7 @@ mod files;
 mod channels;
 mod revisions;
 mod replies;
+mod reactions;
 mod scoped;
 
 #[cfg_attr(test, derive(Clone))]

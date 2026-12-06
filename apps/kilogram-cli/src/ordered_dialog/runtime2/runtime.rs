@@ -271,6 +271,10 @@ async fn rpc(connection: &Connection, dispatch: Dispatch2) -> Result<wire::Parse
         write_data_prefix(connection, &mut send).await?;
         transport::write(&mut send, &dispatch.frame).await?;
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        if !evidence.is_empty() {
+            eprintln!("ack_trace_written c={} ids={:?}", dispatch.c, evidence.iter().map(|id| hex(id)).collect::<Vec<_>>());
+        }
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
         if dispatch.frame.body().kind() == wire::FrameKind::Ready {
             eprintln!("ack_trace_ready_written c={}", dispatch.c);
         }
@@ -405,7 +409,7 @@ async fn admit_a(
         handle.call(move |owner| dial_peer(owner, c)).await?;
     let deadline = hint_deadline.map_or(deadline, |end| deadline.min(end));
     handle.diagnostics.stage(c, DialStage::Connect);
-    let (enable_files, fenced, enable_groups, enable_group_files, enable_channels, enable_revisions, revision_required, enable_replies) = handle.call(move |owner| {
+    let (enable_files, fenced, enable_groups, enable_group_files, enable_channels, enable_revisions, revision_required, enable_replies, enable_reactions) = handle.call(move |owner| {
         let groups = owner.repository.groups_layout().is_ok_and(|layout| layout.upgrade.is_some());
         let files = owner.files.is_some();
         let group_files = files && groups && c % 2 == 0
@@ -415,12 +419,25 @@ async fn admit_a(
         let revision_required = owner.repository.revisions_required(db::revisions::Location::Contact(c), [0; 32])?;
         ensure!(!revision_required || revisions, "Message revisions profile is not Ready");
         let replies = owner.repository.replies_layout()?.upgrade.is_some();
-        Ok((files, owner.repository.file_feature_id(c)?.is_some(), groups && c % 2 == 0, group_files, channels, revisions, revision_required, replies))
+        let reactions = owner.repository.reactions_layout()?.upgrade.is_some();
+        Ok((files, owner.repository.file_feature_id(c)?.is_some(), groups && c % 2 == 0, group_files, channels, revisions, revision_required, replies, reactions))
     }).await?;
     let connection = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline.min(Instant::now() + Duration::from_secs(15))),
         async {
             let scoped = db::scoped_context_index(c).is_some();
+            if enable_reactions {
+                let protocol = if scoped {
+                    kilogram_protocol::reactions_v1::SCOPED_ALPN
+                } else {
+                    kilogram_protocol::reactions_v1::ALPN
+                };
+                match endpoint.connect(remote.clone(), protocol).await {
+                    Ok(connection) => return Ok(connection),
+                    Err(error) if unsupported_files_alpn(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
             if enable_replies {
                 let protocol = if scoped { kilogram_protocol::replies_v1::SCOPED_ALPN } else { kilogram_protocol::replies_v1::ALPN };
                 match endpoint.connect(remote.clone(), protocol).await {
@@ -576,6 +593,9 @@ async fn admit_b(
             ensure!(group_transfer::supports_files(&conn) || owner.repository.file_feature_id(c)?.is_none(), "File-enabled context requires its negotiated ALPN");
             if group_transfer::supports_replies(&conn) {
                 ensure!(owner.repository.replies_layout()?.upgrade.is_some(), "Replies profile is not Ready");
+            }
+            if group_transfer::supports_reactions(&conn) {
+                ensure!(owner.repository.reactions_layout()?.upgrade.is_some(), "Reactions profile is not Ready");
             }
             let revisions = group_transfer::supports_revisions(&conn);
             if revisions {
@@ -827,13 +847,18 @@ async fn take_ack(handle: &Handle2, c: u8, body: Value) -> Result<bool> {
     let records = Arc::new(records);
     for raw in items {
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
-        let receipt = wire::ParsedReceipt2::parse(&raw)?;
+        let (ordinal, receipt_id) = {
+            let receipt = wire::ParsedReceipt2::parse(&raw)?;
+            (receipt.fields().n, receipt.id())
+        };
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
-        eprintln!("ack_trace_apply c={c} n={} receipt={}", receipt.fields().n, hex(&receipt.id()));
+        eprintln!("ack_trace_apply c={c} n={ordinal} receipt={}", hex(&receipt_id));
         let records = records.clone();
         handle
             .call(move |owner| owner.acknowledge(c, raw, &records))
             .await?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        eprintln!("ack_trace_committed c={c} n={ordinal} receipt={}", hex(&receipt_id));
     }
     Ok(active)
 }
@@ -1015,6 +1040,18 @@ async fn data_round_a(
                 "Complete confirmation"
             );
         }
+        wire::FrameKind::ReactionStatusQuery => {
+            let request = reply.request();
+            let owned = link.clone();
+            let query = reply.body().value().clone();
+            let response = handle.call(move |owner| owner.direct_reaction_status(&owned, &query)).await?;
+            let frame = sign(handle, link, wire::FrameKind::ReactionStatusReply, response.clone(), request).await?;
+            let echoed = rpc(connection, frame).await?;
+            verify(handle, link, &echoed).await?;
+            ensure!(echoed.request() == request && echoed.body().kind() == wire::FrameKind::ReactionStatusReply
+                && echoed.body().value() == &response, "Reaction status reply confirmation");
+            active = true;
+        }
         _ => anyhow::bail!("Head response kind"),
     }
     let request = shared_admin::random()?;
@@ -1060,6 +1097,19 @@ async fn data_round_a(
         );
         take_ack(handle, c, reply.body().value().clone()).await?;
     }
+    let owned = link.clone();
+    if let Some(query) = handle.call(move |owner| owner.direct_reaction_status_query(&owned)).await? {
+        let request = shared_admin::random()?;
+        let dispatch = sign(handle, link, wire::FrameKind::ReactionStatusQuery, query.clone(), request).await?;
+        let reply = rpc(connection, dispatch).await?;
+        verify(handle, link, &reply).await?;
+        ensure!(reply.request() == request && reply.body().kind() == wire::FrameKind::ReactionStatusReply,
+            "Reaction status reply kind");
+        let received = reply.body().value().clone();
+        let owned = link.clone();
+        handle.call(move |owner| owner.accept_direct_reaction_status(&owned, &query, &received)).await?;
+        active = true;
+    }
     Ok(active)
 }
 type PendingDelivery2 = ([u8; 16], Vec<Id>, Vec<Id>, window::RefPermit2, Instant);
@@ -1070,6 +1120,7 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
     let mut live_cursor = 1;
     let mut send_live = true;
     let mut pending_delivery: Option<PendingDelivery2> = None;
+    let mut pending_reaction_status = None;
     loop {
         tokio::time::timeout(Duration::from_secs(15), async {
             let (mut send, frame) = if let Some(data) = &mut data {
@@ -1200,10 +1251,13 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
                             pending = Some(plan);
                             (wire::FrameKind::PrefixReq, body)
                         } else {
-                            (
-                                wire::FrameKind::Head,
-                                handle.call(move |owner| owner.head_body(c)).await?,
-                            )
+                            let owned = link.clone();
+                            if let Some(query) = handle.call(move |owner| owner.direct_reaction_status_query(&owned)).await? {
+                                pending_reaction_status = Some((request, query.clone()));
+                                (wire::FrameKind::ReactionStatusQuery, query)
+                            } else {
+                                (wire::FrameKind::Head, handle.call(move |owner| owner.head_body(c)).await?)
+                            }
                         }
                     }
                 }
@@ -1262,6 +1316,19 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
                         .await?;
                     (wire::FrameKind::AckBatch, response)
                 }
+                wire::FrameKind::ReactionStatusQuery => {
+                    let owned = link.clone();
+                    let response = handle.call(move |owner| owner.direct_reaction_status(&owned, &body)).await?;
+                    (wire::FrameKind::ReactionStatusReply, response)
+                }
+                wire::FrameKind::ReactionStatusReply => {
+                    let (expected, query) = pending_reaction_status.take().context("Reaction status was not requested")?;
+                    ensure!(expected == request, "Reaction status turn differs");
+                    let received = body.clone();
+                    let owned = link.clone();
+                    handle.call(move |owner| owner.accept_direct_reaction_status(&owned, &query, &received)).await?;
+                    (wire::FrameKind::ReactionStatusReply, body)
+                }
                 _ => anyhow::bail!("UnsupportedOperation"),
             };
             let link_owned = link.clone();
@@ -1279,6 +1346,10 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
             dispatch.check(connection)?;
             write_data_prefix(connection, &mut send).await?;
             transport::write(&mut send, &dispatch.frame).await?;
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            if !evidence.is_empty() {
+                eprintln!("ack_trace_written c={c} ids={:?}", evidence.iter().map(|id| hex(id)).collect::<Vec<_>>());
+            }
             if let Some(progress) = ack_progress {
                 handle
                     .call(move |owner| owner.ack_progress(c, progress))

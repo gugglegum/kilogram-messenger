@@ -32,6 +32,8 @@ pub struct HistoryReadable2 {
     pub revision: Option<HistoryRevision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply: Option<HistoryReply>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<kilogram_protocol::reactions_v1::Body>,
 }
 #[derive(Clone, Serialize)]
 pub enum HistoryProtocol2Operation {
@@ -638,7 +640,7 @@ impl<
                 op,
                 HistoryOperation::QueueAccept { .. } | HistoryOperation::QueueAttachment { .. }
                     | HistoryOperation::QueueRevision { .. } | HistoryOperation::QueueReply { .. }
-                    | HistoryOperation::QueueReplyRevision { .. } | HistoryOperation::RepairCredit(_)
+                    | HistoryOperation::QueueReplyRevision { .. } | HistoryOperation::QueueReaction { .. } | HistoryOperation::RepairCredit(_)
             )
         {
             return Err(Error::Bound("protocol2 managed writer required"));
@@ -739,7 +741,7 @@ impl<
             let e = read_event2(&row.source)?;
             self.proto_source(c, e.id, heads)?;
             let raw = self.hrequired(Key::hash(c, Namespace::Event, e.id)?)?;
-            let (projection, revision, reply) = ProjectionValue::decode_fields(&self.hrequired(Key::hash(
+            let (projection, revision, reply, reaction) = ProjectionValue::decode_fields(&self.hrequired(Key::hash(
                 c,
                 Namespace::Projection,
                 e.id,
@@ -750,6 +752,7 @@ impl<
                 || projection.attachment != row.attachment
                 || revision != row.revision
                 || reply != row.reply
+                || reaction != row.reaction.as_ref().map(|body| HistoryReaction::from_intent(&body.intent)).transpose()?
                 || final_ref != row.readable_author_ref
             {
                 return Err(Error::Integrity("protocol2 retry source/projection/F"));
@@ -965,6 +968,8 @@ impl<
                 || e.kind == 4 && !self.root.layout.supports_attachments()
                 || kilogram_protocol::replies_v1::is_revision_kind(e.kind) != row.revision.is_some()
                 || row.revision.is_some() && !self.root.layout.supports_revisions()
+                || (e.kind == kilogram_protocol::reactions_v1::DIRECT_KIND) != row.reaction.is_some()
+                || row.reaction.is_some() && !self.root.layout.reactions()
                 || (e.kind == kilogram_protocol::replies_v1::DIRECT_KIND) != row.reply.is_some()
                 || matches!(e.kind, kilogram_protocol::replies_v1::DIRECT_KIND | kilogram_protocol::replies_v1::DIRECT_REVISION_KIND)
                     && !self.root.layout.replies()
@@ -1169,6 +1174,7 @@ impl<
                 attachment: row.attachment,
                 revision: row.revision,
                 reply: row.reply,
+                reaction: row.reaction.as_ref().map(|body| HistoryReaction::from_intent(&body.intent)).transpose()?,
             });
             links.push((
                 e.id,

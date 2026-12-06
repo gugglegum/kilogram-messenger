@@ -29,11 +29,19 @@ pub use revisions::{RevisionAction, RevisionSelection, VersionPage};
 pub(super) use revisions::RevisionCommand;
 #[path = "desktop/reading.rs"]
 mod reading;
+#[path = "desktop/reactions.rs"]
+mod reactions;
 #[path = "desktop/replies.rs"]
 mod replies;
 pub use replies::{ReplyAction, ReplyCard, ReplyResult, ReplyTargetRow};
+pub use reactions::ReactionView;
+#[cfg(test)]
+pub(crate) use reactions::assert_delayed_reaction_summary;
+pub(in crate::peer_chat) use reactions::{ReactionKey, ReactionWork};
 #[cfg(all(debug_assertions, feature = "verification-scoped-fixture"))]
 pub use replies::ReplyTestPort;
+#[cfg(all(debug_assertions, feature = "verification-scoped-fixture"))]
+pub use reactions::ReactionTestPort;
 pub use reading::{ReadingPage, ReadingRoomProjection, ReadingSelection, ReadingView};
 pub(super) use reading::ReadingWork;
 #[path = "desktop/search.rs"]
@@ -57,6 +65,7 @@ pub(in crate::peer_chat) struct Port {
     revisions: Mutex<revisions::RevisionPort>,
     reading: Mutex<reading::ReadingPort>,
     replies: Mutex<replies::ReplyPort>,
+    reactions: Mutex<reactions::ReactionPort>,
     search: Mutex<search::SearchPort>,
 }
 struct State {
@@ -141,6 +150,7 @@ impl Port {
             revisions: Mutex::new(revisions::RevisionPort::default()),
             reading: Mutex::new(reading::ReadingPort::default()),
             replies: Mutex::new(replies::ReplyPort::default()),
+            reactions: Mutex::new(reactions::ReactionPort::default()),
             search: Mutex::new(search::SearchPort::default()),
             state: Mutex::new(State {
                 next: 0,

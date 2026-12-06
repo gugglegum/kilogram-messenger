@@ -139,7 +139,11 @@ pub fn parse_expected(value: &Value) -> Result<Expected> {
     })
 }
 pub fn is_user_event(kind: u8) -> bool {
-    matches!(kind, 3 | FILE_KIND | revisions::DIRECT_KIND | replies::DIRECT_KIND | replies::DIRECT_REVISION_KIND)
+    matches!(kind, 3 | FILE_KIND | revisions::DIRECT_KIND | replies::DIRECT_KIND | replies::DIRECT_REVISION_KIND | crate::reactions_v1::DIRECT_KIND)
+}
+
+pub fn is_visible_original(kind: u8) -> bool {
+    matches!(kind, 3 | FILE_KIND | replies::DIRECT_KIND)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -184,7 +188,7 @@ impl Core2 {
         require(
             f[0].uint()? == 2
                 && f[5].uint()? <= 1
-                && (1..=u64::from(replies::DIRECT_REVISION_KIND)).contains(&f[9].uint()?),
+                && (1..=u64::from(crate::reactions_v1::DIRECT_KIND)).contains(&f[9].uint()?),
             "Core version/role/kind",
         )?;
         let sid = f[4].bytes()?;
@@ -468,6 +472,13 @@ fn validate_payload(core: &Core2, payload: &Value) -> Result<()> {
             require(
                 reply.target.scope == (replies::Scope::Direct { dialog: core.d, epoch: core.e }),
                 "reply scope",
+            )?;
+        }
+        crate::reactions_v1::DIRECT_KIND => {
+            let reaction = crate::reactions_v1::Body::parse(payload)?;
+            require(
+                matches!(reaction.intent.target.scope, replies::Scope::Direct { .. }),
+                "reaction target type",
             )?;
         }
         revisions::DIRECT_KIND | replies::DIRECT_REVISION_KIND => {

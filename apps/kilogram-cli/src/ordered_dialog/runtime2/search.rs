@@ -365,7 +365,7 @@ impl Owner2 {
         );
         let event = position.event;
         match row.event {
-            Application::Revision(_) | Application::ReplyRevision(_) => Ok(None),
+            Application::Revision(_) | Application::ReplyRevision(_) | Application::Reaction(_) => Ok(None),
             Application::Text(text) => {
                 let version = self.group_version_projection(record, event, false)?;
                 projected_hit(event, &text.data.text, needle, &version)

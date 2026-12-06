@@ -881,6 +881,7 @@ impl Owner2 {
         record: &Record,
         target: Peer,
         wall: u64,
+        reaction_context: Option<u8>,
     ) -> Result<Option<Packet>> {
         let id = record.id();
         let own = self.group_self_for(record)?;
@@ -889,8 +890,29 @@ impl Owner2 {
             if target != publisher {
                 return Ok(None);
             }
+            let turn = reaction_context.map_or(0, |context| self.group_cursor[context_index(context)]);
+            if turn % 4 == 1
+                && self.repository.reactions_layout()?.upgrade.is_some()
+                && let (_, Some(previous)) = self.repository.channel_reaction_pending(id)?
+            {
+                let tag = self.repository.revision_roster(id, record.head)?;
+                if tag.as_ref().is_some_and(|tag| db::reactions::room_domain(record, tag).ok() == Some(previous.domain)) {
+                    return Ok(Some(self.group_packet(id, previous.head, target.device, Payload::ChannelReactionStatus {
+                        event: previous.event, wire_id: previous.wire_id, request: previous.request,
+                    })?));
+                }
+            }
             if let Some(debt) = record.debts.iter().find(|debt| debt.target == target) {
-                return Ok(Some(self.repository.group_packet(id, debt.wire_id)?));
+                let packet = self.repository.group_packet(id, debt.wire_id)?;
+                if !matches!(packet.data.payload, Payload::ChannelReaction { .. }) {
+                    return Ok(Some(packet));
+                }
+                if let Some(context) = reaction_context && turn % 4 != 0
+                    && self.room_reaction_route(context, &packet.data.payload)?
+                    && self.reaction_retry_allowed(context, id, debt, wall)
+                {
+                    return Ok(Some(packet));
+                }
             }
             if record.phase != Phase::Active
                 && !(record.phase == Phase::Closed && record.closure.is_some())

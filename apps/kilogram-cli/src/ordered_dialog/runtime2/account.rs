@@ -308,14 +308,15 @@ async fn network(
         tokio::select! {biased;_=stop.wait_for(|v|*v)=>return Ok(()),_=changed.changed()=>{}}
     }
     let mut last = None;
-    let (files, group_files, channels, revisions, scoped, replies) = handle.call(|owner| {
+    let (files, group_files, channels, revisions, scoped, replies, reactions) = handle.call(|owner| {
         let files = owner.files.is_some();
         let group_files = files && owner.repository.group_files_layout().is_ok_and(|layout| layout.upgrade.is_some());
         let channels = owner.repository.channels_layout().is_ok_and(|layout| layout.upgrade.is_some());
         let revisions = owner.repository.revisions_layout().is_ok_and(|layout| layout.upgrade.is_some());
         let scoped = owner.repository.scoped_identity_layout().is_ok_and(|layout| layout.upgrade.is_some());
         let replies = owner.repository.replies_layout()?.upgrade.is_some();
-        Ok((files, group_files, channels, revisions, scoped, replies))
+        let reactions = owner.repository.reactions_layout()?.upgrade.is_some();
+        Ok((files, group_files, channels, revisions, scoped, replies, reactions))
     }).await?;
     let endpoint = loop {
         let bound = tokio::select! {biased;_=stop.wait_for(|v|*v)=>return Ok(()),bound=kilogram_transport_iroh::ordered2::bind_account_revisions(&route, files, group_files, channels, revisions)=>bound};
@@ -349,7 +350,7 @@ async fn network(
         stop.clone(),
     );
     if scoped {
-        kilogram_transport_iroh::ordered2::enable_scoped_identity(&endpoint, files, group_files, channels, revisions, replies);
+        kilogram_transport_iroh::ordered2::enable_scoped_identity(&endpoint, files, group_files, channels, revisions, replies, reactions);
     }
     let mut started = [false; MAX_CONTEXTS];
     let result=async{

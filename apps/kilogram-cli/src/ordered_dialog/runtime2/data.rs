@@ -1,6 +1,6 @@
 use super::*;
 use kilogram_protocol::attachments_v1::{FILE_KIND, FileEvent1, FileScope};
-use kilogram_protocol::replies_v1 as replies;
+use kilogram_protocol::{reactions_v1 as reactions, replies_v1 as replies};
 use kilogram_protocol::revisions_v1 as revisions;
 use kilogram_ratchet::ordered_v2::{self as guard, Seen, SeenObservation};
 use native::Native2;
@@ -131,10 +131,20 @@ impl Owner2 {
         } = input;
         let g = private.guard()?;
         let n = g.own().next;
+        let reaction = if let db::HistoryBody::Reaction(intent) = &body {
+            let domain = self.direct_reaction_domain(s)?;
+            Some(reactions::Body {
+                step: self.repository.reaction_next_step(domain, credential.cert_ref())?,
+                intent: intent.intent()?,
+            })
+        } else {
+            None
+        };
         let (kind, text, attachment, revision, reply) = match body {
             db::HistoryBody::Text(text) => (3, text, None, None, None),
             db::HistoryBody::File(file) => (FILE_KIND, String::new(), Some(file), None, None),
             db::HistoryBody::Revision(revision) => (revisions::DIRECT_KIND, String::new(), None, Some(revision), None),
+            db::HistoryBody::Reaction(_) => (reactions::DIRECT_KIND, String::new(), None, None, None),
             db::HistoryBody::Reply(reply) => (replies::DIRECT_KIND, String::new(), None, None, Some(reply)),
             db::HistoryBody::ReplyRevision(revision) => (replies::DIRECT_REVISION_KIND, String::new(), None, Some(revision), None),
         };
@@ -202,6 +212,7 @@ impl Owner2 {
                 (*file.payload()).clone()
             }
             revisions::DIRECT_KIND | replies::DIRECT_REVISION_KIND => a([b(revision.as_ref().context("missing revision body")?.as_bytes())]),
+            reactions::DIRECT_KIND => reaction.context("missing reaction body")?.value()?,
             replies::DIRECT_KIND => reply.as_ref().context("missing reply body")?.reply()?.value()?,
             _ => a([b(text.as_bytes())]),
         });
@@ -274,6 +285,7 @@ impl Owner2 {
                 attachment,
                 revision,
                 reply,
+                reaction,
             },
         ))
     }
@@ -285,7 +297,7 @@ impl Owner2 {
         selected: &wire::StaticSelection2,
         chosen: &db::RuntimeSelection,
         verified: &wire::VerifiedEvent2,
-    ) -> Result<db::HistoryBody> {
+    ) -> Result<(db::HistoryBody, Option<reactions::Body>)> {
         let _timing = timing::span(timing::Metric::TrialReceive);
         let event = verified.event();
         let meta = event.meta();
@@ -332,7 +344,11 @@ impl Owner2 {
         });
         hooks::after_native_trial(c, self.trial_number())?;
         let payload = verified.verify_inner(&plain)?;
-        let body = if meta.kind == FILE_KIND {
+        let reaction = (meta.kind == reactions::DIRECT_KIND)
+            .then(|| reactions::Body::parse(payload.value())).transpose()?;
+        let body = if let Some(reaction) = reaction {
+            db::HistoryBody::Reaction(db::HistoryReaction::from_intent(&reaction.intent)?)
+        } else if meta.kind == FILE_KIND {
             let file = FileEvent1::parse_payload(payload.value(), s.head.context)?;
             check_file_scope(s, &file, meta.role)?;
             self.verify_file_event(s, &file)?;
@@ -377,7 +393,7 @@ impl Owner2 {
         };
         private.guard_mut()?.apply(step, &meta, event.id(), seen)?;
         self.record_trial(event, seen)?;
-        Ok(body)
+        Ok((body, reaction))
     }
     pub fn queue(
         &mut self,
@@ -439,7 +455,7 @@ impl Owner2 {
         ensure!(context_index(c) < MAX_CONTEXTS, "context slot");
         // Root counters are authenticated, generation-coherent and checked for
         // poison. An empty turn has no trial/dispatch needing policy authority.
-        if self.repository.counts(c)?.queued == 0 {
+        if self.repository.counts(c)?.queued == 0 && !self.queue_next_direct_reaction(c)? {
             return Ok(false);
         }
         let _active_timing = timing::span(timing::Metric::MaterializeActive);
@@ -454,10 +470,19 @@ impl Owner2 {
         let mut items = self.repository.queue(c, 0, count)?;
         ensure!(items.len() == count, "queue batch cardinality");
         if let Some(position) = items.iter().position(|item| matches!(item.body,
-            db::HistoryBody::Revision(_) | db::HistoryBody::ReplyRevision(_) | db::HistoryBody::Reply(_))) {
+            db::HistoryBody::Revision(_) | db::HistoryBody::ReplyRevision(_) | db::HistoryBody::Reply(_) | db::HistoryBody::Reaction(_))) {
             if position == 0 {
                 let item = &items[0];
                 match &item.body {
+                    db::HistoryBody::Reaction(body) => {
+                        if !self.matches_current_direct_reaction(c, &s, body.intent()?)? {
+                            self.commit(&s, db::RuntimeOperation::RetireReaction {
+                                context: c, fence: s.fence(now()?), request: item.request, sequence: item.sequence,
+                            }, Purpose2::Local, (0, 0))?;
+                            return Ok(true);
+                        }
+                        self.current_reaction_support(&s, &current)?;
+                    }
                     db::HistoryBody::Reply(reply) => {
                         if self.repository.direct_reply_target(c, reply.reply()?.target, true)?.is_none() {
                             self.commit(&s, db::RuntimeOperation::RetireReply {
@@ -607,6 +632,13 @@ impl Owner2 {
         );
         let selected = self.selected(&s)?;
         let event = wire::ParsedEvent2::parse(&raw)?;
+        if event.core().kind == reactions::DIRECT_KIND {
+            ensure!(event.raw().len() <= reactions::MAX_PACKET
+                && self.leases[context_index(c)].as_ref().is_some_and(|lease| {
+                    super::group_transfer::supports_reactions(&lease.connection)
+                }), "Reaction requires its negotiated ALPN and event bound");
+            self.current_reaction_support(&s, &current)?;
+        }
         if replies::is_revision_kind(event.core().kind) {
             ensure!(self.leases[context_index(c)].as_ref().is_some_and(|lease| {
                 super::group_transfer::supports_revisions(&lease.connection)
@@ -650,7 +682,7 @@ impl Owner2 {
             let frontier = self.repository.frontiers(c)?.next[usize::from(event.core().role)];
             ensure!(event.core().n == frontier, "File descriptor must reach the native frontier first");
             let mut private = self.native(c, &s)?;
-            ensure!(matches!(self.trial_receive(c, &s, &mut private, &selected, &s.selection, &verified)?, db::HistoryBody::File(_)),
+            ensure!(matches!(self.trial_receive(c, &s, &mut private, &selected, &s.selection, &verified)?.0, db::HistoryBody::File(_)),
                 "Invalid attachment payload");
         }
         let peer = &current.peers[usize::from(1 - s.head.role)];
@@ -738,7 +770,7 @@ impl Owner2 {
                 if missing {
                     break;
                 }
-                let body = match self.trial_receive(
+                let (body, reaction) = match self.trial_receive(
                     c,
                     &s,
                     &mut private,
@@ -782,6 +814,7 @@ impl Owner2 {
                 )?;
                 receipt.clone().verify(&verified, &selected, own)?;
                 let (text, attachment, revision, reply) = match body {
+                    db::HistoryBody::Reaction(_) => (String::new(), None, None, None),
                     db::HistoryBody::Text(text) => (text, None, None, None),
                     db::HistoryBody::File(file) => (String::new(), Some(file), None, None),
                     db::HistoryBody::Revision(revision) | db::HistoryBody::ReplyRevision(revision) => (String::new(), None, Some(revision), None),
@@ -796,6 +829,7 @@ impl Owner2 {
                     attachment,
                     revision,
                     reply,
+                    reaction,
                 });
                 events.push((event, private.guard()?.clone()));
             }

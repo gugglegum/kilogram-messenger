@@ -246,6 +246,8 @@ pub struct Owner2 {
     pub(super) test_lan_advertisement: Option<EndpointAddr>,
     #[cfg(test)]
     pub(super) test_revoke_lan_at_commit: bool,
+    #[cfg(test)]
+    pub(super) test_reaction_authority_read_failure: Option<(u8, &'static str)>,
     pub(super) discovery: Discovery2,
     pub(super) discovery_quota: DiscoveryQuota2,
     pub(super) publication_valid: Arc<AtomicBool>,
@@ -276,6 +278,10 @@ pub struct Owner2 {
     pub(super) needs_reopen: bool,
     pub(super) search: super::search::SearchState,
     pub(super) reply_preview: Option<super::replies::Preview>,
+    pub(super) reaction_captures: Vec<super::reactions::Capture>,
+    pub(super) expired_reaction_retries: std::collections::VecDeque<([Id; 3], Id)>,
+    pub(super) reaction_reclaim_cursor: Option<Id>,
+    pub(super) reaction_reclaim_due: u64,
     pending_commit: Option<(Id, (u64, u64))>,
     pub(super) exported: [Option<Id>; MAX_CONTEXTS],
     used_faults: std::collections::BTreeSet<String>,
@@ -411,6 +417,8 @@ impl Owner2 {
             test_lan_advertisement: None,
             #[cfg(test)]
             test_revoke_lan_at_commit: false,
+            #[cfg(test)]
+            test_reaction_authority_read_failure: None,
             window,
             resources: Arc::new(if material.contacts {
                 resources::Resources2::contacts()
@@ -430,6 +438,10 @@ impl Owner2 {
             needs_reopen: false,
             search: Default::default(),
             reply_preview: None,
+            reaction_captures: Vec::new(),
+            expired_reaction_retries: Default::default(),
+            reaction_reclaim_cursor: None,
+            reaction_reclaim_due: 0,
             pending_commit: None,
             exported: std::array::from_fn(|_| None),
             used_faults: std::collections::BTreeSet::new(),
@@ -744,6 +756,18 @@ impl Owner2 {
         } else {
             None
         };
+        let reaction_operation = match &op {
+            db::RuntimeOperation::QueueReaction { .. } => true,
+            db::RuntimeOperation::Materialize { rows, .. } | db::RuntimeOperation::Drain { rows, .. } => {
+                rows.iter().any(|row| row.reaction.is_some())
+            }
+            _ => false,
+        };
+        let reaction_deadline = if reaction_operation {
+            Some(self.current_reaction_support(s, verified.as_ref().context("Current reaction policy")?)?)
+        } else {
+            None
+        };
         let name = match &op {
             db::RuntimeOperation::InstallContext { .. } => "InstallContext",
             db::RuntimeOperation::PinAuthority { .. } => "PinAuthority",
@@ -762,6 +786,8 @@ impl Owner2 {
             db::RuntimeOperation::QueueReply { .. } => "QueueReply",
             db::RuntimeOperation::QueueReplyRevision { .. } => "QueueReplyRevision",
             db::RuntimeOperation::RetireReply { .. } => "RetireReply",
+            db::RuntimeOperation::QueueReaction { .. } => "QueueReaction",
+            db::RuntimeOperation::RetireReaction { .. } => "RetireReaction",
             db::RuntimeOperation::Materialize { .. } => "Materialize",
             db::RuntimeOperation::AcceptPending { .. } => "AcceptPending",
             db::RuntimeOperation::Drain { .. } => "Drain",
@@ -783,11 +809,11 @@ impl Owner2 {
             .flatten();
         let mut closed_pair = false;
         let committed_wall = op.captured_wall().unwrap_or(s.profile.wall_high_water);
-        let local_currentness_gate = (db::scoped_context_index(s.context_ordinal).is_some()
+        let local_currentness_gate = reaction_operation || (db::scoped_context_index(s.context_ordinal).is_some()
             && !is_import) || match &op {
             db::RuntimeOperation::QueueRevision { .. } | db::RuntimeOperation::RetireRevision { .. }
                 | db::RuntimeOperation::QueueReply { .. } | db::RuntimeOperation::QueueReplyRevision { .. }
-                | db::RuntimeOperation::RetireReply { .. } => true,
+                | db::RuntimeOperation::RetireReply { .. } | db::RuntimeOperation::QueueReaction { .. } | db::RuntimeOperation::RetireReaction { .. } => true,
             db::RuntimeOperation::Materialize { rows, .. } | db::RuntimeOperation::Drain { rows, .. } => {
                 rows.iter().any(|row| row.revision.is_some() || row.reply.is_some())
             }
@@ -801,6 +827,10 @@ impl Owner2 {
             if local_currentness_gate {
                 if self.stop.load(Ordering::Acquire) {
                     return Err(db::Error::PolicyRejected("OwnerStopped"));
+                }
+                #[cfg(test)]
+                if self.test_reaction_authority_read_failure == Some((s.context_ordinal, name)) {
+                    return Err(db::Error::PolicyRejected("AuthorityReadFailure"));
                 }
                 if hooks::load().map_or(true, |schedule| schedule.authority_read_failure) {
                     return Err(db::Error::PolicyRejected("AuthorityReadFailure"));
@@ -834,6 +864,9 @@ impl Owner2 {
                     .map_err(|_| db::Error::PolicyRejected("current policy/time"))?;
                 if reply_deadline.is_some_and(|expires| wall >= expires) {
                     return Err(db::Error::PolicyRejected("Reply permission expired"));
+                }
+                if reaction_deadline.is_some_and(|expires| wall >= expires) {
+                    return Err(db::Error::PolicyRejected("Reaction permission expired"));
                 }
                 if let Purpose2::DiscoveryLocator { expires } = purpose
                     && wall >= expires
@@ -961,6 +994,10 @@ impl Owner2 {
     pub(super) fn recover(&mut self) -> Result<()> {
         self.search.invalidate();
         self.reply_preview = None;
+        self.reaction_captures.clear();
+        self.expired_reaction_retries.clear();
+        self.reaction_reclaim_cursor = None;
+        self.reaction_reclaim_due = 0;
         self.publication_valid.store(false, Ordering::Release);
         self.invalidate();
         self.close_discovery_pair();

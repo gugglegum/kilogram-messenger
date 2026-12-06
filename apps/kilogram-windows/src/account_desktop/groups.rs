@@ -491,6 +491,10 @@ impl AccountDesktopApp {
                                                 &format!("Получатели текущего состава · {audience}"));
                                         }
                                 }
+                                reactions::show(ui, self.handle.as_ref(), &self.reading, &mut self.reactions,
+                                    reactions::surface(self.navigation_epoch, self.search.preview().map(|preview| preview.serial), None),
+                                    &row.id, replies::version(&row.id, row.file.is_some(), row.version.as_ref(), !row.waiting),
+                                    enabled && reply_actions, #[cfg(debug_assertions)] &mut self.qualification);
                                 if row.waiting { ui.small("Ждём предыдущие сообщения"); }
                                 for delivery in &row.delivery {
                                     let status = match delivery.state {

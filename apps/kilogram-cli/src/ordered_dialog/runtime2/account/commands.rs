@@ -44,12 +44,21 @@ enum Command {
     InitializeReading { token: String },
     RepliesLayout,
     InitializeReplies { token: String },
+    ReactionsLayout,
+    InitializeReactions { token: String },
     ReadingOverview { targets: Vec<db::reading::Target>, expanded: Option<db::reading::Target>,
         #[serde(default)] with_projection: bool },
     ReadingMark { operation: String, mark: db::reading::Mark },
     ReadingOpen { target: db::reading::Target, binding: u64, point: db::reading::Point,
         #[serde(default)] reply_projection: bool },
     ReplyCapture { target: db::reading::Target, event: String, version: kilogram_protocol::replies_v1::Version },
+    ReactionCapture {
+        target: db::reading::Target, binding: u64, event: String,
+        version: kilogram_protocol::replies_v1::Version, choice: Option<kilogram_protocol::reactions_v1::Choice>,
+    },
+    ReactionSubmit { capture: super::super::reactions::Capture },
+    ReactionReadback { command: db::reactions::SetDesired },
+    ReactionSummary { target: db::reading::Target, binding: u64, event: String, version: kilogram_protocol::replies_v1::Version },
     ReplyPreview { target: db::reading::Target, binding: u64, event: String },
     ReplyOpen { target: db::reading::Target, binding: u64, token: String },
     DirectReply { target: ContextRef3, request: String, captured: kilogram_protocol::replies_v1::CapturedTarget, text: String, send: bool },
@@ -721,6 +730,17 @@ fn execute(
             }
             group_layout_json(owner.repository.replies_layout()?)
         }
+        Command::ReactionsLayout => group_layout_json(owner.repository.reactions_layout()?),
+        Command::InitializeReactions { token } => {
+            ensure!(!owner.account_network_requested, "Reactions conversion at account startup only");
+            let header = Profile::read_header(&doc.home)?.reactions.context("Missing reactions initialization")?;
+            ensure!(!header.ready && header.token == token, "Exact reactions initialization token");
+            let upgrade = groups_upgrade(&header)?;
+            if owner.repository.reactions_layout()?.upgrade.as_ref() != Some(&upgrade) {
+                commit_pair(owner, &token, Some(header.source_generation), db::AccountOperation::InitializeReactions(upgrade))?;
+            }
+            group_layout_json(owner.repository.reactions_layout()?)
+        }
         Command::ReadingOverview { targets, expanded, with_projection } => {
             ensure!(targets.iter().collect::<std::collections::BTreeSet<_>>().len() == targets.len(), "Duplicate reading targets");
             let summaries = owner.repository.reading_summaries(&targets, expanded)?;
@@ -751,6 +771,12 @@ fn execute(
             captured["projection"] = json!(owner.repository.projection_generation());
             Ok(captured)
         }
+        Command::ReactionCapture { target, binding, event, version, choice } =>
+            Ok(serde_json::to_value(owner.capture_reaction(target, binding, parse_id(&event)?, version, choice)?)?),
+        Command::ReactionSubmit { capture } => Ok(serde_json::to_value(owner.submit_reaction(capture)?)?),
+        Command::ReactionReadback { command } => Ok(serde_json::to_value(owner.reaction_readback(command)?)?),
+        Command::ReactionSummary { target, binding, event, version } =>
+            Ok(serde_json::to_value(owner.reaction_summary(target, binding, parse_id(&event)?, version)?)?),
         Command::ReplyPreview { target, binding, event } => owner.preview_reply(target, binding, parse_id(&event)?),
         Command::ReplyOpen { target, binding, token } => {
             let point = owner.reply_preview_point(target, binding, parse_id(&token)?)?;

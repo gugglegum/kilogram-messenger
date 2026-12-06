@@ -26,12 +26,20 @@ impl Owner2 {
         let expired_scoped_bind = record.phase == Phase::Active && self.scoped_room_for(record)?
             .as_ref().and_then(|state| state.pending_bind()).is_some_and(|pending| pending.expires <= wall);
         let expired_invite = expired_legacy_invite || expired_scoped_invite;
-        let expired: Vec<_> = record
+        let mut expired: Vec<_> = record
             .debts
             .iter()
             .filter(|debt| debt.expires <= wall)
             .copied()
             .collect();
+        let mut retained = Vec::new();
+        for debt in expired.drain(..) {
+            let packet = self.repository.group_packet(record.id(), debt.wire_id)?;
+            if !matches!(packet.data.payload, Payload::Reaction { .. } | Payload::ChannelReaction { .. }) {
+                retained.push(debt);
+            }
+        }
+        let expired = retained;
         if expired.is_empty() && !expired_invite && !expired_scoped_bind {
             return Ok(None);
         }
@@ -133,12 +141,17 @@ impl Owner2 {
             if self.reconcile_group_deadlines(&record, wall)?.is_some() {
                 return Ok(None);
             }
+            let record = if self.materialize_room_reaction(&record)? {
+                self.repository.group_record(record.id())?.context("Reaction room record")?
+            } else {
+                record
+            };
             if record.kind()? == Kind::Channel {
                 if !revisions_protocol && self.repository.revisions_required(db::revisions::Location::Group(record.id()), [0; 32])? {
                     continue;
                 }
-                if let Some(packet) = self.channel_outgoing_for(&record, target, wall)? {
-                    if self.room_reply_route(context, &packet.data.payload)? {
+                if let Some(packet) = self.channel_outgoing_for(&record, target, wall, Some(context))? {
+                    if self.room_reply_route(context, &packet.data.payload)? && self.room_reaction_route(context, &packet.data.payload)? {
                         return Ok(Some(packet));
                     }
                 }
@@ -192,7 +205,12 @@ impl Owner2 {
                 continue;
             };
             let packet = self.repository.group_packet(record.id(), debt.wire_id)?;
-            if !self.room_reply_route(context, &packet.data.payload)? { continue; }
+            if !self.room_reply_route(context, &packet.data.payload)? || !self.room_reaction_route(context, &packet.data.payload)? { continue; }
+            if matches!(packet.data.payload, Payload::Reaction { .. })
+                && !self.reaction_retry_allowed(context, record.id(), &debt, wall)
+            {
+                continue;
+            }
             if let Some(event) = debt.event
                 && let Some(mut history) = self.repository.group_event(record.id(), event)?
                 && let Some((_, state)) = history
@@ -241,6 +259,7 @@ impl Owner2 {
             super::super::group_transfer::supports_revisions(&lease.connection)
         });
         ensure!(self.room_reply_route(link.c, &packet.data.payload)?, "Reply requires a current negotiated room carrier");
+        ensure!(self.room_reaction_route(link.c, &packet.data.payload)?, "Reaction requires a current negotiated room carrier");
         let location = db::revisions::Location::Group(packet.data.group);
         if !revision_protocol {
             ensure!(!matches!(&packet.data.payload, Payload::Revision { .. }) &&
@@ -310,7 +329,7 @@ impl Owner2 {
             target == own.device
                 || target == [0; 32]
                     && matches!(payload, Payload::Text { .. } | Payload::File { .. } | Payload::Revision { .. }
-                        | Payload::Reply { .. } | Payload::ReplyRevision { .. } | Payload::Advance(_)
+                        | Payload::Reply { .. } | Payload::ReplyRevision { .. } | Payload::Reaction { .. } | Payload::Advance(_)
                         | Payload::ChannelPublication { .. }),
             "Group frame recipient"
         );
@@ -332,8 +351,22 @@ impl Owner2 {
             );
             ensure!(!publisher_only || from == publisher, "Only the publisher may issue this channel frame");
             ensure!(!matches!(payload, Payload::Readiness { .. } | Payload::Text { .. } | Payload::File { .. }
-                | Payload::Revision { .. } | Payload::Reply { .. } | Payload::ReplyRevision { .. }),
+                | Payload::Revision { .. } | Payload::Reply { .. } | Payload::ReplyRevision { .. } | Payload::Reaction { .. }),
                 "Group-only frame in a channel");
+            match payload {
+                Payload::ChannelReaction { event, step, ref ciphertext } => {
+                    return self.receive_channel_reader_reaction(record.context("Unknown reaction channel")?,
+                        from, head, wire_id, event, step, ciphertext);
+                }
+                Payload::ChannelReactionStatus { event, wire_id, request } => {
+                    return self.channel_reader_readback(&record.context("Unknown reader status channel")?, from, head, wire_id, event, request);
+                }
+                Payload::ReactionReceipt(receipt) => {
+                    self.acknowledge_reader_reaction(record.context("Unknown reader receipt channel")?, from, head, receipt)?;
+                    return Ok(None);
+                }
+                _ => ()
+            }
             if let Payload::ChannelCursor(cursor) = &payload {
                 ensure!(cursor.head == head, "Channel cursor and frame head differ");
                 self.receive_channel_cursor(record.context("Unknown channel cursor")?, from, *cursor)?;
@@ -351,7 +384,8 @@ impl Owner2 {
             }
         } else {
             ensure!(!matches!(payload, Payload::ChannelPublication { .. } | Payload::ChannelPrefix(_)
-                | Payload::ChannelSkip(_) | Payload::ChannelCursor(_) | Payload::ChannelWindowExhausted(_)),
+                | Payload::ChannelSkip(_) | Payload::ChannelCursor(_) | Payload::ChannelWindowExhausted(_)
+                | Payload::ChannelReaction { .. } | Payload::ChannelReactionStatus { .. }),
                 "Channel frame outside a channel");
         }
         if record
@@ -373,7 +407,12 @@ impl Owner2 {
         {
             return Ok(None);
         }
-        if let Payload::Receipt { wire_id, delivery } = payload {
+        if let Payload::Receipt { .. } | Payload::ReactionReceipt(_) = payload {
+            let (wire_id, delivery) = match &payload {
+                Payload::Receipt { wire_id, delivery } => (*wire_id, *delivery),
+                Payload::ReactionReceipt(receipt) => (receipt.wire_id, receipt.delivery),
+                _ => unreachable!("receipt frames"),
+            };
             if let Some(record) = record
                 && let Some(debt) = record
                     .debts
@@ -390,6 +429,16 @@ impl Owner2 {
                     ),
                     "Group delivery receipt state"
                 );
+                let sent = self.repository.group_packet(id, wire_id)?;
+                if let Payload::ReactionReceipt(receipt) = &payload {
+                    let Some(event) = debt.event else { anyhow::bail!("Missing reaction receipt event") };
+                    let row = self.repository.group_event(id, event)?.context("Missing reaction receipt source")?;
+                    ensure!(matches!(sent.data.payload, Payload::Reaction { .. }) && receipt.event == event
+                        && row.event.header().request == receipt.request, "Reaction receipt binding");
+                } else {
+                    ensure!(delivery == Delivery::EpochChanged || !matches!(sent.data.payload, Payload::Reaction { .. }),
+                        "Reaction requires a typed receipt");
+                }
                 let mut change = Change::edit(record)?;
                 if delivery == Delivery::AwaitingParent {
                     let event = debt
@@ -410,9 +459,15 @@ impl Owner2 {
                         event,
                         target: debt.target,
                         result: delivery,
+                        effect: None,
                     });
                 } else {
                     self.finish_group_delivery(&mut change, debt, delivery)?;
+                    if let Payload::ReactionReceipt(receipt) = &payload
+                        && let Some(update) = change.apply.delivery.last_mut()
+                    {
+                        update.effect = receipt.effect;
+                    }
                 }
                 self.save_group(change)?;
             }
@@ -433,6 +488,9 @@ impl Owner2 {
                     delivery = Delivery::Stored;
                 }
             }
+            if let Payload::Reaction { event, .. } = payload {
+                return self.group_reaction_receipt(id, head, from, wire_id, event, delivery);
+            }
             return self.receipt(id, head, from, wire_id, delivery);
         }
         if let Payload::DecisionEvidence(decision) = &payload {
@@ -444,6 +502,7 @@ impl Owner2 {
                 "Group evidence requires both continuing members"
             );
         }
+        let is_reaction = matches!(payload, Payload::Reaction { .. });
         let payload = match payload {
             Payload::DecisionEvidence(group::Decision::Commit(commit)) => {
                 Payload::RelayAdvance(commit)
@@ -798,6 +857,10 @@ impl Owner2 {
                         delivery = self.receive_group_revision(&mut next, from, head, revision_id, &ciphertext, false)?;
                         event = Some(revision_id);
                     }
+                    Payload::Reaction { event: reaction_id, ciphertext } => {
+                        event = Some(reaction_id);
+                        delivery = self.receive_group_reaction(&mut next, from, head, reaction_id, &ciphertext)?;
+                    }
                     Payload::ReplyRevision { event: revision_id, ciphertext } => {
                         delivery = self.receive_group_revision(&mut next, from, head, revision_id, &ciphertext, true)?;
                         event = Some(revision_id);
@@ -875,6 +938,9 @@ impl Owner2 {
                     }
                     Payload::Invite(_)
                     | Payload::Receipt { .. }
+                    | Payload::ReactionReceipt(_)
+                    | Payload::ChannelReaction { .. }
+                    | Payload::ChannelReactionStatus { .. }
                     | Payload::HeadHint { .. }
                     | Payload::DecisionEvidence(_)
                     | Payload::ChannelWindowExhausted(_)
@@ -905,10 +971,13 @@ impl Owner2 {
         if event.is_some() {
             self.release_group_gaps(id)?;
         }
+        if is_reaction && let Some(event) = event {
+            return self.group_reaction_receipt(id, head, from, wire_id, event, delivery);
+        }
         self.receipt(id, head, from, wire_id, delivery)
     }
 
-    fn receipt(
+    pub(super) fn receipt(
         &self,
         id: Id,
         head: Head,
@@ -1350,7 +1419,8 @@ impl Owner2 {
                 let continuing = next.previous_roster.iter().any(|leaf| {
                     leaf.data.peer == debt.target && next.roster.contains(leaf)
                 });
-                if !channel || !continuing {
+                let packet = self.repository.group_packet(change.apply.record.id(), debt.wire_id)?;
+                if !channel || !continuing || matches!(packet.data.payload, Payload::ChannelReaction { .. }) {
                     expired.push(*debt);
                 }
             } else {
@@ -1436,6 +1506,7 @@ impl Owner2 {
                 event,
                 target: debt.target,
                 result,
+                effect: None,
             });
         }
         next.apply.record.debts.retain(|old| *old != debt);

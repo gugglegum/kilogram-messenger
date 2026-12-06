@@ -637,8 +637,20 @@ fn isolate_modeled_motion(input: &mut egui::RawInput) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in super::super) fn widget_fixture() -> Qualification {
+        fixture().0
+    }
+
+    pub(in super::super) fn fixture_widget(q: &Qualification, name: &str) -> Option<(egui::Id, egui::Rect)> {
+        q.widgets.get(name).map(|widget| (widget.id, widget.rect))
+    }
+
+    pub(in super::super) fn clear_fixture_widgets(q: &mut Qualification) {
+        q.widgets.clear();
+    }
 
     fn fixture() -> (Qualification, mpsc::SyncSender<Result<Input, String>>) {
         let (sender, input) = mpsc::sync_channel(16);

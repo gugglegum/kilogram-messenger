@@ -139,6 +139,8 @@ pub struct Header {
     pub reading: Option<GroupHeader>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replies: Option<GroupHeader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<GroupHeader>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -165,7 +167,7 @@ pub struct Profile {
 }
 impl Profile {
     pub fn supports_header_version(version: u64) -> bool {
-        (2..=11).contains(&version)
+        (2..=12).contains(&version)
     }
 
     pub fn acquire(home: &Path) -> Result<Self> {
@@ -210,6 +212,7 @@ impl Profile {
                 scoped_identity: None,
                 reading: None,
                 replies: None,
+                reactions: None,
             };
             model::write(&file, &serde_json::to_vec_pretty(&header)?, false)?;
             header
@@ -257,6 +260,7 @@ impl Profile {
             scoped_identity: None,
             reading: None,
             replies: None,
+            reactions: None,
         };
         Self::validate(&setup.home, &header)?;
         // Same retained file object; the v2 fence PRECEDES the DB conversion.
@@ -349,13 +353,21 @@ impl Profile {
                 scoped.ready && scoped.source_generation < reading.source_generation
             }), "Reading initialization predecessor");
         }
-        ensure!((h.version == 11) == h.replies.is_some(), "Account replies version fence");
+        ensure!((h.version >= 11) == h.replies.is_some(), "Account replies version fence");
         if let Some(replies) = &h.replies {
             artifact::canonical_id(&replies.source_digest)?;
             artifact::canonical_id(&replies.token)?;
             ensure!(h.reading.as_ref().is_some_and(|reading| {
                 reading.ready && reading.source_generation < replies.source_generation
             }), "Replies initialization predecessor");
+        }
+        ensure!((h.version == 12) == h.reactions.is_some(), "Account reactions version fence");
+        if let Some(reactions) = &h.reactions {
+            artifact::canonical_id(&reactions.source_digest)?;
+            artifact::canonical_id(&reactions.token)?;
+            ensure!(h.replies.as_ref().is_some_and(|replies| {
+                replies.ready && replies.source_generation < reactions.source_generation
+            }), "Reactions initialization predecessor");
         }
         artifact::canonical_id(&h.local_id)?;
         ensure!(
@@ -565,6 +577,26 @@ impl Profile {
         next.replies = Some(ready);
         self.persist(next)
     }
+    pub fn begin_reactions(&mut self, source_generation: u64, source_digest: String) -> Result<GroupHeader> {
+        ensure!(self.header.version == 11 && self.header.replies.as_ref().is_some_and(|replies| replies.ready),
+            "Reactions initialization predecessor");
+        let pending = GroupHeader { source_generation, source_digest, token: artifact::id()?, ready: false };
+        let mut next = self.header.clone();
+        next.version = 12;
+        next.reactions = Some(pending.clone());
+        self.persist(next)?;
+        Ok(pending)
+    }
+
+    pub fn finish_reactions(&mut self, pending: &GroupHeader) -> Result<()> {
+        ensure!(!pending.ready && self.header.reactions.as_ref() == Some(pending), "Reactions initialization changed");
+        let mut next = self.header.clone();
+        let mut ready = pending.clone();
+        ready.ready = true;
+        next.reactions = Some(ready);
+        self.persist(next)
+    }
+
     pub fn persist(&mut self, next: Header) -> Result<()> {
         ensure!(
             self.ownership.owns_profile(&self.home),

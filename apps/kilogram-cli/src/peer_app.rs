@@ -8,7 +8,7 @@ pub use crate::peer_chat::desktop::{
     GroupAction, GroupCard, GroupDelivery, GroupExport, GroupFile, GroupFileAction, GroupIdentity, GroupImport, GroupInvitation, GroupMember, GroupPage, GroupPhase, GroupRoute, GroupRow, GroupsView, PresentedGroup,
     MessageVersion, RevisionAction, RevisionSelection, VersionPage,
     ReadingPage, ReadingRoomProjection, ReadingSelection, ReadingView,
-    ReplyAction, ReplyCard, ReplyResult, ReplyTargetRow,
+    ReplyAction, ReplyCard, ReplyResult, ReplyTargetRow, ReactionView,
     SearchPreview, SearchProgress, SearchView,
     ScopedUpgradeAction, ScopedUpgradeView, ScopedInviteAction, ScopedInviteView, ScopedLink, ScopedRecoveryStatus,
     ScopedAdvanceAction, ScopedAdvanceView,
@@ -16,10 +16,11 @@ pub use crate::peer_chat::desktop::{
 };
 pub use crate::ordered_dialog::runtime2::scoped_recovery::Operation as ScopedRecoveryOperation;
 #[cfg(all(debug_assertions, feature = "verification-scoped-fixture"))]
-pub use crate::peer_chat::desktop::ReplyTestPort;
+pub use crate::peer_chat::desktop::{ReactionTestPort, ReplyTestPort};
 use anyhow::{Result, ensure};
 pub use kilogram_protocol::groups_v1::Delivery as GroupDeliveryState;
 pub use kilogram_state::indexed_dialog::revisions::HistoryDisposition;
+pub use kilogram_state::indexed_dialog::reactions::RequestState as ReactionDelivery;
 pub use kilogram_state::indexed_dialog::groups::HistoryOrigin as GroupHistoryOrigin;
 pub use kilogram_state::indexed_dialog::reading::{Change as ReadingChange, Point as ReadingPoint,
     Summary as ReadingSummary, Target as ReadingTarget};

@@ -521,6 +521,27 @@ impl WorkingMls {
         Ok(event)
     }
 
+    pub(super) fn encrypt_reaction<T: serde::Serialize>(
+        &self, leaf: &group::Signed<group::Leaf>, head: group::Head, event: &group::Signed<T>,
+    ) -> Result<group::Limited<u8, { kilogram_protocol::reactions_v1::MAX_CIPHERTEXT }>> {
+        let body = Zeroizing::new(group::encode(event, kilogram_protocol::reactions_v1::MAX_APPLICATION)?);
+        Ok(group::Limited::new(self.encrypt_application(leaf, head, &body)?)?)
+    }
+
+    pub(super) fn decrypt_reaction<T>(
+        &self, leaf: &group::Signed<group::Leaf>, head: group::Head, ciphertext: &[u8], domain: &[u8],
+    ) -> Result<group::Signed<T>>
+    where
+        T: serde::Serialize + for<'de> serde::Deserialize<'de>,
+    {
+        use kilogram_protocol::reactions_v1::{MAX_APPLICATION, MAX_CIPHERTEXT};
+        ensure!(ciphertext.len() <= MAX_CIPHERTEXT, "Reaction ciphertext size");
+        let data = self.decrypt_application(leaf, head, ciphertext)?;
+        let event: group::Signed<T> = group::decode(&data, MAX_APPLICATION)?;
+        event.verify(leaf.data.peer.device, domain, MAX_APPLICATION)?;
+        Ok(event)
+    }
+
     fn encrypt_application(
         &self,
         own: &group::Signed<group::Leaf>,

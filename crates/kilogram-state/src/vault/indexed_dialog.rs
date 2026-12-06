@@ -30,6 +30,7 @@ mod contacts_runtime;
 mod scoped_contacts;
 pub mod groups;
 pub mod reading;
+pub mod reactions;
 pub mod replies;
 pub mod revisions;
 pub mod group_attachments;
@@ -80,7 +81,7 @@ pub use history::protocol2::{
 };
 pub use history::{HistoryPage, HistoryPosition};
 pub use history_cursor::HistoryCursor;
-pub use history_types::{HistoryReply, HistoryRevision};
+pub use history_types::{HistoryReaction, HistoryReply, HistoryRevision};
 pub use history_types::{
     HistoryAttachment, HistoryAttachmentView, HistoryAuth, HistoryBody, HistoryCapture, HistoryExtras, HistoryInit, HistoryNativeTransition,
     HistoryOperation, HistoryParent, HistoryPending, HistoryReadStats, HistoryRepair,
@@ -328,6 +329,7 @@ enum RootLayout {
     RuntimeScoped14,
     RuntimeReading15,
     RuntimeReplies16,
+    RuntimeReactions17,
 }
 impl RootLayout {
     fn is_contacts(self) -> bool {
@@ -359,11 +361,15 @@ impl RootLayout {
     }
 
     fn reading(self) -> bool {
-        matches!(self, Self::RuntimeReading15 | Self::RuntimeReplies16)
+        matches!(self, Self::RuntimeReading15 | Self::RuntimeReplies16 | Self::RuntimeReactions17)
     }
 
     fn replies(self) -> bool {
-        self == Self::RuntimeReplies16
+        matches!(self, Self::RuntimeReplies16 | Self::RuntimeReactions17)
+    }
+
+    fn reactions(self) -> bool {
+        self == Self::RuntimeReactions17
     }
 }
 
@@ -393,7 +399,7 @@ impl Root {
             RootLayout::Component5 => out.push(5),
             RootLayout::Runtime6 => out.extend_from_slice(b"\x06KGOD2RT\0\x00\x01"),
             RootLayout::Migrated7 => out.extend_from_slice(b"\x07KGOD2MG\0\x00\x01"),
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 => return self.encode_contacts(),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 => return self.encode_contacts(),
         }
         for id in [
             self.incarnation,
@@ -421,7 +427,7 @@ impl Root {
         if raw.len() > 32 * 1024 {
             return Err(Error::Integrity("anchor cap"));
         }
-        if matches!(raw.first(), Some(8..=16)) {
+        if matches!(raw.first(), Some(8..=17)) {
             return Self::decode_contacts(raw);
         }
         let mut r = Reader::new(raw);
@@ -542,7 +548,7 @@ impl Root {
                     return Err(Error::Integrity("migrated root layout"));
                 }
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 => return Err(Error::UnsupportedRuntimeProfile),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 => return Err(Error::UnsupportedRuntimeProfile),
         }
         let (used, reserved) = self.totals()?;
         for c in 0..2 {
@@ -1099,7 +1105,7 @@ impl IndexedDialogVault {
             RootLayout::Runtime6 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 => {
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
             RootLayout::Migrated7 => {
@@ -1272,7 +1278,7 @@ impl IndexedDialogVault {
         // retain a separate 32 MiB arena while this single writer is in flight.
         let runtime_buffers = if matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16
+            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17
         ) {
             32 * 1024 * 1024
         } else {
@@ -1601,7 +1607,11 @@ impl<
         profiled!(ValueGet, self.get_verified(key))
     }
     fn check_key(&self, key: Key) -> Result<()> {
-        if key.namespace.group_slot().is_some() {
+        if key.namespace == Namespace::Reaction {
+            if !self.root.layout.reactions() || usize::from(key.context) != contacts::MAX_CONTEXTS {
+                return Err(Error::Bound("reaction metadata layout"));
+            }
+        } else if key.namespace.group_slot().is_some() {
             if !self.root.layout.supports_groups()
                 || usize::from(key.context) != contacts::MAX_CONTEXTS
             {
@@ -1797,6 +1807,9 @@ impl<
         Ok(())
     }
     fn put(&mut self, key: Key, value: &[u8], reserved: u64, internal: bool) -> Result<()> {
+        if key.namespace == Namespace::Reaction && (!internal || !self.root.layout.reactions()) {
+            return Err(Error::RuntimeWriterRequired);
+        }
         if key.namespace.group_slot().is_some()
             && (!internal || !self.root.layout.supports_groups())
         {

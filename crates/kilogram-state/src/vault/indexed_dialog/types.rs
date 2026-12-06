@@ -33,7 +33,7 @@ impl ProjectionValue {
         Ok(out)
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        profiled!(ProjectionDecode, Self::decode_fields(raw).map(|(projection, _, _)| projection))
+        profiled!(ProjectionDecode, Self::decode_fields(raw).map(|(projection, _, _, _)| projection))
     }
 
     pub(super) fn encode_revision(binding: &[u8], revision: &super::HistoryRevision) -> Result<Vec<u8>> {
@@ -48,6 +48,10 @@ impl ProjectionValue {
         Self::encode_typed(9, binding, revision.as_bytes())
     }
 
+    pub(super) fn encode_reaction(binding: &[u8], reaction: &super::HistoryReaction) -> Result<Vec<u8>> {
+        Self::encode_typed(10, binding, reaction.as_bytes())
+    }
+
     fn encode_typed(version: u8, binding: &[u8], body: &[u8]) -> Result<Vec<u8>> {
         if binding.len() > 2304 {
             return Err(Error::Bound("typed projection binding"));
@@ -60,7 +64,7 @@ impl ProjectionValue {
         Ok(out)
     }
 
-    pub(super) fn decode_fields(raw: &[u8]) -> Result<(Self, Option<super::HistoryRevision>, Option<super::HistoryReply>)> {
+    pub(super) fn decode_fields(raw: &[u8]) -> Result<(Self, Option<super::HistoryRevision>, Option<super::HistoryReply>, Option<super::HistoryReaction>)> {
         let mut r = Reader::new(raw);
         let version = r.byte()?;
         let len = usize::from(r.u16()?);
@@ -68,11 +72,12 @@ impl ProjectionValue {
             return Err(Error::Integrity("projection text bound"));
         }
         let body = r.take(len)?;
-        let (text, attachment, revision, reply) = match version {
-            5 => (std::str::from_utf8(body).map_err(|_| Error::Integrity("projection UTF8"))?.to_owned(), None, None, None),
-            6 => (String::new(), Some(super::HistoryAttachment::from_bytes(body.to_vec())?), None, None),
-            7 | 9 => (String::new(), None, Some(super::HistoryRevision::from_bytes(body.to_vec())?), None),
-            8 => (String::new(), None, None, Some(super::HistoryReply::from_bytes(body.to_vec())?)),
+        let (text, attachment, revision, reply, reaction) = match version {
+            5 => (std::str::from_utf8(body).map_err(|_| Error::Integrity("projection UTF8"))?.to_owned(), None, None, None, None),
+            6 => (String::new(), Some(super::HistoryAttachment::from_bytes(body.to_vec())?), None, None, None),
+            7 | 9 => (String::new(), None, Some(super::HistoryRevision::from_bytes(body.to_vec())?), None, None),
+            8 => (String::new(), None, None, Some(super::HistoryReply::from_bytes(body.to_vec())?), None),
+            10 => (String::new(), None, None, None, Some(super::HistoryReaction::from_bytes(body.to_vec())?)),
             _ => return Err(Error::Integrity("projection version")),
         };
         let len = usize::from(r.u16()?);
@@ -87,7 +92,7 @@ impl ProjectionValue {
                 return Err(Error::Integrity("reply revision projection kind"));
             }
         }
-        Ok((Self { text, binding, attachment }, revision, reply))
+        Ok((Self { text, binding, attachment }, revision, reply, reaction))
     }
 }
 pub const MAX_VALUE: usize = 512 * 1024;
@@ -97,6 +102,7 @@ pub const TEMP_CREDIT: u64 = 64 * 1024;
 pub const REPAIR_POOL: u64 = 64 * 1024 * 1024;
 pub const HEADROOM: u64 = 256 * 1024 * 1024;
 pub(crate) const LEGACY_ROOTS: usize = 64;
+pub(crate) const REACTION_ROOT: usize = 52;
 pub(crate) const CONTACT_ROOTS: usize = LEGACY_ROOTS + 6 * 24;
 pub(crate) const SCOPED_AUTHOR_BASE: usize = CONTACT_ROOTS + super::contacts::MAX_CONTEXTS * 24;
 pub(crate) const ROOTS: usize = SCOPED_AUTHOR_BASE + super::contacts::MAX_CONTEXTS;
@@ -189,6 +195,7 @@ pub enum Namespace {
     GroupHistory = 31,
     GroupDelivery = 32,
     ScopedAuthor = 33,
+    Reaction = 34,
 }
 impl Namespace {
     pub(crate) fn mutable(self) -> bool {
@@ -222,7 +229,8 @@ impl Namespace {
         )
     }
     pub(crate) fn global(self) -> bool {
-        self.author() || self.group_slot().is_some() || matches!(self, Self::Migration | Self::Account | Self::GlobalRequest)
+        self.author() || self.group_slot().is_some()
+            || matches!(self, Self::Migration | Self::Account | Self::GlobalRequest | Self::Reaction)
     }
 
     pub(crate) fn group_slot(self) -> Option<usize> {
@@ -369,11 +377,11 @@ impl Key {
             }
             return Ok(slot);
         }
-        if self.namespace == Namespace::Account {
+        if matches!(self.namespace, Namespace::Account | Namespace::Reaction) {
             if usize::from(self.context) != super::contacts::MAX_CONTEXTS {
                 return Err(Error::Bound("account metadata owner"));
             }
-            return Ok(58);
+            return Ok(if self.namespace == Namespace::Reaction { REACTION_ROOT } else { 58 });
         }
         if usize::from(self.context) == super::contacts::MAX_CONTEXTS {
             return Err(Error::Bound("account owner used as context"));

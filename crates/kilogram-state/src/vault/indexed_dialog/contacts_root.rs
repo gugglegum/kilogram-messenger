@@ -13,6 +13,7 @@ const HEADER_REVISIONS: &[u8; 11] = b"\x0dKGOD2RV\0\x00\x01";
 const HEADER_SCOPED: &[u8; 11] = b"\x0eKGOD2SI\0\x00\x01";
 const HEADER_READING: &[u8; 11] = b"\x0fKGOD2RD\0\x00\x01";
 const HEADER_REPLIES: &[u8; 11] = b"\x10KGOD2RY\0\x00\x01";
+const HEADER_REACTIONS: &[u8; 11] = b"\x11KGOD2RX\0\x00\x01";
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct ContactsRoot {
@@ -33,6 +34,7 @@ pub(super) struct ContactsRoot {
     pub scoped: Option<Box<scoped_contacts::ScopedDirectory>>,
     pub reading_upgrade: Option<groups::GroupsUpgrade>,
     pub replies_upgrade: Option<groups::GroupsUpgrade>,
+    pub reactions_upgrade: Option<groups::GroupsUpgrade>,
 }
 impl ContactsRoot {
     pub fn empty(context_quotas: [u64; 2]) -> Self {
@@ -52,6 +54,7 @@ impl ContactsRoot {
             scoped: None,
             reading_upgrade: None,
             replies_upgrade: None,
+            reactions_upgrade: None,
         }
     }
 }
@@ -217,6 +220,7 @@ impl Root {
         out.extend(match self.layout {
             RootLayout::RuntimeReading15 => HEADER_READING,
             RootLayout::RuntimeReplies16 => HEADER_REPLIES,
+            RootLayout::RuntimeReactions17 => HEADER_REACTIONS,
             RootLayout::RuntimeScoped14 => HEADER_SCOPED,
             RootLayout::RuntimeRevisions13 => HEADER_REVISIONS,
             RootLayout::RuntimeChannels12 => HEADER_CHANNELS,
@@ -332,6 +336,11 @@ impl Root {
             out.extend(upgrade.source_digest);
             out.extend(upgrade.token);
         }
+        if let Some(upgrade) = &contacts.reactions_upgrade {
+            out.extend(upgrade.source_generation.to_be_bytes());
+            out.extend(upgrade.source_digest);
+            out.extend(upgrade.token);
+        }
         out
     }
     pub(super) fn decode_contacts(raw: &[u8]) -> Result<Self> {
@@ -345,6 +354,7 @@ impl Root {
             raw if raw == HEADER_REVISIONS => RootLayout::RuntimeRevisions13,
             raw if raw == HEADER_READING => RootLayout::RuntimeReading15,
             raw if raw == HEADER_REPLIES => RootLayout::RuntimeReplies16,
+            raw if raw == HEADER_REACTIONS => RootLayout::RuntimeReactions17,
             raw if raw == HEADER_SCOPED => RootLayout::RuntimeScoped14,
             _ => return Err(Error::Integrity("contacts anchor version")),
         };
@@ -519,6 +529,15 @@ impl Root {
         } else {
             None
         };
+        let reactions_upgrade = if layout.reactions() {
+            let source_generation = r.u64()?;
+            if source_generation >= generation {
+                return Err(Error::Integrity("reactions anchor predecessor"));
+            }
+            Some(groups::GroupsUpgrade { source_generation, source_digest: r.id()?, token: r.id()? })
+        } else {
+            None
+        };
         r.end()?;
         let result = Self {
             layout,
@@ -549,6 +568,7 @@ impl Root {
                 scoped,
                 reading_upgrade,
                 replies_upgrade,
+                reactions_upgrade,
             })),
         };
         result.check_contacts()?;
@@ -641,6 +661,16 @@ impl Root {
         {
             return Err(Error::Integrity("replies anchor predecessor"));
         }
+        if self.layout.reactions() != extension.reactions_upgrade.is_some()
+            || extension.reactions_upgrade.as_ref().is_some_and(|upgrade| {
+                upgrade.source_generation > self.generation || upgrade.source_digest == [0; 32]
+                    || upgrade.token == [0; 32] || extension.replies_upgrade.as_ref().is_none_or(|old| {
+                        old.source_generation >= upgrade.source_generation
+                    })
+            })
+        {
+            return Err(Error::Integrity("reactions anchor predecessor"));
+        }
         if let Some(scoped) = &extension.scoped {
             scoped.validate(&extension.directory)?;
         }
@@ -717,7 +747,9 @@ impl Root {
                 Some(slot / 24)
             } else if slot >= 64 {
                 Some(2 + (slot - 64) / 24)
-            } else if slot == 58 || (self.layout.supports_groups() && (60..64).contains(&slot)) {
+            } else if slot == 58 || (self.layout.supports_groups() && (60..64).contains(&slot))
+                || (self.layout.reactions() && slot == types::REACTION_ROOT)
+            {
                 Some(ACCOUNT_OWNER)
             } else {
                 None
@@ -818,7 +850,9 @@ impl Root {
                 scoped.check(used[c], reserved[c])?;
             }
         }
-        let group_charge = self.roots[60..64].iter().try_fold(0u64, |total, root| {
+        let group_charge = self.roots[60..64].iter()
+            .chain(std::iter::once(&self.roots[types::REACTION_ROOT]))
+            .try_fold(0u64, |total, root| {
             total.checked_add(root.used[ACCOUNT_OWNER])
                 .and_then(|v| v.checked_add(root.reserved[ACCOUNT_OWNER]))
                 .ok_or(Error::Bound("group reserve"))
