@@ -206,6 +206,24 @@ impl AccountDesktopApp {
                     );
                 }
             }
+            // Gesture availability can change as the current room projection arrives.
+            if matches!(file.status.as_str(), "local" | "verified") {
+                if self.image_can_open() && let Some(target) = self.groups.reply_gesture(shown)
+                    && let (Some(object), Some(attachment), Some(revision)) = (&file.object, &file.attachment, file.revision)
+                {
+                    let surface = self.image_surface();
+                    let (open, response) = image_viewer::action(ui, &file.name, enabled,
+                        (surface, &shown.card.id, shown.card.head.id, event, object, attachment, revision));
+                    qualify_widget!(self, format!("image-open:{event}"), response);
+                    let _ = &response;
+                    if open && let Some(handle) = &self.handle {
+                        match handle.room_image(&target, event, file) {
+                            Ok(access) => self.image_viewer.open(ui, self.frame, surface, None, &file.name, access),
+                            Err(error) => self.problem = Some(error.to_string()),
+                        }
+                    }
+                }
+            }
         });
         if let Some(selection) = self.groups.export.clone().filter(|save| {
             save.in_room(&shown.card.id, shown.card.head.id) && save.event == event

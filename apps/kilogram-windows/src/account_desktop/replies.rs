@@ -62,6 +62,10 @@ fn version_label(version: Version) -> &'static str {
 }
 
 impl ReplyUi {
+    pub(super) fn image_surface(&self) -> Option<u64> {
+        self.open.as_ref().and(self.open_serial)
+    }
+
     pub fn is_open(&self) -> bool {
         self.open.is_some()
     }
@@ -242,6 +246,7 @@ impl AccountDesktopApp {
             && self.file_picker.is_none()
             && self.file_export.is_none()
             && self.problem.is_none()
+            && !self.image_viewer.covered(self.frame)
             && self.groups.reading_uncovered(self.frame)
             && self.revisions.reading_uncovered()
     }
@@ -479,6 +484,8 @@ impl AccountDesktopApp {
             }
             workspace::bubble(ui, !row.incoming, |ui| {
                 if let Some(file) = &row.attachment {
+                    let image_surface = app.image_surface();
+                    let image_enabled = app.image_can_open();
                     files::DirectFileRow {
                         handle: app.handle.as_ref(),
                         target,
@@ -487,6 +494,7 @@ impl AccountDesktopApp {
                         reading: &mut app.reading,
                         picker: &mut app.file_picker,
                         problem: &mut app.problem,
+                        image: image_enabled.then_some((&mut app.image_viewer, app.frame, image_surface)),
                         #[cfg(debug_assertions)]
                         qualification: &mut app.qualification,
                     }.show(ui, row, file, enabled, true);

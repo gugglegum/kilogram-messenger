@@ -18,6 +18,9 @@ mod drafts;
 #[path = "desktop/files.rs"]
 mod files;
 pub use files::{FileCard, FileStatus};
+#[path = "desktop/image_preview.rs"]
+mod image_preview;
+pub use image_preview::ImageAccess;
 #[path = "desktop/forwarding.rs"]
 mod forwarding;
 pub use forwarding::{ForwardAction, ForwardContent, ForwardResult, ForwardState, ForwardStatus};
@@ -64,6 +67,7 @@ pub(in crate::peer_chat) struct Port {
     composers: Mutex<Option<kilogram_first_dialog::composer::Handle>>,
     abandon_unsaved_drafts: AtomicBool,
     files: Mutex<files::FilePort>,
+    image_client: Mutex<Option<kilogram_runtime_ipc::account3::Client3>>,
     forwarding: Mutex<forwarding::ForwardPort>,
     groups: Mutex<groups::GroupPort>,
     revisions: Mutex<revisions::RevisionPort>,
@@ -150,6 +154,7 @@ impl Port {
         Self {
             scope: Arc::new(()),
             files: Mutex::new(files::FilePort::default()),
+            image_client: Mutex::new(None),
             forwarding: Mutex::new(forwarding::ForwardPort::default()),
             groups: Mutex::new(groups::GroupPort::default()),
             revisions: Mutex::new(revisions::RevisionPort::default()),

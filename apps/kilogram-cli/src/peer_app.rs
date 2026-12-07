@@ -1,4 +1,5 @@
 //! Typed product application boundary. Presenters never own an account writer.
+pub use crate::peer_chat::desktop::ImageAccess;
 pub use crate::peer_chat::desktop::{
     AccountView, ActionReceipt, AppHandle, CancelOffer, ChoiceRef, CloseReport, ContactRef,
     ContactSetup, ContactView, ConversationView, Decision, DecisionKind, DecisionOffer, DecisionView, DraftRef,

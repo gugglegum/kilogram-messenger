@@ -225,6 +225,7 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
         .context("Typed presenter port")?
         .clone();
     let readers = readers(&host, &port)?;
+    port.set_image_client(host.client.clone())?;
     let files = tokio::spawn(file_presenter(host.clone(), port.clone()));
     let groups = tokio::spawn(group_presenter::run(host.clone(), port.clone()));
     let revisions = tokio::spawn(revision_presenter::run(host.clone(), port.clone()));

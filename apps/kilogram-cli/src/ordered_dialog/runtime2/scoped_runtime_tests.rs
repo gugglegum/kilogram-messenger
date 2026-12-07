@@ -253,6 +253,10 @@ struct OnlineScoped {
 #[path = "scoped_runtime_forwarding_tests.rs"]
 mod forwarding;
 
+#[cfg(feature = "verification-scoped-fixture")]
+#[path = "scoped_runtime_image_tests.rs"]
+mod image_preview;
+
 #[test]
 fn scoped_direct_file_confirmed_replacement() -> Result<()> {
     std::thread::Builder::new()

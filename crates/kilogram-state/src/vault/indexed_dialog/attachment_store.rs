@@ -285,6 +285,40 @@ impl AttachmentStore {
         Ok(())
     }
 
+    /// Read one small verified copy without an export or a plaintext path.
+    pub fn read_verified_bounded<S: BlobScope>(
+        &self,
+        object: Id,
+        descriptor: &BlobDescriptor<S>,
+        limit: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let size = usize::try_from(descriptor.metadata.size())
+            .ok().filter(|size| (1..=limit).contains(size))
+            .ok_or(AttachmentIoError::ContentMismatch)?;
+        check_cancelled(&cancelled)?;
+        let mut reader = self.reader(object, descriptor)?;
+        let mut encoded = Zeroizing::new(Vec::new());
+        encoded.try_reserve_exact(size).map_err(io::Error::other)?;
+        encoded.resize(size, 0);
+        let mut digest = blake3::Hasher::new();
+        let mut offset = 0;
+        while offset < size {
+            check_cancelled(&cancelled)?;
+            let count = reader.read(&mut encoded[offset..])?;
+            if count == 0 {
+                return Err(AttachmentIoError::ContentMismatch);
+            }
+            digest.update(&encoded[offset..offset + count]);
+            offset += count;
+        }
+        check_cancelled(&cancelled)?;
+        if reader.read(&mut [0])? != 0 || digest.finalize().as_bytes() != &descriptor.plaintext_digest {
+            return Err(AttachmentIoError::ContentMismatch);
+        }
+        Ok(encoded)
+    }
+
     pub fn export<S: BlobScope>(
         &self,
         object_id: Id,

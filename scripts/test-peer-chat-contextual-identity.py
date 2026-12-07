@@ -773,7 +773,8 @@ def ready_scope_send(window, context, body):
     return window.widget("send")
 
 
-def scope_load(a, b, c, d, group, channel, evidence, before_sample=None):
+def scope_load(a, b, c, d, group, channel, evidence, before_sample=None, *,
+               before_pointer=None, after_send=None, after_sample=None):
     groups = load_driver("groups")
     files = load_driver("group-files")
     revisions = load_driver("revisions")
@@ -829,9 +830,13 @@ def scope_load(a, b, c, d, group, channel, evidence, before_sample=None):
             button = ready_scope_send(a, measured_context, body)
             if sample == 12:
                 cross_send.wait()
+            if before_pointer is not None:
+                before_pointer(sample)
             started = time.perf_counter()
             pointer = a.command("click", widget="send", id=button["id"])
-            a.until(lambda event: event["kind"] == "frame" and event["seq"] == pointer)
+            send_tick, send_frame = a.until(lambda event: event["kind"] == "frame" and event["seq"] == pointer)
+            if after_send is not None:
+                after_send(sample, send_tick, send_frame, copies)
             rendered, event = revisions.render(b, watch)
             row = {"sample": sample, "sender_seq": pointer, "watch_seq": watch, "body": body,
                    "start": started, "render": rendered, "ms": (rendered - started) * 1000, "event": event,
@@ -839,6 +844,8 @@ def scope_load(a, b, c, d, group, channel, evidence, before_sample=None):
             timings.append(row)
             with (evidence / "scope-latency.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+            if after_sample is not None:
+                after_sample(row)
         independent = parallel.result()
     concurrent = max(independent["start"], timings[12]["start"]) < min(independent["end"], timings[12]["render"])
     assert concurrent

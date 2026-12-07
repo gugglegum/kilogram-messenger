@@ -11,6 +11,26 @@ pub(in crate::ordered_dialog::runtime2) enum ForwardSourceFile {
 }
 
 impl ForwardSourceFile {
+    pub(in crate::ordered_dialog::runtime2) fn image_identity(&self) -> (Id, u64, Id) {
+        let attachment = match self {
+            Self::Direct(_, file) => file.attachment_id,
+            Self::Room(_, file) => file.attachment_id,
+        };
+        (attachment, self.metadata().size(), self.digest())
+    }
+
+    pub(in crate::ordered_dialog::runtime2) fn read_image_source(
+        &self,
+        store: &AttachmentStore,
+        limit: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        Ok(match self {
+            Self::Direct(object, file) => store.read_verified_bounded(*object, file, limit, cancelled)?,
+            Self::Room(object, file) => store.read_verified_bounded(*object, file, limit, cancelled)?,
+        })
+    }
+
     fn object(&self) -> Id {
         match self {
             Self::Direct(object, _) | Self::Room(object, _) => *object,

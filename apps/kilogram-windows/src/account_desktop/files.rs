@@ -28,6 +28,7 @@ pub(super) struct DirectFileRow<'a> {
     pub reading: &'a mut reading::ReadingUi,
     pub picker: &'a mut Option<Picker>,
     pub problem: &'a mut Option<String>,
+    pub image: Option<(&'a mut image_viewer::ImageViewer, u64, image_viewer::Surface)>,
     #[cfg(debug_assertions)]
     pub qualification: &'a mut Option<qualification::Qualification>,
 }
@@ -103,6 +104,21 @@ impl DirectFileRow<'_> {
                             *self.problem = Some(error.to_string());
                         }
                     }
+                    // This optional action must not move existing buttons during a gesture.
+                    if can_save {
+                        if let Some(((viewer, frame, surface), card)) = self.image.as_mut().zip(card) {
+                            let (open, response) = image_viewer::action(ui, &file.name, enabled,
+                                (*surface, target.generation(), &row.event_id, &card.object, &card.attachment, card.revision));
+                            qualify_widget!((*self), &format!("image-open:{}", row.event_id), response);
+                            let _ = &response;
+                            if open {
+                                match handle.direct_image(target, &row.event_id, card) {
+                                    Ok(access) => viewer.open(ui, *frame, *surface, Some(target.generation()), &file.name, access),
+                                    Err(error) => *self.problem = Some(error.to_string()),
+                                }
+                            }
+                        }
+                    }
                 });
             });
         });
@@ -144,6 +160,13 @@ pub(super) fn export_observation(state: &str) -> Option<&'static str> {
 }
 
 impl AccountDesktopApp {
+    pub(super) fn image_export_conflict(&self) -> bool {
+        self.file_export.as_ref().and_then(|export| self.handle.as_ref()
+            .and_then(|handle| handle.file_status(&export.target)).map(|view| (export, view)))
+            .is_some_and(|(export, view)| view.action.as_deref() == Some("conflict")
+                && view.action_id.as_deref() == Some(export.id.as_str()))
+    }
+
     pub(super) fn attachment_button(
         &mut self,
         ui: &mut egui::Ui,

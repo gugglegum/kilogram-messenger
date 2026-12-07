@@ -10,6 +10,25 @@ use std::{path::Path, sync::atomic::Ordering, time::Duration};
 use tokio::sync::watch;
 
 mod commands;
+mod image_preview;
+#[cfg(all(test, feature = "verification-scoped-fixture"))]
+pub(super) struct ImagePreviewFixture(image_preview::Slot);
+#[cfg(all(test, feature = "verification-scoped-fixture"))]
+impl ImagePreviewFixture {
+    pub(super) fn new(instance: Id) -> Self {
+        Self(image_preview::Slot::new(instance))
+    }
+    pub(super) fn maintain(&mut self) {
+        self.0.maintain();
+    }
+    pub(super) async fn dispatch(
+        &mut self,
+        handle: &Handle2,
+        request: kilogram_runtime_ipc::account3::preview::Request,
+    ) -> Result<Vec<u8>> {
+        self.0.dispatch(handle, request).await
+    }
+}
 #[cfg(test)]
 pub(super) use commands::fixture_search_open;
 pub use commands::migrate;
@@ -221,6 +240,9 @@ pub async fn run(doc: Profile3Document) -> Result<()> {
     );
     let mut network_done = None;
     let mut primary = None;
+    let mut image_preview = image_preview::Slot::new(instance);
+    let mut maintenance = tokio::time::interval(Duration::from_millis(100));
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             outcome=&mut network,if network_done.is_none()=>{
@@ -234,8 +256,15 @@ pub async fn run(doc: Profile3Document) -> Result<()> {
                 let result=match command{
                     RuntimeIpcCommand::Shutdown=>RuntimeIpcResponse::ShutdownAccepted,
                     RuntimeIpcCommand::OrderedDialog{request}=>{
-                        let context=doc.clone();
-                        match handle.call(move|owner|commands::frame(owner,&request,instance,&context)).await{
+                        let reply = match kilogram_runtime_ipc::account3::preview::decode_request(&request) {
+                            Ok(Some(request)) => image_preview.dispatch(&handle, request).await,
+                            Ok(None) => {
+                                let context=doc.clone();
+                                handle.call(move|owner|commands::frame(owner,&request,instance,&context)).await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        match reply {
                             Ok(response)=>RuntimeIpcResponse::OrderedDialog{response},
                             Err(error)=>RuntimeIpcResponse::Error{message:format!("{error:#}")}
                         }
@@ -244,11 +273,13 @@ pub async fn run(doc: Profile3Document) -> Result<()> {
                 };
                 let _=response.send(result);if shutdown{break;}
             }
-            _=tokio::time::sleep(Duration::from_millis(100))=>{
+            _=maintenance.tick()=>{
+                image_preview.maintain();
                 if handle.stop.load(Ordering::Acquire){primary=Some(anyhow::anyhow!("account owner stopped unexpectedly"));break;}
             }
         }
     }
+    drop(image_preview);
     stop.send_replace(true);
     let network_result = match network_done {
         Some(done) => done,

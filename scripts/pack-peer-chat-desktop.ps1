@@ -64,11 +64,30 @@ if($groupLicensePin){
     if((Get-FileHash -LiteralPath $groupNotices).Hash.ToLowerInvariant() -cne '4c71d44aca03fcc6c06edd870416988c8ccde227619a5a0d716dee2d68f803c6'){throw 'Dependency source notice changed'}
     [IO.File]::Copy($groupNotices,(Join-Path $kit 'licenses/THIRD-PARTY-NOTICES.md'),$false)
 }
+$imageDecoderPins=[ordered]@{
+    'image'=@('0.25.10','85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104')
+    'png'=@('0.18.1','60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61')
+    'zune-core'=@('0.5.3','d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b')
+    'zune-jpeg'=@('0.5.15','27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296')
+}
+foreach($name in $imageDecoderPins.Keys){
+    $version,$digest=$imageDecoderPins[$name]
+    $identity='(?m)^name = "'+[regex]::Escape($name)+'"\r?\nversion = "'+[regex]::Escape($version)+'"\r?\nsource = "registry\+https://github\.com/rust-lang/crates\.io-index"\r?\nchecksum = "'+$digest+'"'
+    if($lockText -cnotmatch $identity){throw ('Image decoder release differs from its notice: '+$name)}
+}
+$imageNotice=Join-Path $PSScriptRoot 'peer-chat-image-notices/IMAGE-DECODER-NOTICES.md'
+$imageNoticeBytes=[Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText($imageNotice).Replace("`r`n","`n"))
+$imageNoticeStream=[IO.MemoryStream]::new($imageNoticeBytes)
+try { $imageNoticeHash=(Get-FileHash -InputStream $imageNoticeStream).Hash.ToLowerInvariant() }
+finally { $imageNoticeStream.Dispose() }
+if($imageNoticeHash -cne '8fc2cfed73f41a235e9c106417938f242eb2fa801ec96758bd1123f9151aee55'){throw 'Image decoder license notices drifted'}
+[IO.File]::WriteAllBytes((Join-Path $kit 'licenses/IMAGE-DECODER-NOTICES.md'),$imageNoticeBytes)
 $files=[ordered]@{};foreach($file in @(Get-ChildItem -LiteralPath $kit -File -Recurse|Sort-Object FullName)){$files[$file.FullName.Substring($kit.Length+1).Replace('\','/')]=(Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()}
 $manifest=@{v=1;candidate=$true;build_receipt_sha256=(Get-FileHash -LiteralPath $BuildReceipt).Hash.ToLowerInvariant();source_inventory_sha256=$receipt.source_inventory_sha256;files=$files;embedded_fonts=$fontProvenance.fonts;font_loading='Unmodified bytes embedded in GUI; no runtime file/network/system-font lookup';accounts_keys_history_included=$false;manual_only=$true}
 if($chooserPin){$manifest.file_chooser=@{name='rfd';version='0.16.1';crate_sha256='f4fe518b6db89699d59862e4d1e3a0226316090f4e4ec09f7dd686be25634c7c';license='licenses/rfd-MIT.txt'}}
 if($groupLicensePin){$manifest.openmls=@{core='0.9.2';provider='0.6.0';license='licenses/OpenMLS-MIT.txt';upstream_license_blob='1f2a3262d0b84159455c08a64dc086027f43824c';tls_codec='0.5.0';tls_codec_license='licenses/tls-codec-MIT.txt';source_notices='licenses/THIRD-PARTY-NOTICES.md'}}
 if($fs4.Success){$manifest.fs4=@{version=$fs4.Groups[1].Value;crate_sha256=$fs4.Groups[2].Value;license='licenses/fs4-MIT.txt'}}
+$manifest.image_decoders=@{archives=$imageDecoderPins;license='licenses/IMAGE-DECODER-NOTICES.md'}
 $manifest|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $kit 'SHA256.json') -Encoding UTF8
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($kit,(Join-Path $Out 'Kilogram-Desktop.zip'))

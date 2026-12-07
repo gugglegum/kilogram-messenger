@@ -184,6 +184,7 @@ impl AccountDesktopApp {
             && self.file_picker.is_none()
             && self.file_export.is_none()
             && self.problem.is_none()
+            && !self.image_viewer.covered(self.frame)
             && self.groups.reading_uncovered(self.frame)
             && self.revisions.reading_uncovered()
             && !self.replies.is_open()

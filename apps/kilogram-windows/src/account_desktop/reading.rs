@@ -414,6 +414,7 @@ impl AccountDesktopApp {
         #[cfg(debug_assertions)]
         let focused = focused || self.qualification.as_ref().is_some_and(|q| q.reading_observation());
         let allowed = focused && !self.closing && !self.close_prompt && !self.add_open
+            && !self.image_viewer.covered(self.frame)
             && !self.forwarding.open()
             && !self.help_open && !self.decision_open && !self.scope_recovery_open && !self.scope_invite_open
             && self.file_picker.is_none() && self.file_export.is_none() && self.problem.is_none()

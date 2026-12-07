@@ -353,6 +353,7 @@ impl Owner2 {
             "name":descriptor.metadata.name(),"size":descriptor.metadata.size(),
             "can_download":can_download,"downloaded":downloaded,"status":status,
             "object":copy.map(|copy|hex(&copy.object)),"revision":copy.map(|copy|copy.revision),
+            "attachment":hex(&descriptor.attachment_id),
             "verification_reported":verification_reported,
             "verified":file.verified.iter().map(|leaf| identity(leaf.peer)).collect::<Vec<_>>(),
         }))

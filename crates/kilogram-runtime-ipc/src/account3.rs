@@ -5,6 +5,8 @@ use kilogram_identity::{AccountId, DeviceId};
 use kilogram_protocol::ordered_dialog_v2::{self as wire, Value, a, b, u};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+
+pub mod preview;
 /// A refusal received from the retained authenticated owner, as distinct from
 /// a transport/decode failure whose commit outcome is unknown. Wire unchanged.
 #[derive(Debug)]

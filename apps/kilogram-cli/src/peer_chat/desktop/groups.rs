@@ -156,6 +156,8 @@ pub struct GroupFile {
     pub downloaded: u64,
     pub object: Option<String>,
     pub revision: Option<u64>,
+    #[serde(default)]
+    pub attachment: Option<String>,
     pub verified: Vec<GroupIdentity>,
     #[serde(default)]
     pub verification_reported: bool,
@@ -196,7 +198,7 @@ pub struct GroupDelivery {
 
 #[derive(Clone)]
 pub struct PresentedGroup {
-    scope: Arc<()>,
+    pub(super) scope: Arc<()>,
     generation: u64,
     pub card: GroupCard,
 }
@@ -353,7 +355,7 @@ impl GroupPort {
         Ok(())
     }
 
-    fn current(&self, shown: &PresentedGroup) -> bool {
+    pub(super) fn current(&self, shown: &PresentedGroup) -> bool {
         self.selected.as_ref() == Some(&shown.card.id)
             && self.generation == shown.generation
             && self.view.groups.iter().any(|card| {

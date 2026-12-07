@@ -34,6 +34,8 @@ macro_rules! qualify_widget {
 }
 mod files;
 mod forwarding;
+mod image_decode;
+mod image_viewer;
 mod groups;
 mod disclosure;
 mod revisions;
@@ -179,6 +181,9 @@ impl Options {
                 .with_visible(false)
                 .with_taskbar(false)
                 .with_position([position[0] as f32, position[1] as f32]);
+            if std::env::var_os("KILOGRAM_TEST_IMAGE_NARROW").is_some_and(|value| value == "1") {
+                native.viewport = native.viewport.clone().with_inner_size([680.0, 520.0]);
+            }
             native.centered = false;
         }
         #[cfg(not(debug_assertions))]
@@ -269,6 +274,7 @@ pub(crate) struct AccountDesktopApp {
     file_picker: Option<files::Picker>,
     file_export: Option<files::ExportSelection>,
     forwarding: forwarding::ForwardUi,
+    image_viewer: image_viewer::ImageViewer,
     decision: Option<PresentedDecision>,
     cancel: Option<PresentedCancel>,
     drawn_cancel: Option<CancelOffer>,
@@ -427,6 +433,7 @@ impl AccountDesktopApp {
             search: search::SearchUi::default(),
             replies: replies::ReplyUi::default(),
             forwarding: forwarding::ForwardUi::default(),
+            image_viewer: image_viewer::ImageViewer::default(),
             reactions: reactions::ReactionUi::default(),
             pending: BTreeMap::new(),
             contact_rects: Vec::new(),
@@ -1404,6 +1411,8 @@ impl AccountDesktopApp {
                     Some(rows.iter().cloned().collect::<VecDeque<_>>()),
                 _ => None,
             };
+            let image_surface = self.image_surface();
+            let image_enabled = self.image_can_open();
             let history=self.history.entry(key.clone()).or_default();
             if conversation.history_ready && !history.loaded && !history.loading && history.problem.is_none() {
                 if let Some(handle)=&self.handle {match handle.history(&conversation.choice,None){Ok(())=>history.loading=true,Err(e)=>history.problem=Some(e.to_string())}}
@@ -1455,6 +1464,7 @@ impl AccountDesktopApp {
                                 reading: &mut self.reading,
                                 picker: &mut self.file_picker,
                                 problem: &mut self.problem,
+                                image: image_enabled.then_some((&mut self.image_viewer, self.frame, image_surface)),
                                 #[cfg(debug_assertions)]
                                 qualification: &mut self.qualification,
                             }.show(ui, row, file, true, false);
@@ -2027,9 +2037,19 @@ impl eframe::App for AccountDesktopApp {
         self.gesture_decision = self.decision.clone();
         self.gesture_cancel = self.cancel.clone();
         self.input_consumed = false;
+        if self.image_viewer.covered(self.frame) {
+            let dismiss = input.events.iter().any(|event| matches!(event,
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
+            if dismiss { self.image_viewer.close(ctx, self.frame, true); }
+            input.events.retain(|event| !matches!(event,
+                egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_)));
+            self.input_consumed = true;
+            self.send_key = false;
+        }
         let editing_frozen = self.closing
             || self.close_prompt
             || self.forwarding.open()
+            || self.image_viewer.covered(self.frame)
             || input.viewports.get(&input.viewport_id).is_some_and(|v| {
                 v.events
                     .iter()
@@ -2196,7 +2216,7 @@ impl AccountDesktopApp {
                 }
             });
         });
-        if !self.forwarding.open() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !self.forwarding.open() && !self.image_viewer.covered(self.frame) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.help_open = false;
             self.details_open = false;
             if self.decision_open {
@@ -2251,7 +2271,7 @@ impl AccountDesktopApp {
                     }
                 }
             } else {
-                let ready = self.exit_requested;
+                let ready = self.exit_requested && !self.image_viewer.running();
                 #[cfg(debug_assertions)]
                 let ready = ready && self.qualification.as_ref().is_none_or(|q| q.joined());
                 self.exit_requested = true;
@@ -2381,6 +2401,7 @@ impl AccountDesktopApp {
                 ui.label("Открываю приложение…");
             });
         }
+        self.paint_image(ctx, view.as_ref());
         self.close_dialog(ctx);
         let _ = self.help_panel(ctx);
         if let Some(problem) = self.problem.clone() {
@@ -2403,6 +2424,10 @@ impl AccountDesktopApp {
         self.poll_draft_operations();
         self.selection_input = false;
         if self.closing {
+            if self.image_viewer.running() {
+                ctx.request_repaint_after(Duration::from_millis(32));
+                return;
+            }
             if let Some(report) = &self.close_report {
                 if report.clean() || self.exit_requested {
                     #[cfg(debug_assertions)]
