@@ -128,6 +128,11 @@ impl Owner2 {
         let offset = (if hint_turn { *starting / 8 } else { *starting }) % records.len();
         records.rotate_left(offset);
         for record in records {
+            // A removed member has no outgoing room work. Its retained
+            // carrier is available for authenticated inbound replay.
+            if record.phase == Phase::Removed {
+                continue;
+            }
             if let Some((_, notice)) = self.scoped_removed_on(&record, context, None, wall)? {
                 return Ok(Some(notice));
             }

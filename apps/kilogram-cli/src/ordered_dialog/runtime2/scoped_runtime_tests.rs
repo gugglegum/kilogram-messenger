@@ -11,6 +11,9 @@ mod counters;
 #[cfg(feature = "verification-scoped-fixture")]
 #[path = "scoped_runtime_disclosure_tests.rs"]
 mod disclosure;
+#[cfg(feature = "verification-scoped-fixture")]
+#[path = "scoped_runtime_reinvitation_tests.rs"]
+mod reinvitation;
 #[path = "scoped_runtime_reading_tests.rs"]
 mod reading;
 #[path = "scoped_runtime_progress_tests.rs"]
