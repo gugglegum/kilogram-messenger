@@ -27,6 +27,7 @@ pub(super) struct ReadingUi {
     search_jump: Option<Point>,
     search_surface: bool,
     reply_surface: bool,
+    files_surface: bool,
     verified_direct_end: Option<Point>,
     pub direct: Option<Arc<VecDeque<HistoryRow>>>,
     pub room: Option<GroupPage>,
@@ -148,10 +149,18 @@ impl ReadingUi {
         }
     }
 
+    pub fn files_surface(&mut self, open: bool) {
+        if self.files_surface != open {
+            self.files_surface = open;
+            self.visible.clear();
+            self.visible_since.clear();
+        }
+    }
+
     pub fn visible(&mut self, ui: &egui::Ui, response: &egui::Response, point: Option<Point>) {
         let Some(point) = point else { return };
         let jump = if self.search_surface { &mut self.search_jump } else { &mut self.jump };
-        if !self.reply_surface && *jump == Some(point) {
+        if !self.reply_surface && !self.files_surface && *jump == Some(point) {
             response.scroll_to_me(Some(egui::Align::TOP));
             *jump = None;
             self.visible_since.clear();
@@ -187,7 +196,7 @@ impl ReadingUi {
         let shown = summary.exact.iter().copied().filter(|(_, event)| elapsed(event)).collect::<Vec<_>>();
         let change = if !shown.is_empty() {
             Some(Change::Visible(shown))
-        } else if !self.search_surface && !self.reply_surface {
+        } else if !self.search_surface && !self.reply_surface && !self.files_surface {
             self.visible.first().filter(|point| Some(**point) != summary.anchor && elapsed(&point.event()))
                 .map(|&point| Change::Park { expected: summary.anchor_revision, point })
         } else {
@@ -416,6 +425,7 @@ impl AccountDesktopApp {
         let allowed = focused && !self.closing && !self.close_prompt && !self.add_open
             && !self.image_viewer.covered(self.frame)
             && !self.forwarding.open()
+            && !self.conversation_files.conflict_visible()
             && !self.help_open && !self.decision_open && !self.scope_recovery_open && !self.scope_invite_open
             && self.file_picker.is_none() && self.file_export.is_none() && self.problem.is_none()
             && self.groups.reading_uncovered(self.frame) && self.revisions.reading_uncovered();

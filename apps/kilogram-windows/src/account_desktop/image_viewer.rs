@@ -17,6 +17,7 @@ pub(super) struct Surface {
     navigation: u64,
     search: Option<u64>,
     reply: Option<u64>,
+    files: Option<(u64, u64)>,
 }
 
 struct Shown {
@@ -468,10 +469,12 @@ pub(super) fn action(
 
 impl AccountDesktopApp {
     pub(super) fn image_surface(&self) -> Surface {
+        let files = self.conversation_files.image_surface();
         Surface {
             navigation: self.navigation_epoch,
-            search: self.search.preview().map(|preview| preview.serial),
-            reply: self.replies.image_surface(),
+            search: files.is_none().then(|| self.search.preview().map(|preview| preview.serial)).flatten(),
+            reply: files.is_none().then(|| self.replies.image_surface()).flatten(),
+            files,
         }
     }
 
@@ -492,6 +495,7 @@ impl AccountDesktopApp {
             || self.forwarding.open()
             || self.file_picker.is_some()
             || self.image_export_conflict()
+            || self.conversation_files.conflict_visible()
             || !self.groups.reading_uncovered(self.frame)
             || !self.revisions.reading_uncovered()
     }

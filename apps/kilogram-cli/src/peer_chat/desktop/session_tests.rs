@@ -117,6 +117,112 @@ pub(crate) fn assert_delayed_search_replies(
         old.token, current.token);
     Ok(())
 }
+pub(crate) fn assert_delayed_files_replies(
+    target: kilogram_state::indexed_dialog::reading::Target,
+    event: [u8; 32],
+    instance: [u8; 32],
+    mut owner: impl FnMut(crate::ordered_dialog::runtime2::conversation_files::Work) -> Result<Value>,
+) -> Result<()> {
+    use crate::ordered_dialog::runtime2::conversation_files::{Action, Progress};
+    use kilogram_state::indexed_dialog::reading::Target;
+    use std::{sync::atomic::AtomicUsize, time::{Duration, Instant}};
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let repaint = Arc::clone(&count);
+    let handle = fixture_with_repaint(Arc::new(move || {
+        repaint.fetch_add(1, Ordering::Relaxed);
+    }))?;
+    let first = ReadingSelection { target, generation: 1 };
+    let other = ReadingSelection { target: Target::Room([71; 32]), generation: 2 };
+    let returned = ReadingSelection { target, generation: 3 };
+    let port = &handle.port;
+    let work = || port.conversation_files_work(Instant::now() + Duration::from_secs(1))
+        .context("Expected one browser job");
+    let deliver = |serial, job: &ConversationFilesJob, value| {
+        port.conversation_files_finish(serial, job, value);
+    };
+    handle.reading_select(Some(first));
+    handle.conversation_files_select(Some(first), true);
+    handle.conversation_files_begin(first, "original".into())?;
+    let (serial, begin) = work()?;
+    deliver(serial, &begin, begin.reply(owner(begin.work(instance))?));
+    let (serial, step) = work()?;
+    let result = step.reply(owner(step.work(instance))?)?;
+    let ConversationFilesReply::Page(old) = &result else {
+        anyhow::bail!("Expected a real Owner page");
+    };
+    ensure!(old.progress == Progress::Complete && old.rows.len() == 1);
+    let old = old.clone();
+    let original = old.rows[0].reference();
+    let event = artifact::hex(&event);
+    ensure!(original.event == event);
+
+    {
+        let _busy = port.conversation_files.lock().map_err(|_| anyhow::anyhow!("Browser Port poisoned"))?;
+        let error = handle.conversation_files_begin(first, "another filter".into()).unwrap_err();
+        ensure!(error.to_string().contains("занята"));
+    }
+    let pending = handle.conversation_files_view(first).context("Held step")?;
+    ensure!(pending.pending && pending.page.is_some_and(|page| page.rows.is_empty()));
+    handle.conversation_files_begin(first, "no-such-file".into())?;
+    let before = count.load(Ordering::Relaxed);
+    deliver(serial, &step, Ok(result));
+    let replacement = handle.conversation_files_view(first).context("Replacement pending")?;
+    ensure!(replacement.pending && replacement.page.is_none() && replacement.card.is_none());
+    ensure!(count.load(Ordering::Relaxed) == before);
+    let (serial, cancel) = work()?;
+    ensure!(matches!(&cancel, ConversationFilesJob::Cancel(_)));
+    deliver(serial, &cancel, cancel.reply(owner(cancel.work(instance))?));
+    let (serial, begin) = work()?;
+    let held_begin = begin.reply(owner(begin.work(instance))?)?;
+
+    handle.conversation_files_select(None, false);
+    for scope in [other, returned] {
+        handle.reading_select(Some(scope));
+        handle.conversation_files_select(Some(scope), true);
+    }
+    handle.conversation_files_begin(returned, "original.bin".into())?;
+    let before = count.load(Ordering::Relaxed);
+    deliver(serial, &begin, Ok(held_begin));
+    let pending = handle.conversation_files_view(returned).context("ABA generation")?;
+    ensure!(pending.pending && pending.page.is_none() && pending.card.is_none());
+    ensure!(count.load(Ordering::Relaxed) == before);
+    ensure!(handle.conversation_files_view(first).is_none());
+    ensure!(handle.conversation_files_open(returned, &old.cursor, original.clone(), None).is_err());
+    let (serial, cancel) = work()?;
+    ensure!(matches!(&cancel, ConversationFilesJob::Cancel(_)));
+    deliver(serial, &cancel, cancel.reply(owner(cancel.work(instance))?));
+    let (serial, begin) = work()?;
+    deliver(serial, &begin, begin.reply(owner(begin.work(instance))?));
+    let (serial, step) = work()?;
+    deliver(serial, &step, step.reply(owner(step.work(instance))?));
+
+    let latest = handle.conversation_files_view(returned)
+        .and_then(|view| view.page).context("Current authentic page")?;
+    ensure!(latest.cursor.token != old.cursor.token && latest.cursor.selection == returned.generation);
+    ensure!(latest.rows.len() == 1 && latest.rows[0].reference() == original);
+    handle.conversation_files_open(returned, &latest.cursor, original.clone(), None)?;
+    let (serial, open) = work()?;
+    deliver(serial, &open, open.reply(owner(open.work(instance))?));
+    let card = handle.conversation_files_view(returned).and_then(|view| view.card)
+        .context("Exact ordinary card")?;
+    ensure!(card.original.reference() == original);
+    ensure!(handle.conversation_files_action(returned, &old.cursor, original.clone(), card.copy,
+        Action::Download { paused: false }).is_err());
+
+    handle.conversation_files_open(returned, &latest.cursor, original, Some(u64::MAX))?;
+    let (serial, open) = work()?;
+    let refusal = owner(open.work(instance)).and_then(|value| open.reply(value));
+    ensure!(refusal.is_err());
+    deliver(serial, &open, refusal);
+    let view = handle.conversation_files_view(returned).context("Card after invalid reading binding")?;
+    ensure!(view.problem.is_some() && view.card.is_some_and(|shown| Arc::ptr_eq(&shown, &card)));
+    let reading = handle.reading_view().context("Ordinary reading unchanged")?;
+    ensure!(reading.selection == Some(returned) && reading.page.is_none());
+    println!("CONVERSATION_FILES_PORT event={event} actual_owner_replies=true filter_step=true cancel_aba_begin=true busy_refused=true stale_action_refused=true bound_message_refused_card_retained=true");
+    Ok(())
+}
+
 fn choices(handle: &AppHandle) -> Result<Vec<Choice>> {
     let binding = |n| Binding {
         account: [1; 32],

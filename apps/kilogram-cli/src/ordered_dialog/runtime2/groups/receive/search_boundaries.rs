@@ -433,3 +433,230 @@ fn local_search_review_real_room_boundaries() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn conversation_files_sparse_signed_room_with_fixed_position_order() -> Result<()> {
+    use crate::ordered_dialog::runtime2::conversation_files::{
+        Action, Begin, Card, CopyState, Page, Progress, Step, Work,
+    };
+    use db::attachment_store::{AttachmentStore, ImportSource};
+    use kilogram_protocol::group_files_v1::{self as file, GroupFileBinding, GroupFileScope};
+
+    let mut room = Room::new()?;
+    assert!(room.reader.repository.group_files_ready());
+    for index in 0..257 {
+        let (event, packet) = room.a.text(&format!("Earlier text {index}"), Vec::new())?;
+        room.receive(packet, false, event)?;
+    }
+    let bound_record = record(&room.reader, room.id)?;
+    let (scope, _) = GroupFileScope::from_roster(room.head, &room.a.leaf, &bound_record.roster)?;
+    let source = room._dir.path().join("SAME.dat");
+    std::fs::write(&source, b"immutable repeated content")?;
+    let writer_home = room._dir.path().join("browser-source");
+    std::fs::create_dir(&writer_home)?;
+    let writer = AttachmentStore::under_profile(&writer_home)?;
+    let mut originals = Vec::new();
+    for number in [23_u8, 24] {
+        let object = [number; 32];
+        let attachment = [number + 10; 32];
+        writer.reserve_object(object)?;
+        let descriptor = writer.import(
+            object,
+            GroupFileBinding::new(attachment, scope, std::fs::metadata(&source)?.len())?,
+            ImportSource::open(&source)?,
+            || false,
+        )?;
+        room.a.sequence += 1;
+        let signed = file::FileEvent {
+            scope,
+            request: [number; 16],
+            sequence: room.a.sequence,
+            previous: room.a.previous,
+            parents: Default::default(),
+            descriptor: descriptor.digest()?,
+        }
+        .sign(&room.a.member.device)?;
+        let event = file::event_id(&signed)?;
+        room.a.previous = Some(event);
+        let ciphertext = group::Limited::new(room.a.mls.encrypt_file(
+            &room.a.leaf,
+            &signed,
+            &descriptor,
+        )?)?;
+        let packet = room.a.owner.group_packet(
+            room.id,
+            room.head,
+            [0; 32],
+            Payload::File { event, ciphertext },
+        )?;
+        room.receive(packet, false, event)?;
+        originals.push(hex(&event));
+    }
+    let instance = [44; 32];
+    let begin = Begin {
+        target: Target::Room(room.id),
+        number: 10,
+        selection: 2,
+        query: "same.DAT".into(),
+    };
+    let mut page: Page = serde_json::from_value(room.reader.conversation_files(
+        instance,
+        Work::Begin {
+            request: begin.clone(),
+            instance,
+        },
+    )?)?;
+    assert_eq!(page.total, 259);
+    let advance = |owner: &mut Owner2, page: &Page, next, retry| -> Result<Page> {
+        Ok(serde_json::from_value(owner.conversation_files(
+            instance,
+            Work::Step {
+                request: Step {
+                    cursor: page.cursor.clone(),
+                    sequence: page.sequence + 1,
+                    advance: next,
+                    retry,
+                },
+            },
+        )?)?)
+    };
+    page = advance(&mut room.reader, &page, false, false)?;
+    let (earlier, packet) = room
+        .b
+        .text("Late arrival at an earlier position", Vec::new())?;
+    room.receive(packet, true, earlier)?;
+    assert!(
+        record(&room.reader, room.id)?
+            .events
+            .iter()
+            .position(|row| row.event == earlier)
+            .context("Earlier position")?
+            < 4
+    );
+    room.reader.conversation_files_faults(true, false);
+    let stopped = advance(&mut room.reader, &page, false, false)?;
+    assert_eq!(
+        (stopped.scanned, stopped.progress),
+        (4, Progress::Unavailable)
+    );
+    room.reader.conversation_files_faults(false, false);
+    assert_eq!(advance(&mut room.reader, &page, false, false)?, stopped);
+    page = advance(&mut room.reader, &stopped, false, true)?;
+    while page.progress == Progress::Scanning {
+        page = advance(&mut room.reader, &page, false, false)?;
+    }
+    assert!(page.changed && !page.partial);
+    assert_eq!(
+        (page.scanned, page.progress, page.rows.len()),
+        (256, Progress::Continue, 0)
+    );
+    let final_page = advance(&mut room.reader, &page, true, false)?;
+    assert_eq!(
+        (final_page.scanned, final_page.total, final_page.progress),
+        (259, 259, Progress::Complete)
+    );
+    assert_eq!(
+        final_page
+            .rows
+            .iter()
+            .map(|row| row.event.clone())
+            .collect::<Vec<_>>(),
+        originals
+    );
+    assert!(final_page.rows.iter().all(|row| row.name == "SAME.dat"));
+    let reference = final_page.rows[0].reference();
+    let binding = reading_room_summary(&room.reader, room.id)?.binding;
+    let open = |reading| Work::Open {
+        cursor: final_page.cursor.clone(),
+        original: reference.clone(),
+        reading,
+        refresh: false,
+        export: None,
+    };
+    room.reader.conversation_files_faults(false, true);
+    let unavailable: Card = serde_json::from_value(
+        room.reader
+            .conversation_files(instance, open(Some(binding)))?,
+    )?;
+    assert_eq!(unavailable.copy, CopyState::Unavailable);
+    assert_eq!(
+        unavailable.message.map(|point| hex(&point.event())),
+        Some(originals[0].clone())
+    );
+    let before = room.reader.repository.generation();
+    assert!(
+        room.reader
+            .conversation_files(
+                instance,
+                Work::Action {
+                    cursor: final_page.cursor.clone(),
+                    original: reference.clone(),
+                    shown: CopyState::Missing { downloadable: true },
+                    action: Action::Download { paused: false },
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(room.reader.repository.generation(), before);
+    room.reader.conversation_files_faults(false, false);
+    let fresh: Page = serde_json::from_value(room.reader.conversation_files(
+        instance,
+        Work::Begin {
+            request: Begin {
+                number: 11,
+                ..begin
+            },
+            instance,
+        },
+    )?)?;
+    assert_eq!(fresh.total, 260);
+    room.reader.conversation_files(
+        instance,
+        Work::Cancel {
+            cursor: final_page.cursor,
+        },
+    )?;
+    assert_eq!(advance(&mut room.reader, &fresh, false, false)?.scanned, 4);
+    room.reader
+        .conversation_files
+        .expire(std::time::Instant::now() + std::time::Duration::from_secs(121));
+    assert!(advance(&mut room.reader, &fresh, false, false).is_err());
+    // Capacity fixture: fill the residual protected position catalogue only.
+    // These intentionally absent rows are not qualified as accepted originals.
+    let mut full = Change::edit(record(&room.reader, room.id)?)?;
+    while full.apply.record.events.len() < store::HISTORY_LIMIT {
+        let offset = full.apply.record.events.len();
+        let mut event = [123; 32];
+        event[..8].copy_from_slice(&(offset as u64).to_be_bytes());
+        full.apply.record.events.insert(
+            offset,
+            Position {
+                epoch: room.head.epoch,
+                height: 8192 + offset as u32,
+                event,
+            },
+        )?;
+    }
+    room.reader.save_group(full)?;
+    let capacity: Page = serde_json::from_value(room.reader.conversation_files(
+        instance,
+        Work::Begin {
+            request: Begin {
+                target: Target::Room(room.id),
+                number: 12,
+                selection: 2,
+                query: "same.dat".into(),
+            },
+            instance,
+        },
+    )?)?;
+    assert_eq!(capacity.total, store::HISTORY_LIMIT as u64);
+    assert_eq!(
+        advance(&mut room.reader, &capacity, false, false)?.scanned,
+        4
+    );
+    println!(
+        "CONVERSATION_FILES_SPARSE scanned=256 late={earlier:?} originals={originals:?} fixed=259 fresh=260"
+    );
+    Ok(())
+}

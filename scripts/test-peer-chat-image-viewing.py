@@ -211,7 +211,7 @@ def exercise(fixture):
     fixture.results["offline"] = inspect_image(b, event)
 
 
-def load(fixture):
+def load(fixture, browse=None):
     a, b, c, d = (fixture.start(name) for name in ("A-first", "B-first", "C-first", "D-first"))
     SCOPED["fresh_pair"](a, b, "B", "A")
     SCOPED["fresh_pair"](c, d, "D отдельно", "C отдельно для D")
@@ -271,9 +271,14 @@ def load(fixture):
         accepted = next(entry for entry in view["send_states"] if entry["context"] == context)
         card = next(file for file in view["files"] if file["event"] == original)
         assert card["state"] == "verified" and card["verification_reported"]
-        open_button = next(w for w in frame["widgets"] if w["tag"] == tag)
-        assert open_button["enabled"] and open_button["eligible_center"]
         before = [files.local_parts(b, copy) for copy in copies]
+        if browse is None:
+            open_button = next(w for w in frame["widgets"] if w["tag"] == tag)
+        else:
+            browser = browse(a, original)
+            assert browser["owner"] == view["owner"]
+            open_button = a.ready_widget(tag)
+        assert open_button["enabled"] and open_button["eligible_center"]
         start, wall = time.perf_counter(), time.time_ns()
         pointer = a.command("click", widget=tag, id=open_button["id"])
         previews.append(dict(sample=sample, send_frame=frame["seq"], send_tick=send_tick,
@@ -281,6 +286,8 @@ def load(fixture):
                              account=view["account"], device=view["device"], desktop_pid=a.process.pid,
                              scope=a.scope, role=a.name, card=card, copies=copies, before=before,
                              start=start, unix_start=wall, pointer=pointer))
+        if browse is not None:
+            previews[-1]["browser"] = browser
 
     def observe_preview(timing):
         sample = timing["sample"]
@@ -301,6 +308,9 @@ def load(fixture):
                    for before, at_render, end in zip(preview["before"], timing["parts"], after))
         preview.update(ready=ready, unix_ready=unix_ready, capture=capture, after=after)
         a.click("image-back")
+        if browse is not None:
+            a.click("conversation-files-back")
+            a.click("conversation-files-back")
         a.wait(lambda view: a.widget("image-caption") is None
                and view["selected"] == preview["context"] and view["owner"] == preview["owner"], 15)
 

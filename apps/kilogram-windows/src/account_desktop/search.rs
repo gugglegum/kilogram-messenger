@@ -171,6 +171,7 @@ impl AccountDesktopApp {
 
     fn search_keyboard_allowed(&self) -> bool {
         self.search.selection.is_some()
+            && !self.conversation_files.open()
             && self.handle.is_some()
             && !self.input_consumed
             && !self.closing

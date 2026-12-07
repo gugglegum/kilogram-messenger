@@ -112,6 +112,7 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
                 owner.expire_public_import();
                 owner.expire_lan_candidates(Instant::now());
                 owner.search.expire(Instant::now());
+                owner.conversation_files.expire(Instant::now());
                 let mut worked = false;
                 // Text and control need room even when both file directions are
                 // busy. An available file still gets a turn after at most three

@@ -78,6 +78,7 @@ pub(super) struct SearchPort {
     deadline: Option<Instant>,
     next: Option<SearchJob>,
     retire: Option<String>,
+    parked: bool,
     view: SearchView,
 }
 
@@ -102,6 +103,11 @@ impl SearchPort {
 }
 
 impl AppHandle {
+    pub fn search_park(&self, parked: bool) {
+        if let Ok(mut state) = self.port.search.try_lock() {
+            state.parked = parked;
+        }
+    }
     pub fn search_select(&self, selection: Option<ReadingSelection>) {
         if let Ok(mut state) = self.port.search.try_lock()
             && state.selection != selection
@@ -243,6 +249,9 @@ impl AppHandle {
 impl Port {
     pub(in crate::peer_chat) fn search_work(&self, now: Instant) -> Option<(u64, SearchJob)> {
         let mut state = self.search.lock().ok()?;
+        if state.parked && state.retire.is_none() {
+            return None;
+        }
         if state.deadline.is_some_and(|deadline| now >= deadline) && state.next.is_none() {
             let selection = state.selection;
             if state.reset(selection).is_ok() {

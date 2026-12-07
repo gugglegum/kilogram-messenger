@@ -3,7 +3,8 @@ use crate::ordered_dialog::runtime2::group_presenter_barrier;
 use crate::ordered_dialog::state::hex;
 use crate::peer_chat::desktop::{GroupAction, GroupCommand, GroupEdit, GroupFileAction, GroupsView, PresentedGroup,
     ReactionKey, ReactionWork, ReadingPage, ReadingSelection, ReadingWork, ReplyAction, ReplyCard,
-    ReplyResult, ReplyTargetRow, SearchJob, SearchReply, ForwardAction, ForwardResult};
+    ReplyResult, ReplyTargetRow, SearchJob, SearchReply, ForwardAction, ForwardResult,
+    ConversationFilesJob, ConversationFilesReply, conversation_file_types};
 use kilogram_first_dialog::composer::{GroupDraft, GroupIntent};
 use kilogram_state::indexed_dialog::reading::{Point as ReadingPoint, Summary as ReadingSummary, Target as ReadingTarget};
 
@@ -11,6 +12,7 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
     let mut refresh = tokio::time::Instant::now();
     let mut older = None::<(u64, String)>;
     let mut unsaved = BTreeMap::new();
+    let mut files_instance = None;
     loop {
         group_presenter_barrier("group-before-work", &host.ui.stop).await?;
         let (edits, action) = port.group_work();
@@ -145,6 +147,10 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
         if let Some((serial, action)) = port.forward_work() {
             port.forward_finish(serial, forward_action(&host, action).await);
         }
+        if let Some((serial, job)) = port.conversation_files_work(std::time::Instant::now()) {
+            let result = conversation_files_action(&host, &job, &mut files_instance).await;
+            port.conversation_files_finish(serial, &job, result);
+        }
         if let Some(job) = port.reaction_work() {
             reaction_turn(&host, &port, job).await;
         }
@@ -155,6 +161,31 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
         })
         .await;
     }
+}
+
+async fn conversation_files_action(host: &Host, job: &ConversationFilesJob, instance: &mut Option<[u8; 32]>)
+    -> Result<ConversationFilesReply>
+{
+    use conversation_file_types::Work;
+    let command = |request| json!({"op":"conversation-files", "request": request});
+    let current = if let Some(current) = *instance {
+        current
+    } else {
+        let current = serde_json::from_value(host.client.command(command(Work::Instance)).await?)?;
+        *instance = Some(current);
+        current
+    };
+    let reply = host.client.command(command(job.work(current))).await;
+    let reply = match (reply, job) {
+        (Err(error), ConversationFilesJob::Begin(request))
+            if error.downcast_ref::<kilogram_runtime_ipc::account3::AccountCommandRefusal>().is_none() =>
+        {
+            host.client.command(command(Work::Status { request: request.clone(), instance: current })).await
+                .or(Err(error))
+        }
+        (reply, _) => reply,
+    }?;
+    job.reply(reply)
 }
 
 async fn forward_action(host: &Host, action: ForwardAction) -> ForwardResult {

@@ -62,7 +62,7 @@ impl Port {
 }
 
 impl AppHandle {
-    fn image_access(&self, source: Source) -> Result<ImageAccess> {
+    pub(super) fn image_access(&self, source: Source) -> Result<ImageAccess> {
         self.ui.check_open()?;
         let client = self
             .port

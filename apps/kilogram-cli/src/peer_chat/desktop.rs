@@ -12,7 +12,7 @@ pub use types::*;
 mod session;
 pub use session::AppHandle;
 #[cfg(test)]
-pub(crate) use session::{assert_delayed_reply_response, assert_delayed_search_replies};
+pub(crate) use session::{assert_delayed_files_replies, assert_delayed_reply_response, assert_delayed_search_replies};
 #[path = "desktop/drafts.rs"]
 mod drafts;
 #[path = "desktop/files.rs"]
@@ -54,6 +54,11 @@ pub(super) use reading::ReadingWork;
 mod search;
 pub use search::{SearchPreview, SearchProgress, SearchView};
 pub(super) use search::{SearchJob, SearchReply};
+#[path = "desktop/conversation_files.rs"]
+mod conversation_files;
+pub use conversation_files::ConversationFilesView;
+pub use crate::ordered_dialog::runtime2::conversation_files as conversation_file_types;
+pub(in crate::peer_chat) use conversation_files::{Job as ConversationFilesJob, Reply as ConversationFilesReply};
 
 pub(in crate::peer_chat) struct Port {
     pub scope: Arc<()>,
@@ -75,6 +80,7 @@ pub(in crate::peer_chat) struct Port {
     replies: Mutex<replies::ReplyPort>,
     reactions: Mutex<reactions::ReactionPort>,
     search: Mutex<search::SearchPort>,
+    conversation_files: Mutex<conversation_files::FilesPort>,
 }
 struct State {
     view: AccountView,
@@ -162,6 +168,7 @@ impl Port {
             replies: Mutex::new(replies::ReplyPort::default()),
             reactions: Mutex::new(reactions::ReactionPort::default()),
             search: Mutex::new(search::SearchPort::default()),
+            conversation_files: Mutex::new(conversation_files::FilesPort::default()),
             state: Mutex::new(State {
                 next: 0,
                 presented_frame: 0,

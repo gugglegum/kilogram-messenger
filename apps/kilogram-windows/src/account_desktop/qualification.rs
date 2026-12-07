@@ -948,6 +948,7 @@ impl AccountDesktopApp {
         snapshot["group_selection"] = json!(self.groups.selected);
         snapshot["reading"] = self.reading.qualification_view();
         snapshot["search"] = self.search.qualification_view();
+        snapshot["conversation_files"] = self.conversation_files.qualification_view();
         snapshot["forward"] = self.forwarding.qualification_view();
         snapshot["reply"] = self.replies.qualification_view();
         snapshot["modeled_reading_observation"] = json!(q.reading_observation());

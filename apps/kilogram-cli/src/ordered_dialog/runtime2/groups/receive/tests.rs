@@ -223,6 +223,12 @@ fn group_file_durable_original_and_partial_copy_survive_reopen() -> Result<()> {
     continuing.group_ingest_from(author, packet)?.context("Repeated receipt")?;
     assert_eq!(record(&continuing, id)?.events.len(), 1);
     assert!(continuing.repository.group_file_copies()?.is_empty());
+    conversation_files_original_before_copy(&mut creator, id, event, true)?;
+    crate::peer_chat::desktop::assert_delayed_files_replies(
+        db::reading::Target::Room(id), event, [43; 32],
+        |work| continuing.conversation_files([43; 32], work),
+    )?;
+    conversation_files_original_before_copy(&mut continuing, id, event, false)?;
 
     let receiver = [169; 32];
     continuing.change_group_file(FileChange::Download { group: id, event, object: receiver })?;
@@ -306,6 +312,55 @@ fn group_file_durable_original_and_partial_copy_survive_reopen() -> Result<()> {
     assert!(continuing.repository.can_archive_group_files(id)?);
     continuing.finish_files();
     println!("GROUP_FILE_ORIGINAL event={} wire={} verified={}", hex(&event), hex(&wire_id), hex(&received.plaintext_digest));
+    Ok(())
+}
+
+fn conversation_files_original_before_copy(owner: &mut Owner2, room: Id, event: Id, own: bool) -> Result<()> {
+    use crate::ordered_dialog::runtime2::conversation_files::{Begin, Card, CopyState, Direction, Page, Progress, Step, Work};
+    use db::reading::Target;
+    let instance = [43; 32];
+    let request = Begin { target: Target::Room(room), number: 10, selection: 2, query: "ORIGINAL.BIN".into() };
+    let page: Page = serde_json::from_value(owner.conversation_files(instance, Work::Begin {
+        request: request.clone(), instance,
+    })?)?;
+    assert_eq!(page.total, 1);
+    assert_eq!(page.progress, Progress::Scanning);
+    let step = Step { cursor: page.cursor, sequence: 1, advance: false, retry: false };
+    owner.conversation_files_faults(true, false);
+    let failed = owner.conversation_files(instance, Work::Step { request: step.clone() })?;
+    let failed_page: Page = serde_json::from_value(failed.clone())?;
+    assert_eq!((failed_page.progress, failed_page.scanned), (Progress::Unavailable, 0));
+    owner.conversation_files_faults(false, false);
+    assert_eq!(failed, owner.conversation_files(instance, Work::Step { request: step.clone() })?);
+    let retry = Step { cursor: failed_page.cursor, sequence: 2, retry: true, ..step };
+    let result = owner.conversation_files(instance, Work::Step { request: retry.clone() })?;
+    assert_eq!(result, owner.conversation_files(instance, Work::Step { request: retry })?);
+    assert_eq!(result, owner.conversation_files(instance, Work::Status { request, instance })?);
+    let page: Page = serde_json::from_value(result)?;
+    assert_eq!(page.progress, Progress::Complete);
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].event, hex(&event));
+    assert_eq!(page.rows[0].direction, if own { Direction::Own } else { Direction::Incoming });
+    let original = page.rows[0].reference();
+    assert!(owner.conversation_files(instance, Work::Open {
+        cursor: page.cursor.clone(), original: original.clone(), reading: Some(u64::MAX), refresh: false, export: None,
+    }).is_err());
+    let open = || Work::Open { cursor: page.cursor.clone(), original: original.clone(),
+        reading: None, refresh: false, export: None };
+    owner.conversation_files_faults(false, true);
+    let unavailable: Card = serde_json::from_value(owner.conversation_files(instance, open())?)?;
+    assert_eq!(unavailable.original, page.rows[0]);
+    assert_eq!(unavailable.copy, CopyState::Unavailable);
+    owner.conversation_files_faults(false, false);
+    let card: Card = serde_json::from_value(owner.conversation_files(instance, open())?)?;
+    assert_eq!(card.original, page.rows[0]);
+    assert!(card.message.is_none());
+    if own {
+        assert!(matches!(card.copy, CopyState::Known { .. }));
+    } else {
+        assert!(matches!(card.copy, CopyState::Missing { .. }));
+    }
+    owner.conversation_files(instance, Work::Cancel { cursor: page.cursor })?;
     Ok(())
 }
 

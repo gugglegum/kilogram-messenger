@@ -4,7 +4,7 @@ use super::*;
 #[path = "session_tests.rs"]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::{assert_delayed_reply_response, assert_delayed_search_replies};
+pub(crate) use tests::{assert_delayed_files_replies, assert_delayed_reply_response, assert_delayed_search_replies};
 
 /// One shell and one joined account worker. A view/token never owns the lease.
 pub struct AppHandle {

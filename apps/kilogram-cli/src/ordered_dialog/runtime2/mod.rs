@@ -57,6 +57,7 @@ mod reactions;
 mod revisions;
 mod replies;
 pub(crate) mod search;
+pub mod conversation_files;
 pub mod runtime;
 mod timing;
 pub(super) mod window;

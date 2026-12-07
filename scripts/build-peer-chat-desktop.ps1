@@ -3,6 +3,7 @@ param([Parameter(Mandatory)][string]$Evidence,[ValidateSet('verification-scale',
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1"
 $repo=Split-Path $PSScriptRoot -Parent;$Evidence=[IO.Path]::GetFullPath($Evidence)
+$targetDir=if($env:CARGO_TARGET_DIR){[IO.Path]::GetFullPath($env:CARGO_TARGET_DIR,$repo)}else{Join-Path $repo 'target'}
 if(!$Evidence.StartsWith(([IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat'))+'\'),[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $Evidence)){throw 'Fresh own build evidence required'}
 [void][IO.Directory]::CreateDirectory($Evidence)
 . "$PSScriptRoot/cargo-resource-policy.ps1";$jobs=Set-KilogramCargoResourcePolicy
@@ -36,7 +37,7 @@ try {
     }finally{$stdout.Dispose();$stderr.Dispose()}
     $same=$before -ceq (Source-Inventory)
     if($exit -ne 0 -or !$same){throw 'Build failed or source changed during compilation'}
-    foreach($name in @('kilogram-peer.exe','kilogram-cli.exe','kilogram-bootstrap.exe','kilogram-windows.exe')){$images[$name]=(Get-FileHash -LiteralPath (Join-Path $repo "target/$Profile/$name")).Hash.ToLowerInvariant()}
+    foreach($name in @('kilogram-peer.exe','kilogram-cli.exe','kilogram-bootstrap.exe','kilogram-windows.exe')){$images[$name]=(Get-FileHash -LiteralPath (Join-Path $targetDir "$Profile/$name")).Hash.ToLowerInvariant()}
 }catch{$primary=$_.Exception.Message}
 finally{
     $firstMembers=@($watch.Children());$firstDetails=@(foreach($ownedPid in $firstMembers){try{$proc=Get-Process -Id $ownedPid -ErrorAction Stop;@{pid=$ownedPid;name=$proc.ProcessName;path=$proc.Path;started=$proc.StartTime.ToUniversalTime().ToFileTimeUtc();has_exited=$proc.HasExited}}catch{@{pid=$ownedPid;error=$_.Exception.Message}}});@{ticks=[KilogramS5Deadline]::TickNow();pids=$firstMembers;details=$firstDetails}|ConvertTo-Json -Depth 6|Set-Content -LiteralPath (Join-Path $Evidence 'descendants-first.json') -Encoding UTF8

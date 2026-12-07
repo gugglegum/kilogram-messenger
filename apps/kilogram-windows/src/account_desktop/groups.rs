@@ -340,7 +340,7 @@ impl AccountDesktopApp {
             } else {
                 phase_label(card.phase)
             };
-            let (phase, details_button, search_button) =
+            let (phase, details_button, search_button, files_button) =
                 workspace::header(ui, &safe(&card.title), kind, status, self.details_open);
             qualify_widget!(self, "group-phase", phase);
             qualify_widget!(self, "conversation-details", details_button);
@@ -348,6 +348,7 @@ impl AccountDesktopApp {
                 self.details_open = !self.details_open;
             }
             self.search_header(ui, search_button);
+            self.conversation_files_header(ui, files_button);
             if card.channel_expired > 0 {
                 ui.label(format!("Пропущено публикаций по сроку доставки · {}", card.channel_expired));
             }
@@ -388,6 +389,9 @@ impl AccountDesktopApp {
                 qualify_widget!(self, "conversation-details-close", close);
             }
             self.details_open = details;
+            if self.conversation_files_panel(ui) {
+                return;
+            }
             if self.room_reply_overlay(ui, view, &shown, enabled) {
                 self.last_editor = None;
                 return;

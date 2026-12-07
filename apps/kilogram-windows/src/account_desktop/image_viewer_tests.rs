@@ -8,6 +8,7 @@ fn shown(serial: u64, event: u8, navigation: u64) -> Shown {
             navigation,
             search: None,
             reply: None,
+            files: None,
         },
         source: Source {
             target: Target::Direct {

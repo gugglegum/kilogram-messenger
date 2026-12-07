@@ -316,7 +316,7 @@ impl Owner2 {
         )
     }
 
-    fn group_file_card(&self, record: &Record, event: Id, copies: &[db::group_attachments::Copy]) -> Result<Value> {
+    pub(in crate::ordered_dialog::runtime2) fn group_file_card(&self, record: &Record, event: Id, copies: &[db::group_attachments::Copy]) -> Result<Value> {
         use db::group_attachments::State;
         use kilogram_protocol::group_files_v1::LeafIdentity;
         let (file, descriptor) = self.group_file_descriptor(record.id(), event)?;

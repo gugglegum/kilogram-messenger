@@ -12,6 +12,7 @@ pub use crate::peer_chat::desktop::{
     ReplyAction, ReplyCard, ReplyResult, ReplyTargetRow, ReactionView,
     ForwardAction, ForwardContent, ForwardResult, ForwardState, ForwardStatus,
     SearchPreview, SearchProgress, SearchView,
+    ConversationFilesView, conversation_file_types,
     ScopedUpgradeAction, ScopedUpgradeView, ScopedInviteAction, ScopedInviteView, ScopedLink, ScopedRecoveryStatus,
     ScopedAdvanceAction, ScopedAdvanceView,
     ScopedDisclosureAction, ScopedDisclosureChoice, ScopedDisclosureEntry, ScopedDisclosureView,

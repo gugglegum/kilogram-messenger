@@ -43,6 +43,7 @@ mod draft_persistence;
 mod workspace;
 mod reading;
 mod search;
+mod conversation_files;
 mod reactions;
 mod replies;
 use draft_persistence::DraftAction;
@@ -292,6 +293,7 @@ pub(crate) struct AccountDesktopApp {
     history: BTreeMap<String, History>,
     reading: reading::ReadingUi,
     search: search::SearchUi,
+    conversation_files: conversation_files::ConversationFilesUi,
     replies: replies::ReplyUi,
     reactions: reactions::ReactionUi,
     pending: BTreeMap<String, SendPresentation>,
@@ -431,6 +433,7 @@ impl AccountDesktopApp {
             history: BTreeMap::new(),
             reading: reading::ReadingUi::default(),
             search: search::SearchUi::default(),
+            conversation_files: conversation_files::ConversationFilesUi::default(),
             replies: replies::ReplyUi::default(),
             forwarding: forwarding::ForwardUi::default(),
             image_viewer: image_viewer::ImageViewer::default(),
@@ -664,6 +667,7 @@ impl AccountDesktopApp {
         self.secret = None;
         self.add_invite.zeroize();
         self.search = search::SearchUi::default();
+        self.conversation_files = conversation_files::ConversationFilesUi::default();
         if let Some(handle) = &self.handle {
             handle.search_select(None);
             if self.draft_explicit_unsaved {
@@ -1274,7 +1278,7 @@ impl AccountDesktopApp {
             } else {
                 "Личная переписка"
             };
-            let (setup, details_button, search_button) = workspace::header(
+            let (setup, details_button, search_button, files_button) = workspace::header(
                 ui, &safe(&contact.label), kind,
                 contact.conversation_label(conversation, view.network_waiting), self.details_open,
             );
@@ -1284,6 +1288,7 @@ impl AccountDesktopApp {
                 self.details_open = !self.details_open;
             }
             self.search_header(ui, search_button);
+            self.conversation_files_header(ui, files_button);
             let mut details = self.details_open;
             let close_details = workspace::details(ui.ctx(), &safe(&contact.label), &mut details, |ui| {
                 ui.small("История доступна локально. Доставка на устройство не означает прочтение.");
@@ -1311,6 +1316,9 @@ impl AccountDesktopApp {
             if conversation.unavailable_revisions > 0 { ui.small(format!("Редакции сохранены отдельно. Исходная версия недоступна · {}", conversation.unavailable_revisions)); }
             if conversation.installed && !conversation.permission_is_current() && !conversation.scoped {
                 ui.horizontal(|ui|{ui.label("Разрешение на отправку сейчас недоступно");let renew=ui.push_id(("renew",&key,self.gesture_target.as_ref().map(PresentedTarget::generation)),|ui|ui.button("Посмотреть новые условия")).inner;qualify_widget!(self,"renew",renew);if renew.clicked(){if let(Some(handle),Some(target))=(&self.handle,&self.gesture_target){match handle.renew(target){Ok(_)=>{self.decision_open=true;self.decision=None;self.gesture_decision=None;},Err(e)=>self.problem=Some(e.to_string())}}}});
+            }
+            if self.conversation_files_panel(ui) {
+                return;
             }
             if self.direct_reply_overlay(ui, view, file_target.as_ref(), file_view.as_ref(), &contact.label) {
                 self.last_editor = None;
@@ -2065,9 +2073,10 @@ impl eframe::App for AccountDesktopApp {
             });
         }
         self.search_ingress(ctx, input, editing_frozen);
+        self.conversation_files_ingress(ctx, input, editing_frozen);
         let focused = ctx.memory(|m| m.focused());
         let prior_editor = self.last_editor.clone().filter(|key| {
-            !editing_frozen
+            !editing_frozen && !self.conversation_files.open()
                 && focused
                     == Some(if key == kilogram_first_dialog::composer::UNBOUND {
                         egui::Id::new("unbound-draft")
@@ -2314,6 +2323,7 @@ impl AccountDesktopApp {
                     self.reading_begin(view);
                     self.search_begin_frame(ctx);
                     self.reply_begin_frame();
+                    self.conversation_files_begin_frame(ctx);
                     if self.groups.selected.is_some() {
                         self.group_chat(ctx, view);
                     } else {

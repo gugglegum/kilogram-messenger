@@ -90,6 +90,7 @@ enum Command {
     SearchStatus { token: String },
     SearchOpen { token: String, page: u64, event: String, binding: u64 },
     SearchCancel { token: String },
+    ConversationFiles { request: super::super::conversation_files::Work },
     PrepareScopedPair {
         generation: u64,
         operation: String,
@@ -593,6 +594,7 @@ fn execute(
     ensure!(raw.len() <= 96 * 1024, "Account command cap");
     let command: Command = serde_json::from_slice(raw)?;
     match command {
+        Command::ConversationFiles { request } => owner.conversation_files(instance, request),
         Command::Files { target } => owner.file_view(resolve(owner, &target)?),
         Command::ImportFile { target, path } => {
             ensure!(!path.is_empty() && path.len() <= 4096, "Attachment source path bound");

@@ -14,18 +14,19 @@ pub(super) fn navigation_row(label: &str, selected: bool, width: f32) -> egui::B
 }
 
 pub(super) fn header(ui: &mut egui::Ui, title: &str, kind: &str, status: &str, details: bool)
-    -> (egui::Response, egui::Response, egui::Response)
+    -> (egui::Response, egui::Response, egui::Response, egui::Response)
 {
     let responses = ui.horizontal(|ui| {
         let button = ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             let button = ui.add(egui::Button::new("Сведения").selected(details));
             let search = ui.button("Найти");
+            let files = ui.button("Файлы");
             let status = ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
                 ui.add(egui::Label::new(RichText::new(title).size(20.0).strong()).truncate())
                     .on_hover_text(title);
                 ui.add(egui::Label::new(RichText::new(format!("{kind} · {status}")).small()).wrap())
             }).inner;
-            (status, button, search)
+            (status, button, search, files)
         });
         button.inner
     });
