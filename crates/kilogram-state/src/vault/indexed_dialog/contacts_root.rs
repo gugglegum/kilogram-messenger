@@ -14,6 +14,7 @@ const HEADER_SCOPED: &[u8; 11] = b"\x0eKGOD2SI\0\x00\x01";
 const HEADER_READING: &[u8; 11] = b"\x0fKGOD2RD\0\x00\x01";
 const HEADER_REPLIES: &[u8; 11] = b"\x10KGOD2RY\0\x00\x01";
 const HEADER_REACTIONS: &[u8; 11] = b"\x11KGOD2RX\0\x00\x01";
+const HEADER_FORWARDING: &[u8; 11] = b"\x12KGOD2FW\0\x00\x01";
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct ContactsRoot {
@@ -35,6 +36,7 @@ pub(super) struct ContactsRoot {
     pub reading_upgrade: Option<groups::GroupsUpgrade>,
     pub replies_upgrade: Option<groups::GroupsUpgrade>,
     pub reactions_upgrade: Option<groups::GroupsUpgrade>,
+    pub forwarding_upgrade: Option<groups::GroupsUpgrade>,
 }
 impl ContactsRoot {
     pub fn empty(context_quotas: [u64; 2]) -> Self {
@@ -55,6 +57,7 @@ impl ContactsRoot {
             reading_upgrade: None,
             replies_upgrade: None,
             reactions_upgrade: None,
+            forwarding_upgrade: None,
         }
     }
 }
@@ -74,7 +77,16 @@ impl Root {
         (self.context_count().saturating_sub(2) as u64 + scoped)
             .checked_mul(per_context)
             .and_then(|n| n.checked_add(contacts::CATALOGUE_CAP as u64))
+            .and_then(|n| n.checked_add(self.forwarding_capacity() * 2))
             .ok_or(Error::Bound("contact physical reserve"))
+    }
+
+    fn forwarding_capacity(&self) -> u64 {
+        if self.layout.forwarding() {
+            forwarding::PREPAID
+        } else {
+            0
+        }
     }
     pub(super) fn peer_author(&self, c: u8) -> Result<u8> {
         self.context_id(c)?;
@@ -221,6 +233,7 @@ impl Root {
             RootLayout::RuntimeReading15 => HEADER_READING,
             RootLayout::RuntimeReplies16 => HEADER_REPLIES,
             RootLayout::RuntimeReactions17 => HEADER_REACTIONS,
+            RootLayout::RuntimeForwarding18 => HEADER_FORWARDING,
             RootLayout::RuntimeScoped14 => HEADER_SCOPED,
             RootLayout::RuntimeRevisions13 => HEADER_REVISIONS,
             RootLayout::RuntimeChannels12 => HEADER_CHANNELS,
@@ -341,6 +354,11 @@ impl Root {
             out.extend(upgrade.source_digest);
             out.extend(upgrade.token);
         }
+        if let Some(upgrade) = &contacts.forwarding_upgrade {
+            out.extend(upgrade.source_generation.to_be_bytes());
+            out.extend(upgrade.source_digest);
+            out.extend(upgrade.token);
+        }
         out
     }
     pub(super) fn decode_contacts(raw: &[u8]) -> Result<Self> {
@@ -355,6 +373,7 @@ impl Root {
             raw if raw == HEADER_READING => RootLayout::RuntimeReading15,
             raw if raw == HEADER_REPLIES => RootLayout::RuntimeReplies16,
             raw if raw == HEADER_REACTIONS => RootLayout::RuntimeReactions17,
+            raw if raw == HEADER_FORWARDING => RootLayout::RuntimeForwarding18,
             raw if raw == HEADER_SCOPED => RootLayout::RuntimeScoped14,
             _ => return Err(Error::Integrity("contacts anchor version")),
         };
@@ -538,6 +557,15 @@ impl Root {
         } else {
             None
         };
+        let forwarding_upgrade = if layout.forwarding() {
+            let source_generation = r.u64()?;
+            if source_generation >= generation {
+                return Err(Error::Integrity("forwarding anchor predecessor"));
+            }
+            Some(groups::GroupsUpgrade { source_generation, source_digest: r.id()?, token: r.id()? })
+        } else {
+            None
+        };
         r.end()?;
         let result = Self {
             layout,
@@ -569,6 +597,7 @@ impl Root {
                 reading_upgrade,
                 replies_upgrade,
                 reactions_upgrade,
+                forwarding_upgrade,
             })),
         };
         result.check_contacts()?;
@@ -671,6 +700,16 @@ impl Root {
         {
             return Err(Error::Integrity("reactions anchor predecessor"));
         }
+        if self.layout.forwarding() != extension.forwarding_upgrade.is_some()
+            || extension.forwarding_upgrade.as_ref().is_some_and(|upgrade| {
+                upgrade.source_generation > self.generation || upgrade.source_digest == [0; 32]
+                    || upgrade.token == [0; 32] || extension.reactions_upgrade.as_ref().is_none_or(|old| {
+                        old.source_generation >= upgrade.source_generation
+                    })
+            })
+        {
+            return Err(Error::Integrity("forwarding anchor predecessor"));
+        }
         if let Some(scoped) = &extension.scoped {
             scoped.validate(&extension.directory)?;
         }
@@ -707,10 +746,13 @@ impl Root {
         let attachment_capacity = if self.layout.supports_attachments() { attachments::CAPACITY as u64 + 1097 } else { 0 };
         let reading_slots = if self.layout.reading() { u64::from(reading::SLOTS) } else { 0 };
         let reading_capacity = if self.layout.reading() { reading::PREPAID } else { 0 };
+        let forwarding_capacity = self.forwarding_capacity();
         if self.roots[58].count != 1 + u64::from(attachment_capacity != 0) + reading_slots
+            + u64::from(forwarding_capacity != 0)
             || self.roots[58].used[ACCOUNT_OWNER]
                 .checked_add(self.roots[58].reserved[ACCOUNT_OWNER])
-                != Some(contacts_runtime::ACCOUNT_BYTES as u64 + 1097 + attachment_capacity + reading_capacity)
+                != Some(contacts_runtime::ACCOUNT_BYTES as u64 + 1097 + attachment_capacity + reading_capacity
+                    + forwarding_capacity)
         {
             return Err(Error::Integrity("account catalogue prepaid root"));
         }
@@ -857,10 +899,13 @@ impl Root {
                 .and_then(|v| v.checked_add(root.reserved[ACCOUNT_OWNER]))
                 .ok_or(Error::Bound("group reserve"))
         })?;
+        // The exact slot charge is validated above. It cannot consume the
+        // pre-existing catalogue/ordinary request allowance.
         if group_charge > groups::GROUP_QUOTA
             || used[ACCOUNT_OWNER]
             .checked_add(reserved[ACCOUNT_OWNER])
             .and_then(|total| total.checked_sub(group_charge))
+            .and_then(|total| total.checked_sub(forwarding_capacity))
             .is_none_or(|v| v > extension.account_quota)
         {
             return Err(Error::Quota);

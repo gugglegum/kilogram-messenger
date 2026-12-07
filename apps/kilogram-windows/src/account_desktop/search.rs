@@ -187,6 +187,7 @@ impl AccountDesktopApp {
             && self.groups.reading_uncovered(self.frame)
             && self.revisions.reading_uncovered()
             && !self.replies.is_open()
+            && !self.forwarding.open()
     }
 
     fn show_search(&mut self, ctx: &egui::Context) {

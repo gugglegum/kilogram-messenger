@@ -9,6 +9,7 @@ pub use crate::peer_chat::desktop::{
     MessageVersion, RevisionAction, RevisionSelection, VersionPage,
     ReadingPage, ReadingRoomProjection, ReadingSelection, ReadingView,
     ReplyAction, ReplyCard, ReplyResult, ReplyTargetRow, ReactionView,
+    ForwardAction, ForwardContent, ForwardResult, ForwardState, ForwardStatus,
     SearchPreview, SearchProgress, SearchView,
     ScopedUpgradeAction, ScopedUpgradeView, ScopedInviteAction, ScopedInviteView, ScopedLink, ScopedRecoveryStatus,
     ScopedAdvanceAction, ScopedAdvanceView,
@@ -20,6 +21,7 @@ pub use crate::peer_chat::desktop::{ReactionTestPort, ReplyTestPort};
 use anyhow::{Result, ensure};
 pub use kilogram_protocol::groups_v1::Delivery as GroupDeliveryState;
 pub use kilogram_state::indexed_dialog::revisions::HistoryDisposition;
+pub use kilogram_state::indexed_dialog::forwarding::{Selection as ForwardSelection, Source as ForwardSource};
 pub use kilogram_state::indexed_dialog::reactions::RequestState as ReactionDelivery;
 pub use kilogram_state::indexed_dialog::groups::HistoryOrigin as GroupHistoryOrigin;
 pub use kilogram_state::indexed_dialog::reading::{Change as ReadingChange, Point as ReadingPoint,

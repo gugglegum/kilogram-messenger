@@ -200,6 +200,13 @@ impl Owner2 {
         draft_stamp: Id,
         text: String,
     ) -> Result<Id> {
+        self.plan_channel_text(id, audience, request, draft_stamp, text, None)
+    }
+
+    pub(super) fn plan_channel_text(
+        &mut self, id: Id, audience: Audience, request: group::RequestId, draft_stamp: Id, text: String,
+        forward: Option<(u64, u64)>,
+    ) -> Result<Id> {
         let record = self
             .repository
             .group_record(id)?
@@ -217,6 +224,7 @@ impl Owner2 {
         let intent = text_intent(&record, audience, request, draft_stamp, &text)?;
         let intent_digest = intent.digest()?;
         if let Some(receipt) = self.repository.group_request(id, request)? {
+            ensure!(forward.is_none(), "Forward request already claimed");
             ensure!(
                 receipt.intent == intent_digest,
                 "Идентификатор публикации уже использован"
@@ -227,7 +235,12 @@ impl Owner2 {
             !text.trim().is_empty() && text.len() <= group::MAX_TEXT,
             "Публикация пуста или слишком длинна"
         );
-        self.remember_channel_publication(&record, intent, None)?;
+        let forward = if let Some((revision, expires)) = forward {
+            Some((revision, expires, Some(db::forwarding::RoomIntent::Channel(intent, None))))
+        } else {
+            self.remember_channel_publication(&record, intent, None)?;
+            None
+        };
         let (mut change, work, mut epoch, recipients) =
             self.begin_channel_publish(record, audience, &local)?;
         let (sequence, previous) = next_position(&epoch)?;
@@ -259,7 +272,7 @@ impl Owner2 {
             &recipients,
             PublicationKind::Text,
         )?;
-        self.save_group(change)?;
+        self.save_group_publication(change, forward)?;
         Ok(event_id)
     }
 
@@ -475,7 +488,9 @@ impl Owner2 {
         Ok(())
     }
 
-    pub(super) fn publish_channel_file(&mut self, record: Record, intent: Intent) -> Result<Id> {
+    pub(super) fn publish_channel_file(
+        &mut self, record: Record, intent: Intent, forward: Option<(u64, u64)>,
+    ) -> Result<Id> {
         let local = record
             .local
             .as_ref()
@@ -513,7 +528,12 @@ impl Owner2 {
             },
         };
         let digest = publication.digest()?;
-        self.remember_channel_publication(&record, publication, Some(intent))?;
+        let forward = if let Some((revision, expires)) = forward {
+            Some((revision, expires, Some(db::forwarding::RoomIntent::Channel(publication, Some(intent)))))
+        } else {
+            self.remember_channel_publication(&record, publication, Some(intent))?;
+            None
+        };
         let (mut change, work, mut epoch, peers) =
             self.begin_channel_publish(record, audience, &local)?;
         let (sequence, previous) = next_position(&epoch)?;
@@ -542,7 +562,7 @@ impl Owner2 {
             PublicationKind::File,
         )?;
         change.file = Some(FileChange::Publish { intent, event });
-        self.save_group(change)?;
+        self.save_group_publication(change, forward)?;
         Ok(event)
     }
 

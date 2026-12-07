@@ -33,6 +33,7 @@ pub mod reading;
 pub mod reactions;
 pub mod replies;
 pub mod revisions;
+pub mod forwarding;
 pub mod group_attachments;
 pub use contacts_runtime::*;
 pub use scoped_contacts::{ScopedCutoverDecision, ScopedCutoverRead, ScopedPairInstall, ScopedPairKeys, ScopedPairPrepare, ScopedPairSummary, ScopedRetiredCutover, scoped_context_at, scoped_context_index};
@@ -330,6 +331,7 @@ enum RootLayout {
     RuntimeReading15,
     RuntimeReplies16,
     RuntimeReactions17,
+    RuntimeForwarding18,
 }
 impl RootLayout {
     fn is_contacts(self) -> bool {
@@ -361,15 +363,19 @@ impl RootLayout {
     }
 
     fn reading(self) -> bool {
-        matches!(self, Self::RuntimeReading15 | Self::RuntimeReplies16 | Self::RuntimeReactions17)
+        matches!(self, Self::RuntimeReading15 | Self::RuntimeReplies16 | Self::RuntimeReactions17 | Self::RuntimeForwarding18)
     }
 
     fn replies(self) -> bool {
-        matches!(self, Self::RuntimeReplies16 | Self::RuntimeReactions17)
+        matches!(self, Self::RuntimeReplies16 | Self::RuntimeReactions17 | Self::RuntimeForwarding18)
     }
 
     fn reactions(self) -> bool {
-        self == Self::RuntimeReactions17
+        matches!(self, Self::RuntimeReactions17 | Self::RuntimeForwarding18)
+    }
+
+    fn forwarding(self) -> bool {
+        self == Self::RuntimeForwarding18
     }
 }
 
@@ -399,7 +405,7 @@ impl Root {
             RootLayout::Component5 => out.push(5),
             RootLayout::Runtime6 => out.extend_from_slice(b"\x06KGOD2RT\0\x00\x01"),
             RootLayout::Migrated7 => out.extend_from_slice(b"\x07KGOD2MG\0\x00\x01"),
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 => return self.encode_contacts(),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 => return self.encode_contacts(),
         }
         for id in [
             self.incarnation,
@@ -427,7 +433,7 @@ impl Root {
         if raw.len() > 32 * 1024 {
             return Err(Error::Integrity("anchor cap"));
         }
-        if matches!(raw.first(), Some(8..=17)) {
+        if matches!(raw.first(), Some(8..=18)) {
             return Self::decode_contacts(raw);
         }
         let mut r = Reader::new(raw);
@@ -548,7 +554,7 @@ impl Root {
                     return Err(Error::Integrity("migrated root layout"));
                 }
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 => return Err(Error::UnsupportedRuntimeProfile),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 => return Err(Error::UnsupportedRuntimeProfile),
         }
         let (used, reserved) = self.totals()?;
         for c in 0..2 {
@@ -650,6 +656,7 @@ struct LoadedCore {
 }
 enum CommitInput {
     Contacts(Box<contacts_runtime::AccountOperation>),
+    Forward(Box<forwarding::Commit>),
     Existing7(Box<migration7::live1::ExistingOperation7>),
     Legacy1(Box<migration7::live1::L1Operation>),
     Runtime2(Box<RuntimeOperation>),
@@ -1098,6 +1105,7 @@ impl IndexedDialogVault {
                 &input,
                 CommitInput::Runtime2(_)
                     | CommitInput::Contacts(_)
+                    | CommitInput::Forward(_)
                     | CommitInput::Migration7(_)
                     | CommitInput::Legacy1(_)
                     | CommitInput::Existing7(_)
@@ -1105,8 +1113,9 @@ impl IndexedDialogVault {
             RootLayout::Runtime6 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 => {
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
+                    || (self.root.layout.forwarding() && matches!(&input, CommitInput::Forward(_)))
             }
             RootLayout::Migrated7 => {
                 matches!(
@@ -1139,10 +1148,17 @@ impl IndexedDialogVault {
         let values = tx.open_table(VALUES).map_err(db)?;
         let mut w = Work::new(&nodes, &values, &self.crypto, self.root.clone());
         match &input {
-            CommitInput::Contacts(op) => w.account_check(op, id == self.root.commit_id)?,
+            CommitInput::Contacts(op) => {
+                w.ordinary_account_file(op)?;
+                w.account_check(op, id == self.root.commit_id)?;
+            }
             CommitInput::Existing7(op) => w.existing_check7(op, id == self.root.commit_id)?,
             CommitInput::Legacy1(op) => w.l1_check(op, id == self.root.commit_id)?,
-            CommitInput::Runtime2(op) => w.runtime_check(op, id == self.root.commit_id)?,
+            CommitInput::Runtime2(op) => {
+                w.ordinary_direct_send(op)?;
+                w.runtime_check(op, id == self.root.commit_id)?;
+            }
+            CommitInput::Forward(_) => {}
             CommitInput::Migration7(op) => {
                 w.migration_check_input(op, id == self.root.commit_id)?
             }
@@ -1206,6 +1222,7 @@ impl IndexedDialogVault {
             CommitInput::Existing7(op) => w.existing_apply7(*op)?,
             CommitInput::Legacy1(op) => w.l1_apply(*op)?,
             CommitInput::Runtime2(op) => w.runtime_apply(*op)?,
+            CommitInput::Forward(op) => w.forward_apply(*op)?,
             CommitInput::Migration7(op) => w.migration_apply(*op)?,
             CommitInput::Protocol2 { context, operation } => {
                 w.history2_apply(context, *operation)?
@@ -1278,7 +1295,7 @@ impl IndexedDialogVault {
         // retain a separate 32 MiB arena while this single writer is in flight.
         let runtime_buffers = if matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17
+            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18
         ) {
             32 * 1024 * 1024
         } else {

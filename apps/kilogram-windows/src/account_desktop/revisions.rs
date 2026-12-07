@@ -106,6 +106,7 @@ pub(super) enum RowAction {
     },
     History(String),
     Reply(String, kilogram_protocol::replies_v1::Version),
+    Forward(String, kilogram_cli::peer_app::ForwardSelection),
 }
 
 pub(super) fn visible_text<'a>(original: &'a str, version: Option<&'a MessageVersion>) -> &'a str {
@@ -258,6 +259,7 @@ pub(super) fn row_actions(
     version: Option<&MessageVersion>,
     edit: Option<&EditTarget>,
     reply: Option<kilogram_protocol::replies_v1::Version>,
+    forward: Option<kilogram_cli::peer_app::ForwardSelection>,
     #[cfg(debug_assertions)] qualification: &mut Option<qualification::Qualification>,
 ) -> Option<RowAction> {
     if let Some(version) = version {
@@ -268,10 +270,25 @@ pub(super) fn row_actions(
         }
     }
     let mut action = None;
-    if version.is_some() || edit.is_some() || reply.is_some() {
-        let menu_id = message_menu_id(selection, event, version, edit);
+    if version.is_some() || edit.is_some() || reply.is_some() || forward.is_some() {
+        let file = match forward {
+            Some(kilogram_cli::peer_app::ForwardSelection::File { object, revision }) => Some((object, revision)),
+            _ => None,
+        };
+        let menu_id = message_menu_id(selection, event, version, edit).with(file);
         ui.push_id(menu_id, |ui| {
             let menu = ui.menu_button("⋯", |ui| {
+                if let Some(selection) = forward {
+                    let forward = ui.small_button("Переслать…");
+                    #[cfg(debug_assertions)]
+                    if let Some(q) = qualification.as_mut() {
+                        q.record(format!("forward-select:{event}"), &forward);
+                    }
+                    if forward.clicked() {
+                        action = Some(RowAction::Forward(event.to_owned(), selection));
+                        ui.close();
+                    }
+                }
                 if let Some(version) = reply {
                     let reply = ui.small_button("Ответить");
                     #[cfg(debug_assertions)]
@@ -366,6 +383,7 @@ impl AccountDesktopApp {
         }
         match action {
             RowAction::Reply(event, version) => self.reply_capture(event, version),
+            RowAction::Forward(event, version) => self.forward_from(selected, &event, version),
             RowAction::Open {
                 target,
                 text,
@@ -452,6 +470,14 @@ impl AccountDesktopApp {
                                 );
                                 if item.history_disposition == kilogram_cli::peer_app::HistoryDisposition::Applied {
                                     qualify_widget!(self, format!("revision-version:{}:{}", page.original, item.version), response);
+                                }
+                                if let Some(version) = forwarding::history_selection(item) {
+                                    let forward = ui.push_id((&page.original, &item.event, self.navigation_epoch),
+                                        |ui| ui.small_button("Переслать эту версию…")).inner;
+                                    qualify_widget!(self, format!("forward-version:{}", item.event), forward);
+                                    if forward.clicked() && !self.forwarding.open() && !self.input_consumed {
+                                        self.forward_from(selected, &page.original, version);
+                                    }
                                 }
                                 if let Some(delivery) = &item.delivery {
                                     if delivery.recipients > 0

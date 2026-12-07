@@ -217,22 +217,21 @@ def resume_case(start, stop, evidence):
     b.text("composer", direct_draft)
     b.wait(lambda view: view["draft_bytes"].get(personal) == len(direct_draft.encode()), 30)
     GROUPS.open_group(b, channel)
-    key = "group-forward:" + verified["file"]["object"]
-    target = "group-forward-context:" + personal
-    GROUP_FILES.show_history_control(b, key)
-    b.click(key)
+    target = "Личная · Publisher · переписка 1"
+    GROUP_FILES.open_forward(b, verified["id"])
     GROUPS.schedule(control, pause="group-before-work")
     try:
         GROUPS.barrier(b, control, "group-before-work")
-        b.click(target)
+        b.click("forward-choice:" + target)
         consent = next(context for contact in b.inspect()["contacts"] for context in contact["contexts"]
                        if context["context"] == personal)
         GROUPS.schedule(control, clock=consent["expires"])
-        refused = b.wait(lambda view: any(token in (view["groups"].get("notice") or "") for token in
+        refused = b.wait(lambda view: any(token in (view["forward"].get("problem") or "") for token in
                          ("ConsentExpired", "разрешение измен", "разрешения", "действующего разрешения")), 30)
-        refusal = refused["groups"]["notice"]
+        refusal = refused["forward"]["problem"]
     finally:
         GROUPS.schedule(control)
+    b.click("forward-back")
     refused_direct = b.select("Publisher")
     assert not any(copy["name"] == source.name for copy in refused_direct.get("files", []))
     b.wait(lambda view: any(
@@ -240,18 +239,18 @@ def resume_case(start, stop, evidence):
         for contact in view["contacts"] for context in contact["contexts"]), 30)
     GROUPS.open_group(b, channel)
     same_identity(verified, GROUP_FILES.matching(b, channel, original, "verified"))
-    GROUP_FILES.show_history_control(b, key)
-    b.click(key)
-    b.click(target)
-    b.wait(lambda view: "выбранного личного чата" in (view["groups"].get("notice") or ""), 60)
+    request = GROUP_FILES.forward_to(b, verified["id"], target)
     b.select("Publisher")
-    local = b.wait(lambda view: any(copy["name"] == source.name and copy["state"] == "ready"
-                                    for copy in view.get("files", [])), 120)
-    copy = next(copy for copy in local["files"] if copy["name"] == source.name and copy["state"] == "ready")
+    def forwarded_direct(view):
+        return next((row for row in view["history"] if row["request_id"] == request and row.get("attachment")), None)
+    local = b.wait(forwarded_direct, 120)
+    local_event = forwarded_direct(local)["event_id"]
+    local = b.wait(lambda view: any(copy.get("event") == local_event for copy in view["files"]), 60)
+    copy = next(copy for copy in local["files"] if copy.get("event") == local_event)
     assert copy["object"] != verified["file"]["object"]
     assert local["draft_bytes"][personal] == len(direct_draft.encode())
-    assert FILES.file_in_history(a.inspect(), source.name, set()) is None
-    direct = FILES.receive(b, a, copy, set())
+    direct = forwarded_direct(a.wait(forwarded_direct, 120))
+    a.click("file-download:" + direct["event_id"])
     assert direct["event_id"] != original["id"] and direct["request_id"] != original["request"]
     FILES.wait_save(a, direct)
     direct_path = FILES.fixture(a, "пересланный-в-личку.bin")
@@ -264,16 +263,12 @@ def resume_case(start, stop, evidence):
     GROUPS.open_group(b, destination)
     GROUPS.invite(b, a, destination, "Publisher", 2, ())
     GROUPS.open_group(b, channel)
-    key = "group-forward:" + verified["file"]["object"]
-    GROUP_FILES.show_history_control(b, key)
-    b.click(key)
-    b.click("group-forward-target:" + destination)
-    available = b.wait(lambda view: (card := GROUPS.group(view, destination)) and any(
-        copy["name"] == source.name and copy["status"] == "ready" for copy in card["imports"]), 120)
-    ready = next(copy for copy in GROUPS.group(available, destination)["imports"]
-                 if copy["name"] == source.name and copy["status"] == "ready")
+    request = GROUP_FILES.forward_to(b, verified["id"], "Группа · Пересылка в группу")
     GROUPS.open_group(b, destination)
-    forwarded = GROUP_FILES.send(b, destination, ready)
+    def forwarded_group(view):
+        page = GROUPS.page(view, destination)
+        return next((row for row in page["rows"] if row["request"] == request), None) if page else None
+    forwarded = forwarded_group(b.wait(forwarded_group, 120))
     assert forwarded["id"] != original["id"] and forwarded["request"] != original["request"]
     assert forwarded["file"]["object"] != verified["file"]["object"]
     GROUP_FILES.download(a, GROUP_FILES.matching(a, destination, forwarded, "available"))

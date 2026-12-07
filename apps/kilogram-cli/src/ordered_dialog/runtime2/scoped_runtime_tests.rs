@@ -249,6 +249,10 @@ struct OnlineScoped {
     unrelated_revocation: Vec<u8>,
 }
 
+#[cfg(feature = "verification-scoped-fixture")]
+#[path = "scoped_runtime_forwarding_tests.rs"]
+mod forwarding;
+
 #[test]
 fn scoped_direct_file_confirmed_replacement() -> Result<()> {
     std::thread::Builder::new()

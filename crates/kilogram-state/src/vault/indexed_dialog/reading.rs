@@ -428,6 +428,12 @@ impl RuntimeRepository {
         Ok(layout)
     }
 
+    pub fn forwarding_layout(&self) -> Result<groups::Layout> {
+        let mut layout = self.reactions_layout()?;
+        layout.upgrade = self.store.root.contacts.as_ref().and_then(|root| root.forwarding_upgrade.clone());
+        Ok(layout)
+    }
+
     pub fn reading_layout(&self) -> Result<groups::Layout> {
         let mut layout = self.scoped_identity_layout()?;
         layout.upgrade = self.store.root.contacts.as_ref().and_then(|r| r.reading_upgrade.clone());

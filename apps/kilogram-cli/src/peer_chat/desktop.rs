@@ -18,6 +18,9 @@ mod drafts;
 #[path = "desktop/files.rs"]
 mod files;
 pub use files::{FileCard, FileStatus};
+#[path = "desktop/forwarding.rs"]
+mod forwarding;
+pub use forwarding::{ForwardAction, ForwardContent, ForwardResult, ForwardState, ForwardStatus};
 pub(super) use files::FileIntent;
 #[path = "desktop/groups.rs"]
 mod groups;
@@ -61,6 +64,7 @@ pub(in crate::peer_chat) struct Port {
     composers: Mutex<Option<kilogram_first_dialog::composer::Handle>>,
     abandon_unsaved_drafts: AtomicBool,
     files: Mutex<files::FilePort>,
+    forwarding: Mutex<forwarding::ForwardPort>,
     groups: Mutex<groups::GroupPort>,
     revisions: Mutex<revisions::RevisionPort>,
     reading: Mutex<reading::ReadingPort>,
@@ -146,6 +150,7 @@ impl Port {
         Self {
             scope: Arc::new(()),
             files: Mutex::new(files::FilePort::default()),
+            forwarding: Mutex::new(forwarding::ForwardPort::default()),
             groups: Mutex::new(groups::GroupPort::default()),
             revisions: Mutex::new(revisions::RevisionPort::default()),
             reading: Mutex::new(reading::ReadingPort::default()),

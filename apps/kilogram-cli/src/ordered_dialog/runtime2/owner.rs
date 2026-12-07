@@ -680,6 +680,27 @@ impl Owner2 {
         purpose: Purpose2,
         calls: (u64, u64),
     ) -> Result<db::CommitReport> {
+        self.commit_local_or_runtime(s, op, purpose, calls, None)
+    }
+
+    pub(super) fn commit_forward_direct(
+        &mut self,
+        s: &db::RuntimeSnapshot,
+        op: db::RuntimeOperation,
+        revision: u64,
+        expires: u64,
+    ) -> Result<db::CommitReport> {
+        self.commit_local_or_runtime(s, op, Purpose2::Local, (0, 0), Some((revision, expires)))
+    }
+
+    fn commit_local_or_runtime(
+        &mut self,
+        s: &db::RuntimeSnapshot,
+        op: db::RuntimeOperation,
+        purpose: Purpose2,
+        calls: (u64, u64),
+        forward: Option<(u64, u64)>,
+    ) -> Result<db::CommitReport> {
         let _timing = timing::span(timing::Metric::ClosedCommit);
         ensure!(
             matches!(&op, db::RuntimeOperation::AutoLanPeerHint { .. })
@@ -809,7 +830,7 @@ impl Owner2 {
             .flatten();
         let mut closed_pair = false;
         let committed_wall = op.captured_wall().unwrap_or(s.profile.wall_high_water);
-        let local_currentness_gate = reaction_operation || (db::scoped_context_index(s.context_ordinal).is_some()
+        let local_currentness_gate = forward.is_some() || reaction_operation || (db::scoped_context_index(s.context_ordinal).is_some()
             && !is_import) || match &op {
             db::RuntimeOperation::QueueRevision { .. } | db::RuntimeOperation::RetireRevision { .. }
                 | db::RuntimeOperation::QueueReply { .. } | db::RuntimeOperation::QueueReplyRevision { .. }
@@ -838,6 +859,9 @@ impl Owner2 {
                 let wall = now().map_err(|_| db::Error::PolicyRejected("ClockBlocked"))?;
                 if wall < self.clock_high_water.load(Ordering::Acquire) {
                     return Err(db::Error::PolicyRejected("ClockBlocked"));
+                }
+                if forward.is_some_and(|(_, expires)| wall >= expires) {
+                    return Err(db::Error::PolicyRejected("Forward preview expired"));
                 }
             }
             #[cfg(test)]
@@ -932,9 +956,12 @@ impl Owner2 {
             calls.0 + calls.1
         );
         let commit_id = shared_admin::random()?;
-        let result = self
-            .repository
-            .commit(s.root_generation, commit_id, op, &mut gate);
+        let result = if let Some((revision, _)) = forward {
+            self.repository.commit_forward(s.root_generation, commit_id,
+                db::forwarding::Commit::Direct { revision, operation: Box::new(op) }, &mut gate)
+        } else {
+            self.repository.commit(s.root_generation, commit_id, op, &mut gate)
+        };
         eprintln!(
             "od2_commit_end operation={name} context={c} generation={} ok={} micros={}",
             self.repository.generation(),

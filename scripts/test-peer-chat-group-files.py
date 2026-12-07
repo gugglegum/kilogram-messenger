@@ -87,6 +87,26 @@ def download(window, row):
     show_history_control(window, tag)
     window.click(tag)
 
+def open_forward(window, event):
+    menu = "revision-actions:" + event
+    show_history_control(window, menu)
+    window.click(menu)
+    window.click("forward-select:" + event)
+    window.wait(lambda view: (view["forward"]["status"] or {}).get("state") == "empty", 30)
+
+
+def forward_to(window, event, title, *, already_open=False):
+    if not already_open:
+        open_forward(window, event)
+    window.click("forward-choice:" + title)
+    prepared = window.wait(lambda view: (view["forward"]["status"] or {}).get("state") == "prepared", 120)
+    request = prepared["forward"]["status"]["request"]
+    window.click("forward-send")
+    accepted = window.wait(lambda view: (view["forward"]["status"] or {}).get("state") == "accepted", 90)
+    assert accepted["forward"]["status"]["request"] == request
+    window.click("forward-dismiss")
+    return request
+
 
 def save(window, group, row, name):
     show_history_control(window, "group-save:" + row["id"])
@@ -506,14 +526,12 @@ def main():
         # makes a new copy for the presently displayed audience.
         original_local = matching(a, identifier, revoked, "local")
         object_id = original_local["file"]["object"]
-        show_history_control(a, "group-forward:" + object_id)
-        a.click("group-forward:" + object_id)
-        a.click("group-forward-target:" + identifier)
-        new_ready = a.wait(lambda view: any(copy["name"] == revoked_source.name and copy["status"] == "ready"
-                                           for copy in GROUPS.group(view, identifier)["imports"]), 120)
-        copy = next(copy for copy in GROUPS.group(new_ready, identifier)["imports"]
-                    if copy["name"] == revoked_source.name and copy["status"] == "ready")
-        forwarded = send(a, identifier, copy)
+        destination = GROUPS.group(a.inspect(), identifier)["title"]
+        request = forward_to(a, original_local["id"], "Группа · " + destination)
+        def exact_forward(view):
+            page = GROUPS.page(view, identifier)
+            return next((row for row in page["rows"] if row["request"] == request), None) if page else None
+        forwarded = exact_forward(a.wait(exact_forward, 120))
         assert forwarded["id"] != revoked["id"] and forwarded["request"] != revoked["request"]
         assert forwarded["file"]["object"] != object_id
         new_incoming = matching(d, identifier, forwarded, "available")

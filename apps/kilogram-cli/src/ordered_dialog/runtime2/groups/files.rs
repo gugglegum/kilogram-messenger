@@ -136,12 +136,17 @@ impl Owner2 {
         &mut self,
         intent: Intent,
     ) -> Result<Id> {
+        self.plan_room_file(intent, None)
+    }
+
+    pub(super) fn plan_room_file(&mut self, intent: Intent, forward: Option<(u64, u64)>) -> Result<Id> {
         if let Some(event) = self.group_file_request(intent)? {
+            ensure!(forward.is_none(), "Forward request already claimed");
             return Ok(event);
         }
         let record = self.repository.group_record(intent.group)?.context("Группа недоступна")?;
         if record.kind()? == Kind::Channel {
-            return self.publish_channel_file(record, intent);
+            return self.publish_channel_file(record, intent, forward);
         }
         let (scope, audience) = self.group_file_scope(intent.group, intent.head)?;
         ensure!(record.head == intent.head, "Состав группы изменился");
@@ -196,7 +201,13 @@ impl Owner2 {
         }
         .sign(&self.group_signer(intent.group)?)?;
         let id = file::event_id(&event)?;
-        if self.repository.group_file_intent(copy.object)?.is_none() {
+        let publication_gate = if forward.is_some() {
+            let roster: Vec<_> = record.roster.iter().map(|leaf| leaf.data.peer).collect();
+            Some(self.room_audience(&record, &roster, None)?)
+        } else {
+            None
+        };
+        if forward.is_none() && self.repository.group_file_intent(copy.object)?.is_none() {
             self.change_group_file(FileChange::Remember(intent))?;
         }
         let work = self.group_protect(intent.group)?;
@@ -216,6 +227,7 @@ impl Owner2 {
             .context("Исходная история группы неполна")?;
         let peers: Vec<_> = audience.iter().map(|leaf| leaf.peer).collect();
         let mut next = Change::edit(record)?;
+        next.publication_gate = publication_gate;
         store_event(
             &mut next,
             id,
@@ -231,7 +243,9 @@ impl Owner2 {
         next.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
         next.queue(packet, &peers, Some(id), false)?;
         next.file = Some(FileChange::Publish { intent, event: id });
-        self.save_group(next)?;
+        self.save_group_publication(next, forward.map(|(revision, expires)| {
+            (revision, expires, Some(db::forwarding::RoomIntent::Group(intent)))
+        }))?;
         Ok(id)
     }
 

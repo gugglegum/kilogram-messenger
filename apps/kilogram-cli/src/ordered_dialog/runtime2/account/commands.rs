@@ -46,6 +46,19 @@ enum Command {
     InitializeReplies { token: String },
     ReactionsLayout,
     InitializeReactions { token: String },
+    ForwardingLayout,
+    InitializeForwarding { token: String },
+    ForwardDestination { target: db::reading::Target },
+    ForwardStatus,
+    ForwardPrepare {
+        revision: u64,
+        capture: String,
+        source: db::forwarding::Source,
+        destination: db::forwarding::Destination,
+    },
+    ForwardSend { revision: u64, capture: String },
+    ForwardCancel { revision: u64, capture: Option<String> },
+    ForwardDismiss { revision: u64, capture: String },
     ReadingOverview { targets: Vec<db::reading::Target>, expanded: Option<db::reading::Target>,
         #[serde(default)] with_projection: bool },
     ReadingMark { operation: String, mark: db::reading::Mark },
@@ -741,6 +754,26 @@ fn execute(
             }
             group_layout_json(owner.repository.reactions_layout()?)
         }
+        Command::ForwardingLayout => group_layout_json(owner.repository.forwarding_layout()?),
+        Command::InitializeForwarding { token } => {
+            ensure!(!owner.account_network_requested, "Forwarding conversion at account startup only");
+            let header = Profile::read_header(&doc.home)?.forwarding.context("Missing forwarding initialization")?;
+            ensure!(!header.ready && header.token == token, "Exact forwarding initialization token");
+            let upgrade = groups_upgrade(&header)?;
+            if owner.repository.forwarding_layout()?.upgrade.as_ref() != Some(&upgrade) {
+                commit_pair(owner, &token, Some(header.source_generation), db::AccountOperation::InitializeForwarding(upgrade))?;
+            }
+            group_layout_json(owner.repository.forwarding_layout()?)
+        }
+        Command::ForwardDestination { target } =>
+            Ok(serde_json::to_value(owner.capture_forward_destination(target)?)?),
+        Command::ForwardStatus => owner.forward_status(),
+        Command::ForwardPrepare { revision, capture, source, destination } =>
+            owner.prepare_forward(revision, parse_id(&capture)?, source, destination),
+        Command::ForwardSend { revision, capture } => owner.send_forward(revision, parse_id(&capture)?),
+        Command::ForwardCancel { revision, capture } =>
+            owner.cancel_forward(revision, capture.as_deref().map(parse_id).transpose()?),
+        Command::ForwardDismiss { revision, capture } => owner.dismiss_forward(revision, parse_id(&capture)?),
         Command::ReadingOverview { targets, expanded, with_projection } => {
             ensure!(targets.iter().collect::<std::collections::BTreeSet<_>>().len() == targets.len(), "Duplicate reading targets");
             let summaries = owner.repository.reading_summaries(&targets, expanded)?;
@@ -1168,6 +1201,14 @@ fn execute(
         }
         Command::NetworkStart => {
             let profile = Profile::read_header(&doc.home)?;
+            match (profile.forwarding.as_ref(), owner.repository.forwarding_layout()?.upgrade) {
+                (Some(forwarding), Some(marker)) => {
+                    ensure!(forwarding.ready && groups_upgrade(forwarding)? == marker, "Forwarding profile has not reached Ready");
+                    owner.repository.forwarding_slot()?;
+                }
+                (None, None) => (),
+                _ => anyhow::bail!("Forwarding profile/DB fence mismatch"),
+            }
             match (profile.replies.as_ref(), owner.repository.replies_layout()?.upgrade) {
                 (Some(replies), Some(marker)) => ensure!(replies.ready && groups_upgrade(replies)? == marker, "Replies profile has not reached Ready"),
                 (None, None) => (),

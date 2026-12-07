@@ -192,9 +192,6 @@ impl AccountDesktopApp {
                     self.file_picker =
                         Some(Picker::GroupExport(target, event.into(), file.clone()));
                 }
-                if let Some((object, revision)) = file.object.as_ref().zip(file.revision) {
-                    self.group_forward_menu(ui, view, shown, object, revision, enabled, file.status == "verified");
-                }
             }
             if let Some((object, revision)) = file.object.as_ref().zip(file.revision) {
                 let remove = ui.add_enabled(enabled, egui::Button::new("Удалить локальную копию"));
@@ -344,7 +341,16 @@ impl AccountDesktopApp {
                     }
                 } else if copy.status == "stale" {
                     ui.small("Состав изменился");
-                    self.group_forward_menu(ui, view, shown, &copy.object, copy.revision, enabled, false);
+                    let card = &shown.card;
+                    if card.files_ready {
+                        let again = ui.add_enabled(enabled, egui::Button::new("Подготовить для текущих участников"));
+                        if again.clicked() {
+                            self.submit_group(shown, GroupAction::File(GroupFileAction::Forward {
+                                object: copy.object.clone(), revision: copy.revision,
+                                target: card.id.clone(), head: card.head,
+                            }));
+                        }
+                    }
                 } else {
                     ui.small(match copy.status.as_str() {
                         "stale" => "Состав изменился. Подготовьте файл для текущих участников",
@@ -482,74 +488,7 @@ impl AccountDesktopApp {
         }
     }
 
-    fn group_forward_menu(
-        &mut self,
-        ui: &mut egui::Ui,
-        view: &AccountView,
-        shown: &PresentedGroup,
-        object: &str,
-        revision: u64,
-        enabled: bool,
-        verified: bool,
-    ) {
-        let choices: Vec<_> = self
-            .groups
-            .projection
-            .as_ref()
-            .into_iter()
-            .flat_map(|projection| &projection.groups)
-            .filter(|card| card.files_ready)
-            .map(|card| (card.id.clone(), card.head, card.title.clone()))
-            .collect();
-        let personal: Vec<_> = if verified && shown.card.channel_audience.is_some() && !shown.card.is_creator {
-            view.contacts.iter().flat_map(|contact| {
-                contact.conversations.iter().enumerate().filter_map(move |(index, context)| {
-                    if !context.queue_ready || !context.permission_is_current() {
-                        return None;
-                    }
-                    let consent = context.permission_id.clone()?;
-                    let suffix = if index == 0 { "" } else { " · вторая переписка" };
-                    Some((format!("Личный чат · {}{suffix}", contact.label), context.choice.clone(), consent))
-                })
-            }).collect()
-        } else {
-            Vec::new()
-        };
-        if enabled && (!choices.is_empty() || !personal.is_empty()) {
-            let menu = ui.menu_button("Подготовить новую копию…", |ui| {
-                for (id, head, title) in &choices {
-                    let choice = ui.button(safe(title));
-                    qualify_widget!(self, format!("group-forward-target:{id}"), choice);
-                    if choice.clicked() {
-                        self.submit_group(
-                            shown,
-                            GroupAction::File(GroupFileAction::Forward {
-                                object: object.into(),
-                                revision,
-                                target: id.clone(),
-                                head: *head,
-                            }),
-                        );
-                        ui.close();
-                    }
-                }
-                for (title, target, consent) in &personal {
-                    let choice = ui.button(safe(title));
-                    qualify_widget!(self, format!("group-forward-context:{}", target.key()), choice);
-                    if choice.clicked() {
-                        self.submit_group(shown, GroupAction::File(GroupFileAction::ForwardPersonal {
-                            object: object.into(),
-                            revision,
-                            target: target.clone(),
-                            consent: consent.clone(),
-                        }));
-                        ui.close();
-                    }
-                }
-            });
-            qualify_widget!(self, format!("group-forward:{object}"), menu.response);
-        }
-    }
+
 }
 
 #[cfg(test)]

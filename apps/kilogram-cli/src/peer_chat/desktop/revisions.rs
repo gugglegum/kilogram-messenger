@@ -11,6 +11,19 @@ pub enum RevisionSelection {
 }
 
 impl RevisionSelection {
+    pub fn forwarding_target(&self) -> Result<kilogram_state::indexed_dialog::reading::Target> {
+        use kilogram_state::indexed_dialog::reading::Target;
+        Ok(match self {
+            Self::Direct(target) => {
+                let context = &target.offer.target.binding.context;
+                Target::Direct(kilogram_state::indexed_dialog::contacts::ContextRef {
+                    relationship: context.relationship, context: context.context,
+                })
+            }
+            Self::Group(group) => Target::Room(crate::ordered_dialog::state::parse_id(&group.card.id)?),
+        })
+    }
+
     pub fn address(&self) -> EditAddress {
         match self {
             Self::Direct(target) => {

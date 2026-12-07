@@ -26,6 +26,9 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+mod forwarding;
+pub(super) use forwarding::ForwardSourceFile;
+
 type Job = Box<dyn FnOnce(anyhow::Result<&AttachmentStore>, &AtomicBool) + Send>;
 
 #[derive(Clone, Copy)]
@@ -107,6 +110,17 @@ enum Pending {
         revision: u64,
         result: oneshot::Receiver<Result<()>>,
     },
+    ForwardImport {
+        revision: u64,
+        object: Id,
+        result: oneshot::Receiver<Result<db::forwarding::FileChange>>,
+    },
+    ForwardRemove {
+        revision: u64,
+        destination: db::forwarding::Destination,
+        draft: db::forwarding::FileDraft,
+        result: oneshot::Receiver<Result<()>>,
+    },
 }
 
 impl Files {
@@ -179,6 +193,8 @@ enum Completion {
     GroupOpen(Id, GroupFileScope, Result<ImportSource>),
     GroupImport(Id, Audience, Result<GroupFileDescriptor>),
     GroupRemove(Id, u64, Result<()>),
+    ForwardImport(u64, Id, Result<db::forwarding::FileChange>),
+    ForwardRemove(u64, db::forwarding::Destination, db::forwarding::FileDraft, Result<()>),
 }
 
 struct ExportInspection {
@@ -425,6 +441,10 @@ impl Owner2 {
                         .map(|result| Completion::GroupImport(*id, audience.clone(), result)),
                     Pending::GroupRemove { object, revision, result } => take_result(result)
                         .map(|result| Completion::GroupRemove(*object, *revision, result)),
+                    Pending::ForwardImport { revision, object, result } => take_result(result)
+                        .map(|result| Completion::ForwardImport(*revision, *object, result)),
+                    Pending::ForwardRemove { revision, destination, draft, result } => take_result(result)
+                        .map(|result| Completion::ForwardRemove(*revision, *destination, *draft, result)),
                 };
                 result.map(|result| (index, result))
             })
@@ -542,6 +562,10 @@ impl Owner2 {
                         "removed"
                     }),
             ),
+            Completion::ForwardImport(revision, object, result) =>
+                (object, self.finish_forward_file(revision, object, result)),
+            Completion::ForwardRemove(revision, destination, draft, result) =>
+                (draft.object, self.finish_forward_remove(revision, destination, draft, result)),
         };
         if let Some(files) = self.files.as_mut() {
             files.record(id, result.unwrap_or("failed"));
@@ -588,6 +612,7 @@ impl Owner2 {
         &mut self, from: Id, source: Id, revision: u64,
         target: Id, head: kilogram_protocol::groups_v1::Head,
     ) -> Result<Id> {
+        ensure!(self.forward_reserved_object()? != Some(source), "Завершите подготовку пересылки");
         let copy = self.group_copy(from, source)?;
         ensure!(copy.revision == revision, "Исходная копия изменилась");
         let descriptor = match copy.state {
@@ -660,6 +685,7 @@ impl Owner2 {
     }
 
     pub(super) fn retire_group_file(&mut self, group: Id, object: Id, revision: u64) -> Result<()> {
+        ensure!(self.forward_reserved_object()? != Some(object), "Завершите подготовку пересылки");
         let copy = self.group_copy(group, object)?;
         ensure!(copy.revision == revision, "Локальная копия изменилась");
         ensure!(!self.file_has_reader(object), "Файл ещё читается. Повторите удаление после передачи");
@@ -859,6 +885,7 @@ impl Owner2 {
     }
 
     pub(super) fn retire_file(&mut self, c: u8, object: Id, revision: u64) -> Result<()> {
+        ensure!(self.forward_reserved_object()? != Some(object), "Завершите подготовку пересылки");
         let copy = self.file_copy(c, object)?;
         ensure!(copy.revision == revision, "Local copy changed");
         ensure!(!self.file_has_reader(object), "Файл ещё читается. Повторите удаление после передачи");
@@ -1180,12 +1207,15 @@ impl Owner2 {
             .and_then(|current| self.current_file_feature(&snapshot, &current))
             .is_ok();
         let mut records = Vec::new();
-        for copy in self
-            .repository
-            .attachment_copies()?
-            .into_iter()
-            .filter(|copy| copy.context == c)
+        let copies = self.repository.attachment_copies()?;
+        let reserved = if copies.iter().any(|copy| copy.context == c
+            && matches!(copy.state, State::Importing | State::Ready(_) | State::Retiring))
         {
+            self.forward_reserved_object()?
+        } else {
+            None
+        };
+        for copy in copies.into_iter().filter(|copy| copy.context == c && Some(copy.object) != reserved) {
             let mut item = json!({"object":hex(&copy.object),"attachment":hex(&copy.attachment),"revision":copy.revision,"size":copy.size,
                 "verification_reported":copy.verification_reported});
             match copy.state {

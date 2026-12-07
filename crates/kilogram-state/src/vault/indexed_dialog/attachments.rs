@@ -889,6 +889,32 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         self.save_attachment_catalogue(&catalogue)
     }
 
+    pub(super) fn check_forward_direct_file(
+        &mut self,
+        c: u8,
+        draft: super::forwarding::FileDraft,
+        file: &HistoryAttachment,
+    ) -> Result<Id> {
+        let mut catalogue = self.attachment_catalogue()?;
+        let copy = catalogue.exact(draft.object, draft.revision)?;
+        let AttachmentState::Ready(ready) = &copy.state else { return Err(Error::Conflict) };
+        let context = self.root.context_id(c)?;
+        let descriptor = file.event(context)?.descriptor;
+        if copy.context != c || copy.attachment != draft.attachment || descriptor.attachment_id != draft.attachment
+            || descriptor.digest().ok() != ready.event(context)?.descriptor.digest().ok()
+        {
+            return Err(Error::Conflict);
+        }
+        descriptor.digest().map_err(|_| Error::Conflict)
+    }
+
+    pub(super) fn ordinary_file_object(&mut self, c: u8, file: &HistoryAttachment) -> Result<Option<Id>> {
+        let attachment = file.event(self.root.context_id(c)?)?.descriptor.attachment_id;
+        Ok(self.attachment_catalogue()?.copies.into_iter()
+            .find(|copy| copy.context == c && copy.attachment == attachment)
+            .map(|copy| copy.object))
+    }
+
     pub(super) fn consume_file_draft(
         &mut self,
         c: u8,

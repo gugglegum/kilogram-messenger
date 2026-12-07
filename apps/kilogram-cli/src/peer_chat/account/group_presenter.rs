@@ -1,8 +1,9 @@
 use super::*;
 use crate::ordered_dialog::runtime2::group_presenter_barrier;
+use crate::ordered_dialog::state::hex;
 use crate::peer_chat::desktop::{GroupAction, GroupCommand, GroupEdit, GroupFileAction, GroupsView, PresentedGroup,
     ReactionKey, ReactionWork, ReadingPage, ReadingSelection, ReadingWork, ReplyAction, ReplyCard,
-    ReplyResult, ReplyTargetRow, SearchJob, SearchReply};
+    ReplyResult, ReplyTargetRow, SearchJob, SearchReply, ForwardAction, ForwardResult};
 use kilogram_first_dialog::composer::{GroupDraft, GroupIntent};
 use kilogram_state::indexed_dialog::reading::{Point as ReadingPoint, Summary as ReadingSummary, Target as ReadingTarget};
 
@@ -141,6 +142,9 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
         if let Some((serial, selection, binding, action)) = port.reply_work() {
             port.reply_finish(serial, selection, reply_action(&host, &port, selection, binding, action).await);
         }
+        if let Some((serial, action)) = port.forward_work() {
+            port.forward_finish(serial, forward_action(&host, action).await);
+        }
         if let Some(job) = port.reaction_work() {
             reaction_turn(&host, &port, job).await;
         }
@@ -150,6 +154,37 @@ pub(super) async fn run(host: Arc<Host>, port: Arc<Port>) -> Result<()> {
             Duration::from_millis(250)
         })
         .await;
+    }
+}
+
+async fn forward_action(host: &Host, action: ForwardAction) -> ForwardResult {
+    let read = || async {
+        let value = host.client.command(json!({"op":"forward-status"})).await?;
+        Ok::<_, anyhow::Error>(serde_json::from_value(value)?)
+    };
+    let result = async {
+        let command = match action {
+            ForwardAction::Status => return read().await,
+            ForwardAction::Prepare { revision, source, to } => {
+                let destination = host.client.command(json!({"op":"forward-destination","target":to})).await?;
+                let capture = crate::ordered_dialog::admin::random::<32>()?;
+                json!({"op":"forward-prepare","revision":revision,"capture":hex(&capture),"source":source,
+                    "destination":destination})
+            }
+            ForwardAction::Send { revision, capture } => json!({"op":"forward-send","revision":revision,"capture":capture}),
+            ForwardAction::Cancel { revision, capture } => json!({"op":"forward-cancel","revision":revision,"capture":capture}),
+            ForwardAction::Dismiss { revision, capture } => json!({"op":"forward-dismiss","revision":revision,"capture":capture}),
+        };
+        Ok(serde_json::from_value(host.client.command(command).await?)?)
+    }.await;
+    match result {
+        Ok(status) => ForwardResult { status: Some(status), problem: None },
+        Err(error) => ForwardResult {
+            // After a transport or Owner error, only a new observation of the exact
+            // account slot enables another gesture. Never replay a mutation here.
+            status: read().await.ok(),
+            problem: Some(error.to_string()),
+        },
     }
 }
 

@@ -478,6 +478,9 @@ impl AccountDesktopApp {
                                         ui, egui::Id::new((&id, self.navigation_epoch, card.head.id)),
                                         &row.id, text, row.version.as_ref(), row.edit.as_ref(),
                                         replies::version(&row.id, row.file.is_some(), row.version.as_ref(), reply_capture && !row.waiting),
+                                        if row.waiting { None } else if let Some(file) = &row.file {
+                                            forwarding::room_file_selection(file)
+                                        } else { forwarding::text_selection(row.version.as_ref()) },
                                         #[cfg(debug_assertions)] &mut self.qualification,
                                     ) {
                                         let room = if channel { "Канал" } else { "Группа" };

@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
 
-fn identity(peer: Peer) -> Value {
+pub(super) fn identity(peer: Peer) -> Value {
     json!({"account":hex(&peer.account), "device":hex(&peer.device), "certificate":hex(&peer.certificate)})
 }
 
@@ -31,6 +31,11 @@ impl Owner2 {
         let mut cards = Vec::new();
         let mut repaired_revision_dependencies = false;
         let copies = self.repository.group_file_copies()?;
+        let reserved = if copies.iter().any(|copy| copy.state.event().is_none()) {
+            self.forward_reserved_object()?
+        } else {
+            None
+        };
         for mut record in self.repository.group_records()? {
             if let Some(wall) = deadline_wall
                 && let Some(updated) = self.reconcile_group_deadlines(&record, wall)?
@@ -152,7 +157,9 @@ impl Owner2 {
                 .collect::<Vec<_>>();
             let files_ready = self.group_file_scope(record.id(), record.head).is_ok();
             let mut imports = Vec::new();
-            for copy in copies.iter().filter(|copy| copy.scope.group == record.id() && copy.state.event().is_none()) {
+            for copy in copies.iter().filter(|copy| copy.scope.group == record.id()
+                && copy.state.event().is_none() && Some(copy.object) != reserved)
+            {
                 use db::group_attachments::State;
                 let info = self.repository.group_file_draft(copy.object)?.map(|file| file.descriptor()).transpose()?;
                 let original = self.repository.group_file_intent(copy.object)?;

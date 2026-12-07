@@ -72,10 +72,31 @@ def click_reply_preview(window, tag, reading):
     assert observed and observed["id"] == current["id"] and observed["clicked"]
 
 
-def open_target(window, reply, original, excerpt, version, *, verify_reading=False, on_card=None):
+def open_target(window, reply, original, excerpt, version, *, verify_reading=False, on_card=None,
+                settle_position=False):
     tag = "reply-preview:" + reply
     reveal(window, tag)
-    before = window.wait(lambda view: view["reading"]["selected"] is not None, 35)["reading"]["selected"]
+    last_view = None
+    observed_at = 0.0
+
+    def positioned(view):
+        nonlocal last_view, observed_at
+        reading = view["reading"]
+        selected = reading["selected"]
+        if not settle_position:
+            return selected is not None
+        widget = window.widget(tag)
+        if selected is None or reading["pending"] or not widget or not widget["eligible_center"]:
+            last_view = None
+            return False
+        shown = (widget["id"], widget["rect"], reading["position"], selected["target"],
+                 selected["binding"], selected["anchor"], selected["anchor_revision"])
+        if shown != last_view:
+            last_view, observed_at = shown, time.perf_counter()
+            return False
+        return time.perf_counter() - observed_at >= .25
+
+    before = window.wait(positioned, 35)["reading"]["selected"]
     click_reply_preview(window, tag, before)
     shown = window.wait(lambda view: (shown := view["reply"]["preview"])
                         and shown["reply"] == reply and shown["verified"], 30)["reply"]["preview"]
@@ -831,7 +852,7 @@ def load(fixture):
         if sample == 0:
             fixture.results["navigation_under_load"] = open_target(
                 a, reply["event_id"], fixture.results["direct"]["original"]["event_id"],
-                fixture.results["direct"]["flow"]["preview"]["text"], "OriginalText")
+                fixture.results["direct"]["flow"]["preview"]["text"], "OriginalText", settle_position=True)
             if b.widget("history-return-latest"):
                 b.click("history-return-latest")
 

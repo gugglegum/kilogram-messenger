@@ -12,6 +12,7 @@ use kilogram_protocol::groups_v1::{
 mod receive;
 mod view;
 mod files;
+mod forwarding;
 mod channels;
 mod revisions;
 mod replies;
@@ -388,9 +389,21 @@ impl Owner2 {
     }
 
     fn save_group(&mut self, change: Change) -> Result<()> {
+        self.save_group_publication(change, None)
+    }
+
+    fn save_group_publication(
+        &mut self,
+        change: Change,
+        forward: Option<(u64, u64, Option<db::forwarding::RoomIntent>)>,
+    ) -> Result<()> {
         use std::sync::atomic::Ordering;
 
         let permission = change.publication_gate;
+        if forward.is_some() {
+            ensure!(permission.is_some(), "Forwarding requires destination permission");
+        }
+        let forward_deadline = forward.as_ref().map(|(_, expires, _)| *expires);
         #[cfg(debug_assertions)]
         let publication_event = change.apply.request.as_ref().map(|request| request.event);
         let generation = permission
@@ -438,15 +451,22 @@ impl Owner2 {
                 if !(permission.not_before..permission.expires).contains(&wall) {
                     return Err(db::Error::PolicyRejected("ConsentExpired/NotYetValid"));
                 }
+                if forward_deadline.is_some_and(|expires| wall >= expires) {
+                    return Err(db::Error::PolicyRejected("Forward preview expired"));
+                }
             }
             Ok(())
         };
-        let result = self.repository.account_commit(
-            generation,
-            shared_admin::random()?,
-            operation,
-            &mut gate,
-        );
+        let commit_id = shared_admin::random()?;
+        let result = if let Some((revision, _, remember)) = forward {
+            self.repository.commit_forward(generation, commit_id, db::forwarding::Commit::Room {
+                revision,
+                operation: Box::new(operation),
+                remember,
+            }, &mut gate)
+        } else {
+            self.repository.account_commit(generation, commit_id, operation, &mut gate)
+        };
         if self.repository.requires_reopen() {
             self.needs_reopen = true;
         }
@@ -468,6 +488,16 @@ impl Owner2 {
             return Ok(true);
         };
         ensure!(record.head == head, "Состав группы изменился");
+        if self.repository.forwarding_enabled() {
+            let slot = self.repository.forwarding_slot()?;
+            let protected_room = match &slot.phase {
+                db::forwarding::Phase::Prepared(prepared) if slot.file_reservation().is_some() =>
+                    prepared.destination.room(),
+                db::forwarding::Phase::Retiring { destination, .. } => destination.room(),
+                _ => None,
+            };
+            ensure!(protected_room != Some(id), "Завершите подготовку пересылки перед архивированием");
+        }
         let reclaim = revision.is_none();
         if !reclaim && record.phase == Phase::Retiring {
             if let Some(copy) = self.repository.group_file_copies()?.into_iter().find(|copy|
@@ -830,6 +860,13 @@ impl Owner2 {
     fn send_group_application(
         &mut self, id: Id, head: Head, request: group::RequestId, text: replies::GroupText,
     ) -> Result<Id> {
+        self.plan_group_send(id, head, request, text, None)
+    }
+
+    fn plan_group_send(
+        &mut self, id: Id, head: Head, request: group::RequestId, text: replies::GroupText,
+        forward: Option<(u64, u64)>,
+    ) -> Result<Id> {
         let record = self
             .repository
             .group_record(id)?
@@ -838,6 +875,7 @@ impl Owner2 {
         ensure!(record.phase != Phase::Retiring, "Идёт удаление архива");
         let intent = text.digest(head)?;
         if let Some(receipt) = self.repository.group_request(id, request)? {
+            ensure!(forward.is_none(), "Forward request already claimed");
             ensure!(
                 receipt.intent == intent,
                 "Идентификатор отправки уже связан с другим сообщением"
@@ -947,7 +985,7 @@ impl Owner2 {
         )?;
         let scoped = Kind::genesis_mode(&record.genesis)?.1;
         let mut next = Change::edit(record)?;
-        if scoped || reply { next.publication_gate = Some(gate); }
+        if scoped || reply || forward.is_some() { next.publication_gate = Some(gate); }
         let height = self
             .group_event_height(id, event.header())?
             .context("Исходная история группы неполна")?;
@@ -970,7 +1008,7 @@ impl Owner2 {
         });
         next.apply.secrets = SecretChange::Replace(work.snapshot()?.to_vec());
         next.queue(packet, &recipients, Some(event_id), false)?;
-        self.save_group(next)?;
+        self.save_group_publication(next, forward.map(|(revision, expires)| (revision, expires, None)))?;
         Ok(event_id)
     }
 

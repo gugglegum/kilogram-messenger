@@ -26,6 +26,7 @@ pub mod account;
 mod admission;
 mod attachments;
 mod file_transfer;
+mod forwarding;
 mod groups_mls;
 mod groups;
 mod group_transfer;

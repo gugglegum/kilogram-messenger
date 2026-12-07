@@ -33,6 +33,7 @@ macro_rules! qualify_widget {
     };
 }
 mod files;
+mod forwarding;
 mod groups;
 mod disclosure;
 mod revisions;
@@ -267,6 +268,7 @@ pub(crate) struct AccountDesktopApp {
     target: Option<PresentedTarget>,
     file_picker: Option<files::Picker>,
     file_export: Option<files::ExportSelection>,
+    forwarding: forwarding::ForwardUi,
     decision: Option<PresentedDecision>,
     cancel: Option<PresentedCancel>,
     drawn_cancel: Option<CancelOffer>,
@@ -424,6 +426,7 @@ impl AccountDesktopApp {
             reading: reading::ReadingUi::default(),
             search: search::SearchUi::default(),
             replies: replies::ReplyUi::default(),
+            forwarding: forwarding::ForwardUi::default(),
             reactions: reactions::ReactionUi::default(),
             pending: BTreeMap::new(),
             contact_rects: Vec::new(),
@@ -1460,6 +1463,7 @@ impl AccountDesktopApp {
                                     file_target.as_ref().map(PresentedTarget::generation))),
                                 &row.event_id, "", None, None,
                                 replies::version(&row.event_id, true, None, reply_actions),
+                                forwarding::direct_file_selection(file_view.as_ref(), &row.event_id),
                                 #[cfg(debug_assertions)] &mut self.qualification,
                             ) { revision_row = Some(action); }
                             reactions::show(ui, self.handle.as_ref(), &self.reading, &mut self.reactions, reaction_surface, &row.event_id,
@@ -1482,6 +1486,7 @@ impl AccountDesktopApp {
                                 file_target.as_ref().map(PresentedTarget::generation))),
                             &row.event_id, text, row.version.as_ref(), row.edit.as_ref(),
                             replies::version(&row.event_id, false, row.version.as_ref(), reply_actions),
+                            forwarding::text_selection(row.version.as_ref()),
                             #[cfg(debug_assertions)] &mut self.qualification,
                         ) { revision_row = Some(action); }
                         // The asynchronous reaction summary must not move this row's action popup.
@@ -2024,6 +2029,7 @@ impl eframe::App for AccountDesktopApp {
         self.input_consumed = false;
         let editing_frozen = self.closing
             || self.close_prompt
+            || self.forwarding.open()
             || input.viewports.get(&input.viewport_id).is_some_and(|v| {
                 v.events
                     .iter()
@@ -2181,9 +2187,16 @@ impl AccountDesktopApp {
                     self.input_consumed = true;
                     self.help_open = true;
                 }
+                if self.view.as_ref().is_some_and(|view| view.lifecycle == Lifecycle::Ready) && !self.closing {
+                    let forwards = ui.button("Пересылка…");
+                    qualify_widget!(self, "forward-resume", forwards);
+                    if forwards.clicked() {
+                        self.open_forwarding();
+                    }
+                }
             });
         });
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !self.forwarding.open() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.help_open = false;
             self.details_open = false;
             if self.decision_open {
@@ -2290,6 +2303,7 @@ impl AccountDesktopApp {
                     self.group_create_window(ctx);
                     self.decision_panel(ctx, view);
                     self.finish_reading_frame(ctx);
+                    self.forward_window(ctx, view);
                 }
                 Lifecycle::Opening | Lifecycle::Creating => {
                     egui::CentralPanel::default().show(ctx, |ui| {

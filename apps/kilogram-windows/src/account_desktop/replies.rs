@@ -490,6 +490,14 @@ impl AccountDesktopApp {
                         #[cfg(debug_assertions)]
                         qualification: &mut app.qualification,
                     }.show(ui, row, file, enabled, true);
+                    if let Some((selected, version)) = selection.as_ref().zip(forwarding::direct_file_selection(status, &row.event_id))
+                        && enabled && let Some(action) = revisions::row_actions(ui,
+                            egui::Id::new(("reply-open-file", app.navigation_epoch)),
+                            &row.event_id, "", None, None, None, Some(version),
+                            #[cfg(debug_assertions)] &mut app.qualification)
+                    {
+                        app.revision_row(selected, action, label, "");
+                    }
                 } else {
                     app.reply_target_text(ui, view, &row.event_id, row.text.as_str(), row.version.as_ref(),
                         row.edit.as_ref(), row.reading_point, selection.as_ref().filter(|_| enabled),
@@ -525,6 +533,14 @@ impl AccountDesktopApp {
                     // File and replacement actions use the same presentation and
                     // the same immutable object/revision checks as the history row.
                     app.group_file_row(ui, view, shown, &row.id, file, enabled && gesture.is_some(), row.reading_point);
+                    if let Some((selected, version)) = gesture.map(RevisionSelection::Group).zip(forwarding::room_file_selection(file))
+                        && enabled && let Some(action) = revisions::row_actions(ui,
+                            egui::Id::new(("reply-open-room-file", app.navigation_epoch)),
+                            &row.id, "", None, None, None, Some(version),
+                            #[cfg(debug_assertions)] &mut app.qualification)
+                    {
+                        app.revision_row(&selected, action, &shown.card.title, "");
+                    }
                 } else {
                     let selection = gesture.map(RevisionSelection::Group);
                     let audience = shown.card.members.iter().filter(|member| !member.local)
@@ -563,7 +579,8 @@ impl AccountDesktopApp {
         if let Some(selection) = selection {
             let offer = self.revisions.shown_offer(event, edit, text);
             if let Some(action) = revisions::row_actions(ui, egui::Id::new(("reply-open", self.navigation_epoch)),
-                event, text, version, edit, None, #[cfg(debug_assertions)] &mut self.qualification)
+                event, text, version, edit, None, forwarding::text_selection(version),
+                #[cfg(debug_assertions)] &mut self.qualification)
             {
                 self.revision_row(selection, action, conversation, audience);
             }

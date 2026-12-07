@@ -8,6 +8,14 @@ mod tests;
 pub(super) const ACCOUNT_BYTES: usize = 512 * 1024;
 const PAIR_BYTES: usize = 96 * 1024;
 
+pub(super) fn operation_cap(operation: &AccountOperation) -> usize {
+    if matches!(operation, AccountOperation::Groups(_) | AccountOperation::Channel { .. }) {
+        groups::OPERATION_LIMIT
+    } else {
+        2 * PAIR_BYTES
+    }
+}
+
 pub struct AccountCreationClaim {
     pub account: Id,
     pub claim: Id,
@@ -141,6 +149,7 @@ pub enum AccountOperation {
     Reading(reading::Mark),
     InitializeReplies(groups::GroupsUpgrade),
     InitializeReactions(groups::GroupsUpgrade),
+    InitializeForwarding(groups::GroupsUpgrade),
     ReactionIntent(super::reactions::SetDesired),
     RetireReactionIntent { request: [u8; 16], domain: super::reactions::Domain },
     ReclaimReactionProjection(Id),
@@ -508,12 +517,7 @@ impl RuntimeRepository {
             postcard::to_allocvec(&(expected, &operation))
                 .map_err(|_| Error::Bound("account operation"))?,
         );
-        let cap = if matches!(operation, AccountOperation::Groups(_) | AccountOperation::Channel { .. }) {
-            groups::OPERATION_LIMIT
-        } else {
-            2 * PAIR_BYTES
-        };
-        if raw.len() > cap {
+        if raw.len() > operation_cap(&operation) {
             return Err(Error::Bound("account operation"));
         }
         // Account AAD exists even before the first relationship. Legacy
@@ -776,6 +780,18 @@ impl<
             };
             return if valid { Ok(()) } else { Err(Error::Conflict) };
         }
+        if let AccountOperation::InitializeForwarding(upgrade) = op {
+            let contacts = self.root.contacts.as_ref().ok_or(Error::UnsupportedRuntimeProfile)?;
+            let valid = if retry {
+                self.root.layout.forwarding() && contacts.forwarding_upgrade.as_ref() == Some(upgrade)
+            } else {
+                self.root.layout == RootLayout::RuntimeReactions17
+                    && upgrade.source_generation == self.root.generation
+                    && upgrade.source_digest == *blake3::hash(&self.root.encode()).as_bytes()
+                    && upgrade.token != [0; 32]
+            };
+            return if valid { Ok(()) } else { Err(Error::Conflict) };
+        }
         if let AccountOperation::InitializeReading(upgrade) = op {
             let contacts = self.root.contacts.as_ref().ok_or(Error::UnsupportedRuntimeProfile)?;
             return if if retry {
@@ -825,7 +841,7 @@ impl<
         }
         match op {
             AccountOperation::InitializeAttachments(_) | AccountOperation::InitializeScopedIdentity(_)
-            | AccountOperation::InitializeReading(_) | AccountOperation::InitializeReplies(_) | AccountOperation::InitializeReactions(_) => Err(Error::Conflict),
+            | AccountOperation::InitializeReading(_) | AccountOperation::InitializeReplies(_) | AccountOperation::InitializeReactions(_) | AccountOperation::InitializeForwarding(_) => Err(Error::Conflict),
             AccountOperation::Reading(mark) => self.reading_validate(mark),
             AccountOperation::ReactionIntent(intent) => self.check_reaction_desired(intent),
             AccountOperation::RetireReactionIntent { request, domain } => self.check_retire_reaction_intent(*request, *domain),
@@ -1179,6 +1195,11 @@ impl<
                 self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?.reactions_upgrade = Some(upgrade);
                 self.root.layout = RootLayout::RuntimeReactions17;
                 Ok(())
+            }
+            AccountOperation::InitializeForwarding(upgrade) => {
+                self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?.forwarding_upgrade = Some(upgrade);
+                self.root.layout = RootLayout::RuntimeForwarding18;
+                self.initialize_forward_slot()
             }
             AccountOperation::InitializeScopedIdentity(upgrade) => {
                 let contacts = self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?;

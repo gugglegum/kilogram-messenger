@@ -116,7 +116,11 @@ def historical_group_origin(fixture, creator, member, group):
     # remains visible and explicitly marked as the local user's message.
     assert after[text["id"]]["version"] is None
     reopened.inspect()
-    assert not reopened.widget("revision-actions:" + text["id"])
+    menu = "revision-actions:" + text["id"]
+    reopened.click(menu)
+    assert reopened.widget("revision-edit:" + text["id"]) is None
+    assert reopened.widget("forward-select:" + text["id"]) is not None
+    reopened.click(menu)
     fixture.results["historical_group"] = dict(room=group, previous_member=old_member,
         current_member=current_member, removed_head=removed["head"], active_head=rejoined["head"],
         author_before_rejoin=[text, attached], recipient_before_rejoin=[remote_text, remote_file],

@@ -51,7 +51,7 @@ impl RuntimeOperation {
     pub fn captured_wall(&self) -> Option<u64> {
         self.context_fence().map(|(_, f)| f.wall)
     }
-    pub(super) fn bound(&self) -> Result<()> {
+    pub(in crate::vault::indexed_dialog) fn bound(&self) -> Result<()> {
         fn selection(s: &RuntimeSelection) -> Result<()> {
             if s.initial_pair.len() > 192 * 1024
                 || s.selected_consent.len() > 4096
