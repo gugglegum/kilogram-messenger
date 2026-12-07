@@ -3553,7 +3553,7 @@ name = "kilogram-bootstrap"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "clap",
  "getrandom 0.4.3",
@@ -3590,7 +3590,7 @@ name = "kilogram-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "clap",
  "data-encoding",
@@ -3752,7 +3752,7 @@ name = "kilogram-offline"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "clap",
  "image",
@@ -3866,7 +3866,7 @@ dependencies = [
 name = "kilogram-peer-history-recovery-transport"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "iroh",
  "kilogram-identity",
@@ -3946,7 +3946,7 @@ dependencies = [
 name = "kilogram-protocol"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "ed25519-dalek 3.0.0",
  "kilogram-crypto",
@@ -3966,7 +3966,7 @@ name = "kilogram-publication-conflict"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "kilogram-identity",
  "kilogram-ticket-publication",
@@ -4013,7 +4013,7 @@ name = "kilogram-runtime-ipc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "getrandom 0.4.3",
  "kilogram-bootstrap-contract",
@@ -4048,7 +4048,7 @@ name = "kilogram-state"
 version = "0.1.0"
 dependencies = [
  "argon2",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "chacha20poly1305 0.10.1",
  "fs4",
