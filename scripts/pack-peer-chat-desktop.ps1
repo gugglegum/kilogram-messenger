@@ -83,12 +83,31 @@ try { $imageNoticeHash=(Get-FileHash -InputStream $imageNoticeStream).Hash.ToLow
 finally { $imageNoticeStream.Dispose() }
 if($imageNoticeHash -cne '8fc2cfed73f41a235e9c106417938f242eb2fa801ec96758bd1123f9151aee55'){throw 'Image decoder license notices drifted'}
 [IO.File]::WriteAllBytes((Join-Path $kit 'licenses/IMAGE-DECODER-NOTICES.md'),$imageNoticeBytes)
+$notificationPins=[ordered]@{
+    'windows'=@('0.62.2','527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580')
+    'windows-core'=@('0.62.2','b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb')
+    'windows-implement'=@('0.60.2','053e2e040ab57b9dc951b72c264860db7eb3b0200ba345b4e4c3b14f67855ddf')
+    'raw-window-handle'=@('0.6.2','20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539')
+}
+foreach($name in $notificationPins.Keys){
+    $version,$digest=$notificationPins[$name]
+    $identity='(?m)^name = "'+[regex]::Escape($name)+'"\r?\nversion = "'+[regex]::Escape($version)+'"\r?\nsource = "registry\+https://github\.com/rust-lang/crates\.io-index"\r?\nchecksum = "'+$digest+'"'
+    if($lockText -cnotmatch $identity){throw ('Windows notification bindings differ from their notices: '+$name)}
+}
+$notificationNotice=Join-Path $PSScriptRoot 'peer-chat-notices/WINDOWS-NOTIFICATION-NOTICES.md'
+$notificationNoticeBytes=[Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText($notificationNotice).Replace("`r`n","`n"))
+$notificationNoticeStream=[IO.MemoryStream]::new($notificationNoticeBytes)
+try { $notificationNoticeHash=(Get-FileHash -InputStream $notificationNoticeStream).Hash.ToLowerInvariant() }
+finally { $notificationNoticeStream.Dispose() }
+if($notificationNoticeHash -cne 'b89e83754323dc62db32bcb53d35ff69262037e3ce18210b7175534fdb9bcaa7'){throw 'Windows notification license notices drifted'}
+[IO.File]::WriteAllBytes((Join-Path $kit 'licenses/WINDOWS-NOTIFICATION-NOTICES.md'),$notificationNoticeBytes)
 $files=[ordered]@{};foreach($file in @(Get-ChildItem -LiteralPath $kit -File -Recurse|Sort-Object FullName)){$files[$file.FullName.Substring($kit.Length+1).Replace('\','/')]=(Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()}
 $manifest=@{v=1;candidate=$true;build_receipt_sha256=(Get-FileHash -LiteralPath $BuildReceipt).Hash.ToLowerInvariant();source_inventory_sha256=$receipt.source_inventory_sha256;files=$files;embedded_fonts=$fontProvenance.fonts;font_loading='Unmodified bytes embedded in GUI; no runtime file/network/system-font lookup';accounts_keys_history_included=$false;manual_only=$true}
 if($chooserPin){$manifest.file_chooser=@{name='rfd';version='0.16.1';crate_sha256='f4fe518b6db89699d59862e4d1e3a0226316090f4e4ec09f7dd686be25634c7c';license='licenses/rfd-MIT.txt'}}
 if($groupLicensePin){$manifest.openmls=@{core='0.9.2';provider='0.6.0';license='licenses/OpenMLS-MIT.txt';upstream_license_blob='1f2a3262d0b84159455c08a64dc086027f43824c';tls_codec='0.5.0';tls_codec_license='licenses/tls-codec-MIT.txt';source_notices='licenses/THIRD-PARTY-NOTICES.md'}}
 if($fs4.Success){$manifest.fs4=@{version=$fs4.Groups[1].Value;crate_sha256=$fs4.Groups[2].Value;license='licenses/fs4-MIT.txt'}}
 $manifest.image_decoders=@{archives=$imageDecoderPins;license='licenses/IMAGE-DECODER-NOTICES.md'}
+$manifest.windows_notifications=@{archives=$notificationPins;license='licenses/WINDOWS-NOTIFICATION-NOTICES.md';registration='explicit opt-in';windows_service_qualified=$false}
 $manifest|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $kit 'SHA256.json') -Encoding UTF8
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($kit,(Join-Path $Out 'Kilogram-Desktop.zip'))

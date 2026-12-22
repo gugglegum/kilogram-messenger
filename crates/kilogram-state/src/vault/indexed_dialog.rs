@@ -34,6 +34,7 @@ pub mod reactions;
 pub mod replies;
 pub mod revisions;
 pub mod forwarding;
+pub mod notifications;
 pub mod group_attachments;
 pub use contacts_runtime::*;
 pub use scoped_contacts::{ScopedCutoverDecision, ScopedCutoverRead, ScopedPairInstall, ScopedPairKeys, ScopedPairPrepare, ScopedPairSummary, ScopedRetiredCutover, scoped_context_at, scoped_context_index};
@@ -332,6 +333,7 @@ enum RootLayout {
     RuntimeReplies16,
     RuntimeReactions17,
     RuntimeForwarding18,
+    RuntimeNotifications19,
 }
 impl RootLayout {
     fn is_contacts(self) -> bool {
@@ -363,19 +365,23 @@ impl RootLayout {
     }
 
     fn reading(self) -> bool {
-        matches!(self, Self::RuntimeReading15 | Self::RuntimeReplies16 | Self::RuntimeReactions17 | Self::RuntimeForwarding18)
+        matches!(self, Self::RuntimeReading15 | Self::RuntimeReplies16 | Self::RuntimeReactions17 | Self::RuntimeForwarding18 | Self::RuntimeNotifications19)
     }
 
     fn replies(self) -> bool {
-        matches!(self, Self::RuntimeReplies16 | Self::RuntimeReactions17 | Self::RuntimeForwarding18)
+        matches!(self, Self::RuntimeReplies16 | Self::RuntimeReactions17 | Self::RuntimeForwarding18 | Self::RuntimeNotifications19)
     }
 
     fn reactions(self) -> bool {
-        matches!(self, Self::RuntimeReactions17 | Self::RuntimeForwarding18)
+        matches!(self, Self::RuntimeReactions17 | Self::RuntimeForwarding18 | Self::RuntimeNotifications19)
     }
 
     fn forwarding(self) -> bool {
-        self == Self::RuntimeForwarding18
+        matches!(self, Self::RuntimeForwarding18 | Self::RuntimeNotifications19)
+    }
+
+    fn notifications(self) -> bool {
+        self == Self::RuntimeNotifications19
     }
 }
 
@@ -405,7 +411,7 @@ impl Root {
             RootLayout::Component5 => out.push(5),
             RootLayout::Runtime6 => out.extend_from_slice(b"\x06KGOD2RT\0\x00\x01"),
             RootLayout::Migrated7 => out.extend_from_slice(b"\x07KGOD2MG\0\x00\x01"),
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 => return self.encode_contacts(),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 | RootLayout::RuntimeNotifications19 => return self.encode_contacts(),
         }
         for id in [
             self.incarnation,
@@ -433,7 +439,7 @@ impl Root {
         if raw.len() > 32 * 1024 {
             return Err(Error::Integrity("anchor cap"));
         }
-        if matches!(raw.first(), Some(8..=18)) {
+        if matches!(raw.first(), Some(8..=19)) {
             return Self::decode_contacts(raw);
         }
         let mut r = Reader::new(raw);
@@ -554,7 +560,7 @@ impl Root {
                     return Err(Error::Integrity("migrated root layout"));
                 }
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 => return Err(Error::UnsupportedRuntimeProfile),
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 | RootLayout::RuntimeNotifications19 => return Err(Error::UnsupportedRuntimeProfile),
         }
         let (used, reserved) = self.totals()?;
         for c in 0..2 {
@@ -1113,7 +1119,7 @@ impl IndexedDialogVault {
             RootLayout::Runtime6 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 => {
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 | RootLayout::RuntimeNotifications19 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
                     || (self.root.layout.forwarding() && matches!(&input, CommitInput::Forward(_)))
             }
@@ -1212,6 +1218,7 @@ impl IndexedDialogVault {
                 app_buffer_bound_bytes: (w.buffer_bound_bytes().max(w.history_buffer_peak)
                     + input_buffer_bound) as u64,
                 duplicate: true,
+                incoming: Default::default(),
             });
         }
         if expected != self.root.generation {
@@ -1295,7 +1302,7 @@ impl IndexedDialogVault {
         // retain a separate 32 MiB arena while this single writer is in flight.
         let runtime_buffers = if matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18
+            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 | RootLayout::RuntimeNotifications19
         ) {
             32 * 1024 * 1024
         } else {
@@ -1325,6 +1332,7 @@ impl IndexedDialogVault {
                 + MAX_PLAN
                 + runtime_buffers) as u64,
             duplicate,
+            incoming: Default::default(),
         };
         if duplicate {
             return Ok(report);
@@ -1421,6 +1429,7 @@ impl IndexedDialogVault {
         }
         let plan = plan.len();
         let projection_changed = w.projection_changed;
+        let incoming = w.incoming;
         let new_root = w.root;
         let changed = w.changed;
         let changed_nodes = w.tree.changed;
@@ -1511,6 +1520,7 @@ impl IndexedDialogVault {
         report.generation = self.root.generation;
         report.commit_id = id;
         report.encoded_plan_bytes = plan as u64;
+        report.incoming = incoming;
         Ok(report)
     }
 }
@@ -1589,6 +1599,7 @@ struct Work<
     settled: [bool; types::OWNERS],
     runtime_scope: Option<u8>,
     projection_changed: bool,
+    incoming: notifications::Effects,
 }
 impl<
     'a,
@@ -1616,6 +1627,7 @@ impl<
             settled: [false; types::OWNERS],
             runtime_scope: None,
             projection_changed: false,
+            incoming: Default::default(),
         }
     }
     fn get(&mut self, key: Key) -> Result<Option<Vec<u8>>> {

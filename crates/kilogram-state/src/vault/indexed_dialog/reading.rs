@@ -303,7 +303,13 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         if let Some(mut slot) = self.load_reading(index)? {
             if slot.scope == Some(scope) {
                 for point in points {
-                    slot.arrive(Point::Direct(point));
+                    let point = Point::Direct(point);
+                    slot.arrive(point);
+                    if self.root.layout.notifications() && let Scope::Direct { context, view } = scope {
+                        self.incoming.push(notifications::Incoming {
+                            scope: notifications::Scope::Direct { context, view }, point,
+                        });
+                    }
                 }
                 slot.revision = self.reading_generation()?;
                 self.save_reading(index, &slot)?;
@@ -324,7 +330,16 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         if !points.is_empty() {
             if let Some((i, mut slot)) = self.reading_room_slot(scope)? {
                 for point in points {
-                    slot.arrive(Point::Room(point));
+                    let point = Point::Room(point);
+                    slot.arrive(point);
+                    if self.root.layout.notifications() && record.phase == groups::Phase::Active
+                        && let Some(local) = &record.local && let Scope::Room { id, channel } = scope
+                    {
+                        self.incoming.push(notifications::Incoming {
+                            scope: notifications::Scope::Room { id, channel, leaf: local.data.id, device: local.data.peer.device },
+                            point,
+                        });
+                    }
                 }
                 slot.revision = self.reading_generation()?;
                 self.save_reading(i, &slot)?;

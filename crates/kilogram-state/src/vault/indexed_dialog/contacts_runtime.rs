@@ -154,6 +154,8 @@ pub enum AccountOperation {
     RetireReactionIntent { request: [u8; 16], domain: super::reactions::Domain },
     ReclaimReactionProjection(Id),
     RecordDirectReactionResult(super::reactions::DirectResult),
+    InitializeNotifications(groups::GroupsUpgrade),
+    NotificationPreferences(notifications::Update),
 }
 #[derive(Clone, Serialize)]
 pub enum RelationshipTransition {
@@ -780,6 +782,18 @@ impl<
             };
             return if valid { Ok(()) } else { Err(Error::Conflict) };
         }
+        if let AccountOperation::InitializeNotifications(upgrade) = op {
+            let contacts = self.root.contacts.as_ref().ok_or(Error::UnsupportedRuntimeProfile)?;
+            let valid = if retry {
+                self.root.layout.notifications() && contacts.notifications_upgrade.as_ref() == Some(upgrade)
+            } else {
+                self.root.layout == RootLayout::RuntimeForwarding18
+                    && upgrade.source_generation == self.root.generation
+                    && upgrade.source_digest == *blake3::hash(&self.root.encode()).as_bytes()
+                    && upgrade.token != [0; 32]
+            };
+            return if valid { Ok(()) } else { Err(Error::Conflict) };
+        }
         if let AccountOperation::InitializeForwarding(upgrade) = op {
             let contacts = self.root.contacts.as_ref().ok_or(Error::UnsupportedRuntimeProfile)?;
             let valid = if retry {
@@ -841,7 +855,9 @@ impl<
         }
         match op {
             AccountOperation::InitializeAttachments(_) | AccountOperation::InitializeScopedIdentity(_)
-            | AccountOperation::InitializeReading(_) | AccountOperation::InitializeReplies(_) | AccountOperation::InitializeReactions(_) | AccountOperation::InitializeForwarding(_) => Err(Error::Conflict),
+            | AccountOperation::InitializeReading(_) | AccountOperation::InitializeReplies(_) | AccountOperation::InitializeReactions(_) | AccountOperation::InitializeForwarding(_) | AccountOperation::InitializeNotifications(_) => Err(Error::Conflict),
+            AccountOperation::NotificationPreferences(_) if self.root.layout.notifications() => Ok(()),
+            AccountOperation::NotificationPreferences(_) => Err(Error::UnsupportedRuntimeProfile),
             AccountOperation::Reading(mark) => self.reading_validate(mark),
             AccountOperation::ReactionIntent(intent) => self.check_reaction_desired(intent),
             AccountOperation::RetireReactionIntent { request, domain } => self.check_retire_reaction_intent(*request, *domain),
@@ -1196,6 +1212,12 @@ impl<
                 self.root.layout = RootLayout::RuntimeReactions17;
                 Ok(())
             }
+            AccountOperation::InitializeNotifications(upgrade) => {
+                self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?.notifications_upgrade = Some(upgrade);
+                self.root.layout = RootLayout::RuntimeNotifications19;
+                self.initialize_notifications()
+            }
+            AccountOperation::NotificationPreferences(update) => self.apply_notifications(update),
             AccountOperation::InitializeForwarding(upgrade) => {
                 self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?.forwarding_upgrade = Some(upgrade);
                 self.root.layout = RootLayout::RuntimeForwarding18;

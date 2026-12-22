@@ -229,6 +229,13 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
     let files = tokio::spawn(file_presenter(host.clone(), port.clone()));
     let groups = tokio::spawn(group_presenter::run(host.clone(), port.clone()));
     let revisions = tokio::spawn(revision_presenter::run(host.clone(), port.clone()));
+    let notifications = {
+        let host = host.clone();
+        let port = port.clone();
+        tokio::spawn(async move {
+            super::super::desktop::notifications::present(host.client.clone(), &port, &host.ui.stop).await;
+        })
+    };
     let mut jobs = tokio::task::JoinSet::<(String, Option<u64>, bool, Result<()>)>::new();
     let mut busy = BTreeSet::<String>::new();
     let mut known = BTreeMap::new();
@@ -514,6 +521,9 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
     }
     if let Err(error) = revisions.await.map_err(anyhow::Error::from).and_then(|result|result) {
         cleanup = Some(error);
+    }
+    if let Err(error) = notifications.await {
+        cleanup = Some(anyhow::Error::from(error));
     }
     while let Some(job) = jobs.join_next().await {
         match job {

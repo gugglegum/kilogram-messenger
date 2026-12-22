@@ -48,6 +48,9 @@ enum Command {
     InitializeReactions { token: String },
     ForwardingLayout,
     InitializeForwarding { token: String },
+    NotificationsLayout,
+    InitializeNotifications { token: String },
+    Notifications { request: super::super::notifications::Request },
     ForwardDestination { target: db::reading::Target },
     ForwardStatus,
     ForwardPrepare {
@@ -757,6 +760,21 @@ fn execute(
             group_layout_json(owner.repository.reactions_layout()?)
         }
         Command::ForwardingLayout => group_layout_json(owner.repository.forwarding_layout()?),
+        Command::NotificationsLayout => group_layout_json(owner.repository.notifications_layout()?),
+        Command::InitializeNotifications { token } => {
+            ensure!(!owner.account_network_requested, "Notifications conversion at account startup only");
+            let header = Profile::read_header(&doc.home)?.notifications.context("Missing notifications initialization")?;
+            ensure!(!header.ready && header.token == token, "Exact notifications initialization token");
+            let upgrade = groups_upgrade(&header)?;
+            if owner.repository.notifications_layout()?.upgrade.as_ref() != Some(&upgrade) {
+                commit_pair(owner, &token, Some(header.source_generation), db::AccountOperation::InitializeNotifications(upgrade))?;
+            }
+            group_layout_json(owner.repository.notifications_layout()?)
+        }
+        Command::Notifications { request } => {
+            ensure!(raw.len() <= 8 * 1024, "Notification request bound");
+            Ok(serde_json::to_value(owner.notification_request(instance, request)?)?)
+        }
         Command::InitializeForwarding { token } => {
             ensure!(!owner.account_network_requested, "Forwarding conversion at account startup only");
             let header = Profile::read_header(&doc.home)?.forwarding.context("Missing forwarding initialization")?;
@@ -1203,6 +1221,11 @@ fn execute(
         }
         Command::NetworkStart => {
             let profile = Profile::read_header(&doc.home)?;
+            match (profile.notifications.as_ref(), owner.repository.notifications_layout()?.upgrade) {
+                (Some(ready), Some(marker)) => ensure!(ready.ready && groups_upgrade(ready)? == marker, "Notifications profile has not reached Ready"),
+                (None, None) => (),
+                _ => anyhow::bail!("Notifications profile/DB fence mismatch"),
+            }
             match (profile.forwarding.as_ref(), owner.repository.forwarding_layout()?.upgrade) {
                 (Some(forwarding), Some(marker)) => {
                     ensure!(forwarding.ready && groups_upgrade(forwarding)? == marker, "Forwarding profile has not reached Ready");

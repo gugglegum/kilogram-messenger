@@ -32,6 +32,8 @@ zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] 
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "=0.16.1", default-features = false }
+kilogram-windows-notifications = { path = "../../crates/kilogram-windows-notifications" }
+raw-window-handle = "=0.6.2"
 
 [dev-dependencies]
 kilogram-state = { path = "../../crates/kilogram-state" }

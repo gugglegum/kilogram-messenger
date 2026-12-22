@@ -143,6 +143,8 @@ pub struct Header {
     pub reactions: Option<GroupHeader>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarding: Option<GroupHeader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<GroupHeader>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -169,7 +171,7 @@ pub struct Profile {
 }
 impl Profile {
     pub fn supports_header_version(version: u64) -> bool {
-        (2..=13).contains(&version)
+        (2..=14).contains(&version)
     }
 
     pub fn acquire(home: &Path) -> Result<Self> {
@@ -216,6 +218,7 @@ impl Profile {
                 replies: None,
                 reactions: None,
                 forwarding: None,
+                notifications: None,
             };
             model::write(&file, &serde_json::to_vec_pretty(&header)?, false)?;
             header
@@ -265,6 +268,7 @@ impl Profile {
             replies: None,
             reactions: None,
             forwarding: None,
+            notifications: None,
         };
         Self::validate(&setup.home, &header)?;
         // Same retained file object; the v2 fence PRECEDES the DB conversion.
@@ -373,13 +377,21 @@ impl Profile {
                 replies.ready && replies.source_generation < reactions.source_generation
             }), "Reactions initialization predecessor");
         }
-        ensure!((h.version == 13) == h.forwarding.is_some(), "Account forwarding version fence");
+        ensure!((h.version >= 13) == h.forwarding.is_some(), "Account forwarding version fence");
         if let Some(forwarding) = &h.forwarding {
             artifact::canonical_id(&forwarding.source_digest)?;
             artifact::canonical_id(&forwarding.token)?;
             ensure!(h.reactions.as_ref().is_some_and(|reactions| {
                 reactions.ready && reactions.source_generation < forwarding.source_generation
             }), "Forwarding initialization predecessor");
+        }
+        ensure!((h.version == 14) == h.notifications.is_some(), "Account notifications version fence");
+        if let Some(notifications) = &h.notifications {
+            artifact::canonical_id(&notifications.source_digest)?;
+            artifact::canonical_id(&notifications.token)?;
+            ensure!(h.forwarding.as_ref().is_some_and(|forwarding| {
+                forwarding.ready && forwarding.source_generation < notifications.source_generation
+            }), "Notifications initialization predecessor");
         }
         artifact::canonical_id(&h.local_id)?;
         ensure!(
@@ -626,6 +638,26 @@ impl Profile {
         let mut ready = pending.clone();
         ready.ready = true;
         next.forwarding = Some(ready);
+        self.persist(next)
+    }
+
+    pub fn begin_notifications(&mut self, source_generation: u64, source_digest: String) -> Result<GroupHeader> {
+        ensure!(self.header.version == 13 && self.header.forwarding.as_ref().is_some_and(|state| state.ready),
+            "Notifications initialization predecessor");
+        let pending = GroupHeader { source_generation, source_digest, token: artifact::id()?, ready: false };
+        let mut next = self.header.clone();
+        next.version = 14;
+        next.notifications = Some(pending.clone());
+        self.persist(next)?;
+        Ok(pending)
+    }
+
+    pub fn finish_notifications(&mut self, pending: &GroupHeader) -> Result<()> {
+        ensure!(!pending.ready && self.header.notifications.as_ref() == Some(pending), "Notifications initialization changed");
+        let mut next = self.header.clone();
+        let mut ready = pending.clone();
+        ready.ready = true;
+        next.notifications = Some(ready);
         self.persist(next)
     }
 

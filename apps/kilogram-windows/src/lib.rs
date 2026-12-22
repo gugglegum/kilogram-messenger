@@ -82,9 +82,17 @@ const BYTES_PER_MIB: u64 = 1024 * 1024;
 
 pub fn run() -> eframe::Result {
     let arguments:Vec<_>=std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if kilogram_windows_notifications::dispatch(&arguments)
+        .map_err(|error| eframe::Error::AppCreation(Box::new(std::io::Error::other(error.to_string()))))?
+    {
+        return Ok(());
+    }
     let background_requested=arguments.iter().any(|arg| arg=="--qualification-background");
     let legacy=arguments.iter().any(|a|matches!(a.to_str(),Some("--legacy-ui"|"--fresh-home"|"--ipc-file"|"--runtime-profile"|"--runtime-exe"|"--bootstrap-exe"|"--rollout-dir"|"--trusted-policy-dir"|"--release-trust-root"))) && !arguments.iter().any(|a|a=="--profile");
-    let account_options=if legacy{None}else{Some(account_desktop::Options::parse(&arguments))};
+    let account_options=if legacy{None}else{Some(account_desktop::Options::parse(&arguments).map(|options| {
+        options.prepare_notifications()
+    }))};
     let options=if legacy{Some(DesktopOptions::from_arguments(arguments.into_iter().filter(|a|a!="--legacy-ui")))}else{None};
     let outcome=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let app_outcome=outcome.clone();

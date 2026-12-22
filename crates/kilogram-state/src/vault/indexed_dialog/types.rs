@@ -614,4 +614,6 @@ pub struct CommitReport {
     /// Conservative app-owned live-buffer bound, from live overlay sizes plus input/plan budgets.
     pub app_buffer_bound_bytes: u64,
     pub duplicate: bool,
+    #[serde(skip)]
+    pub incoming: super::notifications::Effects,
 }

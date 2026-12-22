@@ -207,6 +207,18 @@ impl ReadingUi {
         }
     }
 
+    fn notification_visible(&self) -> Option<(Target, Vec<[u8; 32]>)> {
+        let now = Instant::now();
+        let target = self.selection?.target;
+        let events = self.visible.iter().filter_map(|point| {
+            let event = point.event();
+            self.visible_since.get(&event)
+                .is_some_and(|start| now.saturating_duration_since(*start) >= DWELL)
+                .then_some(event)
+        }).take(64).collect();
+        Some((target, events))
+    }
+
     pub fn stick_to_end(&self, verified: bool) -> bool {
         verified && self.reached_end && !self.anchored
     }
@@ -423,6 +435,7 @@ impl AccountDesktopApp {
         #[cfg(debug_assertions)]
         let focused = focused || self.qualification.as_ref().is_some_and(|q| q.reading_observation());
         let allowed = focused && !self.closing && !self.close_prompt && !self.add_open
+            && !self.notifications.covered()
             && !self.image_viewer.covered(self.frame)
             && !self.forwarding.open()
             && !self.conversation_files.conflict_visible()
@@ -431,6 +444,14 @@ impl AccountDesktopApp {
             && self.groups.reading_uncovered(self.frame) && self.revisions.reading_uncovered();
         if let Some(handle) = &self.handle {
             self.reading.update_visibility(handle, ctx, allowed);
+            let observed = allowed && !ctx.input(|input| input.viewport().minimized == Some(true));
+            let actual_focus = self.reading.native_focus;
+            #[cfg(debug_assertions)]
+            let actual_focus = actual_focus || self.qualification.as_ref().is_some_and(|q| q.reading_observation());
+            // Search, reply and file cards can be real reading surfaces, but
+            // only the uncovered ordinary history suppresses a Windows attempt.
+            let visible = observed && actual_focus && !self.notification_blocked();
+            handle.notification_visibility(if visible { self.reading.notification_visible() } else { None });
         }
     }
 }

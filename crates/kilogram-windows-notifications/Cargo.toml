@@ -1,0 +1,28 @@
+[package]
+name = "kilogram-windows-notifications"
+description = "Windows shell boundary for the local Kilogram notification adapter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+anyhow.workspace = true
+tempfile.workspace = true
+windows-core = "=0.62.2"
+windows = { version = "=0.62.2", features = [
+    "Data_Xml_Dom", "Foundation", "UI_Notifications",
+    "Win32_Security", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem",
+    "Win32_System_Com_StructuredStorage", "Win32_System_Registry", "Win32_System_Threading",
+    "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Notifications",
+    "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"

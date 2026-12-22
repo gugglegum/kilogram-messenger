@@ -482,7 +482,7 @@ impl AccountDesktopApp {
         !self.image_viewer.covered(self.frame) && !self.image_modal_blocked()
     }
 
-    fn image_modal_blocked(&self) -> bool {
+    pub(super) fn image_modal_blocked(&self) -> bool {
         self.closing
             || self.close_prompt
             || self.add_open

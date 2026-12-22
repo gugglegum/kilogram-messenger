@@ -209,11 +209,11 @@ class Window:
             if not page['has_more']:return rows
             last=page['batch'];self.ready_widget('history-next');mark=self.mark();self.click('history-next')
         raise RuntimeError('GUI bounded fixture history page count')
-    def close(self,expected_failure=False,expected_owner_started=False):
+    def close(self,expected_failure=False,expected_owner_started=False,expected_notification_cleanup=False):
         if self.closed:return
         self.cleaning_up=True;primary=None
         try:
-            self._close(expected_failure,expected_owner_started)
+            self._close(expected_failure,expected_owner_started,expected_notification_cleanup)
         except Exception as error:
             primary=error
             raise
@@ -229,7 +229,7 @@ class Window:
                     try:(self.out/(self.name+'-background-diagnostic-error.json')).write_text(json.dumps(dict(primary=repr(primary),diagnostic=repr(diagnostic_error)))+'\n',encoding='utf-8')
                     except OSError as write_error:primary.add_note('Separate background diagnostic persistence failure: '+repr(diagnostic_error)+'; '+repr(write_error))
             self.cleaning_up=False
-    def _close(self,expected_failure=False,expected_owner_started=False):
+    def _close(self,expected_failure=False,expected_owner_started=False,expected_notification_cleanup=False):
         if self.process.poll() is None:
             already_closed=any(e.get('kind')=='closed' for _,e in self.events)
             existing_flow=bool(self.frame and (self.frame['view'].get('closing') or self.frame['view'].get('draft_saving')))
@@ -263,7 +263,10 @@ class Window:
         assert not self.reader.is_alive(),'GUI stdout EOF'
         assert len(reports)==1,(self.name,code,reports)
         report=reports[0]
-        if expected_failure:
+        if expected_notification_cleanup:
+            assert code!=0 and not report['clean'] and report['owner_started'] and report['notification_cleanup_failed']
+            assert not report['primary'] and not report['cleanup'] and report['draft_flush_confirmed']
+        elif expected_failure:
             assert code!=0 and not report['clean'] and report['owner_started']==expected_owner_started and report['primary'],(self.name,code,report)
         else:assert code==0 and report['clean'],(self.name,code,reports)
         assert not report['forced'] and report['empty_owned_job'] and report['worker_joined'] and report['lease_released']

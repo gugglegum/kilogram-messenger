@@ -619,6 +619,7 @@ pub(super) async fn run(
                     if composer_available || profile.header.reactions.is_some() {
                         prepare_reactions(&host.client, &mut profile).await?;
                         prepare_forwarding(&host.client, &mut profile).await?;
+                        prepare_notifications(&host.client, &mut profile).await?;
                     }
                 } else {
                     ensure!(profile.header.replies.is_none(), "Replies initialization requires available protected composer");
@@ -965,6 +966,32 @@ async fn prepare_forwarding(client: &Client3, profile: &mut Profile) -> Result<(
     #[cfg(debug_assertions)]
     interrupt_account_upgrade(profile, "KILOGRAM_TEST_FORWARDING_INIT_STOP", "forwarding", "vault-written")?;
     profile.finish_forwarding(&pending)
+}
+
+async fn prepare_notifications(client: &Client3, profile: &mut Profile) -> Result<()> {
+    let layout = client.command(json!({"op":"notifications-layout"})).await?;
+    let pending = match profile.header.notifications.clone() {
+        Some(header) => header,
+        None => {
+            ensure!(layout["upgrade"].is_null(), "Missing notifications profile fence");
+            profile.begin_notifications(
+                layout["generation"].as_u64().context("Notifications predecessor generation")?,
+                layout["digest"].as_str().context("Notifications predecessor digest")?.to_owned(),
+            )?
+        }
+    };
+    let expected = json!({"source_generation":pending.source_generation,"source_digest":pending.source_digest,"token":pending.token});
+    if pending.ready {
+        ensure!(layout["upgrade"] == expected, "Notifications profile/DB fence mismatch");
+        return Ok(());
+    }
+    #[cfg(debug_assertions)]
+    interrupt_account_upgrade(profile, "KILOGRAM_TEST_NOTIFICATIONS_INIT_STOP", "notifications", "profile-written")?;
+    let completed = client.command(json!({"op":"initialize-notifications","token":pending.token})).await?;
+    ensure!(completed["upgrade"] == expected, "Notifications initialization readback mismatch");
+    #[cfg(debug_assertions)]
+    interrupt_account_upgrade(profile, "KILOGRAM_TEST_NOTIFICATIONS_INIT_STOP", "notifications", "vault-written")?;
+    profile.finish_notifications(&pending)
 }
 
 #[cfg(debug_assertions)]

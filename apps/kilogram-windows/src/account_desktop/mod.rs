@@ -46,12 +46,15 @@ mod search;
 mod conversation_files;
 mod reactions;
 mod replies;
+mod notifications;
 use draft_persistence::DraftAction;
 
 pub(crate) struct Options {
     home: PathBuf,
     helpers: PathBuf,
     relay: Option<String>,
+    notification_mode: notifications::Mode,
+    notification_probe_cleanup: Option<std::thread::JoinHandle<()>>,
     #[cfg(debug_assertions)]
     qualification: Option<qualification::Prepared>,
 }
@@ -133,6 +136,21 @@ impl Options {
                 ));
             }
         }
+        let notification_mode = if arguments.is_empty() {
+            notifications::Mode::DefaultProfile
+        } else {
+            notifications::Mode::Disabled
+        };
+        #[cfg(debug_assertions)]
+        let notification_mode = if qualification_case.is_some() && background_position.is_some() {
+            match std::env::var("KILOGRAM_GUI_TEST_NOTIFICATIONS").as_deref() {
+                Ok("1") => notifications::Mode::Modeled,
+                Ok("held-probe") => notifications::Mode::HeldProbe,
+                _ => notification_mode,
+            }
+        } else {
+            notification_mode
+        };
         let home = if let Some(home) = home {
             if !home.is_absolute() {
                 return Err("Путь профиля должен быть абсолютным; данные не изменены".into());
@@ -161,9 +179,51 @@ impl Options {
             home,
             helpers,
             relay,
+            notification_mode,
+            notification_probe_cleanup: None,
             #[cfg(debug_assertions)]
             qualification,
         })
+    }
+    pub(crate) fn prepare_notifications(self) -> Self {
+        #[cfg(windows)]
+        let mut options = self;
+        #[cfg(not(windows))]
+        let options = self;
+        #[cfg(windows)]
+        if options.notification_mode == notifications::Mode::DefaultProfile {
+            let home = options.home.clone();
+            let (outcome, probe) = notifications::bounded_probe(move || {
+                kilogram_windows_notifications::probe_window(&home).ok()
+            });
+            options.notification_probe_cleanup = probe;
+            options.notification_mode = match outcome {
+                Some(true) if kilogram_windows_notifications::bind_window().is_ok() => notifications::Mode::Registered,
+                Some(false) => notifications::Mode::Disabled,
+                _ => notifications::Mode::Unavailable,
+            };
+        }
+        #[cfg(all(windows, debug_assertions))]
+        if options.notification_mode == notifications::Mode::HeldProbe {
+            let entered = options.home.with_file_name("notification-probe-entered");
+            let release = options.home.with_file_name("notification-probe-release");
+            let returned = options.home.with_file_name("notification-probe-returned");
+            let (outcome, probe) = notifications::bounded_probe(move || {
+                std::fs::write(entered, b"entered").ok()?;
+                let until = std::time::Instant::now() + Duration::from_secs(25);
+                while !release.is_file() && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::fs::write(returned, b"returned").ok()?;
+                Some(true)
+            });
+            options.notification_probe_cleanup = probe;
+            options.notification_mode = match outcome {
+                Some(true) => notifications::Mode::Modeled,
+                _ => notifications::Mode::Unavailable,
+            };
+        }
+        options
     }
     pub(crate) fn configure_native(&self, native: &mut eframe::NativeOptions) {
         #[cfg(debug_assertions)]
@@ -276,6 +336,7 @@ pub(crate) struct AccountDesktopApp {
     file_export: Option<files::ExportSelection>,
     forwarding: forwarding::ForwardUi,
     image_viewer: image_viewer::ImageViewer,
+    notifications: notifications::NotificationUi,
     decision: Option<PresentedDecision>,
     cancel: Option<PresentedCancel>,
     drawn_cancel: Option<CancelOffer>,
@@ -350,6 +411,7 @@ impl AccountDesktopApp {
         options: Result<Options, String>,
         outcome: Arc<AtomicBool>,
     ) -> Self {
+        let notification_mode = options.as_ref().map_or(notifications::Mode::Disabled, |o| o.notification_mode);
         cc.egui_ctx.style_mut(|style| {
             style
                 .text_styles
@@ -383,7 +445,9 @@ impl AccountDesktopApp {
             }
         };
         let repaint = cc.egui_ctx.clone();
+        let mut notification_probe_cleanup = None;
         let opened = options.and_then(|o| {
+            notification_probe_cleanup = o.notification_probe_cleanup;
             AppHandle::open(
                 OpenOptions {
                     home: o.home,
@@ -400,9 +464,8 @@ impl AccountDesktopApp {
             Ok(h) => (Some(h), None),
             Err(e) => (None, Some(e)),
         };
-        let app = Self::shell(handle, problem, outcome);
-        #[cfg(debug_assertions)]
-        let mut app = app;
+        let mut app = Self::shell(handle, problem, outcome);
+        app.notifications.configure(notification_mode, notification_probe_cleanup, cc);
         #[cfg(debug_assertions)]
         {
             app.qualification = qualification;
@@ -437,6 +500,7 @@ impl AccountDesktopApp {
             replies: replies::ReplyUi::default(),
             forwarding: forwarding::ForwardUi::default(),
             image_viewer: image_viewer::ImageViewer::default(),
+            notifications: notifications::NotificationUi::default(),
             reactions: reactions::ReactionUi::default(),
             pending: BTreeMap::new(),
             contact_rects: Vec::new(),
@@ -660,6 +724,7 @@ impl AccountDesktopApp {
         self.gesture_target = None;
         self.gesture_decision = None;
         self.closing = true;
+        self.notifications.stop(&self.handle);
         if self.close_report.is_some() {
             self.exit_requested = true;
         }
@@ -714,6 +779,10 @@ impl AccountDesktopApp {
         }
     }
     fn advance_navigation(&mut self) {
+        self.notifications.cancel_navigation(self.handle.as_ref());
+        if let Some(handle) = &self.handle {
+            handle.notification_visibility(None);
+        }
         self.details_open = false;
         if let Some(next) = self.navigation_epoch.checked_add(1) {
             self.navigation_epoch = next;
@@ -2019,6 +2088,14 @@ impl eframe::App for AccountDesktopApp {
         false
     }
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let observation_changed = self.reading.native_focus != input.focused
+            || input.events.iter().any(|event| matches!(event,
+                egui::Event::PointerButton { pressed: true, .. }
+                | egui::Event::Key { pressed: true, .. }
+                | egui::Event::MouseWheel { .. }));
+        if observation_changed && let Some(handle) = &self.handle {
+            handle.notification_visibility(None);
+        }
         self.reading.native_focus = input.focused;
         #[cfg(debug_assertions)]
         if let Some(q) = &mut self.qualification {
@@ -2032,6 +2109,14 @@ impl eframe::App for AccountDesktopApp {
                 self.problem = Some(format!("Qualification refused: {e}"));
                 self.initiate_close();
             }
+        }
+        #[cfg(debug_assertions)]
+        if let Some(command) = self.qualification.as_mut().and_then(qualification::Qualification::take_notification)
+            && !self.notification_model(command)
+            && let Some(q) = &mut self.qualification
+        {
+            q.reject("Notification model disabled or invalid input");
+            self.initiate_close();
         }
         let Some(next) = self.frame.checked_add(1) else {
             self.initiate_close();
@@ -2057,6 +2142,7 @@ impl eframe::App for AccountDesktopApp {
         let editing_frozen = self.closing
             || self.close_prompt
             || self.forwarding.open()
+            || self.notifications.covered()
             || self.image_viewer.covered(self.frame)
             || input.viewports.get(&input.viewport_id).is_some_and(|v| {
                 v.events
@@ -2217,6 +2303,7 @@ impl AccountDesktopApp {
                     self.help_open = true;
                 }
                 if self.view.as_ref().is_some_and(|view| view.lifecycle == Lifecycle::Ready) && !self.closing {
+                    self.notification_controls(ui);
                     let forwards = ui.button("Пересылка…");
                     qualify_widget!(self, "forward-resume", forwards);
                     if forwards.clicked() {
@@ -2280,7 +2367,8 @@ impl AccountDesktopApp {
                     }
                 }
             } else {
-                let ready = self.exit_requested && !self.image_viewer.running();
+                let ready = self.exit_requested && !self.image_viewer.running()
+                    && self.notifications.can_exit();
                 #[cfg(debug_assertions)]
                 let ready = ready && self.qualification.as_ref().is_none_or(|q| q.joined());
                 self.exit_requested = true;
@@ -2414,6 +2502,7 @@ impl AccountDesktopApp {
         self.paint_image(ctx, view.as_ref());
         self.close_dialog(ctx);
         let _ = self.help_panel(ctx);
+        self.notification_overlay(ctx, view.as_ref());
         if let Some(problem) = self.problem.clone() {
             egui::Window::new("Состояние операции").id(egui::Id::new("operation-problem")).collapsible(true).show(ctx,|ui|{ui.label("Операция не подтверждена. Сохранённая история и прежние отправки не заменены.");ui.collapsing("Подробности",|ui|{ui.label(safe(&problem));});let acknowledge=ui.button("Понятно");qualify_widget!(self,"problem-ack",acknowledge);if acknowledge.clicked(){self.problem=None;self.input_consumed=true;}});
         }
@@ -2430,6 +2519,9 @@ impl AccountDesktopApp {
         }
         self.publish_drafts();
         self.receive(ctx);
+        if view.as_ref().is_some_and(|view| view.lifecycle == Lifecycle::Ready) && !self.closing {
+            self.notification_frame_end(ctx);
+        }
         self.sync_drafts();
         self.poll_draft_operations();
         self.selection_input = false;
@@ -2438,14 +2530,22 @@ impl AccountDesktopApp {
                 ctx.request_repaint_after(Duration::from_millis(32));
                 return;
             }
+            if !self.notifications.can_exit() {
+                ctx.request_repaint_after(Duration::from_millis(32));
+                return;
+            }
             if let Some(report) = &self.close_report {
                 if report.clean() || self.exit_requested {
+                    if self.notifications.cleanup_failed() {
+                        self.outcome.store(false, Ordering::Release);
+                    }
                     #[cfg(debug_assertions)]
                     if let Some(q) = &mut self.qualification {
                         match q.finish(
                             report,
                             self.draft_flush_confirmed,
                             self.draft_explicit_unsaved,
+                            self.notifications.cleanup_failed(),
                         ) {
                             Ok(true) => {}
                             Ok(false) => {

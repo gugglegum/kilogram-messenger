@@ -1,5 +1,12 @@
 //! Typed product application boundary. Presenters never own an account writer.
 pub use crate::peer_chat::desktop::ImageAccess;
+pub use crate::peer_chat::desktop::notifications::{Availability as NotificationAvailability,
+    Delivery as NotificationDelivery, Outcome as NotificationOutcome, View as NotificationView,
+    WorkerPort as NotificationWorkerPort};
+#[cfg(debug_assertions)]
+pub use crate::peer_chat::desktop::notifications::FixtureReply as NotificationFixtureReply;
+pub use crate::ordered_dialog::runtime2::notifications::{Body as NotificationBody, Card as NotificationCard, parse_token as notification_token};
+pub use kilogram_state::indexed_dialog::notifications::{Change as NotificationChange, MuteTarget as NotificationMuteTarget, Update as NotificationUpdate};
 pub use crate::peer_chat::desktop::{
     AccountView, ActionReceipt, AppHandle, CancelOffer, ChoiceRef, CloseReport, ContactRef,
     ContactSetup, ContactView, ConversationView, Decision, DecisionKind, DecisionOffer, DecisionView, DraftRef,

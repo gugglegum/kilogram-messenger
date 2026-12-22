@@ -277,6 +277,7 @@ pub struct Owner2 {
     pub(super) credential_cache: std::collections::VecDeque<(Id, wire::RootVerifiedCredential)>,
     pub(super) needs_reopen: bool,
     pub(super) search: super::search::SearchState,
+    pub(super) notifications: super::notifications::Notifications,
     pub(super) conversation_files: super::conversation_files::FilesState,
     pub(super) reply_preview: Option<super::replies::Preview>,
     pub(super) reaction_captures: Vec<super::reactions::Capture>,
@@ -438,6 +439,7 @@ impl Owner2 {
             credential_cache: std::collections::VecDeque::new(),
             needs_reopen: false,
             search: Default::default(),
+            notifications: Default::default(),
             conversation_files: Default::default(),
             reply_preview: None,
             reaction_captures: Vec::new(),
@@ -1018,9 +1020,13 @@ impl Owner2 {
                 serde_json::json!({"generation":self.repository.generation()}),
             )?;
         }
+        if let Ok(report) = &result {
+            self.notification_effects(report.incoming, Some(s));
+        }
         Ok(result?)
     }
     pub(super) fn recover(&mut self) -> Result<()> {
+        self.notifications = Default::default();
         self.search.invalidate();
         self.reply_preview = None;
         self.reaction_captures.clear();

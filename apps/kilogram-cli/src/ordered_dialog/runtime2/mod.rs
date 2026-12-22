@@ -27,6 +27,7 @@ mod admission;
 mod attachments;
 mod file_transfer;
 mod forwarding;
+pub(crate) mod notifications;
 mod groups_mls;
 mod groups;
 mod group_transfer;

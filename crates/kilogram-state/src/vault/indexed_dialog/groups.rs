@@ -887,6 +887,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 ids.retain(|entry| *entry != id);
                 self.put(index_key()?, &encode(&ids)?, 0, true)?;
                 self.reading_release_room(&record)?;
+                self.retire_notification_mute(id, channel)?;
                 return self.remove(key(Namespace::GroupCatalogue, id)?);
             }
         }

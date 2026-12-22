@@ -15,6 +15,7 @@ const HEADER_READING: &[u8; 11] = b"\x0fKGOD2RD\0\x00\x01";
 const HEADER_REPLIES: &[u8; 11] = b"\x10KGOD2RY\0\x00\x01";
 const HEADER_REACTIONS: &[u8; 11] = b"\x11KGOD2RX\0\x00\x01";
 const HEADER_FORWARDING: &[u8; 11] = b"\x12KGOD2FW\0\x00\x01";
+const HEADER_NOTIFICATIONS: &[u8; 11] = b"\x13KGOD2NT\0\x00\x01";
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct ContactsRoot {
@@ -37,6 +38,7 @@ pub(super) struct ContactsRoot {
     pub replies_upgrade: Option<groups::GroupsUpgrade>,
     pub reactions_upgrade: Option<groups::GroupsUpgrade>,
     pub forwarding_upgrade: Option<groups::GroupsUpgrade>,
+    pub notifications_upgrade: Option<groups::GroupsUpgrade>,
 }
 impl ContactsRoot {
     pub fn empty(context_quotas: [u64; 2]) -> Self {
@@ -58,6 +60,7 @@ impl ContactsRoot {
             replies_upgrade: None,
             reactions_upgrade: None,
             forwarding_upgrade: None,
+            notifications_upgrade: None,
         }
     }
 }
@@ -77,7 +80,7 @@ impl Root {
         (self.context_count().saturating_sub(2) as u64 + scoped)
             .checked_mul(per_context)
             .and_then(|n| n.checked_add(contacts::CATALOGUE_CAP as u64))
-            .and_then(|n| n.checked_add(self.forwarding_capacity() * 2))
+            .and_then(|n| n.checked_add((self.forwarding_capacity() + self.notifications_capacity()) * 2))
             .ok_or(Error::Bound("contact physical reserve"))
     }
 
@@ -88,6 +91,10 @@ impl Root {
             0
         }
     }
+    fn notifications_capacity(&self) -> u64 {
+        if self.layout.notifications() { notifications::PREPAID } else { 0 }
+    }
+
     pub(super) fn peer_author(&self, c: u8) -> Result<u8> {
         self.context_id(c)?;
         if scoped_contacts::ScopedSlot::from_tag(c).is_some() {
@@ -234,6 +241,7 @@ impl Root {
             RootLayout::RuntimeReplies16 => HEADER_REPLIES,
             RootLayout::RuntimeReactions17 => HEADER_REACTIONS,
             RootLayout::RuntimeForwarding18 => HEADER_FORWARDING,
+            RootLayout::RuntimeNotifications19 => HEADER_NOTIFICATIONS,
             RootLayout::RuntimeScoped14 => HEADER_SCOPED,
             RootLayout::RuntimeRevisions13 => HEADER_REVISIONS,
             RootLayout::RuntimeChannels12 => HEADER_CHANNELS,
@@ -359,6 +367,11 @@ impl Root {
             out.extend(upgrade.source_digest);
             out.extend(upgrade.token);
         }
+        if let Some(upgrade) = &contacts.notifications_upgrade {
+            out.extend(upgrade.source_generation.to_be_bytes());
+            out.extend(upgrade.source_digest);
+            out.extend(upgrade.token);
+        }
         out
     }
     pub(super) fn decode_contacts(raw: &[u8]) -> Result<Self> {
@@ -374,6 +387,7 @@ impl Root {
             raw if raw == HEADER_REPLIES => RootLayout::RuntimeReplies16,
             raw if raw == HEADER_REACTIONS => RootLayout::RuntimeReactions17,
             raw if raw == HEADER_FORWARDING => RootLayout::RuntimeForwarding18,
+            raw if raw == HEADER_NOTIFICATIONS => RootLayout::RuntimeNotifications19,
             raw if raw == HEADER_SCOPED => RootLayout::RuntimeScoped14,
             _ => return Err(Error::Integrity("contacts anchor version")),
         };
@@ -566,6 +580,15 @@ impl Root {
         } else {
             None
         };
+        let notifications_upgrade = if layout.notifications() {
+            let source_generation = r.u64()?;
+            if source_generation >= generation {
+                return Err(Error::Integrity("notifications anchor predecessor"));
+            }
+            Some(groups::GroupsUpgrade { source_generation, source_digest: r.id()?, token: r.id()? })
+        } else {
+            None
+        };
         r.end()?;
         let result = Self {
             layout,
@@ -598,6 +621,7 @@ impl Root {
                 replies_upgrade,
                 reactions_upgrade,
                 forwarding_upgrade,
+                notifications_upgrade,
             })),
         };
         result.check_contacts()?;
@@ -710,6 +734,16 @@ impl Root {
         {
             return Err(Error::Integrity("forwarding anchor predecessor"));
         }
+        if self.layout.notifications() != extension.notifications_upgrade.is_some()
+            || extension.notifications_upgrade.as_ref().is_some_and(|upgrade| {
+                upgrade.source_generation > self.generation || upgrade.source_digest == [0; 32]
+                    || upgrade.token == [0; 32] || extension.forwarding_upgrade.as_ref().is_none_or(|old| {
+                        old.source_generation >= upgrade.source_generation
+                    })
+            })
+        {
+            return Err(Error::Integrity("notifications anchor predecessor"));
+        }
         if let Some(scoped) = &extension.scoped {
             scoped.validate(&extension.directory)?;
         }
@@ -747,12 +781,13 @@ impl Root {
         let reading_slots = if self.layout.reading() { u64::from(reading::SLOTS) } else { 0 };
         let reading_capacity = if self.layout.reading() { reading::PREPAID } else { 0 };
         let forwarding_capacity = self.forwarding_capacity();
+        let notifications_capacity = self.notifications_capacity();
         if self.roots[58].count != 1 + u64::from(attachment_capacity != 0) + reading_slots
-            + u64::from(forwarding_capacity != 0)
+            + u64::from(forwarding_capacity != 0) + u64::from(notifications_capacity != 0)
             || self.roots[58].used[ACCOUNT_OWNER]
                 .checked_add(self.roots[58].reserved[ACCOUNT_OWNER])
                 != Some(contacts_runtime::ACCOUNT_BYTES as u64 + 1097 + attachment_capacity + reading_capacity
-                    + forwarding_capacity)
+                    + forwarding_capacity + notifications_capacity)
         {
             return Err(Error::Integrity("account catalogue prepaid root"));
         }

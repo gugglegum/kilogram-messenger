@@ -279,6 +279,13 @@ impl ScopedDirectory {
         self.ledgers[usize::from(slot.ordinal())].as_mut()
     }
 
+    pub fn first_slot_for_card(&self, card: Id) -> Option<ScopedSlot> {
+        let index = self.pairs.iter().position(|pair| {
+            pair.as_ref().is_some_and(|pair| pair.card == card)
+        })?;
+        ScopedSlot::from_ordinal((2 * index) as u8)
+    }
+
     pub fn resolve(&self, reference: contacts::ContextRef) -> Option<ScopedSlot> {
         self.pairs.iter().enumerate().find_map(|(index, pair)| {
             let pair = pair

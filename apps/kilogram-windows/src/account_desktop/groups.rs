@@ -23,6 +23,12 @@ pub(super) struct GroupUi {
 }
 
 impl GroupUi {
+    pub(super) fn notification_room(&self, id: [u8; 32]) -> Option<&GroupCard> {
+        self.projection.as_ref()?.groups.iter().find(|room| {
+            kilogram_runtime_ipc::ordered2::id(&room.id).ok() == Some(id)
+        })
+    }
+
     pub(super) fn reply_gesture(&self, shown: &PresentedGroup) -> Option<PresentedGroup> {
         self.gesture.clone()
             .filter(|target| target.card.id == shown.card.id && target.card.head == shown.card.head)

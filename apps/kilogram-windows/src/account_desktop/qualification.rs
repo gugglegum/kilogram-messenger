@@ -83,6 +83,7 @@ enum Command {
     Inspect,
     NarrowWorkspace,
     ReadingObservation { enabled: bool },
+    Notification { command: NotificationCommand },
     Click {
         widget: String,
         id: u64,
@@ -107,6 +108,14 @@ enum Command {
     FilePicker { export: bool, name: String },
     Screenshot,
     Close,
+}
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+pub(super) enum NotificationCommand {
+    Set { foreground: bool, outcome: u8 },
+    Activate,
+    HoldShow { held: bool },
+    HoldReply { kind: Option<kilogram_cli::peer_app::NotificationFixtureReply> },
 }
 #[derive(Clone)]
 struct Widget {
@@ -150,6 +159,7 @@ pub(super) struct Qualification {
     reading_observation: bool,
     file_fixture_root: PathBuf,
     file_pick: Option<(bool, PathBuf)>,
+    notification: Option<NotificationCommand>,
 }
 impl Qualification {
     pub fn start(prepared: Prepared, ctx: egui::Context) -> Result<Self> {
@@ -252,6 +262,7 @@ impl Qualification {
             reading_observation: false,
             file_fixture_root,
             file_pick: None,
+            notification: None,
         })
     }
 
@@ -262,6 +273,10 @@ impl Qualification {
 
     pub fn reading_observation(&self) -> bool {
         self.background && self.native_focused == Some(false) && self.reading_observation
+    }
+
+    pub fn take_notification(&mut self) -> Option<NotificationCommand> {
+        self.notification.take()
     }
     fn emit(&self, value: Value) {
         if self
@@ -384,6 +399,11 @@ impl Qualification {
         let seq = next.seq;
         match next.command {
             Command::Inspect => self.inspect = Some(seq),
+            Command::Notification { command } => {
+                ensure!(self.background, "Notification sink requires offscreen qualification");
+                self.notification = Some(command);
+                self.inspect = Some(seq);
+            }
             Command::NarrowWorkspace => {
                 ensure!(self.background, "Narrow workspace requires an offscreen case");
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(680.0, 520.0)));
@@ -598,9 +618,10 @@ impl Qualification {
         report: &CloseReport,
         draft_flush_confirmed: bool,
         draft_explicit_unsaved: bool,
+        notification_cleanup_failed: bool,
     ) -> Result<bool> {
         if !self.finishing {
-            self.emit(json!({"kind":"closed","clean":report.clean() && !self.failed(),"draft_flush_confirmed":draft_flush_confirmed,"draft_explicit_unsaved":draft_explicit_unsaved,"qualification_failed":self.failed(),"owner_started":report.owner_started,"primary":report.primary,"cleanup":report.cleanup,"graceful":report.graceful,"forced":report.forced,"reaped":report.reaped,"eof":report.eof,"empty_owned_job":report.empty_owned_job,"worker_joined":report.worker_joined,"lease_released":report.lease_released,"helper_cleanup_confirmed":report.helper_cleanup_confirmed}));
+            self.emit(json!({"kind":"closed","clean":report.clean() && !self.failed() && !notification_cleanup_failed,"draft_flush_confirmed":draft_flush_confirmed,"draft_explicit_unsaved":draft_explicit_unsaved,"qualification_failed":self.failed(),"notification_cleanup_failed":notification_cleanup_failed,"owner_started":report.owner_started,"primary":report.primary,"cleanup":report.cleanup,"graceful":report.graceful,"forced":report.forced,"reaped":report.reaped,"eof":report.eof,"empty_owned_job":report.empty_owned_job,"worker_joined":report.worker_joined,"lease_released":report.lease_released,"helper_cleanup_confirmed":report.helper_cleanup_confirmed}));
             self.output.take();
             self.finishing = true;
         }
@@ -677,6 +698,7 @@ pub(super) mod tests {
                 reading_observation: false,
                 file_fixture_root: PathBuf::new(),
                 file_pick: None,
+                notification: None,
             },
             sender,
         )
@@ -886,6 +908,7 @@ pub(super) mod tests {
 
 impl AccountDesktopApp {
     pub(super) fn qualify_snapshot(&mut self, ctx: &egui::Context, view: &AccountView) {
+        let notification = self.notification_observation();
         let Some(q) = &mut self.qualification else {
             return;
         };
@@ -946,6 +969,7 @@ impl AccountDesktopApp {
             })).collect::<Vec<_>>());
         }
         snapshot["group_selection"] = json!(self.groups.selected);
+        if !notification.is_null() { snapshot["notifications"] = notification; }
         snapshot["reading"] = self.reading.qualification_view();
         snapshot["search"] = self.search.qualification_view();
         snapshot["conversation_files"] = self.conversation_files.qualification_view();

@@ -18,6 +18,8 @@ mod reinvitation;
 mod reading;
 #[path = "scoped_runtime_progress_tests.rs"]
 mod progress;
+#[path = "scoped_runtime_notification_tests.rs"]
+mod notifications;
 #[path = "scoped_runtime_reply_tests.rs"]
 mod replies;
 #[path = "scoped_runtime_reaction_tests.rs"]

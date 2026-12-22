@@ -473,7 +473,8 @@ impl Owner2 {
         if revoke && (result.is_ok() || self.needs_reopen) {
             self.revoke_group_parts(id);
         }
-        result?;
+        let report = result?;
+        self.notification_effects(report.incoming, None);
         Ok(())
     }
 
