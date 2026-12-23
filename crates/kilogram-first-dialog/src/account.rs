@@ -145,6 +145,8 @@ pub struct Header {
     pub forwarding: Option<GroupHeader>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notifications: Option<GroupHeader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_continuity: Option<GroupHeader>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -168,10 +170,11 @@ pub struct Profile {
     pub header: Header,
     pub ownership: SetupOwnership,
     pub phrase: Option<zeroize::Zeroizing<String>>,
+    recovery: bool,
 }
 impl Profile {
     pub fn supports_header_version(version: u64) -> bool {
-        (2..=14).contains(&version)
+        (2..=15).contains(&version)
     }
 
     pub fn acquire(home: &Path) -> Result<Self> {
@@ -219,6 +222,7 @@ impl Profile {
                 reactions: None,
                 forwarding: None,
                 notifications: None,
+                recovery_continuity: None,
             };
             model::write(&file, &serde_json::to_vec_pretty(&header)?, false)?;
             header
@@ -228,6 +232,7 @@ impl Profile {
             header,
             ownership,
             phrase: None,
+            recovery: false,
         })
     }
     pub fn from_legacy(
@@ -269,6 +274,7 @@ impl Profile {
             reactions: None,
             forwarding: None,
             notifications: None,
+            recovery_continuity: None,
         };
         Self::validate(&setup.home, &header)?;
         // Same retained file object; the v2 fence PRECEDES the DB conversion.
@@ -285,8 +291,77 @@ impl Profile {
             header,
             ownership,
             phrase: None,
+            recovery: false,
         })
     }
+
+    /// The caller has already checked the protected recovery attempt and
+    /// reserved this exact destination. Ordinary writers never read this
+    /// private header.
+    pub fn recovered(ownership: SetupOwnership, info: AccountBootstrapPublic) -> Result<Self> {
+        let home = info.workspace_dir.parent().context("Recovered workspace parent")?.to_owned();
+        ensure!(ownership.owns_profile(&home), "Recovered profile/lease mismatch");
+        verify_receipt(&info)?;
+        let file = home.join("recovery-pending.json");
+        let header = if file.try_exists()? {
+            let saved: Header = serde_json::from_slice(&model::read(&file, 256 * 1024)?)?;
+            ensure!(saved.public.as_ref() == Some(&info) && saved.acknowledged
+                && saved.migration.is_none() && saved.network_digest.is_none(), "Recovery header changed");
+            saved
+        } else {
+            ensure!(!home.join("setup.json").try_exists()?, "Ordinary profile already exists");
+            let header = Header {
+                version: 2,
+                profile_mode: ACCOUNT_BOOTSTRAP_MODE.into(),
+                local_id: info.claim.clone(),
+                workspace: info.workspace_dir.clone(),
+                public: Some(info),
+                acknowledged: true,
+                migration: None,
+                network_digest: None,
+                composer: None,
+                attachments: None,
+                groups: None,
+                group_files: None,
+                channels: None,
+                revisions: None,
+                scoped_identity: None,
+                reading: None,
+                replies: None,
+                reactions: None,
+                forwarding: None,
+                notifications: None,
+                recovery_continuity: None,
+            };
+            Self::validate(&home, &header)?;
+            model::write(&file, &serde_json::to_vec_pretty(&header)?, false)?;
+            header
+        };
+        Self::validate(&home, &header)?;
+        Ok(Self { home, header, ownership, phrase: None, recovery: true })
+    }
+
+    pub fn recovered_header_bytes(&self) -> Result<Vec<u8>> {
+        ensure!(self.recovery && self.ownership.owns_profile(&self.home)
+            && matches!(self.header.version, 14 | 15)
+            && self.header.notifications.as_ref().is_some_and(|h| h.ready)
+            && self.header.recovery_continuity.as_ref().is_none_or(|h| h.ready),
+            "Recovery initialization incomplete");
+        Self::validate(&self.home, &self.header)?;
+        Ok(serde_json::to_vec_pretty(&self.header)?)
+    }
+
+    pub fn publish_recovered(&self, expected: &[u8]) -> Result<()> {
+        ensure!(self.recovered_header_bytes()? == expected, "Recovery header binding changed");
+        let file = self.home.join("setup.json");
+        let result = if file.try_exists()? { Ok(()) } else { model::write(&file, expected, false) };
+        if model::read(&file, 256 * 1024).is_ok_and(|actual| actual == expected) {
+            return Ok(());
+        }
+        result?;
+        anyhow::bail!("Recovery publication unconfirmed")
+    }
+
     fn validate(home: &Path, h: &Header) -> Result<()> {
         ensure!(
             Self::supports_header_version(u64::from(h.version)) && h.profile_mode == ACCOUNT_BOOTSTRAP_MODE,
@@ -385,13 +460,21 @@ impl Profile {
                 reactions.ready && reactions.source_generation < forwarding.source_generation
             }), "Forwarding initialization predecessor");
         }
-        ensure!((h.version == 14) == h.notifications.is_some(), "Account notifications version fence");
+        ensure!((h.version >= 14) == h.notifications.is_some(), "Account notifications version fence");
         if let Some(notifications) = &h.notifications {
             artifact::canonical_id(&notifications.source_digest)?;
             artifact::canonical_id(&notifications.token)?;
             ensure!(h.forwarding.as_ref().is_some_and(|forwarding| {
                 forwarding.ready && forwarding.source_generation < notifications.source_generation
             }), "Notifications initialization predecessor");
+        }
+        ensure!((h.version >= 15) == h.recovery_continuity.is_some(), "Account recovery continuity version fence");
+        if let Some(recovery) = &h.recovery_continuity {
+            artifact::canonical_id(&recovery.source_digest)?;
+            artifact::canonical_id(&recovery.token)?;
+            ensure!(h.notifications.as_ref().is_some_and(|notifications| {
+                notifications.ready && notifications.source_generation < recovery.source_generation
+            }), "Recovery continuity initialization predecessor");
         }
         artifact::canonical_id(&h.local_id)?;
         ensure!(
@@ -661,7 +744,28 @@ impl Profile {
         self.persist(next)
     }
 
+    pub fn begin_recovery_continuity(&mut self, source_generation: u64, source_digest: String) -> Result<GroupHeader> {
+        ensure!(self.header.version == 14 && self.header.notifications.as_ref().is_some_and(|state| state.ready),
+            "Recovery continuity initialization predecessor");
+        let pending = GroupHeader { source_generation, source_digest, token: artifact::id()?, ready: false };
+        let mut next = self.header.clone();
+        next.version = 15;
+        next.recovery_continuity = Some(pending.clone());
+        self.persist(next)?;
+        Ok(pending)
+    }
+
+    pub fn finish_recovery_continuity(&mut self, pending: &GroupHeader) -> Result<()> {
+        ensure!(!pending.ready && self.header.recovery_continuity.as_ref() == Some(pending), "Recovery continuity initialization changed");
+        let mut next = self.header.clone();
+        let mut ready = pending.clone();
+        ready.ready = true;
+        next.recovery_continuity = Some(ready);
+        self.persist(next)
+    }
+
     pub fn persist(&mut self, next: Header) -> Result<()> {
+        let path = self.home.join(if self.recovery { "recovery-pending.json" } else { "setup.json" });
         ensure!(
             self.ownership.owns_profile(&self.home),
             "Account header/retained lease mismatch"
@@ -669,18 +773,18 @@ impl Profile {
         ensure!(
             serde_json::to_value(&self.header)?
                 == serde_json::from_slice::<serde_json::Value>(&model::read(
-                    &self.home.join("setup.json"),
+                    &path,
                     256 * 1024
                 )?)?,
             "Account header changed"
         );
         Self::validate(&self.home, &next)?;
         let publication = model::write(
-            &self.home.join("setup.json"),
+            &path,
             &serde_json::to_vec_pretty(&next)?,
             true,
         );
-        let actual = model::read(&self.home.join("setup.json"), 256 * 1024)
+        let actual = model::read(&path, 256 * 1024)
             .and_then(|b| Ok(serde_json::from_slice::<serde_json::Value>(&b)?));
         if actual
             .as_ref()

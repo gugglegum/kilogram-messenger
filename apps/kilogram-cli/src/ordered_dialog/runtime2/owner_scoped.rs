@@ -90,6 +90,42 @@ impl LocalScopedDevice {
         Ok(Self { grant, nonce, signing, encryption })
     }
 
+    pub(in crate::ordered_dialog::runtime2) fn recover_from_descriptor(
+        root: &AccountRootState,
+        local_device: &DeviceCertificate,
+        descriptor: &kilogram_state::ScopedRecoveryDescriptor,
+        prior: kilogram_identity::ScopedAuthorityFloor,
+        known: kilogram_identity::ScopedAuthorityFloor,
+    ) -> Result<Self> {
+        ensure!(
+            !descriptor.inactive
+                && descriptor.scope == prior.scope
+                && &descriptor.authority == prior.authority.as_bytes()
+                && descriptor.device_revision == prior.revision
+                && known.scope == prior.scope
+                && known.authority == prior.authority
+                && (known.revision > prior.revision || known == prior),
+            "Преемственность контекстного удостоверения пока недоступна"
+        );
+        let revision = known.revision.checked_add(1).context("Версия устройства исчерпана")?;
+        let nonce = ScopedAuthorityNonce::from_protected_bytes(
+            Zeroizing::new(descriptor.derivation_nonce),
+        )?;
+        ensure!(root.scoped_authority_id(prior.scope, &nonce)? == prior.authority,
+            "Комплект относится к другой контекстной власти");
+        let signing = DeviceIdentity::generate()?;
+        let encryption = DeviceEncryptionIdentity::generate()?;
+        let grant = root.prepare_scoped_grant(
+            local_device,
+            prior.scope,
+            &nonce,
+            revision,
+            Some((signing.device_id(), encryption.public_key())),
+        )?;
+        grant.check_floor(known)?;
+        Ok(Self { grant, nonce, signing, encryption })
+    }
+
     pub(crate) fn keys(&self) -> db::ScopedPairKeys {
         db::ScopedPairKeys::from_devices(&self.signing, &self.encryption, *self.nonce.protected_bytes())
     }

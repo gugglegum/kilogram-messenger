@@ -16,6 +16,7 @@ const HEADER_REPLIES: &[u8; 11] = b"\x10KGOD2RY\0\x00\x01";
 const HEADER_REACTIONS: &[u8; 11] = b"\x11KGOD2RX\0\x00\x01";
 const HEADER_FORWARDING: &[u8; 11] = b"\x12KGOD2FW\0\x00\x01";
 const HEADER_NOTIFICATIONS: &[u8; 11] = b"\x13KGOD2NT\0\x00\x01";
+const HEADER_RECOVERY: &[u8; 11] = b"\x14KGOD2RC\0\x00\x01";
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct ContactsRoot {
@@ -39,6 +40,7 @@ pub(super) struct ContactsRoot {
     pub reactions_upgrade: Option<groups::GroupsUpgrade>,
     pub forwarding_upgrade: Option<groups::GroupsUpgrade>,
     pub notifications_upgrade: Option<groups::GroupsUpgrade>,
+    pub recovery: Option<recovery_root::RecoveryRoot>,
 }
 impl ContactsRoot {
     pub fn empty(context_quotas: [u64; 2]) -> Self {
@@ -61,10 +63,23 @@ impl ContactsRoot {
             reactions_upgrade: None,
             forwarding_upgrade: None,
             notifications_upgrade: None,
+            recovery: None,
         }
     }
 }
 impl Root {
+    pub(super) fn direct_recovery_frozen(&self, context: u8) -> bool {
+        let Some(recovery) = self.contacts.as_ref().and_then(|entry| entry.recovery.as_ref()) else {
+            return false;
+        };
+        let index = if let Some(slot) = scoped_contacts::ScopedSlot::from_tag(context) {
+            contacts::MAX_RELATIONSHIPS + slot.logical_slot()
+        } else {
+            usize::from(context) / 2
+        };
+        index < u8::BITS as usize && recovery.staged & (1 << index) != 0
+    }
+
     pub(super) fn contacts_physical_reserve(&self) -> Result<u64> {
         if self.contacts.is_none() {
             return Ok(0);
@@ -80,7 +95,8 @@ impl Root {
         (self.context_count().saturating_sub(2) as u64 + scoped)
             .checked_mul(per_context)
             .and_then(|n| n.checked_add(contacts::CATALOGUE_CAP as u64))
-            .and_then(|n| n.checked_add((self.forwarding_capacity() + self.notifications_capacity()) * 2))
+            .and_then(|n| n.checked_add((self.forwarding_capacity() + self.notifications_capacity()
+                + self.recovery_catalogue_capacity() + self.recovery_metadata_capacity()) * 2))
             .ok_or(Error::Bound("contact physical reserve"))
     }
 
@@ -93,6 +109,17 @@ impl Root {
     }
     fn notifications_capacity(&self) -> u64 {
         if self.layout.notifications() { notifications::PREPAID } else { 0 }
+    }
+    fn recovery_catalogue_capacity(&self) -> u64 {
+        if self.contacts.as_ref().and_then(|root| root.recovery.as_ref()).is_some_and(|recovery| recovery.imported) {
+            contacts_runtime::RECOVERY_CATALOGUE_PREPAID
+        } else {
+            0
+        }
+    }
+
+    fn recovery_metadata_capacity(&self) -> u64 {
+        if self.layout == RootLayout::RuntimeRecovery20 { recovery::METADATA_BYTES } else { 0 }
     }
 
     pub(super) fn peer_author(&self, c: u8) -> Result<u8> {
@@ -229,6 +256,7 @@ impl Root {
         if let Some(contacts) = &self.contacts {
             let mut crypto = crypto.with_contacts(contacts.directory.clone(), contacts.legacy_origin)?;
             crypto.scoped = contacts.scoped.as_ref().map(|directory| directory.crypto_addresses());
+            crypto.recovery = contacts.recovery.clone().map(std::sync::Arc::new);
             Ok(crypto)
         } else {
             Ok(crypto)
@@ -242,6 +270,7 @@ impl Root {
             RootLayout::RuntimeReactions17 => HEADER_REACTIONS,
             RootLayout::RuntimeForwarding18 => HEADER_FORWARDING,
             RootLayout::RuntimeNotifications19 => HEADER_NOTIFICATIONS,
+            RootLayout::RuntimeRecovery20 => HEADER_RECOVERY,
             RootLayout::RuntimeScoped14 => HEADER_SCOPED,
             RootLayout::RuntimeRevisions13 => HEADER_REVISIONS,
             RootLayout::RuntimeChannels12 => HEADER_CHANNELS,
@@ -372,6 +401,9 @@ impl Root {
             out.extend(upgrade.source_digest);
             out.extend(upgrade.token);
         }
+        if let Some(recovery) = &contacts.recovery {
+            recovery.encode(&mut out);
+        }
         out
     }
     pub(super) fn decode_contacts(raw: &[u8]) -> Result<Self> {
@@ -388,6 +420,7 @@ impl Root {
             raw if raw == HEADER_REACTIONS => RootLayout::RuntimeReactions17,
             raw if raw == HEADER_FORWARDING => RootLayout::RuntimeForwarding18,
             raw if raw == HEADER_NOTIFICATIONS => RootLayout::RuntimeNotifications19,
+            raw if raw == HEADER_RECOVERY => RootLayout::RuntimeRecovery20,
             raw if raw == HEADER_SCOPED => RootLayout::RuntimeScoped14,
             _ => return Err(Error::Integrity("contacts anchor version")),
         };
@@ -589,6 +622,11 @@ impl Root {
         } else {
             None
         };
+        let recovery = if layout == RootLayout::RuntimeRecovery20 {
+            Some(recovery_root::RecoveryRoot::decode(&mut r)?)
+        } else {
+            None
+        };
         r.end()?;
         let result = Self {
             layout,
@@ -622,6 +660,7 @@ impl Root {
                 reactions_upgrade,
                 forwarding_upgrade,
                 notifications_upgrade,
+                recovery,
             })),
         };
         result.check_contacts()?;
@@ -632,6 +671,12 @@ impl Root {
             .contacts
             .as_ref()
             .ok_or(Error::Integrity("contacts extension missing"))?;
+        if (self.layout == RootLayout::RuntimeRecovery20) != extension.recovery.is_some() {
+            return Err(Error::Integrity("recovery root layout"));
+        }
+        if let Some(recovery) = &extension.recovery {
+            recovery.check(self)?;
+        }
         if self.layout.supports_groups() != extension.group_upgrade.is_some()
             || extension.group_upgrade.as_ref().is_some_and(|upgrade| {
                 upgrade.source_generation == 0 || upgrade.source_generation > self.generation
@@ -782,12 +827,14 @@ impl Root {
         let reading_capacity = if self.layout.reading() { reading::PREPAID } else { 0 };
         let forwarding_capacity = self.forwarding_capacity();
         let notifications_capacity = self.notifications_capacity();
+        let recovery_catalogue_capacity = self.recovery_catalogue_capacity();
         if self.roots[58].count != 1 + u64::from(attachment_capacity != 0) + reading_slots
             + u64::from(forwarding_capacity != 0) + u64::from(notifications_capacity != 0)
+            + u64::from(recovery_catalogue_capacity != 0)
             || self.roots[58].used[ACCOUNT_OWNER]
                 .checked_add(self.roots[58].reserved[ACCOUNT_OWNER])
                 != Some(contacts_runtime::ACCOUNT_BYTES as u64 + 1097 + attachment_capacity + reading_capacity
-                    + forwarding_capacity + notifications_capacity)
+                    + forwarding_capacity + notifications_capacity + recovery_catalogue_capacity)
         {
             return Err(Error::Integrity("account catalogue prepaid root"));
         }
@@ -826,6 +873,7 @@ impl Root {
                 Some(2 + (slot - 64) / 24)
             } else if slot == 58 || (self.layout.supports_groups() && (60..64).contains(&slot))
                 || (self.layout.reactions() && slot == types::REACTION_ROOT)
+                || (self.layout == RootLayout::RuntimeRecovery20 && slot == types::RECOVERY_ROOT)
             {
                 Some(ACCOUNT_OWNER)
             } else {
@@ -924,7 +972,9 @@ impl Root {
                 if scoped.quota != extension.context_quotas[c % 2] {
                     return Err(Error::Integrity("scoped contact quota binding"));
                 }
-                scoped.check(used[c], reserved[c])?;
+                let archived = extension.recovery.as_ref().map_or(0, |row| row.archived[c]);
+                let charge = used[c].checked_add(archived).ok_or(Error::Bound("scoped archive usage"))?;
+                scoped.check(charge, reserved[c])?;
             }
         }
         let group_charge = self.roots[60..64].iter()
@@ -934,13 +984,19 @@ impl Root {
                 .and_then(|v| v.checked_add(root.reserved[ACCOUNT_OWNER]))
                 .ok_or(Error::Bound("group reserve"))
         })?;
+        let recovery_charge = self.roots[types::RECOVERY_ROOT].used[ACCOUNT_OWNER]
+            .checked_add(self.roots[types::RECOVERY_ROOT].reserved[ACCOUNT_OWNER])
+            .ok_or(Error::Bound("recovery reserve"))?;
         // The exact slot charge is validated above. It cannot consume the
         // pre-existing catalogue/ordinary request allowance.
         if group_charge > groups::GROUP_QUOTA
+            || recovery_charge > self.recovery_metadata_capacity()
             || used[ACCOUNT_OWNER]
             .checked_add(reserved[ACCOUNT_OWNER])
             .and_then(|total| total.checked_sub(group_charge))
             .and_then(|total| total.checked_sub(forwarding_capacity))
+            .and_then(|total| total.checked_sub(recovery_catalogue_capacity))
+            .and_then(|total| total.checked_sub(recovery_charge))
             .is_none_or(|v| v > extension.account_quota)
         {
             return Err(Error::Quota);
@@ -959,9 +1015,11 @@ impl Crypto {
         next.contexts = root.contexts;
         next.contacts = None;
         next.scoped = None;
+        next.recovery = None;
         if let Some(contacts) = &root.contacts {
             next = next.with_contacts(contacts.directory.clone(), contacts.legacy_origin)?;
             next.scoped = contacts.scoped.as_ref().map(|directory| directory.crypto_addresses());
+            next.recovery = contacts.recovery.clone().map(std::sync::Arc::new);
         }
         Ok(next)
     }

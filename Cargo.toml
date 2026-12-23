@@ -36,6 +36,7 @@ members = [
     "crates/kilogram-windows-lan",
     "crates/kilogram-windows-notifications",
 ]
+exclude = ["crates/vendor/mainline-8.0.1"]
 resolver = "3"
 
 [workspace.package]

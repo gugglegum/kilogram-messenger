@@ -18,6 +18,25 @@ mod revisions;
 mod replies;
 mod reactions;
 mod scoped;
+pub(in crate::ordered_dialog::runtime2) mod lost_member_probe;
+mod lost_member_candidate;
+mod lost_member_observed;
+mod lost_member_stage;
+pub(super) mod legacy_conversion;
+mod lost_member_result;
+mod lost_member_issuer_effect;
+pub(in crate::ordered_dialog::runtime2) mod lost_member_result_authority;
+pub(in crate::ordered_dialog::runtime2) mod lost_member_candidate_stage;
+mod lost_member_holder;
+pub(in crate::ordered_dialog::runtime2) mod lost_member_holder_pending;
+pub(in crate::ordered_dialog::runtime2) mod lost_member_issuer_address;
+pub(super) mod recovery_policy;
+pub(super) mod recovery_routes;
+pub(super) mod recovery_holder;
+pub(super) mod recovery_candidate;
+mod lost_member_start;
+pub(super) mod recovery_reader;
+pub(in crate::ordered_dialog::runtime2) mod recovery_resume;
 
 #[cfg_attr(test, derive(Clone))]
 struct PublicationGate {
@@ -73,10 +92,23 @@ impl Change {
         event: Option<Id>,
         membership: bool,
     ) -> Result<()> {
+        self.queue_at(packet, peers, event, membership, None)
+    }
+
+    fn queue_with_deadline(
+        &mut self, packet: Packet, peers: &[Peer], event: Option<Id>, membership: bool, expires: u64,
+    ) -> Result<()> {
+        self.queue_at(packet, peers, event, membership, Some(expires))
+    }
+
+    fn queue_at(
+        &mut self, packet: Packet, peers: &[Peer], event: Option<Id>, membership: bool, deadline: Option<u64>,
+    ) -> Result<()> {
         let wire_id = group::frame_id(&packet)?;
-        let expires = match &packet.data.payload {
-            Payload::Invite(offer) | Payload::Readiness { invitation: offer } => offer.data.expires,
-            Payload::Join { .. } => {
+        let expires = match (deadline, &packet.data.payload) {
+            (Some(expiry), Payload::Advance(_)) => expiry,
+            (_, Payload::Invite(offer) | Payload::Readiness { invitation: offer }) => offer.data.expires,
+            (_, Payload::Join { .. }) => {
                 self.apply
                     .record
                     .pending
@@ -86,7 +118,7 @@ impl Change {
                     .data
                     .expires
             }
-            Payload::ChannelPublication { header, .. } => header.data.expires,
+            (_, Payload::ChannelPublication { header, .. }) => header.data.expires,
             _ => now()?
                 .checked_add(group::DELIVERY_TTL)
                 .context("Group delivery expiry")?,
@@ -147,24 +179,7 @@ impl Change {
 }
 
 fn fresh(genesis: Signed<group::Genesis>, head: Head) -> Record {
-    Record {
-        genesis,
-        head,
-        revision: 1,
-        roster: Default::default(),
-        local: None,
-        phase: Phase::Invited,
-        pending: None,
-        frontier: Default::default(),
-        events: Default::default(),
-        gaps: Default::default(),
-        debts: Default::default(),
-        seen: Default::default(),
-        transitions: Default::default(),
-        closure: None,
-        conflict: None,
-        unconfirmed: 0,
-    }
+    Record::from_opening(genesis, head)
 }
 
 fn peer(credential: &wire::RootVerifiedCredential) -> Peer {
@@ -215,7 +230,7 @@ impl Owner2 {
     }
 
     pub(super) fn scoped_room_for(&self, record: &Record) -> Result<Option<super::scoped_rooms::RoomIdentity>> {
-        if !Kind::genesis_mode(&record.genesis)?.1 { return Ok(None); }
+        if !record.current_scoped()? { return Ok(None); }
         let id = record.id();
         let Some(raw) = self.repository.group_secrets(id)? else {
             ensure!(!matches!(record.phase, Phase::Active | Phase::Joining | Phase::Invited), "Scoped room identity is unavailable");
@@ -228,19 +243,20 @@ impl Owner2 {
             return super::scoped_rooms::terminal(&raw);
         }
         let identity = super::scoped_rooms::split(&raw)?.context("Missing scoped room snapshot")?.0;
+        identity.check_record(record)?;
         Ok(Some(identity))
     }
 
     pub(in crate::ordered_dialog::runtime2) fn group_self_for(&mut self, record: &Record) -> Result<Peer> {
         let legacy = self.group_self()?;
         let Some(scoped) = self.scoped_room_for(record)? else {
-            ensure!(!Kind::genesis_mode(&record.genesis)?.1, "Scoped room leaf awaits explicit confirmation");
+            ensure!(!record.current_scoped()?, "Scoped room leaf awaits explicit confirmation");
             return Ok(legacy);
         };
         let local = scoped.local();
         ensure!(record.local.as_ref() == Some(local), "Scoped room local leaf changed");
         if record.phase == Phase::Active {
-            scoped.verify_roster(record.kind()?, record.id(), record.genesis.data.creator, &record.roster)?;
+            scoped.verify_roster(record.kind()?, record.id(), record.creator(), &record.roster)?;
         }
         Ok(local.data.peer)
     }
@@ -249,8 +265,8 @@ impl Owner2 {
         if let Some(scoped) = self.scoped_room_identity(id)? {
             return scoped.signer();
         }
-        ensure!(self.repository.group_record(id)?.map(|record| Kind::genesis_mode(&record.genesis))
-            .transpose()?.is_none_or(|(_, is_scoped)| !is_scoped), "Scoped room signing identity is unavailable");
+        ensure!(self.repository.group_record(id)?.as_ref().map(Record::current_scoped)
+            .transpose()?.is_none_or(|is_scoped| !is_scoped), "Scoped room signing identity is unavailable");
         Ok(kilogram_identity::DeviceIdentity::from_secret_bytes(self.device.secret_bytes()))
     }
 
@@ -324,7 +340,7 @@ impl Owner2 {
     }
 
     fn conversation_known(&mut self, record: &Record, expected: &[Peer]) -> Result<()> {
-        let publisher = (record.kind()? == Kind::Channel).then_some(record.genesis.data.creator);
+        let publisher = (record.kind()? == Kind::Channel).then_some(record.creator());
         self.room_audience(record, expected, publisher).map(|_| ())
     }
 
@@ -349,7 +365,7 @@ impl Owner2 {
     }
 
     pub(in crate::ordered_dialog::runtime2) fn room_peer_on(&mut self, record: &Record, context: u8, legacy_peer: Peer) -> Result<Option<Peer>> {
-        let is_scoped = Kind::genesis_mode(&record.genesis)?.1;
+        let is_scoped = record.current_scoped()?;
         if is_scoped != db::scoped_context_index(context).is_some() {
             return Ok(None);
         }
@@ -412,6 +428,7 @@ impl Owner2 {
         let id = change.apply.record.id();
         let revoke = self.repository.group_record(id)?.is_some_and(|record| {
             record.head != change.apply.record.head || record.phase != change.apply.record.phase
+                || record.roster != change.apply.record.roster || record.creator() != change.apply.record.creator()
         });
         let group = Box::new(change.apply);
         let kind = group.record.kind()?;
@@ -429,6 +446,10 @@ impl Owner2 {
         // Owner serializes durable authority, relationship and roster changes.
         // The captured generation fences those facts. The wall and stop signal
         // can still change while the encrypted transaction is prepared.
+        if revoke {
+            self.stop_room_preparation(id);
+            self.revoke_room_recovery_dispatches(id);
+        }
         let mut gate = || {
             if let Some(permission) = &permission {
                 #[cfg(debug_assertions)]
@@ -567,7 +588,12 @@ impl Owner2 {
             .repository
             .group_secrets(group)?
             .context("Состояние MLS недоступно")?;
-        WorkingMls::restore(group, &raw)
+        let workspace = WorkingMls::restore(group, &raw)?;
+        if let Some(identity) = workspace.scoped_identity().filter(|value| value.has_recovery_proofs()) {
+            let record = self.repository.group_record(group)?.context("Saved room is unavailable")?;
+            identity.check_record(&record)?;
+        }
+        Ok(workspace)
     }
 
     fn group_packet(&self, id: Id, head: Head, target: Id, payload: Payload) -> Result<Packet> {
@@ -618,7 +644,7 @@ impl Owner2 {
         let role = [u8::from(kind == Kind::Channel)];
         let id = group::digest(b"scoped-room/create/1", &[profile.claim.as_slice(), request.as_slice(), &role].concat());
         if let Some(record) = self.repository.group_record(id)? {
-            ensure!(record.phase != Phase::Retiring && record.genesis.data.title == title
+            ensure!(record.phase != Phase::Retiring && record.title() == title
                 && record.kind()? == kind && self.scoped_room_identity(id)?.is_some(), "Идентификатор создания уже использован");
             return Ok(id);
         }
@@ -640,7 +666,7 @@ impl Owner2 {
     ) -> Result<Id> {
         if let Some(record) = self.repository.group_record(id)? {
             ensure!(
-                record.phase != Phase::Retiring && record.genesis.data.title == title,
+                record.phase != Phase::Retiring && record.title() == title,
                 "Идентификатор создания уже использован"
             );
             return Ok(id);
@@ -698,13 +724,13 @@ impl Owner2 {
 
     pub(super) fn invite_group(&mut self, id: Id, head: Head, selected: u8) -> Result<()> {
         let record = self.group_record_exact(id, head)?;
-        if Kind::genesis_mode(&record.genesis)?.1 {
+        if record.current_scoped()? {
             return self.invite_scoped_room(record, selected);
         }
         let own = self.group_self()?;
         ensure!(
             record.phase == Phase::Active
-                && record.genesis.data.creator == own
+                && record.creator() == own
                 && record.roster.len() < group::MEMBERS,
             "Только создатель может пригласить участника в свободное место"
         );
@@ -735,7 +761,7 @@ impl Owner2 {
             kind.invitation(),
             group::Invitation {
                 id: shared_admin::random()?,
-                genesis: record.genesis.clone(),
+                genesis: record.opening()?.clone(),
                 head,
                 audience: group::Limited::new(audience)?,
                 target,
@@ -776,7 +802,7 @@ impl Owner2 {
         id: Id, head: Head, invitation: Id, accept: bool,
     ) -> Result<()> {
         let record = self.group_record_exact(id, head)?;
-        if Kind::genesis_mode(&record.genesis)?.1 {
+        if record.current_scoped()? {
             return self.join_scoped_room(root_dir, record, invitation, accept);
         }
         self.join_group(id, head, invitation, accept)
@@ -802,7 +828,7 @@ impl Owner2 {
             return Ok(());
         }
         ensure!(record.phase == Phase::Invited, "Приглашение уже обработано");
-        let creator = record.genesis.data.creator;
+        let creator = record.origin.first_known_creator();
         let mut change = Change::edit(record)?;
         let pending = change
             .apply
@@ -984,7 +1010,7 @@ impl Owner2 {
             [0; 32],
             payload,
         )?;
-        let scoped = Kind::genesis_mode(&record.genesis)?.1;
+        let scoped = record.current_scoped()?;
         let mut next = Change::edit(record)?;
         if scoped || reply || forward.is_some() { next.publication_gate = Some(gate); }
         let height = self

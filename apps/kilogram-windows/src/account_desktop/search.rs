@@ -53,6 +53,10 @@ impl egui::TextBuffer for QueryInput {
 }
 
 impl SearchUi {
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
     pub fn reply_surface(&self) -> (bool, Option<u64>) {
         (self.open, self.preview().map(|preview| preview.serial))
     }
@@ -188,6 +192,7 @@ impl AccountDesktopApp {
             && !self.image_viewer.covered(self.frame)
             && self.groups.reading_uncovered(self.frame)
             && self.revisions.reading_uncovered()
+            && !self.archive.open()
             && !self.replies.is_open()
             && !self.forwarding.open()
     }

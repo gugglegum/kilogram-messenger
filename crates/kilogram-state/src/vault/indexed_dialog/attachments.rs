@@ -128,6 +128,7 @@ pub struct ExportReview {
 }
 
 pub struct ExportOperation {
+    pub object: Id,
     pub destination: String,
     pub result: ExportResult,
 }
@@ -270,7 +271,7 @@ pub enum AttachmentChange {
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Catalogue {
-    copies: Vec<AttachmentCopy>,
+    pub(super) copies: Vec<AttachmentCopy>,
     exports: Vec<Export>,
 }
 
@@ -401,6 +402,11 @@ impl Catalogue {
 impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [u8], &'static [u8]>>
     Work<'_, N, V>
 {
+    pub(super) fn archived_export_review(&mut self, object: Id) -> Result<Option<(Id, String)>> {
+        Ok(self.attachment_catalogue()?.exports.into_iter().find(|export| export.object == object)
+            .map(|export| (export.id, export.destination)))
+    }
+
     pub(super) fn attachment_catalogue(&mut self) -> Result<Catalogue> {
         if !self.root.layout.supports_attachments() {
             return Err(Error::UnsupportedRuntimeProfile);
@@ -978,6 +984,10 @@ impl RuntimeRepository {
         self.read_attachment(|work| Ok(work.attachment_catalogue()?.copies))
     }
 
+    pub fn archived_export_review(&self, object: Id) -> Result<Option<(Id, String)>> {
+        self.read_attachment(|work| work.archived_export_review(object))
+    }
+
     pub fn export_result(&self, id: Id) -> Result<Option<ExportResult>> {
         Ok(self.export_operation(id)?.map(|export| export.result))
     }
@@ -989,7 +999,7 @@ impl RuntimeRepository {
                 .exports
                 .into_iter()
                 .find(|export| export.id == id)
-                .map(|export| ExportOperation { destination: export.destination, result: export.result }))
+                .map(|export| ExportOperation { object: export.object, destination: export.destination, result: export.result }))
         })
     }
 

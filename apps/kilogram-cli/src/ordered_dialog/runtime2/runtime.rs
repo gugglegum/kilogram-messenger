@@ -37,10 +37,12 @@ pub(super) struct Handle2 {
     pub(super) resources: Arc<resources::Resources2>,
     pub(super) catalogue_changes: tokio::sync::watch::Sender<()>,
     transport_changes: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
+    direct_text_ready: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
     pub(super) diagnostics: Arc<Counters>,
     pub(super) file_pull: Arc<Semaphore>,
     pub(super) file_serve: Arc<Semaphore>,
     pub(super) group_turn: Arc<Semaphore>,
+    pub(super) recovery_streams: Arc<Semaphore>,
 }
 impl Handle2 {
     pub async fn call<T: Send + 'static, F: FnOnce(&mut Owner2) -> Result<T> + Send + 'static>(
@@ -93,11 +95,13 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
         stop: stop.clone(),
         resources: owner.resources.clone(),
         transport_changes: owner.transport_changes.clone(),
+        direct_text_ready: owner.direct_text_ready.clone(),
         catalogue_changes: owner.catalogue_changes.clone(),
         diagnostics: owner.diagnostics.clone(),
         file_pull: Arc::new(Semaphore::new(1)),
         file_serve: Arc::new(Semaphore::new(1)),
         group_turn: Arc::new(Semaphore::new(1)),
+        recovery_streams: Arc::new(Semaphore::new(2)),
     };
     let join = std::thread::Builder::new()
         .name("kilogram-od2-owner".into())
@@ -547,7 +551,7 @@ fn unsupported_files_alpn(error: &iroh::endpoint::ConnectError) -> bool {
         _ => false,
     }
 }
-struct CloseOnFailure(Connection, bool);
+pub(super) struct CloseOnFailure(pub(super) Connection, pub(super) bool);
 impl Drop for CloseOnFailure {
     fn drop(&mut self) {
         if self.1 {
@@ -1406,6 +1410,16 @@ fn unpublish_previous_instance(owner: &mut Owner2, directory: &Path) -> Result<(
 pub(super) struct DialBudget {
     permits: Arc<Semaphore>,
     handshakes: Arc<Semaphore>,
+    manual_admission: Option<Arc<Semaphore>>,
+}
+
+impl DialBudget {
+    pub(super) fn reserve_incoming_handshake(mut self) -> Self {
+        // A recovery-capable account must still accept a new inbound turn
+        // while the prior device is unreachable on both ordinary lanes.
+        self.manual_admission = Some(Arc::new(Semaphore::new(1)));
+        self
+    }
 }
 pub(super) fn start_transport(
     tasks: &mut tokio::task::JoinSet<()>,
@@ -1424,6 +1438,7 @@ pub(super) fn start_transport(
     let listener_permits = permits.clone();
     let listener_handshakes = handshakes.clone();
     let listener_resources = resources.clone();
+
     let mut listener_stop = stop.clone();
     tasks.spawn(async move{
         let mut connections=tokio::task::JoinSet::new();
@@ -1473,6 +1488,14 @@ pub(super) fn start_transport(
                         if !matches!(&connected,Ok(Ok(_))) { handle.diagnostics.event(Event::ListenerTlsError); }
                         let (connection, pair, source_deadline) = connected??;
                         let _close=CloseOnFailure(connection.clone(),true);
+                        if connection.alpn() == kilogram_protocol::recovery_direct_v1::ALPN {
+                            ensure!(lan.is_none(), "Recovery listener is unavailable in LAN mode");
+                            drop(handshake);
+                            drop(handshake_count);
+                            let _recovery = handle.recovery_streams.clone().try_acquire_owned()?;
+                            return super::recovery_readout::serve(&handle, &connection, *endpoint.id().as_bytes())
+                                .await.map_err(|_| anyhow::anyhow!("Recovery exchange refused or unavailable"));
+                        }
                         timing::event(timing::Event::InboundStage,255,2);
                         let deadline = source_deadline.map_or(deadline, |end| deadline.min(end));
                         let admitted=tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),admit_b(&handle,&endpoint,&connection,deadline,pair)).await;
@@ -1484,11 +1507,19 @@ pub(super) fn start_transport(
                             drop(handshake);drop(handshake_count);
                             if group_transfer::supports_files(&connection) {
                                 let (tx, rx) = mpsc::channel(2);
-                                tokio::try_join!(
-                                    file_transfer::route(&handle, &connection, &link, Some(tx)),
-                                    file_transfer::pull(&handle, &connection, &link),
-                                    serve_b(&handle,&connection,&link,Some(rx)),
-                                ).map(|_| ())
+                                let route = async {
+                                    file_transfer::route(&handle, &connection, &link, Some(tx)).await
+                                        .inspect_err(|error| timing::link_branch_error(&link, 1, error))
+                                };
+                                let pull = async {
+                                    file_transfer::pull(&handle, &connection, &link).await
+                                        .inspect_err(|error| timing::link_branch_error(&link, 2, error))
+                                };
+                                let data = async {
+                                    serve_b(&handle,&connection,&link,Some(rx)).await
+                                        .inspect_err(|error| timing::link_branch_error(&link, 3, error))
+                                };
+                                tokio::try_join!(route, pull, data).map(|_| ())
                             } else {
                                 serve_b(&handle,&connection,&link,None).await
                             }
@@ -1529,6 +1560,7 @@ pub(super) fn start_transport(
             &DialBudget {
                 permits: permits.clone(),
                 handshakes: handshakes.clone(),
+                manual_admission: None,
             },
             stop.clone(),
         );
@@ -1536,6 +1568,7 @@ pub(super) fn start_transport(
     DialBudget {
         permits,
         handshakes,
+        manual_admission: None,
     }
 }
 
@@ -1561,13 +1594,24 @@ pub(super) fn spawn_manual(
                     if !owner.repository.installed(c)? || !owner.repository.relationship_ready(c)?{return Ok(None);}
                     Ok(Some(owner.snapshot(c)?.head.role))
                 }).await;
-                if matches!(role,Ok(Some(0))) && let Ok(permit)=budget.permits.clone().try_acquire_owned(){
-                    let _permit=permit;
-                    if let Ok(handshake)=budget.handshakes.clone().try_acquire_owned(){
-                        tokio::select!{biased;
-                            change=changed.changed()=>{if change.is_err(){break 'manual;}continue 'manual;},
-                            _=outbound_with_handshake(c,&handle,&endpoint,Some(handshake))=>{}
-                        }
+                if matches!(role, Ok(Some(0))) {
+                    let dial = async {
+                        // Wait in order without holding a connection or one
+                        // of the shared inbound/outbound handshake permits.
+                        let manual_admission = match &budget.manual_admission {
+                            Some(turns) => match turns.clone().acquire_owned().await {
+                                Ok(turn) => Some(turn),
+                                Err(_) => return,
+                            },
+                            None => None,
+                        };
+                        let Ok(_permit) = budget.permits.clone().try_acquire_owned() else { return; };
+                        let Ok(handshake) = budget.handshakes.clone().try_acquire_owned() else { return; };
+                        outbound_with_handshake(c, &handle, &endpoint, handshake, manual_admission).await;
+                    };
+                    tokio::select! { biased;
+                        change = changed.changed() => { if change.is_err() { break 'manual; } continue 'manual; },
+                        _ = dial => {}
                     }
                 }
                 tokio::select!{change=changed.changed()=>{if change.is_err(){break 'manual;}},_=tokio::time::sleep(Duration::from_millis(500))=>{}}
@@ -1580,13 +1624,12 @@ async fn outbound_with_handshake(
     c: u8,
     handle: &Handle2,
     endpoint: &Endpoint,
-    handshake: Option<tokio::sync::OwnedSemaphorePermit>,
+    handshake: tokio::sync::OwnedSemaphorePermit,
+    manual_admission: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     handle.diagnostics.attempt(c);
     let _accounting = handle.resources.acquired();
-    let handshake_count = handshake
-        .as_ref()
-        .map(|_| handle.resources.handshake_started());
+    let handshake_count = handle.resources.handshake_started();
     let deadline = Instant::now() + Duration::from_secs(30);
     let outcome = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
@@ -1600,8 +1643,10 @@ async fn outbound_with_handshake(
             let _peer = handle.resources.peer(peer)?;
             drop(handshake);
             drop(handshake_count);
+            drop(manual_admission);
             handle.diagnostics.stage(c, DialStage::FreshProtocol);
-            let fresh = fresh_a(handle, &connection, &link).await;
+            let fresh = fresh_a(handle, &connection, &link).await
+                .inspect_err(|error| timing::link_branch_error(&link, 4, error));
             handle.diagnostics.fresh(c, fresh.is_ok());
             let resumed = fresh?;
             handle.diagnostics.stage(c, DialStage::Serving);
@@ -1613,7 +1658,11 @@ async fn outbound_with_handshake(
                 let mut cursor = 1;
                 let mut direct_turns = 0;
                 let mut last_activity = Instant::now();
+                let mut text_ready = handle.direct_text_ready[context_index(c)].subscribe();
                 loop {
+                    // A turn checks current authority and retained debt. This
+                    // hint only skips the next sleep after a local commit.
+                    text_ready.borrow_and_update();
                     if data_round_a(handle, &connection, &link, &mut cursor).await? {
                         last_activity = Instant::now();
                     }
@@ -1630,7 +1679,10 @@ async fn outbound_with_handshake(
                     } else {
                         IDLE_POLL
                     };
-                    tokio::time::sleep(delay).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {},
+                        changed = text_ready.changed() => { changed.context("owner stopped")?; }
+                    }
                 }
                 #[allow(unreachable_code)]
                 Ok::<_, anyhow::Error>(())
@@ -1639,7 +1691,8 @@ async fn outbound_with_handshake(
                 let negotiate = || async {
                     #[cfg(all(test, feature = "verification-scoped-fixture"))]
                     eprintln!("ack_trace_negotiate_begin c={c}");
-                    file_transfer::negotiate(handle, &connection, &link).await?;
+                    file_transfer::negotiate(handle, &connection, &link).await
+                        .inspect_err(|error| timing::link_branch_error(&link, 7, error))?;
                     #[cfg(all(test, feature = "verification-scoped-fixture"))]
                     eprintln!("ack_trace_negotiate_end c={c}");
                     Ok::<_, anyhow::Error>(())
@@ -1648,8 +1701,14 @@ async fn outbound_with_handshake(
                 if !parallel_negotiation {
                     negotiate().await?;
                 }
-                let pull = file_transfer::pull(handle, &connection, &link);
-                let rooms = group_transfer::run(handle, &connection, &link, &group_turn_ready);
+                let pull = async {
+                    file_transfer::pull(handle, &connection, &link).await
+                        .inspect_err(|error| timing::link_branch_error(&link, 5, error))
+                };
+                let rooms = async {
+                    group_transfer::run(handle, &connection, &link, &group_turn_ready).await
+                        .inspect_err(|error| timing::link_branch_error(&link, 6, error))
+                };
                 // Ready Direct sessions can exchange ordinary text and
                 // receipts while Reply and file features negotiate. The
                 // auxiliary workers still start only after their proofs.
@@ -1660,8 +1719,14 @@ async fn outbound_with_handshake(
                     tokio::try_join!(pull, rooms)?;
                     Ok::<_, anyhow::Error>(())
                 };
-                let route = file_transfer::route(handle, &connection, &link, None);
-                tokio::try_join!(route, auxiliary, data)?;
+                let route = async {
+                    file_transfer::route(handle, &connection, &link, None).await
+                        .inspect_err(|error| timing::link_branch_error(&link, 8, error))
+                };
+                let data_status = async {
+                    data.await.inspect_err(|error| timing::link_branch_error(&link, 9, error))
+                };
+                tokio::try_join!(route, auxiliary, data_status)?;
             } else {
                 data.await?;
             }
@@ -1752,7 +1817,7 @@ async fn auto_dial(
                             if next.is_err() { return; }
                             continue 'target;
                         }
-                    _ = outbound_with_handshake(slot, &handle, &endpoint,Some(handshake)) => {}
+                    _ = outbound_with_handshake(slot, &handle, &endpoint, handshake, None) => {}
                     }
                 }
             }

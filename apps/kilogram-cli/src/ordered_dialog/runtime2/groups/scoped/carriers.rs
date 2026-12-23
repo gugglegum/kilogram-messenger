@@ -1,18 +1,27 @@
 use super::*;
 use crate::ordered_dialog::runtime2::scoped_rooms::{BindPhase, PendingBind, RoomIdentity, verify_ancestor};
-use group::scoped::{CarrierBinding, CarrierIntent};
+use group::scoped::{CarrierBinding, CarrierIntent, CarrierLeaf};
+
+fn admitted<'a>(record: &Record, state: &'a RoomIdentity, ids: [Id; 2]) -> Result<[CarrierLeaf<'a>; 2]> {
+    let kind = record.kind()?;
+    let creator = record.creator();
+    let room = record.id();
+    Ok([state.proof(ids[0])?.carrier_leaf(kind, room, creator)?,
+        state.proof(ids[1])?.carrier_leaf(kind, room, creator)?])
+}
 
 fn capture(record: &Record, state: &RoomIdentity, contact: db::contacts::ContextRef,
     credentials: [&wire::RootVerifiedCredential; 2], member: Id, target: Id, head: Head,
     request: [u8; 16], expires: u64,
 ) -> Result<CarrierIntent> {
     let kind = record.kind()?;
-    let creator = record.genesis.data.creator;
+    let creator = record.creator();
     ensure!(record.phase == Phase::Active && record.local.as_ref() == Some(state.local())
         && (member == state.local().data.id || target == state.local().data.id), "Комната или локальный участник изменились");
     verify_ancestor(record, head)?;
     state.verify_roster(kind, record.id(), creator, &record.roster)?;
-    Ok(CarrierIntent::capture(record.id(), kind, creator, head, [state.proof(member)?, state.proof(target)?],
+    let leaves = admitted(record, state, [member, target])?;
+    Ok(CarrierIntent::capture_admitted(record.id(), kind, creator, head, leaves.each_ref(),
         contact.context, credentials, request, expires)?)
 }
 
@@ -50,7 +59,7 @@ impl Owner2 {
     ) -> Result<()> {
         let record = self.group_record_exact(id, head)?;
         let kind = record.kind()?;
-        let creator = record.genesis.data.creator;
+        let creator = record.creator();
         let mut work = self.group_protect(id)?;
         let state = work.scoped_identity_mut().context("Контекстная комната недоступна")?;
         let mut pending = state.pending_bind().context("Предложение связи больше недоступно")?.clone();
@@ -67,8 +76,9 @@ impl Owner2 {
             pending.member, pending.target, pending.offer.data.head, request, pending.offer.data.expires)?;
         ensure!(captured == pending.offer.data, "Предложение связи изменилось");
         let approval = CarrierBinding::sign(&captured, &state.signer()?)?;
-        let binding = CarrierBinding::verify([pending.offer.clone(), approval], &captured,
-            [state.proof(pending.member)?, state.proof(pending.target)?], creator, wall)?;
+        let leaves = admitted(&record, state, [pending.member, pending.target])?;
+        let binding = CarrierBinding::verify_admitted([pending.offer.clone(), approval], &captured,
+            leaves.each_ref(), creator, wall)?;
         ensure!(captured.kind == kind.into(), "Контекст комнаты изменился");
         state.replace_carrier(pending.contact, pending.member, binding.clone())?;
         pending.phase = BindPhase::Accepted(binding);
@@ -82,8 +92,7 @@ impl Owner2 {
     ) -> Result<Option<Control>> {
         let record = self.repository.group_record(id)?.context("Unknown scoped room")?;
         ensure!(record.phase == Phase::Active, "Room does not accept carrier changes");
-        let kind = record.kind()?;
-        let creator = record.genesis.data.creator;
+        let creator = record.creator();
         let mut work = self.group_protect(id)?;
         let state = work.scoped_identity_mut().context("Expected scoped room")?;
         let local = state.local().data.id;
@@ -93,7 +102,8 @@ impl Owner2 {
                     && signed.data.expires.saturating_sub(wall) <= group::DELIVERY_TTL, "Carrier offer target or expiry");
                 let intent = capture(&record, state, contact, credentials, member, target, head, signed.data.request, signed.data.expires)?;
                 ensure!(intent == signed.data, "Carrier offer does not match the confirmed scope");
-                CarrierBinding::verify_signer(&signed, state.proof(member)?, kind, id, creator)?;
+                let leaves = admitted(&record, state, [member, target])?;
+                CarrierBinding::verify_admitted_signer(&signed, &leaves[0], creator)?;
                 if let Some(known) = state.pending_bind().filter(|pending| wall < pending.expires) {
                     if known.offer == signed && known.contact == contact {
                         return Ok(None);
@@ -115,7 +125,8 @@ impl Owner2 {
                 let captured = capture(&record, state, contact, credentials, member, target, head,
                     pending.offer.data.request, pending.offer.data.expires)?;
                 ensure!(captured == *binding.intent(), "Carrier acceptance changed");
-                binding.check([state.proof(member)?, state.proof(target)?], creator, wall)?;
+                let leaves = admitted(&record, state, [member, target])?;
+                binding.check_admitted(leaves.each_ref(), creator, wall)?;
                 if matches!(pending.phase, BindPhase::Installed) {
                     return Ok(None);
                 }

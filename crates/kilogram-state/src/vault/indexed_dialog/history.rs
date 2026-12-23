@@ -247,10 +247,62 @@ impl IndexedDialogVault {
         let nodes = tx.open_table(NODES).map_err(db)?;
         let values = tx.open_table(VALUES).map_err(db)?;
         let mut w = Work::new(&nodes, &values, &self.crypto, self.root.clone());
+        w.checked_history_page(context, supplied, limit, json_cap, self.root.layout.reading())
+    }
+    pub fn history_point(&mut self, context: u8, event: Id) -> Result<Option<HistoryRow>> {
+        if self.poisoned {
+            return Err(Error::ReopenRequired);
+        }
+        let tx = self.vault.database.begin_read().map_err(db)?;
+        let nodes = tx.open_table(NODES).map_err(db)?;
+        let values = tx.open_table(VALUES).map_err(db)?;
+        let mut w = Work::new(&nodes, &values, &self.crypto, self.root.clone());
+        w.exact_history_point(context, event)
+    }
+    pub fn history_request(
+        &mut self,
+        context: u8,
+        request: [u8; 16],
+    ) -> Result<Option<HistoryRequestOutcome>> {
+        if self.poisoned {
+            return Err(Error::ReopenRequired);
+        }
+        let tx = self.vault.database.begin_read().map_err(db)?;
+        let nodes = tx.open_table(NODES).map_err(db)?;
+        let values = tx.open_table(VALUES).map_err(db)?;
+        let mut w = Work::new(&nodes, &values, &self.crypto, self.root.clone());
+        w.exact_history_request(context, request)
+    }
+}
+
+impl<
+    'a,
+    N: ReadableTable<&'static [u8], &'static [u8]>,
+    V: ReadableTable<&'static [u8], &'static [u8]>,
+> Work<'a, N, V>
+{
+    fn hget(&mut self, key: Key) -> Result<Option<Vec<u8>>> {
+        self.history_gets += 1;
+        let value = self.get(key)?;
+        if self.changed.is_empty() && self.tree.changed.is_empty() {
+            self.history_buffer_peak = self.history_buffer_peak.max(self.buffer_bound_bytes());
+        }
+        Ok(value)
+    }
+    fn hrequired(&mut self, key: Key) -> Result<Vec<u8>> {
+        self.hget(key)?
+            .ok_or(Error::Integrity("history expected record missing"))
+    }
+    pub(super) fn checked_history_page(
+        &mut self, context: u8, supplied: Option<&HistoryCursor>, limit: usize,
+        json_cap: Option<usize>, reading: bool,
+    ) -> Result<HistoryPage> {
+        if !(1..=32).contains(&limit) { return Err(Error::Bound("history page limit")); }
+        let w = self;
         w.tree.enable_read_reuse();
         let (identity, heads) = w.history_view(context)?;
         let mut position = if let Some(supplied) = supplied {
-            cursor::authenticate(&self.crypto, &identity, supplied)?
+            cursor::authenticate(&w.crypto, &identity, supplied)?
         } else {
             Position::start(heads.frontiers)
         };
@@ -293,7 +345,7 @@ impl IndexedDialogVault {
                     .ok_or(Error::Integrity("history candidate missing"))?
                     .row;
                 let bytes = super::history_codec::row_json_bytes(row)? + 1
-                    + if self.root.layout.reading() { 512 } else { 0 };
+                    + if reading { 512 } else { 0 };
                 if json_bytes + bytes > cap {
                     break;
                 }
@@ -302,7 +354,7 @@ impl IndexedDialogVault {
             let candidate = candidates[selected]
                 .take()
                 .ok_or(Error::Integrity("history candidate missing"))?;
-            if self.root.layout.reading() && !candidate.row.revision {
+            if reading && !candidate.row.revision {
                 reading_points.push(reading::DirectPoint {
                     event: candidate.row.id,
                     role: selected as u8,
@@ -346,7 +398,7 @@ impl IndexedDialogVault {
             view: heads.view,
             frontiers: position.frontiers,
             finished: position.next == position.frontiers,
-            cursor: cursor::seal(&self.crypto, &identity, &position)?,
+            cursor: cursor::seal(&w.crypto, &identity, &position)?,
             items,
             reading_points,
             stats,
@@ -359,76 +411,7 @@ impl IndexedDialogVault {
         }
         Ok(page)
     }
-    pub fn history_point(&mut self, context: u8, event: Id) -> Result<Option<HistoryRow>> {
-        if self.poisoned {
-            return Err(Error::ReopenRequired);
-        }
-        let tx = self.vault.database.begin_read().map_err(db)?;
-        let nodes = tx.open_table(NODES).map_err(db)?;
-        let values = tx.open_table(VALUES).map_err(db)?;
-        let mut w = Work::new(&nodes, &values, &self.crypto, self.root.clone());
-        let (_, heads) = w.history_view(context)?;
-        let Some((binding, _)) = w.history_projection(context, event, &heads.view)? else {
-            if w.hget(Key::hash(context, Namespace::Event, event)?)?
-                .is_some()
-            {
-                return Err(Error::Integrity("history orphan source"));
-            }
-            return Ok(None);
-        };
-        let candidate = w.history_candidate(
-            context,
-            binding.role,
-            binding.ordinal,
-            &heads.view,
-            heads.frontiers,
-        )?;
-        if candidate.row.id != event {
-            return Err(Error::Integrity("history point Lane mismatch"));
-        }
-        Ok(kilogram_protocol::ordered_dialog_v2::is_user_event(binding.kind).then_some(candidate.row))
-    }
-    pub fn history_request(
-        &mut self,
-        context: u8,
-        request: [u8; 16],
-    ) -> Result<Option<HistoryRequestOutcome>> {
-        if self.poisoned {
-            return Err(Error::ReopenRequired);
-        }
-        let tx = self.vault.database.begin_read().map_err(db)?;
-        let nodes = tx.open_table(NODES).map_err(db)?;
-        let values = tx.open_table(VALUES).map_err(db)?;
-        let mut w = Work::new(&nodes, &values, &self.crypto, self.root.clone());
-        let (_, heads) = w.history_view(context)?;
-        let Some((record, _)) = w.history_request_record(context, request, &heads.view)? else {
-            return Ok(None);
-        };
-        Ok(Some(HistoryRequestOutcome {
-            queue_sequence: record.queue,
-            event: record.event,
-        }))
-    }
-}
 
-impl<
-    'a,
-    N: ReadableTable<&'static [u8], &'static [u8]>,
-    V: ReadableTable<&'static [u8], &'static [u8]>,
-> Work<'a, N, V>
-{
-    fn hget(&mut self, key: Key) -> Result<Option<Vec<u8>>> {
-        self.history_gets += 1;
-        let value = self.get(key)?;
-        if self.changed.is_empty() && self.tree.changed.is_empty() {
-            self.history_buffer_peak = self.history_buffer_peak.max(self.buffer_bound_bytes());
-        }
-        Ok(value)
-    }
-    fn hrequired(&mut self, key: Key) -> Result<Vec<u8>> {
-        self.hget(key)?
-            .ok_or(Error::Integrity("history expected record missing"))
-    }
     pub(super) fn history_view(&mut self, c: u8) -> Result<(Identity, Heads)> {
         let a = self.hget(identity_key(c)?)?;
         let b = self.hget(heads_key(c)?)?;
@@ -504,6 +487,14 @@ impl<
     }
 
     pub(super) fn reading_direct_cursor(&mut self, c: u8, point: reading::DirectPoint) -> Result<HistoryCursor> {
+        self.reading_direct_position(c, point, false)
+    }
+
+    pub(super) fn reading_direct_cursor_to_end(&mut self, c: u8, point: reading::DirectPoint) -> Result<HistoryCursor> {
+        self.reading_direct_position(c, point, true)
+    }
+
+    fn reading_direct_position(&mut self, c: u8, point: reading::DirectPoint, to_end: bool) -> Result<HistoryCursor> {
         let (identity, heads) = self.history_view(c)?;
         let role = usize::from(point.role);
         if role >= 2 || point.before.contains(&0) {
@@ -521,7 +512,48 @@ impl<
         {
             return Err(Error::InvalidCursor);
         }
-        cursor::seal(&self.crypto, &identity, &Position { frontiers: after, next: point.before })
+        let frontiers = if to_end { heads.frontiers } else { after };
+        cursor::seal(&self.crypto, &identity, &Position { frontiers, next: point.before })
+    }
+
+    pub(super) fn exact_history_request(
+        &mut self,
+        context: u8,
+        request: [u8; 16],
+    ) -> Result<Option<HistoryRequestOutcome>> {
+        let (_, heads) = self.history_view(context)?;
+        let Some((record, _)) = self.history_request_record(context, request, &heads.view)? else {
+            return Ok(None);
+        };
+        Ok(Some(HistoryRequestOutcome {
+            queue_sequence: record.queue,
+            event: record.event,
+        }))
+    }
+
+    pub(super) fn exact_history_point(
+        &mut self, context: u8, event: Id,
+    ) -> Result<Option<HistoryRow>> {
+        let (_, heads) = self.history_view(context)?;
+        let Some((binding, _)) = self.history_projection(context, event, &heads.view)? else {
+            if self.hget(Key::hash(context, Namespace::Event, event)?)?
+                .is_some()
+            {
+                return Err(Error::Integrity("history orphan source"));
+            }
+            return Ok(None);
+        };
+        let candidate = self.history_candidate(
+            context,
+            binding.role,
+            binding.ordinal,
+            &heads.view,
+            heads.frontiers,
+        )?;
+        if candidate.row.id != event {
+            return Err(Error::Integrity("history point Lane mismatch"));
+        }
+        Ok(kilogram_protocol::ordered_dialog_v2::is_user_event(binding.kind).then_some(candidate.row))
     }
 
     pub(super) fn history_file(&mut self, c: u8, id: Id) -> Result<Option<HistoryAttachment>> {
@@ -734,6 +766,7 @@ pub(super) struct GlobalRequestBinding {
     pub context: Id,
     pub incarnation: Option<Id>,
     pub device_revision: Option<u64>,
+    pub recovery_epoch: Option<Id>,
     pub kind: u8,
     pub digest: Id,
 }
@@ -741,6 +774,7 @@ pub(super) struct GlobalRequestBinding {
 impl GlobalRequestBinding {
     pub fn encode(self) -> Vec<u8> {
         let mut bytes = match (self.incarnation, self.device_revision) {
+            (Some(_), Some(_)) if self.recovery_epoch.is_some() => vec![4, self.kind],
             (Some(_), Some(_)) => vec![3, self.kind],
             (Some(_), None) => vec![2, self.kind],
             (None, _) if self.kind == 3 => Vec::new(),
@@ -752,6 +786,9 @@ impl GlobalRequestBinding {
             if let Some(revision) = self.device_revision {
                 bytes.extend(revision.to_be_bytes());
             }
+        }
+        if let Some(epoch) = self.recovery_epoch {
+            bytes.extend(epoch);
         }
         bytes.extend(self.digest);
         bytes
@@ -765,7 +802,7 @@ pub(super) fn decode_global_request(raw: &[u8]) -> Result<GlobalRequestBinding> 
     } else {
         let version = reader.byte()?;
         let kind = reader.byte()?;
-        if !matches!(version, 1..=3)
+        if !matches!(version, 1..=4)
             || !(matches!(kind, kilogram_protocol::attachments_v1::FILE_KIND | kilogram_protocol::revisions_v1::DIRECT_KIND
                 | kilogram_protocol::replies_v1::DIRECT_KIND | kilogram_protocol::replies_v1::DIRECT_REVISION_KIND | kilogram_protocol::reactions_v1::DIRECT_KIND)
                 || version >= 2 && kind == 3
@@ -777,11 +814,12 @@ pub(super) fn decode_global_request(raw: &[u8]) -> Result<GlobalRequestBinding> 
     };
     let context = reader.id()?;
     let incarnation = if version >= 2 { Some(reader.id()?) } else { None };
-    let device_revision = if version == 3 { Some(reader.u64()?) } else { None };
-    if device_revision == Some(0) {
+    let device_revision = if version >= 3 { Some(reader.u64()?) } else { None };
+    let recovery_epoch = if version == 4 { Some(reader.id()?) } else { None };
+    if device_revision == Some(0) || recovery_epoch == Some([0; 32]) {
         return Err(Error::Integrity("global request scoped device revision"));
     }
     let digest = reader.id()?;
     reader.end()?;
-    Ok(GlobalRequestBinding { context, incarnation, device_revision, kind, digest })
+    Ok(GlobalRequestBinding { context, incarnation, device_revision, recovery_epoch, kind, digest })
 }

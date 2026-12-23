@@ -101,6 +101,39 @@ try { $notificationNoticeHash=(Get-FileHash -InputStream $notificationNoticeStre
 finally { $notificationNoticeStream.Dispose() }
 if($notificationNoticeHash -cne 'b89e83754323dc62db32bcb53d35ff69262037e3ce18210b7175534fdb9bcaa7'){throw 'Windows notification license notices drifted'}
 [IO.File]::WriteAllBytes((Join-Path $kit 'licenses/WINDOWS-NOTIFICATION-NOTICES.md'),$notificationNoticeBytes)
+$mainlineNotice = $null
+if ($lockText -cmatch '(?m)^name = "mainline"\r?$') {
+    if ($lockText -cnotmatch '(?m)^name = "mainline"\r?\nversion = "8\.0\.1"\r?\ndependencies = \[') {
+        throw 'Mainline dependency differs from the verified local release'
+    }
+    $vendor = 'crates/vendor/mainline-8.0.1/'
+    $noticeDirectory = Join-Path $kit 'licenses/mainline'
+    [void][IO.Directory]::CreateDirectory($noticeDirectory)
+    $mainlineFiles = @{
+        'LICENSE' = '4df210bc5016ad0c7c42584bbf9431fd125a6b521eb55c52d7ae2fdf0c468b70'
+        'UPSTREAM.md' = '7c746d187616752cdc94f4fdf138f4c13bb9d143ccdb969657e085bdf9397130'
+    }
+    foreach ($name in $mainlineFiles.Keys) {
+        $relative = $vendor + $name
+        $notice = Join-Path $repo $relative
+        $compiled = $inputs.PSObject.Properties[$relative]
+        if (!$compiled -or (Get-FileHash -LiteralPath $notice).Hash.ToLowerInvariant() -cne $compiled.Value) {
+            throw 'Mainline notice differs from the compiled inventory'
+        }
+        $bytes = [Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText($notice).Replace("`r`n", "`n"))
+        $stream = [IO.MemoryStream]::new($bytes)
+        try { $noticeHash = (Get-FileHash -InputStream $stream).Hash.ToLowerInvariant() }
+        finally { $stream.Dispose() }
+        if ($noticeHash -cne $mainlineFiles[$name]) { throw 'Mainline upstream notice changed' }
+        [IO.File]::WriteAllBytes((Join-Path $noticeDirectory $name), $bytes)
+    }
+    $mainlineNotice = @{
+        version = '8.0.1'
+        crate_sha256 = '43e632c9dd114af78fdccb1169f01b89ccc10590df11e55f07cc56c857537de6'
+        license = 'licenses/mainline/LICENSE'
+        provenance = 'licenses/mainline/UPSTREAM.md'
+    }
+}
 $files=[ordered]@{};foreach($file in @(Get-ChildItem -LiteralPath $kit -File -Recurse|Sort-Object FullName)){$files[$file.FullName.Substring($kit.Length+1).Replace('\','/')]=(Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()}
 $manifest=@{v=1;candidate=$true;build_receipt_sha256=(Get-FileHash -LiteralPath $BuildReceipt).Hash.ToLowerInvariant();source_inventory_sha256=$receipt.source_inventory_sha256;files=$files;embedded_fonts=$fontProvenance.fonts;font_loading='Unmodified bytes embedded in GUI; no runtime file/network/system-font lookup';accounts_keys_history_included=$false;manual_only=$true}
 if($chooserPin){$manifest.file_chooser=@{name='rfd';version='0.16.1';crate_sha256='f4fe518b6db89699d59862e4d1e3a0226316090f4e4ec09f7dd686be25634c7c';license='licenses/rfd-MIT.txt'}}
@@ -108,6 +141,7 @@ if($groupLicensePin){$manifest.openmls=@{core='0.9.2';provider='0.6.0';license='
 if($fs4.Success){$manifest.fs4=@{version=$fs4.Groups[1].Value;crate_sha256=$fs4.Groups[2].Value;license='licenses/fs4-MIT.txt'}}
 $manifest.image_decoders=@{archives=$imageDecoderPins;license='licenses/IMAGE-DECODER-NOTICES.md'}
 $manifest.windows_notifications=@{archives=$notificationPins;license='licenses/WINDOWS-NOTIFICATION-NOTICES.md';registration='explicit opt-in';windows_service_qualified=$false}
+if ($mainlineNotice) { $manifest.mainline = $mainlineNotice }
 $manifest|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $kit 'SHA256.json') -Encoding UTF8
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($kit,(Join-Path $Out 'Kilogram-Desktop.zip'))

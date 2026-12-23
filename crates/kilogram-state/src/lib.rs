@@ -19,7 +19,12 @@ pub mod verification_lock;
 pub use key_provider::{VaultKeyLoadOutcome, VaultKeyProtection};
 pub use key_recovery::{VaultKeyRecoveryExport, VaultKeyRecoveryImport, VaultRecoveryWitness};
 pub use key_recovery::{
-    SCOPED_BUNDLE_CAP, ScopedRecoveryFiles, ScopedRecoveryKitError, VerifiedScopedRecovery,
+    PreparationTarget, PreparedDirect, PreparedRoom, PreparedRoomRoute, RecoveryCardState, RecoveryCatalogue, RecoveryContact,
+    RecoveryPairAddress, RecoveryRoom, RecoveryRoomRole,
+};
+pub use key_recovery::{
+    KnownScopedRecovery, SCOPED_BUNDLE_CAP, SCOPED_RECOVERY_PRIOR_CAP, ScopedRecoveryFiles,
+    SCOPED_WITNESS_CAP, ScopedRecoveryInspection, ScopedRecoveryKitError, VerifiedScopedRecovery,
     ScopedRecoveryCompanion, ScopedRecoveryDescriptor, ScopedRecoveryPeerPin,
     ScopedRecoveryTransition,
 };

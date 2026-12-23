@@ -103,6 +103,7 @@ pub const REPAIR_POOL: u64 = 64 * 1024 * 1024;
 pub const HEADROOM: u64 = 256 * 1024 * 1024;
 pub(crate) const LEGACY_ROOTS: usize = 64;
 pub(crate) const REACTION_ROOT: usize = 52;
+pub(crate) const RECOVERY_ROOT: usize = 53;
 pub(crate) const CONTACT_ROOTS: usize = LEGACY_ROOTS + 6 * 24;
 pub(crate) const SCOPED_AUTHOR_BASE: usize = CONTACT_ROOTS + super::contacts::MAX_CONTEXTS * 24;
 pub(crate) const ROOTS: usize = SCOPED_AUTHOR_BASE + super::contacts::MAX_CONTEXTS;
@@ -196,6 +197,7 @@ pub enum Namespace {
     GroupDelivery = 32,
     ScopedAuthor = 33,
     Reaction = 34,
+    Recovery = 35,
 }
 impl Namespace {
     pub(crate) fn mutable(self) -> bool {
@@ -230,7 +232,7 @@ impl Namespace {
     }
     pub(crate) fn global(self) -> bool {
         self.author() || self.group_slot().is_some()
-            || matches!(self, Self::Migration | Self::Account | Self::GlobalRequest | Self::Reaction)
+            || matches!(self, Self::Migration | Self::Account | Self::GlobalRequest | Self::Reaction | Self::Recovery)
     }
 
     pub(crate) fn group_slot(self) -> Option<usize> {
@@ -377,11 +379,15 @@ impl Key {
             }
             return Ok(slot);
         }
-        if matches!(self.namespace, Namespace::Account | Namespace::Reaction) {
+        if matches!(self.namespace, Namespace::Account | Namespace::Reaction | Namespace::Recovery) {
             if usize::from(self.context) != super::contacts::MAX_CONTEXTS {
                 return Err(Error::Bound("account metadata owner"));
             }
-            return Ok(if self.namespace == Namespace::Reaction { REACTION_ROOT } else { 58 });
+            return Ok(match self.namespace {
+                Namespace::Reaction => REACTION_ROOT,
+                Namespace::Recovery => RECOVERY_ROOT,
+                _ => 58,
+            });
         }
         if usize::from(self.context) == super::contacts::MAX_CONTEXTS {
             return Err(Error::Bound("account owner used as context"));

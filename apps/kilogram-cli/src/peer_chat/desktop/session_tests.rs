@@ -240,7 +240,7 @@ fn choices(handle: &AppHandle) -> Result<Vec<Choice>> {
         ("C".into(), binding(4)),
     ]))?;
     let listed = handle.ui.prompts.selection.listed();
-    let catalogue = json!({"pairs":listed.iter().map(|c|json!({"relationship":artifact::hex(&c.binding.context.relationship),"label":c.label,"active":true,"approved":true,"status":[{"installed":true,"active":true,"phase":3,"history_ready":true,"permission_current":true}]})).collect::<Vec<_>>()});
+    let catalogue = json!({"pairs":listed.iter().map(|c|json!({"relationship":artifact::hex(&c.binding.context.relationship),"label":c.label,"contexts":[artifact::hex(&c.binding.context.context)],"active":true,"approved":true,"status":[{"installed":true,"active":true,"phase":3,"history_ready":true,"permission_current":true}]})).collect::<Vec<_>>()});
     handle.port.catalogue(&handle.ui, &catalogue, false);
     Ok(listed)
 }
@@ -697,6 +697,63 @@ fn desktop_selection_full_queue_revokes_before_failure_and_literal_slash_stays_m
 }
 
 #[test]
+fn desktop_recovery_history_generation_survives_late_catalogue_and_page_replies() -> Result<()> {
+    let handle = fixture()?;
+    let list = choices(&handle)?;
+    let first = &list[0];
+    let other = &list[1];
+    let first_context = artifact::hex(&first.binding.context.context);
+    let other_context = artifact::hex(&other.binding.context.context);
+    let catalogue = |segment, ready| {
+        let pair = |choice: &Choice, segment, ready| json!({
+            "relationship": artifact::hex(&choice.binding.context.relationship),
+            "label": &choice.label,
+            "active": true,
+            "approved": true,
+            "contexts": [artifact::hex(&choice.binding.context.context)],
+            "status": [{"installed":true,"active":true,"phase":3,"history_ready":true,"permission_current":ready,
+                "counts":{"sources":1},"history_segment":segment}]
+        });
+        json!({"pairs":[pair(first, segment, ready),pair(other, 0, true)]})
+    };
+    let viewer = |snapshot: &AccountView| -> Result<_> {
+        let contact = snapshot.contacts.iter().find(|row| row.label == first.label)
+            .context("Exact retained contact")?;
+        let lane = contact.conversations.first().context("Exact retained lane")?;
+        Ok((lane.history_segment, lane.permission_current))
+    };
+    let old = catalogue(0, false);
+    handle.port.catalogue(&handle.ui, &old, false);
+    ensure!(viewer(&handle.view().context("prior catalogue")?)? == (0, false));
+    let rows = vec![
+        json!({"event_id":"11".repeat(32),"request_id":"22".repeat(16),"role":1,"ordinal":1,"text":"retained text"}),
+    ];
+    let (writer, reader) = std::sync::mpsc::sync_channel(2);
+    handle.port.install_reads(writer)?;
+    let presented = handle.view().context("prior visible conversation")?;
+    let old_choice = presented.contacts.iter().find(|row| row.label == first.label)
+        .and_then(|row| row.conversations.first()).context("old visible action")?.choice.clone();
+    target(&handle, first, 1)?;
+    handle.history(&old_choice, None)?;
+    let old_read = reader.try_recv()?;
+    ensure!(!handle.port.observer_page(&first_context, &rows, "previous checkpoint", 0)?);
+    ensure!(!handle.port.observer_page(&other_context, &rows, "neighbor checkpoint", 0)?);
+
+    handle.port.catalogue(&handle.ui, &catalogue(1, true), false);
+    let active = handle.view().context("new catalogue")?;
+    ensure!(viewer(&active)? == (1, true));
+    ensure!(active.history.len() == 1 && active.history[0].context == other_context);
+    handle.port.read_result(old_read.id, &first_context, Err(anyhow::anyhow!("old reply")));
+    ensure!(!handle.port.observer_page(&first_context, &rows, "successor checkpoint", 0)?);
+
+    handle.port.catalogue(&handle.ui, &old, false);
+    let after = handle.view().context("catalogue after delayed reply")?;
+    ensure!(viewer(&after)? == (1, true));
+    ensure!(after.history.len() == 2 && after.history.iter().all(|batch| batch.background && batch.problem.is_none()));
+    Ok(())
+}
+
+#[test]
 fn desktop_history_enqueue_repaints_but_checkpoint_waits_for_exact_applied_ack() -> Result<()> {
     let h = fixture()?;
     let rows = vec![
@@ -1102,6 +1159,46 @@ fn desktop_send_current_request_survives_old_projection_late_receipt_and_failed_
     ensure!(shown.observe(receipt.send.as_ref().context("M2 proof")?) == Some(8));
     ensure!(shown.observe(&late).is_none());
     ensure!(!shown.state().blocks_new_message());
+    h.acknowledge_receipt(&receipt)?;
+    projection(&h, &second, Progress::Materialized);
+    let delivery = h.inspect_send(&second, false)?;
+    send_result(&h, &second, "delivered");
+    let view = h.view().context("same original observations")?;
+    let verified = view
+        .receipts
+        .iter()
+        .find(|row| row.id == delivery)
+        .and_then(|row| row.send.as_ref())
+        .context("delivery readback")?;
+    ensure!(shown.observe(verified) == Some(8));
+    let stale = view
+        .pending
+        .iter()
+        .find(|row| row.reference.same_request(&second))
+        .context("earlier projection remains visible in the same frame")?;
+    ensure!(stale.state == SendState::Materialized);
+    ensure!(
+        shown
+            .observe(&SendUpdate {
+                reference: stale.reference.clone(),
+                state: stale.state.clone(),
+                event_id: stale.event_id.clone(),
+                protected: None,
+                draft_clear_pending: stale.draft_clear_pending,
+            })
+            .is_none()
+    );
+    ensure!(*shown.state() == SendState::Delivered);
+    projection(&h, &second, Progress::Queued);
+    ensure!(
+        h.port
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("send state"))?
+            .sends[&second.context_key()]
+            .state
+            == SendState::Delivered
+    );
     let next = h.send(&b, 10, Zeroizing::new("independent M3".into()))?;
     ensure!(!next.same_request(&second));
     // Reopen adoption is explicit and bounded, with a window-local reference.
@@ -1686,4 +1783,55 @@ fn desktop_actual_owner_resumes_same_original_after_modelled_pre_dispatch_loss()
     }
     result?;
     cleanup
+}
+
+#[test]
+fn desktop_archived_page_answer_stays_bound_to_the_exact_archive_request() -> Result<()> {
+    let handle = fixture()?;
+    let rows = choices(&handle)?;
+    let a = ChoiceRef { scope: handle.port.scope.clone(), choice: rows[0].clone() };
+    let b = ChoiceRef { scope: handle.port.scope.clone(), choice: rows[1].clone() };
+    let (writer, reader) = std::sync::mpsc::sync_channel(2);
+    handle.port.install_reads(writer)?;
+    let deliver = |request: Read, result| match request.task {
+        ReadTask::Archive(task) => handle.port.archive_result(request.id, request.target, task, Ok(result)),
+        _ => panic!("Worker expected a protected archive request"),
+    };
+
+    let old = handle.archive_generations(&a)?;
+    let held_a = reader.try_recv()?;
+    assert!(handle.port.archive_is_current(old, &held_a.target));
+    handle.archive_cancel(old);
+    assert!(!handle.port.archive_is_current(old, &held_a.target));
+    let other = handle.archive_generations(&b)?;
+    let held_b = reader.try_recv()?;
+    assert_ne!(other, old);
+    assert_ne!(held_b.target, held_a.target);
+    handle.archive_cancel(other);
+    let expected = handle.archive_generations(&a)?;
+    let later_a = reader.try_recv()?;
+    assert_ne!(expected, old);
+    assert_eq!(later_a.target, held_a.target);
+    deliver(held_a, json!({"generations":[2,1,0]}));
+    deliver(held_b, json!({"generations":[1,0]}));
+    assert!(handle.archive_status(&a, expected).is_none());
+    deliver(later_a, json!({"generations":[0]}));
+    assert!(matches!(handle.archive_status(&a, expected).as_deref().map(|row| &row.content),
+        Some(Ok(ArchiveContent::Generations(list))) if list == &[0]));
+    assert!(handle.archive_status(&b, expected).is_none());
+    assert!(handle.archive_first(&b, expected, 0).is_err());
+    assert!(handle.archive_first(&a, expected, 1).is_err());
+    assert!(reader.try_recv().is_err());
+    let page = handle.archive_first(&a, expected, 0)?;
+    let exact = reader.try_recv()?;
+    let original = [56; 32];
+    deliver(exact, json!({"generation":0,"page":{"continuation":null,"originals":[
+        {"id":original,"incoming":true,"text":"retained synthetic archive row","file":null,
+            "version":null,"retracted":false,"conflict":false}
+    ]}}));
+    assert!(matches!(handle.archive_status(&a, page).as_deref().map(|row| &row.content),
+        Some(Ok(ArchiveContent::Page { generation: 0, page })) if page.originals[0].id == original));
+    handle.archive_cancel(page);
+    assert!(handle.archive_status(&a, page).is_none());
+    Ok(())
 }

@@ -7,9 +7,48 @@ use serde::{Deserialize, Serialize};
 mod tests;
 pub(super) const ACCOUNT_BYTES: usize = 512 * 1024;
 const PAIR_BYTES: usize = 96 * 1024;
+const RECOVERY_CATALOGUE_BYTES: usize = 120 * 1024 + 256;
+pub(super) const RECOVERY_CATALOGUE_PREPAID: u64 = RECOVERY_CATALOGUE_BYTES as u64 + 1097;
 
 pub(super) fn operation_cap(operation: &AccountOperation) -> usize {
-    if matches!(operation, AccountOperation::Groups(_) | AccountOperation::Channel { .. }) {
+    if matches!(operation, AccountOperation::SaveDirectRecoveryStage(_)) {
+        recovery::STAGE_OPERATION_LIMIT
+    } else if matches!(operation, AccountOperation::PromoteDirectNative(_)) {
+        recovery::PROMOTE_OPERATION_LIMIT
+    } else if matches!(operation, AccountOperation::SaveDirectNativeCheckpoint(_)) {
+        recovery::NATIVE_CHECKPOINT_LIMIT
+    } else if matches!(operation, AccountOperation::SaveRoomCandidateKeys(_)) {
+        groups::CANDIDATE_KEY_OPERATION_LIMIT
+    } else if matches!(operation, AccountOperation::SaveLostMemberKeys(_)) {
+        groups::LOST_MEMBER_KEY_OPERATION_LIMIT
+    } else if matches!(operation, AccountOperation::SaveLostMemberCandidate(_) | AccountOperation::ObserveLostMemberOffer(_)) {
+        groups::LOST_MEMBER_OPERATION_LIMIT
+    } else if matches!(operation, AccountOperation::SaveLostMemberIssuerStage(_)) {
+        groups::LOST_MEMBER_STAGE_OPERATION_LIMIT
+    } else if matches!(operation, AccountOperation::SaveObservedLostMemberWelcome(_) | AccountOperation::ConfirmLostMemberWelcome(_)) {
+        groups::LOST_MEMBER_CONFIRM_OPERATION_LIMIT
+    } else if matches!(operation, AccountOperation::CommitLostMemberIssuer(_)) {
+        groups::LOST_MEMBER_COMMIT_OPERATION_LIMIT
+    } else if matches!(operation, AccountOperation::ActivateLostRoomMember(_)) {
+        groups::LOST_MEMBER_ACTIVATE_OPERATION_LIMIT
+    } else if matches!(operation, AccountOperation::StoreLegacyConversionVote(_) | AccountOperation::StoreLegacyConversion(_)) {
+        groups::LEGACY_CONVERSION_STORE_LIMIT
+    } else if matches!(operation, AccountOperation::FinishLegacyConversion(_)) {
+        groups::LEGACY_CONVERSION_FINISH_LIMIT
+    } else if matches!(operation, AccountOperation::StoreObservedLegacyConversion(_) | AccountOperation::StoreLegacyConversionChoices(_)) {
+        groups::LEGACY_CONVERSION_PREPARE_LIMIT
+    } else if matches!(operation, AccountOperation::StoreLegacyLocalSeat(_)) {
+        groups::LEGACY_LOCAL_SEAT_OPERATION_LIMIT
+    } else if matches!(operation, AccountOperation::SaveRoomResumeReader(_)) {
+        groups::RESUME_READER_OPERATION_LIMIT
+    } else if matches!(operation, AccountOperation::SaveRoomResumePublisherStage(_) | AccountOperation::SaveObservedRoomResumeReaderStage(_)) {
+        groups::RESUME_STAGE_OPERATION_LIMIT
+    } else if matches!(operation, AccountOperation::UpdateRoomResumeBroker(_)) {
+        groups::RESUME_BROKER_OPERATION_LIMIT
+    } else if matches!(operation, AccountOperation::StageRoomCreator(_)) {
+        groups::ROOM_RECOVERY_STAGE_OP_LIMIT
+    } else if matches!(operation, AccountOperation::Groups(_) | AccountOperation::Channel { .. } | AccountOperation::ReplaceRoomCreator(_) | AccountOperation::ActivateRoomCreator(_) | AccountOperation::ApplyContinuingRoomReader(_) | AccountOperation::ApplyResumedRoomReader(_)
+        | AccountOperation::CommitResumedReaderAtPublisher(_) | AccountOperation::ApplyResumedReaderAtHolder(_)) {
         groups::OPERATION_LIMIT
     } else {
         2 * PAIR_BYTES
@@ -156,6 +195,80 @@ pub enum AccountOperation {
     RecordDirectReactionResult(super::reactions::DirectResult),
     InitializeNotifications(groups::GroupsUpgrade),
     NotificationPreferences(notifications::Update),
+    InitializeRecoveredScopedIdentity { upgrade: groups::GroupsUpgrade, publication: u64 },
+    InitializeRecoveryCatalogue { marker: groups::GroupsUpgrade, metadata: Box<crate::ScopedRecoveryCompanion> },
+    InitializeRecoveryContinuity(groups::GroupsUpgrade),
+    RecoverySettings(recovery::Update),
+    SaveDirectRecoveryPreparation { ready: Box<recovery::ReadyDirect>, wall: u64 },
+    RecoveryPreparationPermission(recovery::EditPreparationPermission),
+    SaveDirectRecoveryPreparationProgress(Box<recovery::SavePreparationProgress>),
+    SelectDirectRecovery(Box<recovery::Selection>),
+    ConfirmDirectRecovery(Box<recovery::ConsentUpdate>),
+    SaveDirectRecoveryStage(Box<recovery::SaveStage>),
+    RecordDirectRecoveryPeerPrepared(recovery::PeerPrepared),
+    ReserveRecoveryRoute(recovery::RouteReserve),
+    SaveRoomRecoveryPolicy(Box<groups::SaveRecoveryPolicy>),
+    ReplaceRoomCreator(Box<groups::ReplaceCreator>),
+    CommitDirectRecovery(recovery::CommitLocal),
+    RecordDirectRecoveryPeerCommit(recovery::PeerCommit),
+    StartLocalRecoveryProposal(Box<recovery::StoreLocalProposal>),
+    StoreRecoveryPeerCandidate(Box<recovery::StorePeerCandidate>),
+    EditDirectRecoveryReview(Box<recovery::EditReview>),
+    SaveDirectNativeCheckpoint(Box<recovery::SaveNativeCheckpoint>),
+    PromoteDirectNative(Box<recovery::PromoteNative>),
+    SaveRoomPolicyChoice(Box<groups::SaveRoomPolicyChoice>),
+    StageRoomCreator(Box<groups::StoreRoomHolderStage>),
+    SaveLiveRoomRoute(Box<groups::SaveLiveRoomRoute>),
+    SaveRoomLocalDirection(Box<groups::SaveRoomLocalDirection>),
+    SaveRoomPolicyProgress(Box<groups::SaveRoomPolicyProgress>),
+    SaveRoomIntroductionPair(Box<groups::SaveRoomIntroductionPair>),
+    SaveRoomIntroductionPlan(Box<groups::SaveRoomIntroductionPlan>),
+    SaveRoomCandidateKeys(Box<groups::SaveRoomCandidateKeys>),
+    SaveRoomCandidateIntent(Box<groups::SaveCandidateIntent>),
+    SaveRoomHolderDirection(Box<groups::SaveHolderDirection>),
+    SaveRoomCreatorOffer(Box<groups::SaveObservedCreatorOffer>),
+    SaveRoomHolderConfirmation(Box<groups::SaveHolderConfirmation>),
+    SaveRoomHolderStageChoice(Box<groups::SaveHolderStageChoice>),
+    SaveRoomCandidateRenewal(Box<groups::SaveCandidateRenewal>),
+    SaveRoomObservedStage(Box<groups::SaveObservedCandidateStage>),
+    SaveRoomCandidateConfirmation(Box<groups::SaveCandidateConfirmation>),
+    ActivateRoomCreator(Box<groups::ActivateCreatorCandidate>),
+    SaveRoomObservedReader(Box<groups::SaveObservedReaderDecision>),
+    SaveRoomCut(Box<groups::SaveRoomCutProgress>),
+    ApplyContinuingRoomReader(Box<groups::ApplyContinuingReader>),
+    RenewStagedDirectRecovery(Box<recovery::RenewStagedConsent>),
+    ApplyResumedRoomReader(Box<groups::ApplyResumedReader>),
+    SaveRoomResumeReader(Box<groups::SaveReaderResumeCandidate>),
+    SaveObservedRoomResumeOffer(Box<groups::SaveObservedResumeOffer>),
+    SaveRoomResumeHolderVote(Box<groups::SaveResumeHolderVote>),
+    SaveRoomResumePublisherStage(Box<groups::SaveResumePublisherStage>),
+    SaveObservedRoomResumeReaderStage(Box<groups::SaveObservedReaderResumeStage>),
+    SaveRoomResumeReaderVote(Box<groups::SaveResumeReaderVote>),
+    CommitResumedReaderAtPublisher(Box<groups::CommitReaderResumeAtPublisher>),
+    ApplyResumedReaderAtHolder(Box<groups::ApplyReaderResumeAtHolder>),
+    UpdateRoomResumeBroker(Box<groups::UpdateReaderResumeBroker>),
+    SaveObservedRoomResumeCheckpoints(Box<groups::SaveObservedResumeCheckpoints>),
+    SaveDirectRecoveryRefusal(recovery::SaveDirectRecoveryRefusal),
+    CancelProvisionalDirectFinal(recovery::CancelProvisionalDirectFinal),
+    SaveObservedProvisionalRefusal(recovery::SaveObservedProvisionalRefusal),
+    ResumeRefusedDirectConsent(recovery::ResumeRefusedConsent),
+    SaveLostMemberKeys(Box<groups::SaveLostMemberKeys>),
+    SaveLostMemberCandidate(Box<groups::SaveLostMemberCandidate>),
+    ObserveLostMemberOffer(Box<groups::ObservedLostMemberOffer>),
+    SaveLostMemberIssuerStage(Box<groups::SaveLostMemberIssuerStage>),
+    SaveObservedLostMemberWelcome(Box<groups::SaveObservedLostMemberWelcome>),
+    ConfirmLostMemberWelcome(Box<groups::ConfirmLostMemberWelcome>),
+    CommitLostMemberIssuer(Box<groups::CommitLostMemberIssuer>),
+    ActivateLostRoomMember(Box<groups::ActivateLostMember>),
+    AcknowledgeLostMemberActivation(Box<groups::AcknowledgeLostMemberActivation>),
+    ConfirmLostMemberActivationReceipt(Box<groups::ConfirmLostMemberActivationReceipt>),
+    StoreLegacyLocalSeat(Box<groups::StoreLegacyLocalSeat>),
+    StoreLegacyConversion(Box<groups::StoreLegacyConversion>),
+    StoreLegacyConversionVote(Box<groups::StoreLegacyConversionVote>),
+    CancelLegacyConversion(groups::CancelLegacyConversion),
+    FinishLegacyConversion(Box<groups::FinishLegacyRoomConversion>),
+    StoreObservedLegacyConversion(Box<groups::StoreObservedLegacyConversion>),
+    StoreLegacyConversionChoices(Box<groups::StoreLegacyConversionChoices>),
 }
 #[derive(Clone, Serialize)]
 pub enum RelationshipTransition {
@@ -172,6 +285,13 @@ fn account_key() -> Result<Key> {
         contacts::MAX_CONTEXTS as u8,
         Namespace::Account,
         *blake3::hash(b"kg:runtime-contacts:account/v1\0").as_bytes(),
+    )
+}
+fn recovery_catalogue_key() -> Result<Key> {
+    Key::hash(
+        contacts::MAX_CONTEXTS as u8,
+        Namespace::Account,
+        *blake3::hash(b"kg:runtime-contacts:recovered-catalogue/v2\0").as_bytes(),
     )
 }
 impl RuntimeAccountProfile {
@@ -235,6 +355,19 @@ impl RuntimeAccountProfile {
     }
 }
 impl RuntimeRepository {
+    pub fn recovered_catalogue(&self) -> Result<Option<(u64, crate::RecoveryCatalogue)>> {
+        Ok(self.recovered_metadata()?.and_then(|metadata| {
+            metadata.catalogue().cloned().map(|catalogue| (metadata.revision(), catalogue))
+        }))
+    }
+
+    pub fn recovered_metadata(&self) -> Result<Option<crate::ScopedRecoveryCompanion>> {
+        if self.store.root.layout != RootLayout::RuntimeRecovery20 {
+            return Ok(None);
+        }
+        self.read_groups(|work| work.recovered_metadata())
+    }
+
     pub fn scoped_pair_keys(&self, c: u8) -> Result<ScopedPairKeys> {
         self.read_groups(|work| work.scoped_pair_keys(c))
     }
@@ -401,6 +534,14 @@ impl RuntimeRepository {
         self.store.root.context_id(c)?;
         if scoped_contacts::ScopedSlot::from_tag(c).is_some() {
             return self.read_groups(|work| work.scoped_ready(c));
+        }
+        // While only staged, the ordinary Legacy lane is still the predecessor.
+        // Its archive is sealed in the same Work as the local successor install.
+        // An unavailable seal also withholds admission on this frozen lane.
+        if self.store.root.direct_recovery_frozen(c)
+            && self.sealed_legacy_predecessor(c / 2).unwrap_or(true)
+        {
+            return Ok(false);
         }
         Ok(self.store.root.contacts.as_ref().is_none_or(|root| {
             root.directory
@@ -599,6 +740,35 @@ impl<
     V: ReadableTable<&'static [u8], &'static [u8]>,
 > Work<'a, N, V>
 {
+    pub(super) fn recovered_metadata(&mut self) -> Result<Option<crate::ScopedRecoveryCompanion>> {
+        let value: Option<crate::ScopedRecoveryCompanion> = self.get(recovery_catalogue_key()?)?
+            .map(|raw| runtime2::unpack(&Zeroizing::new(raw), RECOVERY_CATALOGUE_BYTES))
+            .transpose()?;
+        let imported = self.root.contacts.as_ref().and_then(|root| root.recovery.as_ref())
+            .is_some_and(|recovery| recovery.imported);
+        if value.is_some() != imported {
+            return Err(Error::Integrity("recovery catalogue layout binding"));
+        }
+        if let Some(metadata) = &value {
+            metadata.validate()?;
+            if metadata.catalogue().is_none() || metadata.revision() > self.scoped_recovery_revision()? {
+                return Err(Error::Integrity("recovery catalogue publication binding"));
+            }
+        }
+        Ok(value)
+    }
+
+    pub(super) fn check_recovered_contact_slot(&mut self, slot: usize) -> Result<()> {
+        if self.root.layout == RootLayout::RuntimeRecovery20
+            && self.recovered_metadata()?.as_ref()
+                .and_then(crate::ScopedRecoveryCompanion::catalogue)
+                .is_some_and(|catalogue| catalogue.contacts().iter().any(|row| usize::from(row.slot) == slot))
+        {
+            return Err(Error::PolicyRejected("contact slot is reserved for recovery"));
+        }
+        Ok(())
+    }
+
     pub(super) fn account_profile(&mut self) -> Result<RuntimeAccountProfile> {
         let raw = self
             .get(account_key()?)?
@@ -817,7 +987,19 @@ impl<
                     && upgrade.token != [0; 32]
             } { Ok(()) } else { Err(Error::Conflict) };
         }
-        if let AccountOperation::InitializeScopedIdentity(upgrade) = op {
+        let scoped_initialization = match op {
+            AccountOperation::InitializeScopedIdentity(upgrade) => Some(upgrade),
+            AccountOperation::InitializeRecoveredScopedIdentity { upgrade, publication } => {
+                if *publication == 0 || *publication == u64::MAX
+                    || !self.account_profile()?.relationships.is_empty()
+                {
+                    return Err(Error::Conflict);
+                }
+                Some(upgrade)
+            }
+            _ => None,
+        };
+        if let Some(upgrade) = scoped_initialization {
             let contacts = self.root.contacts.as_ref().ok_or(Error::UnsupportedRuntimeProfile)?;
             let valid = if retry {
                 self.root.layout.scoped()
@@ -850,12 +1032,131 @@ impl<
                 Err(Error::Conflict)
             };
         }
+        if let AccountOperation::InitializeRecoveryCatalogue { marker, metadata } = op {
+            metadata.validate()?;
+            if metadata.catalogue().is_none() {
+                return Err(Error::Conflict);
+            }
+            if retry {
+                return if self.recovered_metadata()?.as_ref() == Some(metadata.as_ref())
+                    && self.root.contacts.as_ref().and_then(|root| root.recovery.as_ref())
+                        .is_some_and(|root| root.imported && &root.upgrade == marker)
+                {
+                    Ok(())
+                } else {
+                    Err(Error::Conflict)
+                };
+            }
+            return if self.root.layout == RootLayout::RuntimeNotifications19
+                && self.recovered_metadata()?.is_none()
+                && self.root.context_count() == 0
+                && self.scoped_recovery_revision()? == metadata.revision()
+                && marker.source_generation == self.root.generation
+                && marker.source_digest == *blake3::hash(&self.root.encode()).as_bytes()
+                && marker.token != [0; 32]
+            {
+                Ok(())
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        if let AccountOperation::InitializeRecoveryContinuity(marker) = op {
+            self.account_profile()?;
+            let valid = if retry {
+                self.root.contacts.as_ref().and_then(|root| root.recovery.as_ref())
+                    .is_some_and(|root| !root.imported && &root.upgrade == marker)
+            } else {
+                self.root.layout == RootLayout::RuntimeNotifications19
+                    && marker.source_generation == self.root.generation
+                    && marker.source_digest == *blake3::hash(&self.root.encode()).as_bytes()
+                    && marker.token != [0; 32]
+            };
+            return if valid { Ok(()) } else { Err(Error::Conflict) };
+        }
         if retry {
             return Ok(());
         }
         match op {
             AccountOperation::InitializeAttachments(_) | AccountOperation::InitializeScopedIdentity(_)
+            | AccountOperation::InitializeRecoveredScopedIdentity { .. }
+            | AccountOperation::InitializeRecoveryCatalogue { .. }
+            | AccountOperation::InitializeRecoveryContinuity(_)
             | AccountOperation::InitializeReading(_) | AccountOperation::InitializeReplies(_) | AccountOperation::InitializeReactions(_) | AccountOperation::InitializeForwarding(_) | AccountOperation::InitializeNotifications(_) => Err(Error::Conflict),
+            AccountOperation::RecoverySettings(update) => self.check_recovery_settings(update),
+            AccountOperation::SaveRoomPolicyChoice(choice) => self.check_room_policy_choice(choice).map(|_| ()),
+            AccountOperation::SaveRoomRecoveryPolicy(policy) => self.check_save_room_recovery_policy(policy),
+            AccountOperation::StageRoomCreator(op) => self.check_room_holder_stage(op).map(|_| ()),
+            AccountOperation::SaveLiveRoomRoute(op) => self.check_save_live_room_route(op).map(|_| ()),
+            AccountOperation::SaveRoomLocalDirection(op) => self.check_save_room_local_direction(op),
+            AccountOperation::SaveRoomPolicyProgress(op) => self.check_save_room_policy_progress(op).map(|_| ()),
+            AccountOperation::SaveRoomIntroductionPair(op) => self.check_save_room_introduction_pair(op),
+            AccountOperation::SaveRoomIntroductionPlan(op) => self.check_save_room_introduction_plan(op),
+            AccountOperation::SaveRoomCandidateKeys(op) => self.check_save_room_candidate_keys(op).map(|_| ()),
+            AccountOperation::SaveLostMemberKeys(op) => self.check_save_lost_member_keys(op).map(|_| ()),
+            AccountOperation::SaveLostMemberCandidate(op) => self.check_save_lost_member_candidate(op).map(|_| ()),
+            AccountOperation::ObserveLostMemberOffer(op) => self.check_save_lost_member_offer(op).map(|_| ()),
+            AccountOperation::SaveLostMemberIssuerStage(op) => self.check_save_lost_member_issuer(op).map(|_| ()),
+            AccountOperation::SaveObservedLostMemberWelcome(op) => self.check_save_lost_member_welcome(op).map(|_| ()),
+            AccountOperation::ConfirmLostMemberWelcome(op) => self.check_confirm_lost_member_welcome(op).map(|_| ()),
+            AccountOperation::CommitLostMemberIssuer(op) => self.check_commit_lost_member_issuer(op),
+            AccountOperation::ActivateLostRoomMember(op) => self.check_activate_lost_member(op),
+            AccountOperation::AcknowledgeLostMemberActivation(op) => self.check_ack_lost_member_result(op).map(|_| ()),
+            AccountOperation::ConfirmLostMemberActivationReceipt(op) => self.check_member_activation_notice(op).map(|_| ()),
+            AccountOperation::StoreObservedLegacyConversion(op) => self.check_store_observed_legacy_conversion(op).map(|_| ()),
+            AccountOperation::StoreLegacyConversionChoices(op) => self.check_store_legacy_conversion_choices(op).map(|_| ()),
+            AccountOperation::StoreLegacyLocalSeat(op) => self.check_store_legacy_local_seat(op).map(|_| ()),
+            AccountOperation::StoreLegacyConversion(op) => self.check_store_legacy_conversion(op).map(|_| ()),
+            AccountOperation::StoreLegacyConversionVote(op) => self.check_store_legacy_conversion_vote(op).map(|_| ()),
+            AccountOperation::CancelLegacyConversion(op) => self.check_cancel_legacy_conversion(op),
+            AccountOperation::FinishLegacyConversion(op) => self.check_finish_legacy_conversion(op),
+            AccountOperation::SaveRoomCandidateIntent(op) => self.check_save_room_candidate_intent(op).map(|_| ()),
+            AccountOperation::SaveRoomHolderDirection(op) => self.check_save_holder_direction(op).map(|_| ()),
+            AccountOperation::SaveRoomCreatorOffer(op) => self.check_save_room_creator_offer(op).map(|_| ()),
+            AccountOperation::SaveRoomHolderConfirmation(op) => self.check_save_holder_confirmation(op).map(|_| ()),
+            AccountOperation::SaveRoomHolderStageChoice(op) => self.check_save_holder_stage_choice(op).map(|_| ()),
+            AccountOperation::SaveRoomCandidateRenewal(op) => self.check_save_candidate_renewal(op),
+            AccountOperation::SaveRoomObservedStage(op) => self.check_save_candidate_stage(op).map(|_| ()),
+            AccountOperation::SaveRoomCandidateConfirmation(op) => self.check_save_candidate_confirmation(op).map(|_| ()),
+            AccountOperation::ActivateRoomCreator(op) => self.check_activate_creator_candidate(op).map(|_| ()),
+            AccountOperation::SaveRoomObservedReader(op) => self.check_save_observed_reader(op).map(|_| ()),
+            AccountOperation::SaveRoomCut(op) => self.check_save_room_cut_progress(op),
+            AccountOperation::ApplyContinuingRoomReader(op) => self.check_apply_continuing_reader(op).map(|_| ()),
+            AccountOperation::ApplyResumedRoomReader(op) => self.check_apply_resumed_reader(op),
+            AccountOperation::SaveRoomResumeReader(op) => self.check_save_reader_resume_candidate(op).map(|_| ()),
+            AccountOperation::SaveObservedRoomResumeOffer(op) => self.check_save_observed_resume_offer(op).map(|_| ()),
+            AccountOperation::SaveRoomResumeHolderVote(op) => self.check_save_resume_holder_vote(op).map(|_| ()),
+            AccountOperation::SaveRoomResumePublisherStage(op) => self.check_save_resume_publisher_stage(op).map(|_| ()),
+            AccountOperation::SaveObservedRoomResumeReaderStage(op) => self.check_save_observed_reader_resume_stage(op).map(|_| ()),
+            AccountOperation::SaveRoomResumeReaderVote(op) => self.check_save_resume_reader_vote(op).map(|_| ()),
+            AccountOperation::CommitResumedReaderAtPublisher(op) => self.check_commit_resume_publisher(op).map(|_| ()),
+            AccountOperation::ApplyResumedReaderAtHolder(op) => self.check_apply_holder_resume(op).map(|_| ()),
+            AccountOperation::UpdateRoomResumeBroker(op) => self.check_update_resume_broker(op).map(|_| ()),
+            AccountOperation::SaveObservedRoomResumeCheckpoints(op) => self.check_save_observed_resume_checkpoints(op).map(|_| ()),
+            AccountOperation::ReplaceRoomCreator(op) => self.check_replace_room_creator(op).map(|_| ()),
+            AccountOperation::CommitDirectRecovery(op) => self.check_recovery_local_commit(op),
+            AccountOperation::RecordDirectRecoveryPeerCommit(op) => self.check_recovery_peer_commit(op).map(|_| ()),
+            AccountOperation::SaveDirectRecoveryRefusal(op) => self.check_direct_recovery_refusal(op),
+            AccountOperation::CancelProvisionalDirectFinal(op) => self.check_cancel_provisional_direct_final(op),
+            AccountOperation::SaveObservedProvisionalRefusal(op) => self.check_save_provisional_refusal(op),
+            AccountOperation::ResumeRefusedDirectConsent(op) => self.check_resume_refused_consent(op),
+            AccountOperation::ReserveRecoveryRoute(reserve) => self.check_route_reserve(reserve),
+            AccountOperation::SaveDirectRecoveryStage(stage) => {
+                self.check_direct_recovery_stage(stage).map(|_| ())
+            }
+            AccountOperation::RecordDirectRecoveryPeerPrepared(peer) => {
+                self.check_direct_recovery_peer_prepared(peer).map(|_| ())
+            }
+            AccountOperation::SaveDirectRecoveryPreparation { ready, wall } => self.check_save_direct_preparation(ready, *wall),
+            AccountOperation::RecoveryPreparationPermission(edit) => self.check_preparation_permission(edit),
+            AccountOperation::StartLocalRecoveryProposal(proposal) => self.check_save_local_proposal(proposal).map(|_| ()),
+            AccountOperation::StoreRecoveryPeerCandidate(proposal) => self.check_peer_candidate(proposal).map(|_| ()),
+            AccountOperation::EditDirectRecoveryReview(review) => self.check_recovery_review(review).map(|_| ()),
+            AccountOperation::SaveDirectNativeCheckpoint(save) => self.check_native_checkpoint(save).map(|_| ()),
+            AccountOperation::PromoteDirectNative(work) => self.check_promote_direct_native(work),
+            AccountOperation::SaveDirectRecoveryPreparationProgress(edit) => self.check_save_preparation_progress(edit),
+            AccountOperation::SelectDirectRecovery(selection) => self.select_recovery_cutover(selection).map(|_| ()),
+            AccountOperation::ConfirmDirectRecovery(edit) => self.edit_recovery_consent(edit).map(|_| ()),
+            AccountOperation::RenewStagedDirectRecovery(edit) => self.check_renew_staged_consent(edit),
             AccountOperation::NotificationPreferences(_) if self.root.layout.notifications() => Ok(()),
             AccountOperation::NotificationPreferences(_) => Err(Error::UnsupportedRuntimeProfile),
             AccountOperation::Reading(mark) => self.reading_validate(mark),
@@ -1075,6 +1376,7 @@ impl<
                         Err(Error::Conflict)
                     };
                 }
+                self.check_recovered_contact_slot(p.directory.relationships.len())?;
                 let mut next = p.directory;
                 next.append(relationship.clone())?;
                 if let Some(scoped) = self.root.contacts.as_ref().and_then(|root| root.scoped.as_ref()) {
@@ -1163,6 +1465,14 @@ impl<
             }
         }
     }
+    fn initialize_scoped_layout(&mut self, upgrade: groups::GroupsUpgrade, revision: u64) -> Result<()> {
+        let contacts = self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?;
+        contacts.scoped_upgrade = Some(upgrade);
+        contacts.scoped = Some(Box::new(super::scoped_contacts::ScopedDirectory::empty_at_revision(revision)));
+        self.root.layout = RootLayout::RuntimeScoped14;
+        self.refresh_crypto()
+    }
+
     pub(super) fn account_apply(&mut self, op: AccountOperation) -> Result<()> {
         match op {
             AccountOperation::InitializeAttachments(upgrade) => {
@@ -1223,13 +1533,100 @@ impl<
                 self.root.layout = RootLayout::RuntimeForwarding18;
                 self.initialize_forward_slot()
             }
-            AccountOperation::InitializeScopedIdentity(upgrade) => {
-                let contacts = self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?;
-                contacts.scoped_upgrade = Some(upgrade);
-                contacts.scoped = Some(Box::default());
-                self.root.layout = RootLayout::RuntimeScoped14;
-                self.refresh_crypto()
+            AccountOperation::InitializeScopedIdentity(upgrade) => self.initialize_scoped_layout(upgrade, 1),
+            AccountOperation::InitializeRecoveredScopedIdentity { upgrade, publication } => {
+                self.initialize_scoped_layout(upgrade, publication)
             }
+            AccountOperation::InitializeRecoveryCatalogue { marker, metadata } => {
+                let raw = Zeroizing::new(runtime2::packed(&metadata, RECOVERY_CATALOGUE_BYTES)?);
+                self.put(
+                    recovery_catalogue_key()?,
+                    &raw,
+                    (RECOVERY_CATALOGUE_BYTES - raw.len()) as u64,
+                    true,
+                )?;
+                self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?
+                    .recovery = Some(recovery_root::RecoveryRoot::new(marker, true));
+                self.root.layout = RootLayout::RuntimeRecovery20;
+                Ok(())
+            }
+            AccountOperation::InitializeRecoveryContinuity(marker) => {
+                self.root.contacts.as_mut().ok_or(Error::UnsupportedRuntimeProfile)?
+                    .recovery = Some(recovery_root::RecoveryRoot::new(marker, false));
+                self.root.layout = RootLayout::RuntimeRecovery20;
+                Ok(())
+            }
+            AccountOperation::RecoverySettings(update) => self.apply_recovery_settings(&update),
+            AccountOperation::SaveRoomPolicyChoice(choice) => self.save_room_policy_choice(&choice),
+            AccountOperation::SaveRoomRecoveryPolicy(policy) => self.apply_save_room_recovery_policy(&policy),
+            AccountOperation::StageRoomCreator(op) => self.save_room_holder_stage(&op),
+            AccountOperation::SaveLiveRoomRoute(op) => self.save_live_room_route(&op),
+            AccountOperation::SaveRoomLocalDirection(op) => self.apply_save_room_local_direction(&op),
+            AccountOperation::SaveRoomPolicyProgress(op) => self.apply_save_room_policy_progress(&op),
+            AccountOperation::SaveRoomIntroductionPair(op) => self.save_room_introduction_pair(&op),
+            AccountOperation::SaveRoomIntroductionPlan(op) => self.save_room_introduction_plan(&op),
+            AccountOperation::SaveRoomCandidateKeys(op) => self.save_room_candidate_keys(&op),
+            AccountOperation::SaveLostMemberKeys(op) => self.save_lost_member_keys(&op),
+            AccountOperation::SaveLostMemberCandidate(op) => self.save_lost_member_candidate(&op),
+            AccountOperation::ObserveLostMemberOffer(op) => self.save_lost_member_offer(&op),
+            AccountOperation::SaveLostMemberIssuerStage(op) => self.save_lost_member_issuer(&op),
+            AccountOperation::SaveObservedLostMemberWelcome(op) => self.save_lost_member_welcome(&op),
+            AccountOperation::ConfirmLostMemberWelcome(op) => self.confirm_lost_member_welcome(&op),
+            AccountOperation::CommitLostMemberIssuer(op) => self.commit_lost_member_issuer(*op),
+            AccountOperation::ActivateLostRoomMember(op) => self.activate_lost_member(*op),
+            AccountOperation::AcknowledgeLostMemberActivation(op) => self.ack_lost_member_result(&op),
+            AccountOperation::ConfirmLostMemberActivationReceipt(op) => self.apply_member_activation_notice(&op),
+            AccountOperation::StoreObservedLegacyConversion(op) => self.store_observed_legacy_conversion(&op),
+            AccountOperation::StoreLegacyConversionChoices(op) => self.store_legacy_conversion_choices(&op),
+            AccountOperation::StoreLegacyLocalSeat(op) => self.store_legacy_local_seat(&op),
+            AccountOperation::StoreLegacyConversion(op) => self.store_legacy_conversion(&op),
+            AccountOperation::StoreLegacyConversionVote(op) => self.store_legacy_conversion_vote(&op),
+            AccountOperation::CancelLegacyConversion(op) => self.cancel_legacy_conversion(&op),
+            AccountOperation::FinishLegacyConversion(op) => self.finish_legacy_conversion(*op),
+            AccountOperation::SaveRoomCandidateIntent(op) => self.save_room_candidate_intent(&op),
+            AccountOperation::SaveRoomHolderDirection(op) => self.save_holder_direction(&op),
+            AccountOperation::SaveRoomCreatorOffer(op) => self.save_room_creator_offer(&op),
+            AccountOperation::SaveRoomHolderConfirmation(op) => self.save_holder_confirmation(&op),
+            AccountOperation::SaveRoomHolderStageChoice(op) => self.save_holder_stage_choice(&op),
+            AccountOperation::SaveRoomCandidateRenewal(op) => self.save_candidate_renewal(&op),
+            AccountOperation::SaveRoomObservedStage(op) => self.save_candidate_stage(&op),
+            AccountOperation::SaveRoomCandidateConfirmation(op) => self.apply_save_candidate_confirmation(&op),
+            AccountOperation::ActivateRoomCreator(op) => self.apply_activate_creator_candidate(*op),
+            AccountOperation::SaveRoomObservedReader(op) => self.save_observed_reader(&op),
+            AccountOperation::SaveRoomCut(op) => self.save_room_cut_progress(&op),
+            AccountOperation::ApplyContinuingRoomReader(op) => self.apply_continuing_reader(*op),
+            AccountOperation::ApplyResumedRoomReader(op) => self.apply_resumed_reader(*op),
+            AccountOperation::SaveRoomResumeReader(op) => self.save_reader_resume_candidate(&op),
+            AccountOperation::SaveObservedRoomResumeOffer(op) => self.save_observed_resume_offer(&op),
+            AccountOperation::SaveRoomResumeHolderVote(op) => self.save_resume_holder_vote(&op),
+            AccountOperation::SaveRoomResumePublisherStage(op) => self.save_resume_publisher_stage(&op),
+            AccountOperation::SaveObservedRoomResumeReaderStage(op) => self.save_observed_reader_resume_stage(&op),
+            AccountOperation::SaveRoomResumeReaderVote(op) => self.save_resume_reader_vote(&op),
+            AccountOperation::CommitResumedReaderAtPublisher(op) => self.commit_resume_publisher(*op),
+            AccountOperation::ApplyResumedReaderAtHolder(op) => self.apply_holder_resume(*op),
+            AccountOperation::UpdateRoomResumeBroker(op) => self.update_resume_broker(&op),
+            AccountOperation::SaveObservedRoomResumeCheckpoints(op) => self.save_observed_resume_checkpoints(&op),
+            AccountOperation::ReplaceRoomCreator(op) => self.apply_replace_room_creator(*op),
+            AccountOperation::CommitDirectRecovery(op) => self.apply_recovery_local_commit(&op),
+            AccountOperation::RecordDirectRecoveryPeerCommit(op) => self.apply_recovery_peer_commit(&op),
+            AccountOperation::SaveDirectRecoveryRefusal(op) => self.apply_direct_recovery_refusal(&op),
+            AccountOperation::CancelProvisionalDirectFinal(op) => self.cancel_provisional_direct_final(&op),
+            AccountOperation::SaveObservedProvisionalRefusal(op) => self.save_provisional_refusal(&op),
+            AccountOperation::ResumeRefusedDirectConsent(op) => self.apply_resume_refused_consent(&op),
+            AccountOperation::ReserveRecoveryRoute(reserve) => self.apply_route_reserve(&reserve),
+            AccountOperation::SaveDirectRecoveryStage(stage) => self.apply_direct_recovery_stage(&stage),
+            AccountOperation::RecordDirectRecoveryPeerPrepared(peer) => self.apply_direct_recovery_peer_prepared(&peer),
+            AccountOperation::SaveDirectRecoveryPreparation { ready, wall } => self.save_direct_preparation(&ready, wall),
+            AccountOperation::RecoveryPreparationPermission(edit) => self.save_preparation_permission(&edit),
+            AccountOperation::StartLocalRecoveryProposal(proposal) => self.save_local_proposal(&proposal),
+            AccountOperation::StoreRecoveryPeerCandidate(proposal) => self.store_peer_candidate(&proposal),
+            AccountOperation::EditDirectRecoveryReview(review) => self.apply_recovery_review(&review),
+            AccountOperation::SaveDirectNativeCheckpoint(save) => self.save_native_checkpoint(&save),
+            AccountOperation::PromoteDirectNative(work) => self.apply_promote_direct_native(&work),
+            AccountOperation::SaveDirectRecoveryPreparationProgress(edit) => self.apply_save_preparation_progress(&edit),
+            AccountOperation::SelectDirectRecovery(selection) => self.apply_select_recovery_cutover(&selection),
+            AccountOperation::ConfirmDirectRecovery(edit) => self.apply_recovery_consent(&edit),
+            AccountOperation::RenewStagedDirectRecovery(edit) => self.apply_renew_staged_consent(&edit),
             AccountOperation::PrepareScopedPair(candidate, keys) => self.apply_scoped_prepare(&candidate, &keys),
             AccountOperation::RecordScopedCutover { slot, decision, .. } => self.apply_scoped_decision(slot, &decision),
             AccountOperation::InstallScopedPair(install) => self.apply_scoped_install(*install),

@@ -241,6 +241,7 @@ impl AccountDesktopApp {
             && !self.help_open
             && !self.decision_open
             && !self.details_open
+            && !self.archive.open()
             && !self.scope_recovery_open
             && !self.scope_invite_open
             && self.file_picker.is_none()

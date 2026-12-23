@@ -39,6 +39,8 @@ pub struct GroupCard {
     #[serde(default)]
     pub channel_expired: u32,
     #[serde(default)]
+    pub recovery_gap: bool,
+    #[serde(default)]
     pub channel_window_exhausted: bool,
     pub members: Vec<GroupMember>,
     pub invitation: Option<GroupInvitation>,
@@ -285,6 +287,7 @@ fn closed_channel_personal_forward_rejects_stale_displayed_target() -> Result<()
             choice: old.clone(),
             installed: true,
             history_ready: true,
+            history_segment: 0,
             queue_ready: true,
             has_history: false,
             permission_current: true,

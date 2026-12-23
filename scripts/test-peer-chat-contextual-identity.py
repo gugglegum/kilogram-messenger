@@ -790,6 +790,11 @@ def scope_load(a, b, c, d, group, channel, evidence, before_sample=None, *,
     for room, _, sent in loads:
         groups.open_group(b, room)
         incoming = files.matching(b, room, sent, "available")
+        # The reading toolbar can move or rebind Download when it arrives.
+        # Wait for the selected room's ordinary reading projection first.
+        b.wait(lambda view: view["group_selection"] == room and not view["reading"]["pending"]
+               and bytes(((view["reading"]["selected"] or {}).get("target") or {}).get("Room", [])).hex() == room,
+               30)
         files.download(b, incoming)
         copies.append(files.matching(b, room, sent, "downloading")["file"]["object"])
     room_text = []

@@ -355,6 +355,10 @@ impl AccountDesktopApp {
             }
             self.search_header(ui, search_button);
             self.conversation_files_header(ui, files_button);
+            if card.recovery_gap {
+                let gap = ui.label("Некоторые публикации перед восстановлением могли не дойти.");
+                qualify_widget!(self, "room-recovery-gap", gap);
+            }
             if card.channel_expired > 0 {
                 ui.label(format!("Пропущено публикаций по сроку доставки · {}", card.channel_expired));
             }

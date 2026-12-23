@@ -1053,7 +1053,7 @@ fn fixture_invite(
         group::INVITE,
         group::Invitation {
             id: offer_id,
-            genesis: inviting.apply.record.genesis.clone(),
+            genesis: inviting.apply.record.opening()?.clone(),
             head,
             target: bob,
             audience: group::Limited::new(vec![alice, bob])?,
@@ -3084,3 +3084,5 @@ fn prior_head_reader_reactions(
     }
     Ok(())
 }
+
+mod legacy_conversion_tests;

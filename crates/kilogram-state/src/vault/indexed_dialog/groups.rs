@@ -6,7 +6,45 @@ use std::collections::BTreeSet;
 use zeroize::Zeroize;
 
 mod channels;
-pub use channels::{ChannelApply, ChannelEpoch, ChannelState, ChannelWindows};
+mod creator;
+mod mode;
+mod origin;
+mod origin_codec;
+mod recovery_opening;
+pub use origin::RoomOrigin;
+mod legacy_conversion;
+pub use legacy_conversion::{ConversionTurn, LegacyRoomConversion, LocalConversionStage, StoreLegacyConversion, LegacyConversionVote, StoreLegacyConversionVote,
+    CancelLegacyConversion, FinishLegacyRoomConversion, LegacyConversionChoices,
+    LegacyConversionNotice, LegacyConversionResult, ObservedLegacyConversion,
+    StoreLegacyConversionChoices, StoreObservedLegacyConversion};
+pub(super) use legacy_conversion::PREPARE_LIMIT as LEGACY_CONVERSION_PREPARE_LIMIT;
+pub(super) use legacy_conversion::{STORE_LIMIT as LEGACY_CONVERSION_STORE_LIMIT, FINISH_LIMIT as LEGACY_CONVERSION_FINISH_LIMIT};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoomMutation {
+    Ordinary,
+    RecoveryReplacement,
+    LegacyConversion,
+}
+mod recovery;
+pub use recovery::{LostMemberCandidateState, SaveLostMemberCandidate, ObservedLostMemberOffer};
+pub(in crate::vault::indexed_dialog) use recovery::LOST_MEMBER_OPERATION_LIMIT;
+pub use recovery::{RoomPolicyChoice, SaveRoomPolicyChoice, CandidateRenewal, CandidateRenewalAction, SaveCandidateRenewal, SaveHolderStageChoice, ApplyResumedReader, ResumeBoundary, ReaderResumeCandidate, SaveReaderResumeCandidate, ObservedResumeOffer, ObservedReaderResumeStage, PublisherResumeStage, SaveObservedResumeOffer, SaveResumeHolderVote, SaveResumePublisherStage, SaveObservedReaderResumeStage, SaveResumeReaderVote, ReaderResumeBroker, ReaderResumeBrokerEffect, UpdateReaderResumeBroker, SaveObservedResumeCheckpoints, CommittedReaderAtPublisher, CommitReaderResumeAtPublisher, HolderResumeReceipt, ApplyReaderResumeAtHolder};
+pub(super) use recovery::{CANDIDATE_KEY_OPERATION_LIMIT, RESUME_READER_OPERATION_LIMIT, RESUME_STAGE_OPERATION_LIMIT, RESUME_BROKER_OPERATION_LIMIT};
+pub use recovery::{ActiveCreatorContinuation, RoomCutProgress, SaveRoomCutProgress, ApplyContinuingReader, ReaderBoundary, ReaderEvidence, ReaderGap, SaveObservedReaderDecision, ActivateCreatorCandidate, CandidateConfirmation, ReadyHolderCommit,
+    SaveCandidateConfirmation, SaveHolderConfirmation, SaveObservedCandidateStage, ActiveRoomRoute, CandidateIntent, CandidateKeys, CandidateProposal, ObservedCreatorOffer,
+    SaveCandidateIntent, SaveHolderDirection, SaveObservedCreatorOffer, SaveRoomCandidateKeys,
+    SelectedHolderDirection, LiveRoomRoute, ReadyRoomDirections, RoomIntroductionPlan, SaveRoomIntroductionPlan, RoomIntroductionPair, RoomPolicyProgress, SaveRoomIntroductionPair, SaveRoomPolicyProgress, RoomLocalDirection, SaveRoomLocalDirection, RecoveryPolicyProof, ReplaceCreator, SaveLiveRoomRoute, SavePolicy as SaveRecoveryPolicy, RoomHolderStage, StoreRoomHolderStage};
+pub(super) use recovery::{LOST_MEMBER_KEY_OPERATION_LIMIT, ROOM_RECOVERY_STAGE_OP_LIMIT, LOST_MEMBER_STAGE_OPERATION_LIMIT};
+pub use recovery::{LostMemberIssuerStage, LostMemberIssuerDirection, SaveLostMemberIssuerStage,
+    SaveObservedLostMemberWelcome, ObservedLostMemberWelcome, ConfirmedLostMemberWelcome, ConfirmLostMemberWelcome};
+pub(super) use recovery::{LOST_MEMBER_CONFIRM_OPERATION_LIMIT, LOST_MEMBER_COMMIT_OPERATION_LIMIT, LOST_MEMBER_ACTIVATE_OPERATION_LIMIT};
+pub use recovery::{CommitLostMemberIssuer, CommittedLostMember, ActivateLostMember, ActiveLostMember,
+    AcknowledgeLostMemberActivation, ConfirmLostMemberActivationReceipt};
+pub use recovery::{LostMemberKeys, SaveLostMemberKeys, LegacyLocalSeat, StoreLegacyLocalSeat};
+pub(super) use recovery::LEGACY_LOCAL_SEAT_OPERATION_LIMIT;
+pub use creator::{CreatorHistory, Replacement as CreatorReplacement};
+pub use channels::{ChannelApply, ChannelEpoch, ChannelState, ChannelWindows, RecoveryPrefix};
 
 pub const GROUP_QUOTA: u64 = 160 * 1024 * 1024;
 pub const RECORD_LIMIT: usize = 4;
@@ -97,8 +135,10 @@ pub struct Position {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Record {
-    pub genesis: group::Signed<group::Genesis>,
+pub struct RecordData<T> {
+    pub origin: T,
+    #[serde(skip)]
+    pub creator_history: CreatorHistory,
     pub revision: u64,
     pub head: group::Head,
     pub roster: group::Roster,
@@ -116,14 +156,23 @@ pub struct Record {
     pub unconfirmed: u32,
 }
 
+pub type Record = RecordData<RoomOrigin>;
+
 impl Record {
+    pub fn creator(&self) -> group::Peer {
+        self.creator_history.latest(self.origin.first_known_creator())
+    }
+
+    pub fn creator_at(&self, head: group::Head) -> group::Peer {
+        self.creator_history.at(self.origin.first_known_creator(), head)
+    }
+
     pub fn id(&self) -> Id {
-        self.genesis.data.group
+        self.origin.room()
     }
 
     pub fn kind(&self) -> Result<kilogram_protocol::channels_v1::Kind> {
-        kilogram_protocol::channels_v1::Kind::from_genesis(&self.genesis)
-            .map_err(|_| Error::Integrity("group genesis"))
+        self.origin.kind()
     }
 
     pub fn can_archive(&self) -> bool {
@@ -136,7 +185,10 @@ impl Record {
 
     fn validate(&self) -> Result<()> {
         let group = self.id();
-        let title = &self.genesis.data.title;
+        let title = self.origin.display_title();
+        self.origin.check(self.head)?;
+        self.creator_history.check(self.origin.first_known_creator(), self.head)?;
+        if let Some(mode) = &self.creator_history.1 { mode.check(self)?; }
         if group == [0; 32]
             || self.revision == 0
             || self.head.id == [0; 32]
@@ -172,7 +224,7 @@ impl Record {
             || self
                 .pending
                 .as_ref()
-                .is_some_and(|p| p.offer.data.genesis != self.genesis)
+                .is_some_and(|p| self.opening().ok() != Some(&p.offer.data.genesis))
             || self.events.windows(2).any(|pair| pair[0] >= pair[1])
         {
             return Err(Error::Integrity("group catalogue scope"));
@@ -185,14 +237,14 @@ impl Record {
                 || !self
                     .roster
                     .iter()
-                    .any(|member| member.data.peer == self.genesis.data.creator))
+                    .any(|member| member.data.peer == self.creator()))
         {
             return Err(Error::Integrity("active group roster"));
         }
         let kind = self.kind()?;
         if kind == kilogram_protocol::channels_v1::Kind::Channel {
             for leaf in self.roster.iter().chain(self.local.iter()) {
-                kind.check_leaf(group, self.genesis.data.creator, leaf)
+                kind.check_leaf(group, self.creator(), leaf)
                     .map_err(|_| Error::Integrity("channel roster signature"))?;
             }
         }
@@ -759,7 +811,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
     pub(super) fn group_record(&mut self, id: Id) -> Result<Option<Record>> {
         self.get(key(Namespace::GroupCatalogue, id)?)?
             .map(|bytes| {
-                let record: Record = decode(&bytes)?;
+                let record = creator::decode_record(&bytes)?;
                 if record.id() != id {
                     return Err(Error::Integrity("group record key"));
                 }
@@ -897,7 +949,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             .ok_or(Error::Bound("group revision"))?;
         self.put(
             key(Namespace::GroupCatalogue, id)?,
-            &encode(&record)?,
+            &creator::encode_record(&record)?,
             0,
             true,
         )
@@ -971,9 +1023,19 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
     }
 
     pub(super) fn group_check(&mut self, operation: &Apply) -> Result<()> {
+        self.group_check_with_creator_replacement(operation, false)
+    }
+
+    fn group_check_with_creator_replacement(&mut self, operation: &Apply, replacement: bool) -> Result<()> {
+        let authority = if replacement { RoomMutation::RecoveryReplacement } else { RoomMutation::Ordinary };
+        self.group_check_with_authority(operation, authority)
+    }
+
+    fn group_check_with_authority(&mut self, operation: &Apply, authority: RoomMutation) -> Result<()> {
         if !self.root.layout.supports_groups() {
             return Err(Error::UnsupportedRuntimeProfile);
         }
+        let replacement = authority != RoomMutation::Ordinary;
         let record = &operation.record;
         if !self.root.layout.supports_group_files() && operation.history.iter()
             .any(|row| matches!(&row.event, Application::File(_)))
@@ -982,6 +1044,37 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         }
         record.validate()?;
         let prior = self.group_record(record.id())?;
+        if authority != RoomMutation::LegacyConversion {
+            if self.root.layout == RootLayout::RuntimeRecovery20
+                && (self.read_legacy_conversion(record.id())?.is_some() || self.read_legacy_conversion_vote(record.id())?.is_some())
+            {
+                return Err(Error::PolicyRejected("approved room conversion needs reconciliation"));
+            }
+            if let Some(old) = &prior
+                && old.current_scoped()? != record.current_scoped()?
+            {
+                return Err(Error::PolicyRejected("room mode requires exact conversion"));
+            }
+        }
+        if !replacement && self.root.layout == RootLayout::RuntimeRecovery20
+            && let Some(previous) = &prior
+            && previous.phase == Phase::Active && record.phase == Phase::Active && record.head != previous.head
+            && self.lost_member_issuer_stage(record.id())?.is_some_and(|stage| stage.staged.issuer_stage.data.parent == previous.head)
+        {
+            return Err(Error::PolicyRejected("room member return is staged"));
+        }
+        if !replacement && matches!(&operation.secrets, SecretChange::Replace(_))
+            && let Some(previous) = &prior
+            && previous.phase == Phase::Active && record.phase == Phase::Active
+            && record.head == previous.head && self.room_provider_fenced(record.id(), previous.head)?
+        {
+            return Err(Error::PolicyRejected("room replacement already staged"));
+        }
+        if !replacement && prior.as_ref().map(|old| &old.creator_history)
+            .unwrap_or(&CreatorHistory::default()) != &record.creator_history
+        {
+            return Err(Error::PolicyRejected("effective creator requires room recovery authorization"));
+        }
         if record.phase == Phase::Retiring
             || prior
                 .as_ref()
@@ -999,7 +1092,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                     .checked_add(1)
                     .ok_or(Error::Bound("group revision"))?
             || prior.as_ref().is_some_and(|old| {
-                old.genesis != record.genesis || old.head.epoch > record.head.epoch
+                old.origin != record.origin || old.head.epoch > record.head.epoch
             })
         {
             return Err(Error::StaleGeneration);
@@ -1011,9 +1104,12 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         }
         if matches!(record.phase, Phase::Left | Phase::Removed | Phase::Closed) {
             let scoped = self.root.layout.scoped()
-                && Kind::genesis_mode(&record.genesis).map_err(|_| Error::Integrity("scope genesis"))?.1;
+                && record.current_scoped()?;
+            let recovered = self.root.layout == RootLayout::RuntimeRecovery20;
             let terminal_identity = |bytes: &[u8]| scoped
-                && bytes.starts_with(group::scoped::TERMINAL_IDENTITY_PREFIX);
+                && (bytes.starts_with(group::scoped::TERMINAL_IDENTITY_PREFIX)
+                    || recovered
+                        && bytes.starts_with(group::scoped::RECOVERED_TERMINAL_IDENTITY_PREFIX));
             match operation.secrets {
                 SecretChange::Remove => (),
                 SecretChange::Keep if self.get(key(Namespace::GroupSecrets, record.id())?)?
@@ -1031,47 +1127,72 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             return Err(Error::Bound("group changed row count"));
         }
         let index = self.group_ids()?;
-        if prior.is_none() && index.len() >= RECORD_LIMIT {
-            return Err(Error::Quota);
-        }
         use kilogram_protocol::channels_v1::Kind;
         let kind = record.kind()?;
         if kind == Kind::Channel && !self.root.layout.supports_channels() {
             return Err(Error::UnsupportedRuntimeProfile);
         }
-        let mut active = usize::from(matches!(record.phase, Phase::Active | Phase::Joining));
+        let is_active = |phase| matches!(phase, Phase::Active | Phase::Joining);
+        let adding_active = is_active(record.phase) && prior.as_ref().is_none_or(|old| !is_active(old.phase));
+        let mut reserved_rooms = 0;
+        let mut reserved_channels = 0;
+        if self.root.layout == RootLayout::RuntimeRecovery20 && (prior.is_none() || adding_active)
+            && let Some(metadata) = self.recovered_metadata()?
+            && let Some(catalogue) = metadata.catalogue()
+        {
+            for room in catalogue.rooms().iter().filter(|room| {
+                catalogue.prepared_rooms().iter().any(|prepared| prepared.room() == room.room)
+            }) {
+                if index.contains(&room.room) || self.get(retired_key(room.room)?)?.is_some() {
+                    continue;
+                }
+                if room.room == record.id() {
+                    if !replacement {
+                        return Err(Error::PolicyRejected("room slot is reserved for recovery"));
+                    }
+                    continue;
+                }
+                reserved_rooms += 1;
+                reserved_channels += usize::from(room.channel);
+            }
+        }
+        if prior.is_none() && index.len() + reserved_rooms >= RECORD_LIMIT {
+            return Err(Error::Quota);
+        }
+        let mut active = usize::from(is_active(record.phase));
         let mut active_channels = active * usize::from(kind == Kind::Channel);
         for id in index.iter().filter(|id| **id != record.id()) {
             if let Some(old) = self.group_record(*id)?
-                && matches!(old.phase, Phase::Active | Phase::Joining)
+                && is_active(old.phase)
             {
                 active += 1;
                 active_channels += usize::from(old.kind()? == Kind::Channel);
             }
         }
-        if active > ACTIVE_LIMIT || active_channels > 1 {
+        if active + reserved_rooms > ACTIVE_LIMIT || active_channels + reserved_channels > 1 {
             return Err(Error::Quota);
         }
         if kind == Kind::Channel {
             let publisher = record.roster.iter()
-                .find(|leaf| leaf.data.peer == record.genesis.data.creator);
+                .find(|leaf| leaf.data.peer == record.creator());
             for row in &operation.history {
+                let author = record.creator_at(row.event.header().head);
                 let signature = match &row.event {
                     Application::Reaction(_) => return Err(Error::Conflict),
-                    Application::Text(event) => event.verify(record.genesis.data.creator.device,
+                    Application::Text(event) => event.verify(author.device,
                         kilogram_protocol::channels_v1::PUBLICATION, group::MAX_APPLICATION),
                     Application::File(event) => files::FileEvent::verify_channel_author(
-                        event, record.genesis.data.creator),
+                        event, author),
                     Application::Revision(event) => event.verify(
-                        record.genesis.data.creator.device, kilogram_protocol::revisions_v1::CHANNEL_EVENT,
+                        author.device, kilogram_protocol::revisions_v1::CHANNEL_EVENT,
                         group::MAX_APPLICATION,
                     ),
                     Application::Reply(event) => event.verify(
-                        record.genesis.data.creator.device, kilogram_protocol::replies_v1::CHANNEL_EVENT,
+                        author.device, kilogram_protocol::replies_v1::CHANNEL_EVENT,
                         group::MAX_APPLICATION,
                     ),
                     Application::ReplyRevision(event) => event.verify(
-                        record.genesis.data.creator.device, kilogram_protocol::replies_v1::CHANNEL_REVISION,
+                        author.device, kilogram_protocol::replies_v1::CHANNEL_REVISION,
                         group::MAX_APPLICATION,
                     ),
                 };
@@ -1419,7 +1540,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         }
         self.put(
             key(Namespace::GroupCatalogue, id)?,
-            &encode(&operation.record)?,
+            &creator::encode_record(&operation.record)?,
             0,
             true,
         )

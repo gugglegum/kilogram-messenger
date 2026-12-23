@@ -33,6 +33,7 @@ macro_rules! qualify_widget {
     };
 }
 mod files;
+mod account_restore;
 mod forwarding;
 mod image_decode;
 mod image_viewer;
@@ -42,6 +43,7 @@ mod revisions;
 mod draft_persistence;
 mod workspace;
 mod reading;
+mod archive;
 mod search;
 mod conversation_files;
 mod reactions;
@@ -372,11 +374,15 @@ pub(crate) struct AccountDesktopApp {
     scope_invitation: Zeroizing<String>,
     scope_device_invitation: Zeroizing<String>,
     scope_recovery_open: bool,
+    scope_recovery_receipt: Option<(u64, bool)>,
+    recovery_discovery_action: Option<u64>,
+    account_restore: account_restore::Wizard,
     disclosure: disclosure::Panel,
     details_open: bool,
+    archive: archive::ArchiveUi,
     scope_recovery_package: String,
     scope_recovery_witness: String,
-    scope_recovery_passphrase: Zeroizing<String>,
+    scope_recovery_passphrase: account_restore::SecretEntry,
     add_label: String,
     add_invite: Zeroizing<String>,
     decision_open: bool,
@@ -444,6 +450,7 @@ impl AccountDesktopApp {
                 None
             }
         };
+        let profile = options.as_ref().ok().map(|options| options.home.clone());
         let repaint = cc.egui_ctx.clone();
         let mut notification_probe_cleanup = None;
         let opened = options.and_then(|o| {
@@ -465,6 +472,7 @@ impl AccountDesktopApp {
             Err(e) => (None, Some(e)),
         };
         let mut app = Self::shell(handle, problem, outcome);
+        if let Some(profile) = profile { app.account_restore.set_profile(profile); }
         app.notifications.configure(notification_mode, notification_probe_cleanup, cc);
         #[cfg(debug_assertions)]
         {
@@ -517,11 +525,15 @@ impl AccountDesktopApp {
             scope_invitation: Zeroizing::new(String::new()),
             scope_device_invitation: Zeroizing::new(String::new()),
             scope_recovery_open: false,
+            scope_recovery_receipt: None,
+            recovery_discovery_action: None,
+            account_restore: account_restore::Wizard::default(),
             disclosure: disclosure::Panel::default(),
             details_open: false,
+            archive: archive::ArchiveUi::default(),
             scope_recovery_package: String::new(),
             scope_recovery_witness: String::new(),
-            scope_recovery_passphrase: Zeroizing::new(String::new()),
+            scope_recovery_passphrase: account_restore::SecretEntry::default(),
             add_label: String::new(),
             add_invite: Zeroizing::new(String::new()),
             decision_open: false,
@@ -593,6 +605,23 @@ impl AccountDesktopApp {
                 {
                     self.problem = view.problem.clone();
                 }
+                if let Some(previous) = &self.view {
+                    for conversation in view.contacts.iter().flat_map(|contact| &contact.conversations) {
+                        if conversation.history_segment == 0 {
+                            continue;
+                        }
+                        let context = conversation.choice.key();
+                        let changed = previous.contacts.iter().flat_map(|contact| &contact.conversations)
+                            .any(|old| old.choice.key() == context
+                                && old.history_segment < conversation.history_segment);
+                        if changed {
+                            self.history.remove(&context);
+                            if self.active.as_ref() == Some(&context) {
+                                self.reading.normal_history();
+                            }
+                        }
+                    }
+                }
                 for batch in &view.history {
                     let history = self.history.entry(batch.context.clone()).or_default();
                     match history.apply(batch) {
@@ -615,6 +644,12 @@ impl AccountDesktopApp {
                 for receipt in &view.receipts {
                     if receipt.completed {
                         self.disclosure.completed(receipt.id);
+                        if self.recovery_discovery_action == Some(receipt.id) {
+                            self.recovery_discovery_action = None;
+                        }
+                        if self.scope_recovery_receipt.is_some_and(|(id, _)| id == receipt.id) {
+                            self.scope_recovery_receipt = receipt.problem.is_none().then_some((receipt.id, true));
+                        }
                     }
                     if !receipt.completed {
                         continue;
@@ -710,6 +745,7 @@ impl AccountDesktopApp {
         }
     }
     fn initiate_close(&mut self) {
+        if self.account_restore.busy() { return; }
         if !self.draft_flush_confirmed && !self.draft_explicit_unsaved && self.has_dirty_drafts() {
             self.start_close_save();
             return;
@@ -730,6 +766,8 @@ impl AccountDesktopApp {
         }
         self.close_prompt = false;
         self.secret = None;
+        self.account_restore.clear_words();
+        drop(self.scope_recovery_passphrase.take());
         self.add_invite.zeroize();
         self.search = search::SearchUi::default();
         self.conversation_files = conversation_files::ConversationFilesUi::default();
@@ -779,6 +817,7 @@ impl AccountDesktopApp {
         }
     }
     fn advance_navigation(&mut self) {
+        self.archive.cancel(self.handle.as_ref());
         self.notifications.cancel_navigation(self.handle.as_ref());
         if let Some(handle) = &self.handle {
             handle.notification_visibility(None);
@@ -819,6 +858,11 @@ impl AccountDesktopApp {
             .width_range(170.0..=260.0)
             .show(ctx, |ui| {
                 ui.heading("Чаты");
+                if self.account_restore.kit_reminder(view) {
+                    let reminder = ui.button("Сохраните новый комплект");
+                    qualify_widget!(self, "account-recovery-update-kit", reminder);
+                    if reminder.clicked() { self.open_scope_recovery(ctx); }
+                }
                 let creation = ui.menu_button("Создать…", |ui| {
                 let add = ui.add_enabled(
                     !self.closing && view.contacts.len() < 4,
@@ -886,9 +930,9 @@ impl AccountDesktopApp {
                 }
                         if view.scoped_available {
                             let recovery = ui.add_enabled(
-                                !self.closing, egui::Button::new("Комплект идентичностей").small());
+                                !self.closing, egui::Button::new("Восстановление аккаунта").small());
                             qualify_widget!(self, "scope-recovery-open", recovery);
-                            if recovery.clicked() { self.scope_recovery_open = true; }
+                            if recovery.clicked() { self.open_scope_recovery(ctx); }
                         }
                     });
                 egui::ScrollArea::vertical()
@@ -897,6 +941,10 @@ impl AccountDesktopApp {
                     .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR
                         | egui::scroll_area::ScrollSource::MOUSE_WHEEL)
                     .show(ui, |ui| {
+                if let Some(catalogue) = &view.recovered_catalogue {
+                    account_restore::show_recovery_catalogue(ui, catalogue);
+                    ui.separator();
+                }
                 if let Some(invitation) = &view.invitation {
                     ui.label(format!(
                         "Приглашение для {}",
@@ -1139,29 +1187,188 @@ impl AccountDesktopApp {
         self.scoped_recovery(ctx, view);
     }
 
+    fn open_scope_recovery(&mut self, ctx: &egui::Context) {
+        self.scope_recovery_open = true;
+        self.ime.clear();
+        ctx.memory_mut(|memory| {
+            if let Some(editor) = memory.focused() {
+                memory.surrender_focus(editor);
+            }
+        });
+    }
+
     fn scoped_recovery(&mut self, ctx: &egui::Context, view: &AccountView) {
-        let mut open = self.scope_recovery_open;
-        if !open || self.closing { return; }
+        if !self.scope_recovery_open || self.closing { return; }
         let mut close = false;
-        egui::Window::new("Комплект контекстных идентичностей")
-            .id(egui::Id::new("scope-recovery"))
-            .open(&mut open).collapsible(false).show(ctx, |ui| {
-                ui.small("В комплект входят сведения об идентичностях. Для отправки нужны исходный Vault и авторизованное устройство.");
-                ui.small("Храните файл подтверждения отдельно от комплекта.");
+        let modal = egui::Modal::new(egui::Id::new("scope-recovery")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 48.0).clamp(280.0, 480.0));
+            ui.heading("Подготовить комплект восстановления");
+            let _form = egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 120.0).max(200.0))
+                .show(ui, |ui| {
+                self.prepare_words(ui, view);
+                if let Some(settings) = &view.recovery_discovery {
+                    if !settings.preparations.is_empty() {
+                        ui.separator();
+                        ui.small("Для восстановления связи подтвердите подготовку на обоих устройствах, пока они доступны.");
+                        for item in &settings.preparations {
+                            self.prepare_recovery_contact(ui, view, item);
+                        }
+                        ui.separator();
+                    }
+                    for room in &settings.rooms {
+                        ui.separator();
+                        self.prepare_recovery_room(ui, room, settings.generation);
+                    }
+                    for room in &settings.room_replacements {
+                        ui.separator();
+                        self.restore_recovery_room(ui, room, settings.generation);
+                    }
+                    if settings.enabled && settings.unavailable {
+                        ui.small("Сетевой поиск недоступен. Можно продолжать обычную переписку.");
+                    }
+                    ui.small("Сетевой поиск подготовленных связей использует общие узлы. Они могут видеть IP-адрес, время и частоту запросов.");
+                    let text = if settings.enabled { "Остановить сетевой поиск" } else { "Разрешить сетевой поиск" };
+                    let choice = ui.add_enabled(self.recovery_discovery_action.is_none(), egui::Button::new(text));
+                    qualify_widget!(self, "recovery-network-permission", choice);
+                    if choice.clicked() && let Some(handle) = &self.handle {
+                        match handle.recovery_discovery(settings.generation, !settings.enabled) {
+                            Ok(action) => self.recovery_discovery_action = Some(action),
+                            Err(error) => self.problem = Some(error.to_string()),
+                        }
+                    }
+                    for contact in &settings.contacts {
+                        let label = view.contacts.iter()
+                            .find(|entry| entry.relationship == contact.card)
+                            .map(|entry| safe(&entry.label))
+                            .or_else(|| {
+                                view.recovered_catalogue.as_ref()?.contacts.iter()
+                                    .find(|entry| entry.slot == Some(contact.slot))
+                                    .map(|entry| safe(&entry.label))
+                            })
+                            .unwrap_or_else(|| format!("Контакт {}", contact.slot + 1));
+                        let mut allowed = contact.allowed;
+                        let choice = ui.push_id((&contact.card, settings.generation), |ui| {
+                            ui.add_enabled(
+                                self.recovery_discovery_action.is_none(),
+                                egui::Checkbox::new(&mut allowed, label),
+                            )
+                        }).inner;
+                        qualify_widget!(self, format!("recovery-contact-permission-{}", contact.slot), choice);
+                        if choice.changed() && let Some(handle) = &self.handle {
+                            match handle.recovery_contact_permission(settings.generation, allowed, contact.scope) {
+                                Ok(action) => self.recovery_discovery_action = Some(action),
+                                Err(error) => self.problem = Some(error.to_string()),
+                            }
+                        }
+                        if let Some(state) = contact.refusal_state.as_deref() {
+                            let message = match state {
+                                "both-refused" => "Обе стороны остановили эту смену устройства.",
+                                "peer-refused" => "Собеседник остановил смену. Подтвердите остановку на этом устройстве.",
+                                "peer-committed" => "Смена записана у собеседника. Обмен пока приостановлен.",
+                                _ => "Остановка записана на этом устройстве. Ожидается ответ собеседника.",
+                            };
+                            let status = ui.small(message);
+                            qualify_widget!(self, format!("recovery-refusal-status-{}", contact.slot), status);
+                            let _ = &status;
+                        }
+                        if let Some(displayed) = &contact.refusal {
+                            let refuse = ui.push_id((&contact.card, settings.generation, displayed), |ui| {
+                                let text = if contact.refusal_state.as_deref() == Some("peer-refused") {
+                                    "Подтвердить остановку"
+                                } else { "Остановить смену" };
+                                ui.add_enabled(self.recovery_discovery_action.is_none(), egui::Button::new(text))
+                            }).inner;
+                            qualify_widget!(self, format!("recovery-refuse-{}", contact.slot), refuse);
+                            if refuse.clicked() && let Some(handle) = &self.handle {
+                                match handle.recovery_refuse(contact.scope, settings.generation, displayed.clone()) {
+                                    Ok(action) => self.recovery_discovery_action = Some(action),
+                                    Err(error) => self.problem = Some(error.to_string()),
+                                }
+                            }
+                        }
+                        if contact.refusal_state.is_some() && (contact.refusal_state.as_deref() != Some("peer-committed")
+                            || contact.final_review.is_none())
+                        {
+                            continue;
+                        }
+                        if contact.may_propose {
+                            let start = ui.push_id((&contact.card, settings.generation, "restore-contact"), |ui| {
+                                ui.add_enabled(self.recovery_discovery_action.is_none(), egui::Button::new("Восстановить связь"))
+                            }).inner;
+                            qualify_widget!(self, format!("recovery-propose-{}", contact.slot), start);
+                            if start.clicked() && let Some(handle) = &self.handle {
+                                match handle.recovery_propose(contact.scope, settings.generation) {
+                                    Ok(action) => self.recovery_discovery_action = Some(action),
+                                    Err(error) => self.problem = Some(error.to_string()),
+                                }
+                            }
+                        } else if let Some(displayed) = &contact.final_review {
+                            ui.small(if contact.renewing_final {
+                                "Срок согласия истёк. Подтвердите ту же смену устройства снова."
+                            } else {
+                                "Новые сеансы подготовлены. Подтвердите смену для выбранной переписки."
+                            });
+                            let confirm = ui.push_id((&contact.card, settings.generation, displayed), |ui| {
+                                let button = if contact.refusal_state.as_deref() == Some("peer-committed") {
+                                    "Продолжить согласованную смену"
+                                } else { "Подтвердить смену устройства" };
+                                ui.add_enabled(self.recovery_discovery_action.is_none(), egui::Button::new(button))
+                            }).inner;
+                            qualify_widget!(self, format!("recovery-final-{}", contact.slot), confirm);
+                            if confirm.clicked() && let Some(handle) = &self.handle {
+                                match handle.recovery_final(contact.scope, settings.generation, displayed.clone()) {
+                                    Ok(action) => self.recovery_discovery_action = Some(action),
+                                    Err(error) => self.problem = Some(error.to_string()),
+                                }
+                            }
+                        } else if let Some(displayed) = &contact.propose_review {
+                            ui.small("Преемственность прежней связи подтверждена.");
+                            let review = ui.push_id((&contact.card, settings.generation, displayed), |ui| {
+                                let button = if contact.reviewed { "Подтвердить подготовку снова" } else { "Подготовить новые сеансы" };
+                                ui.add_enabled(self.recovery_discovery_action.is_none(), egui::Button::new(button))
+                            }).inner;
+                            qualify_widget!(self, format!("recovery-review-{}", contact.slot), review);
+                            if review.clicked() && let Some(handle) = &self.handle {
+                                match handle.recovery_review(contact.scope, settings.generation, displayed.clone()) {
+                                    Ok(action) => self.recovery_discovery_action = Some(action),
+                                    Err(error) => self.problem = Some(error.to_string()),
+                                }
+                            }
+                        } else if contact.reviewed {
+                            ui.small(if contact.directions_ready {
+                                "Оба устройства подтвердили подготовку новых сеансов."
+                            } else {
+                                "Подготовка подтверждена. Ожидается собеседник."
+                            });
+                        } else if contact.peer_proven {
+                            ui.small(if contact.proposal_pending {
+                                "Прежний собеседник найден. Ожидается согласование."
+                            } else {
+                                "Собеседник подтвердил преемственность нового устройства."
+                            });
+                        } else if contact.proposal_pending {
+                            ui.small("Идёт поиск прежнего собеседника");
+                        }
+                    }
+                }
                 let package = ui.text_edit_singleline(&mut self.scope_recovery_package);
                 qualify_widget!(self, "scope-recovery-package", package);
                 ui.small("Полный путь к файлу комплекта");
                 let witness = ui.text_edit_singleline(&mut self.scope_recovery_witness);
                 qualify_widget!(self, "scope-recovery-witness", witness);
                 ui.small("Полный путь к отдельному файлу подтверждения");
-                let pass = ui.add(egui::TextEdit::singleline(&mut *self.scope_recovery_passphrase)
-                    .password(true).hint_text("Пароль комплекта").char_limit(4096));
+                if package.changed() || witness.changed() {
+                    self.scope_recovery_receipt = None;
+                    drop(self.scope_recovery_passphrase.take());
+                }
+                let pass = self.scope_recovery_passphrase.present(ui, "Пароль комплекта");
                 qualify_widget!(self, "scope-recovery-passphrase", pass);
-                let pending = view.scoped_recovery.as_ref().is_some_and(|job| job.state == "pending");
+                let pending = self.scope_recovery_receipt.is_some_and(|(_, complete)| !complete)
+                    || view.scoped_recovery.as_ref().is_some_and(|job| job.state == "pending");
                 let package = PathBuf::from(&self.scope_recovery_package);
                 let witness = PathBuf::from(&self.scope_recovery_witness);
                 let enabled = self.handle.is_some() && !pending && package.is_absolute()
-                    && witness.is_absolute() && package != witness && self.scope_recovery_passphrase.len() >= 16;
+                    && witness.is_absolute() && package != witness && self.scope_recovery_passphrase.accepted_password();
                 let (save, check) = ui.horizontal(|ui| {
                     let save = ui.add_enabled(enabled, egui::Button::new("Сохранить комплект"));
                     qualify_widget!(self, "scope-recovery-save", save);
@@ -1172,16 +1379,25 @@ impl AccountDesktopApp {
                 if (save || check) && let Some(handle) = &self.handle {
                     let operation = if save { ScopedRecoveryOperation::Export { package, witness } }
                         else { ScopedRecoveryOperation::Verify { package, witness } };
-                    if let Err(error) = handle.scoped_recovery(operation, self.scope_recovery_passphrase.clone()) {
-                        self.problem = Some(error.to_string());
+                    match handle.scoped_recovery(operation, self.scope_recovery_passphrase.take()) {
+                        Ok(action) => self.scope_recovery_receipt = Some((action, false)),
+                        Err(error) => {
+                            self.scope_recovery_receipt = None;
+                            self.problem = Some(error.to_string());
+                        }
                     }
-                    self.scope_recovery_passphrase.zeroize();
                 }
-                if let Some(result) = &view.scoped_recovery {
+                if self.scope_recovery_receipt.is_some_and(|(_, complete)| !complete) {
+                    let notice = ui.label("Проверяю состояние операции…");
+                    qualify_widget!(self, "scope-recovery-status", notice);
+                } else if let Some(result) = view.scoped_recovery.as_ref()
+                    .filter(|_| self.scope_recovery_receipt.is_some_and(|(_, complete)| complete))
+                {
                     let message = match result.state.as_str() {
                         "pending" => "Проверяю комплект…",
                         "saved" => "Комплект и отдельное подтверждение сохранены",
                         "verified" => "Комплект совпадает с текущими идентичностями и подтверждением",
+                        "verified_identifiers_only" => "Подтверждены идентичности. В старом комплекте нет списка прежних переписок.",
                         "historical" => "Идентичности или номер комплекта изменились. Сохраните и проверьте актуальный комплект.",
                         "currentness_unconfirmed" => "Актуальность комплекта не подтверждена. Проверьте комплект ещё раз.",
                         "failed" => "Комплект не прошёл проверку",
@@ -1190,14 +1406,81 @@ impl AccountDesktopApp {
                     };
                     let notice = ui.label(message);
                     qualify_widget!(self, "scope-recovery-status", notice);
+                    if let Some(revision) = result.revision {
+                        ui.small(format!("Номер комплекта {revision}"));
+                    }
                     if let Some(problem) = &result.problem { ui.small(safe(problem)); }
                 }
-                let dismiss = ui.button("Закрыть");
-                qualify_widget!(self, "scope-recovery-close", dismiss);
-                close = dismiss.clicked();
             });
-        self.scope_recovery_open = open && !close;
-        if !self.scope_recovery_open { self.scope_recovery_passphrase.zeroize(); }
+            #[cfg(debug_assertions)]
+            if self.qualification.is_some() {
+                let viewport = ui.interact(_form.inner_rect, egui::Id::new("scope-recovery-viewport"), egui::Sense::hover());
+                qualify_widget!(self, "scope-recovery-viewport", viewport);
+            }
+            let dismiss = ui.button("Закрыть");
+            qualify_widget!(self, "scope-recovery-close", dismiss);
+            close = dismiss.clicked();
+        });
+        self.scope_recovery_open = !close && !modal.should_close();
+        if !self.scope_recovery_open {
+            drop(self.scope_recovery_passphrase.take());
+            self.account_restore.clear_words();
+        }
+    }
+
+    fn prepare_recovery_contact(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &AccountView,
+        item: &kilogram_runtime_ipc::account3::RecoveryPreparationView,
+    ) {
+        use kilogram_runtime_ipc::account3::RecoveryPrepareAction as Prepare;
+        let label = view.contacts.iter().find(|contact| contact.relationship == item.target.relationship)
+            .map(|contact| safe(&contact.label)).unwrap_or_else(|| "Личная переписка".into());
+        let action = ui.push_id((&item.target.relationship, &item.target.context, &item.permission, &item.displayed), |ui| {
+            ui.label(label);
+            if item.ready {
+                ui.small("Подготовлено обеими сторонами");
+                return None;
+            }
+            let enabled = self.recovery_discovery_action.is_none();
+            if let Some(displayed) = &item.displayed {
+                let approve = ui.add_enabled(enabled, egui::Button::new("Разрешить восстановление этой связи"));
+                qualify_widget!(self, format!("recovery-prepare-approve-{}", item.target.relationship), approve);
+                if approve.clicked() {
+                    return Some(Prepare::Approve { displayed: displayed.clone() });
+                }
+            } else if item.permission.is_none() || item.expired || item.renew_after_replacement {
+                let text = if item.renew_after_replacement {
+                    "Подготовить снова после замены"
+                } else if item.expired {
+                    "Продлить подготовку"
+                } else {
+                    "Начать подготовку"
+                };
+                let allow = ui.add_enabled(enabled, egui::Button::new(text));
+                qualify_widget!(self, format!("recovery-prepare-allow-{}", item.target.relationship), allow);
+                if allow.clicked() {
+                    return Some(Prepare::Allow { previous: item.permission.clone() });
+                }
+            } else if item.waiting {
+                ui.small(if item.approved { "Ожидаем подтверждение собеседника" } else { "Ожидаем, когда собеседник начнёт подготовку" });
+            }
+            if item.can_cancel && let Some(permission) = &item.permission {
+                let cancel = ui.add_enabled(enabled, egui::Button::new("Отменить подготовку"));
+                qualify_widget!(self, format!("recovery-prepare-cancel-{}", item.target.relationship), cancel);
+                if cancel.clicked() {
+                    return Some(Prepare::Cancel { permission: permission.clone() });
+                }
+            }
+            None
+        }).inner;
+        if let Some(action) = action && let Some(handle) = &self.handle {
+            match handle.recovery_prepare(item.target.clone(), action) {
+                Ok(action) => self.recovery_discovery_action = Some(action),
+                Err(error) => self.problem = Some(error.to_string()),
+            }
+        }
     }
 
     fn scoped_invitation(&mut self, ctx: &egui::Context, view: &AccountView) {
@@ -1333,6 +1616,10 @@ impl AccountDesktopApp {
                 return;
             };
             let key=conversation.choice.key();
+            if self.archive_panel(ui, &conversation.choice) {
+                self.last_editor = None;
+                return;
+            }
             let file_target = self.gesture_target.as_ref().filter(|target| target.key() == key).cloned();
             let file_view = self.handle.as_ref().zip(file_target.as_ref()).and_then(|(handle, target)| handle.file_status(target));
             if self.file_export.as_ref().is_some_and(|export| file_target.as_ref().is_none_or(|target| !export.matches(target))) {
@@ -1359,9 +1646,11 @@ impl AccountDesktopApp {
             self.search_header(ui, search_button);
             self.conversation_files_header(ui, files_button);
             let mut details = self.details_open;
+            let mut archive_opened = false;
             let close_details = workspace::details(ui.ctx(), &safe(&contact.label), &mut details, |ui| {
                 ui.small("История доступна локально. Доставка на устройство не означает прочтение.");
                 if conversation.scoped {
+                    archive_opened = self.archive_button(ui, &conversation.choice);
                     let identity = ui.add(egui::Label::new(format!("Отпечаток {}", context.peer_account)).wrap());
                     qualify_widget!(self, "scoped-fingerprint", identity);
                     if contact.conversations.first().is_some_and(|first| first.choice.key() == key) {
@@ -1379,7 +1668,11 @@ impl AccountDesktopApp {
             if let Some(close) = close_details {
                 qualify_widget!(self, "conversation-details-close", close);
             }
-            self.details_open = details;
+            self.details_open = details && !archive_opened;
+            if archive_opened {
+                self.last_editor = None;
+                return;
+            }
             if let Some(issue)=&view.network_issue{ui.colored_label(ui.visuals().warn_fg_color,safe(issue));}
             if conversation.waiting_revisions > 0 { ui.small(format!("Редакции ожидают исходную версию · {}", conversation.waiting_revisions)); }
             if conversation.unavailable_revisions > 0 { ui.small(format!("Редакции сохранены отдельно. Исходная версия недоступна · {}", conversation.unavailable_revisions)); }
@@ -1458,7 +1751,16 @@ impl AccountDesktopApp {
                 ui.label(match state{SendState::Checking=>"Сохраняю…",SendState::Queued=>"В очереди на этом устройстве",SendState::Materialized=>"В локальной истории; доставка не подтверждена",SendState::Delivered=>"На устройстве собеседника",SendState::Refused=>"Не принято в очередь; текст остаётся в черновике",SendState::NotFound=>"Исходный запрос не найден в локальной очереди",SendState::Blocked=>"Отправка заблокирована; проверьте исходную операцию",_=>"Проверяю исходную отправку"});
                 if current.draft_clear_pending(){ui.small("Очередь подтверждена; сохранение состояния черновика не подтверждено.");}
                 ui.horizontal_wrapped(|ui|{
-                    if current.draft_clear_pending() || matches!(state,SendState::Unconfirmed|SendState::RetryAvailable|SendState::NotFound) {let inspect=ui.button("Проверить отправку");qualify_widget!(self,"send-inspect",inspect);if inspect.clicked(){if let Some(handle)=&self.handle{if let Err(e)=handle.inspect_send(&reference,false){self.problem=Some(e.to_string());}}}}
+                    if current.draft_clear_pending() || matches!(state, SendState::Unconfirmed | SendState::RetryAvailable | SendState::NotFound | SendState::Materialized) {
+                        let label = if state == SendState::Materialized { "Проверить доставку" } else { "Проверить отправку" };
+                        let inspect = ui.push_id((&key, reference.request_id()), |ui| ui.button(label)).inner;
+                        qualify_widget!(self, "send-inspect", inspect);
+                        if inspect.clicked() && let Some(handle) = &self.handle {
+                            if let Err(error) = handle.inspect_send(&reference, false) {
+                                self.problem = Some(error.to_string());
+                            }
+                        }
+                    }
                     if matches!(state,SendState::RetryAvailable|SendState::NotFound) {let retry=ui.button("Повторить исходную операцию");qualify_widget!(self,"send-resume",retry);if retry.clicked(){if let Some(handle)=&self.handle{if let Err(e)=handle.inspect_send(&reference,true){self.problem=Some(e.to_string());}}}}
                 });
             }
@@ -2100,6 +2402,7 @@ impl eframe::App for AccountDesktopApp {
         #[cfg(debug_assertions)]
         if let Some(q) = &mut self.qualification {
             let sensitive = self.secret.is_some()
+                || self.scope_recovery_open || self.account_restore.sensitive()
                 || self
                     .view
                     .as_ref()
@@ -2130,6 +2433,14 @@ impl eframe::App for AccountDesktopApp {
         self.gesture_decision = self.decision.clone();
         self.gesture_cancel = self.cancel.clone();
         self.input_consumed = false;
+        if self.scope_recovery_open || self.account_restore.open {
+            self.ime.clear();
+            self.composer_at_ingress = false;
+            self.selection_input = false;
+            self.send_key = false;
+            self.input_consumed = true;
+            return;
+        }
         if self.image_viewer.covered(self.frame) {
             let dismiss = input.events.iter().any(|event| matches!(event,
                 egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
@@ -2315,6 +2626,12 @@ impl AccountDesktopApp {
         if !self.forwarding.open() && !self.image_viewer.covered(self.frame) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.help_open = false;
             self.details_open = false;
+            if self.archive.open() {
+                if let Some(focus) = self.archive.cancel(self.handle.as_ref()) {
+                    ctx.memory_mut(|memory| memory.request_focus(focus));
+                }
+                self.input_consumed = true;
+            }
             if self.decision_open {
                 self.decision_open = false;
                 self.decision = None;
@@ -2334,7 +2651,7 @@ impl AccountDesktopApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.close_report.is_none() && self.handle.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                if !self.closing {
+                if !self.closing && !self.account_restore.busy() {
                     self.advance_navigation();
                     self.target = None;
                     self.decision = None;
@@ -2382,7 +2699,7 @@ impl AccountDesktopApp {
         if let Some(view) = &view {
             match view.lifecycle {
                 Lifecycle::Welcome => {
-                    egui::CentralPanel::default().show(ctx,|ui|{ui.heading("Добро пожаловать в Kilogram");ui.label("Ваши сообщения хранятся на ваших устройствах. Один аккаунт для всех собеседников.");let response=ui.add_enabled(!self.closing,egui::Button::new("Создать аккаунт"));qualify_widget!(self,"create-account",response);if response.clicked(){if let Some(handle)=&self.handle{if let Err(e)=handle.create_account(){self.problem=Some(e.to_string());}}}});
+                    self.welcome(ctx, view);
                 }
                 Lifecycle::SavingRecovery => self.recovery(ctx, view),
                 Lifecycle::MigrationReview => {
@@ -2502,7 +2819,9 @@ impl AccountDesktopApp {
         self.paint_image(ctx, view.as_ref());
         self.close_dialog(ctx);
         let _ = self.help_panel(ctx);
-        self.notification_overlay(ctx, view.as_ref());
+        if !self.scope_recovery_open && !self.account_restore.open {
+            self.notification_overlay(ctx, view.as_ref());
+        }
         if let Some(problem) = self.problem.clone() {
             egui::Window::new("Состояние операции").id(egui::Id::new("operation-problem")).collapsible(true).show(ctx,|ui|{ui.label("Операция не подтверждена. Сохранённая история и прежние отправки не заменены.");ui.collapsing("Подробности",|ui|{ui.label(safe(&problem));});let acknowledge=ui.button("Понятно");qualify_widget!(self,"problem-ack",acknowledge);if acknowledge.clicked(){self.problem=None;self.input_consumed=true;}});
         }
@@ -2571,5 +2890,227 @@ impl AccountDesktopApp {
         {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
+    }
+}
+
+impl AccountDesktopApp {
+    fn prepare_recovery_room(
+        &mut self,
+        ui: &mut egui::Ui,
+        room: &kilogram_cli::peer_app::RoomPreparationView,
+        generation: u64,
+    ) {
+        use kilogram_cli::peer_app::RoomPreparationAction as Choice;
+        ui.label(safe(&room.title));
+        let mut action = None;
+        if room.legacy.is_none() && (room.listener.is_some()
+            || (!room.creator || room.policy.is_some()) && !room.policy.as_ref().is_some_and(|policy| policy.ready))
+        {
+            let allowed = room.listener.is_some();
+            let text = if allowed { "Прекратить подготовку этой комнаты" } else { "Разрешить подготовку этой комнаты" };
+            let button = ui.push_id((&room.room, room.head.id, &room.listener), |ui| {
+                ui.add_enabled(self.recovery_discovery_action.is_none(), egui::Button::new(text))
+            }).inner;
+            qualify_widget!(self, format!("recovery-room-listen-{}", room.room), button);
+            if button.clicked() {
+                action = Some(Choice::Listen { head: room.head, previous: room.listener.clone(), allowed: !allowed });
+            }
+        }
+        if let Some(legacy) = &room.legacy {
+            use kilogram_cli::peer_app::{LegacyRoomPreparationAction as LegacyAction, LegacyRoomPreparationState as State};
+            ui.small(match legacy.state {
+                State::ChooseHolder => "Выберите хранителя для этой существующей комнаты.",
+                State::Invitation => "Создатель предложил подготовить независимое удостоверение в этой же комнате.",
+                State::WaitingForPlan => "Новое удостоверение подготовлено. Ожидается состав для подтверждения.",
+                State::PlanReady => "Проверьте выбор. После подтверждения смена участия ожидает решения остальных.",
+                State::AwaitingParticipants => "Ваше согласие сохранено. Ожидаются остальные участники.",
+                State::Applying => "Смена участия ещё выполняется. Доступна сохранённая история.",
+            });
+            for selected in &legacy.actions {
+                let (label, id, displayed) = match selected {
+                    LegacyAction::SelectHolder { seat, displayed } =>
+                        (format!("Хранитель — участник {}", seat + 1), format!("holder-{}", seat + 1), displayed),
+                    LegacyAction::SelectLocalSeat { displayed } =>
+                        ("Подготовить своё удостоверение".to_owned(), "seat".to_owned(), displayed),
+                    LegacyAction::ConfirmPlan { displayed } =>
+                        ("Подтвердить состав комнаты".to_owned(), "plan".to_owned(), displayed),
+                };
+                let response = ui.push_id((&room.room, room.head.id, generation, displayed), |ui| {
+                    ui.add_enabled(self.recovery_discovery_action.is_none(), egui::Button::new(label))
+                }).inner;
+                qualify_widget!(self, format!("recovery-legacy-room-{}-{id}", room.room), response);
+                if response.clicked() {
+                    action = Some(Choice::Legacy { head: room.head, generation, selected: selected.clone() });
+                }
+            }
+        } else if let Some(policy) = &room.policy {
+            ui.small(format!("Хранитель восстановления — участник {}", policy.holder_position));
+            if policy.allow_cut {
+                ui.small("При потере публикаций читатель, хранитель и новый издатель отдельно подтверждают видимый разрыв.");
+            }
+            if let Some(displayed) = &policy.displayed {
+                ui.small("Хранитель сможет проверить преемственность места в этой комнате. Состав и текущие права сохраняются до отдельного решения о замене.");
+                let approve = ui.push_id((&room.room, displayed), |ui| {
+                    ui.add_enabled(self.recovery_discovery_action.is_none() && room.listener.is_some(), egui::Button::new("Подтвердить подготовку"))
+                }).inner;
+                qualify_widget!(self, format!("recovery-room-policy-{}", room.room), approve);
+                if approve.clicked() {
+                    action = Some(Choice::Approve { displayed: displayed.clone() });
+                }
+            } else if policy.approved {
+                ui.small(if policy.ready { "Маршрут восстановления подготовлен" } else { "Ожидается подтверждение участников и маршрута" });
+            }
+            if let Some(scope) = policy.scope {
+                let mut allowed = policy.allowed;
+                let entry = ui.push_id((&room.room, room.head.id, generation), |ui| {
+                    ui.add_enabled(self.recovery_discovery_action.is_none(), egui::Checkbox::new(&mut allowed, "Разрешить поиск этой комнаты"))
+                }).inner;
+                qualify_widget!(self, format!("recovery-room-permission-{}", room.room), entry);
+                if entry.changed() && let Some(handle) = &self.handle {
+                    match handle.recovery_contact_permission(generation, allowed, scope) {
+                        Ok(action) => self.recovery_discovery_action = Some(action),
+                        Err(error) => self.problem = Some(error.to_string()),
+                    }
+                }
+            }
+        } else if room.creator && !room.holders.is_empty() {
+            ui.small("Выбранный участник будет хранителем восстановления этой комнаты. Для подготовки потребуется согласие всех участников.");
+            ui.add_enabled_ui(self.recovery_discovery_action.is_none(), |ui| {
+                let permission_id = egui::Id::new((&room.room, room.head.id, "allow-cut"));
+                let mut allow_cut = false;
+                if room.channel {
+                    allow_cut = ui.data_mut(|memory| memory.get_temp(permission_id).unwrap_or(false));
+                    let permission = ui.push_id(permission_id, |ui| ui.checkbox(&mut allow_cut,
+                        "Разрешить продолжение после отдельного согласия на разрыв")).inner;
+                    qualify_widget!(self, format!("recovery-room-allow-gap-{}", room.room), permission);
+                    if permission.changed() { ui.data_mut(|memory| memory.insert_temp(permission_id, allow_cut)); }
+                }
+                let choices = ui.menu_button("Выбрать хранителя", |ui| {
+                    for holder in &room.holders {
+                        let option = ui.push_id((&room.room, room.head.id, &holder.leaf), |ui| {
+                            ui.button(format!("Участник {}", holder.position))
+                        }).inner;
+                        qualify_widget!(self, format!("recovery-room-holder-{}-{}", room.room, holder.position), option);
+                        if option.clicked() {
+                            action = Some(Choice::Prepare { head: room.head, holder: holder.leaf.clone(), allow_cut });
+                            ui.close();
+                        }
+                    }
+                });
+                qualify_widget!(self, format!("recovery-room-holder-list-{}", room.room), choices.response);
+            });
+        }
+        if let Some(request) = action && let Some(handle) = &self.handle {
+            match handle.recovery_prepare_room(room.room.clone(), request) {
+                Ok(action) => self.recovery_discovery_action = Some(action),
+                Err(error) => self.problem = Some(error.to_string()),
+            }
+        }
+    }
+}
+
+impl AccountDesktopApp {
+    fn restore_recovery_room(
+        &mut self,
+        ui: &mut egui::Ui,
+        entry: &kilogram_cli::peer_app::RoomReplacementView,
+        generation: u64,
+    ) {
+        use kilogram_cli::peer_app::RoomReplacementChoice;
+        let kilogram_cli::peer_app::RecoveryScope::Room { room, leaf, revision } = entry.scope else { return; };
+        let key = kilogram_first_dialog::artifact::hex(&room);
+        ui.label(safe(&entry.title));
+        if entry.changed {
+            ui.small("Участие подтверждено. Для переписки нужно действующее соединение с участниками.");
+            return;
+        }
+        if entry.show_permission {
+            let mut allowed = entry.allowed;
+            let permission = ui.push_id((room, leaf, revision, generation), |ui| {
+                ui.add_enabled(self.recovery_discovery_action.is_none(), egui::Checkbox::new(&mut allowed, "Разрешить поиск этой комнаты"))
+            }).inner;
+            qualify_widget!(self, format!("recovery-restored-room-permission-{key}"), permission);
+            if permission.changed() && let Some(handle) = &self.handle {
+                match handle.recovery_contact_permission(generation, allowed, entry.scope) {
+                    Ok(action) => self.recovery_discovery_action = Some(action),
+                    Err(error) => self.problem = Some(error.to_string()),
+                }
+            }
+        }
+        if let Some(choice) = &entry.choice {
+            let (label, stage, displayed, reader) = match choice {
+                RoomReplacementChoice::ReserveCreator { displayed } => ("Найти хранителя и начать восстановление", "find", displayed, None),
+                RoomReplacementChoice::ReserveMember { displayed } => ("Запросить возврат своего участия", "return-member", displayed, None),
+                RoomReplacementChoice::StageMemberIssuer { displayed, place } => {
+                    ui.small(format!("Запрос относится к участнику {place}"));
+                    ("Подготовить возвращение участника", "stage-member", displayed, None)
+                }
+                RoomReplacementChoice::RenewMemberIssuer { displayed, place } => {
+                    ui.small(format!("Запрос относится к участнику {place}"));
+                    ("Подтвердить то же возвращение снова", "renew-member", displayed, None)
+                }
+                RoomReplacementChoice::ConfirmReturnedMember { displayed } => ("Подтвердить показанное участие", "confirm-member", displayed, None),
+                RoomReplacementChoice::StageHolder { displayed } => ("Подготовить замену устройства создателя", "holder", displayed, None),
+                RoomReplacementChoice::ApproveCreator { displayed } => ("Подтвердить показанную смену устройства", "confirm", displayed, None),
+                RoomReplacementChoice::RenewHolder { displayed } => ("Продлить согласие на эту смену", "renew-holder", displayed, None),
+                RoomReplacementChoice::RenewCreator { displayed } => ("Повторно подтвердить эту смену", "renew-creator", displayed, None),
+                RoomReplacementChoice::ResumeReaderRequest { displayed, saved_through } => {
+                    recovery_gap_prompt(ui, *saved_through);
+                    ("Запросить возвращение с новой эпохи", "resume-reader-request", displayed, None)
+                }
+                RoomReplacementChoice::ResumeHolderOffer { displayed, saved_through } => {
+                    recovery_gap_prompt(ui, *saved_through);
+                    ("Подтвердить запрос читателя", "resume-holder-offer", displayed, None)
+                }
+                RoomReplacementChoice::ResumePublisherStage { displayed, saved_through } => {
+                    recovery_gap_prompt(ui, *saved_through);
+                    ("Подготовить возвращение читателя", "resume-publisher-stage", displayed, None)
+                }
+                RoomReplacementChoice::ResumePublisherRenew { displayed, saved_through } => {
+                    recovery_gap_prompt(ui, *saved_through);
+                    ("Подтвердить тот же переход снова", "resume-publisher-renew", displayed, None)
+                }
+                RoomReplacementChoice::ResumeHolderConfirm { displayed, saved_through } => {
+                    recovery_gap_prompt(ui, *saved_through);
+                    ("Подтвердить переход читателя", "resume-holder-confirm", displayed, None)
+                }
+                RoomReplacementChoice::ResumeReaderConfirm { displayed, saved_through } => {
+                    recovery_gap_prompt(ui, *saved_through);
+                    ("Подтвердить возвращение", "resume-reader-confirm", displayed, None)
+                }
+                RoomReplacementChoice::RequestCut { displayed, saved_through } => {
+                    recovery_gap_prompt(ui, *saved_through);
+                    ("Запросить продолжение с разрывом", "request-cut", displayed, None)
+                }
+                RoomReplacementChoice::ApproveCut { displayed, saved_through, reader_position } => {
+                    ui.small(format!("Читатель — участник {reader_position}"));
+                    recovery_gap_prompt(ui, *saved_through);
+                    ("Подтвердить показанную границу читателя", "approve-cut", displayed, Some(*reader_position))
+                }
+            };
+            let button = ui.push_id((&key, stage, displayed, generation), |ui| {
+                ui.add_enabled(self.recovery_discovery_action.is_none(), egui::Button::new(label))
+            }).inner;
+            if let Some(position) = reader {
+                qualify_widget!(self, format!("recovery-room-{stage}-{key}-{position}"), button);
+            } else {
+                qualify_widget!(self, format!("recovery-room-{stage}-{key}"), button);
+            }
+            if button.clicked() && let Some(handle) = &self.handle {
+                match handle.recovery_replace_room(generation, entry.scope, choice.clone()) {
+                    Ok(action) => self.recovery_discovery_action = Some(action),
+                    Err(error) => self.problem = Some(error.to_string()),
+                }
+            }
+        } else if entry.allowed {
+            ui.small("Ожидается подтверждение для этой комнаты.");
+        }
+    }
+}
+
+fn recovery_gap_prompt(ui: &mut egui::Ui, saved_through: Option<u32>) {
+    ui.small("Прежние публикации остаются в истории. Более поздние могли не дойти. В канале будет отмечен разрыв.");
+    if let Some(position) = saved_through {
+        ui.small(format!("На этом отрезке последней сохранена публикация {position}"));
     }
 }

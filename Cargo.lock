@@ -1320,6 +1320,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc"
+version = "3.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
+dependencies = [
+ "crc-catalog",
+]
+
+[[package]]
+name = "crc-catalog"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
+
+[[package]]
 name = "crc32fast"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1688,6 +1703,12 @@ name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
+name = "dyn-clone"
+version = "1.0.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "ecdsa"
@@ -2087,6 +2108,17 @@ dependencies = [
  "crc32fast",
  "miniz_oxide 0.9.1",
  "zlib-rs",
+]
+
+[[package]]
+name = "flume"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e139bc46ca777eb5efaf62df0ab8cc5fd400866427e56c68b22e414e53bd3be"
+dependencies = [
+ "futures-core",
+ "futures-sink",
+ "spin 0.9.9",
 ]
 
 [[package]]
@@ -3600,6 +3632,7 @@ dependencies = [
  "hickory-proto",
  "image",
  "iroh",
+ "kilogram-bootstrap",
  "kilogram-bootstrap-contract",
  "kilogram-crypto",
  "kilogram-first-dialog",
@@ -3627,6 +3660,7 @@ dependencies = [
  "kilogram-ticket-store",
  "kilogram-transport-iroh",
  "kilogram-windows-lan",
+ "mainline",
  "openmls",
  "openmls_basic_credential",
  "openmls_rust_crypto",
@@ -3948,7 +3982,9 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "chacha20poly1305 0.10.1",
  "ed25519-dalek 3.0.0",
+ "getrandom 0.4.3",
  "kilogram-crypto",
  "kilogram-identity",
  "kilogram-ratchet",
@@ -4127,13 +4163,18 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "futures-lite",
  "iroh",
  "iroh-relay",
  "kilogram-mailbox",
  "kilogram-protocol",
+ "mainline",
  "serde",
+ "serde_bencode",
+ "serde_bytes",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -4514,6 +4555,26 @@ name = "mac-addr"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3d25b0e0b648a86960ac23b7ad4abb9717601dec6f66c165f5b037f3f03065f"
+
+[[package]]
+name = "mainline"
+version = "8.0.1"
+dependencies = [
+ "crc",
+ "document-features",
+ "dyn-clone",
+ "ed25519-dalek 3.0.0",
+ "flume",
+ "futures-lite",
+ "getrandom 0.4.3",
+ "lru",
+ "serde",
+ "serde_bencode",
+ "serde_bytes",
+ "sha1_smol",
+ "thiserror 2.0.20",
+ "tracing",
+]
 
 [[package]]
 name = "matchers"
@@ -6695,6 +6756,16 @@ checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
  "serde_derive",
+]
+
+[[package]]
+name = "serde_bencode"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a70dfc7b7438b99896e7f8992363ab8e2c4ba26aa5ec675d32d1c3c2c33d413e"
+dependencies = [
+ "serde",
+ "serde_bytes",
 ]
 
 [[package]]

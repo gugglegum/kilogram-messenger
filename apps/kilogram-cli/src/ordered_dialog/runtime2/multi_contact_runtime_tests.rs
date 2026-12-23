@@ -17,6 +17,10 @@ struct Identity {
 impl Identity {
     fn new(path: PathBuf) -> Result<Self> {
         let root = AccountRootState::create(&path)?;
+        Self::with_root(path, root)
+    }
+
+    fn with_root(path: PathBuf, root: AccountRootState) -> Result<Self> {
         let device = DeviceIdentity::generate()?;
         let encryption = DeviceEncryptionIdentity::generate()?;
         let certificate = root.issue_device_certificate(
@@ -43,6 +47,12 @@ impl Identity {
         })
     }
 }
+fn fixture_loopback_route(route: &transport::RouteConfig2) -> Result<transport::FreshRoute2> {
+    ensure!(route.policy == kilogram_transport_iroh::RoutePolicy::DirectOnly && route.relay.is_none(),
+        "Native fixture requires an explicit direct loopback route");
+    transport::FreshRoute2::isolated_loopback(route.bind.context("Fixture loopback socket is absent")?)
+}
+
 struct Accounts {
     handles: Vec<Handle2>,
     endpoints: Vec<Endpoint>,
@@ -87,6 +97,12 @@ impl Accounts {
             Identity::new(dir.path().join("root-b"))?,
             Identity::new(dir.path().join("root-c"))?,
         ];
+        let state_a = dir.path().join("state-a");
+        Self::with_legacy_fixture(dir, identities, state_a, revisions, reactions).await
+    }
+
+    async fn with_legacy_fixture(dir: tempfile::TempDir, identities: [Identity; 3], state_a: PathBuf,
+        revisions: bool, reactions: bool) -> Result<Self> {
         let mut contexts = Vec::new();
         for pair in 0..2 {
             contexts.push(std::array::from_fn::<_, 2, _>(|slot| {
@@ -98,7 +114,7 @@ impl Accounts {
         }
         let a = &identities[0];
         let mut repositories = vec![db::RuntimeRepository::create_account(
-            kilogram_state::StateDirectoryLock::acquire(dir.path().join("state-a"))?,
+            kilogram_state::StateDirectoryLock::acquire(&state_a)?,
             db::AccountCreationClaim {
                 account: *a.root.account_id().as_bytes(),
                 claim: [61; 32],
@@ -216,14 +232,16 @@ impl Accounts {
             } else {
                 vec![0, 1]
             };
-            let mut owner = Owner2::new(repo, route.clone().into(), enabled.clone())?;
+            let bound = if revisions { fixture_loopback_route(&route)? } else { route.clone().into() };
+            let mut owner = Owner2::new(repo, bound.clone(), enabled.clone())?;
             if revisions {
-                owner.start_files(&dir.path().join(if node == 0 { "state-a".into() } else { format!("state-{node}") }))?;
+                let state = if node == 0 { state_a.clone() } else { dir.path().join(format!("state-{node}")) };
+                owner.start_files(&state)?;
                 owner.account_network_requested = true;
             }
             // Same account lock/verified owner exists before the UDP bind.
             let endpoint = if revisions {
-                transport::bind_account_revisions(&route.clone().into(), false, false, true, true).await?
+                transport::bind_account_revisions(&bound, false, false, true, true).await?
             } else {
                 transport::bind(&route).await?
             };
@@ -828,6 +846,60 @@ fn multi_contact_legacy_protected_request_cannot_be_reused_in_new_contact() -> R
     );
     Ok(())
 }
+#[tokio::test]
+async fn fresh_account_catalogue_is_available_before_recovery_migration() -> Result<()> {
+    use kilogram_runtime_ipc::{RuntimeIpcDescriptor, account3::Client3};
+
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/usable-peer-chat/native-accounts");
+    std::fs::create_dir_all(&base)?;
+    let dir = tempfile::Builder::new().prefix("pre-recovery-catalogue-").tempdir_in(&base)?;
+    let home = std::fs::canonicalize(dir.path())?;
+    let doc = empty_account_doc(&home, "127.0.0.1:0".parse()?)?;
+    std::fs::create_dir_all(home.join("account-connection"))?;
+    let mut runtime = tokio::spawn(crate::ordered_dialog::runtime2::account::run(doc.clone()));
+    let mut retained = None;
+    let check = async {
+        let descriptor = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(descriptor) = RuntimeIpcDescriptor::load(&doc.ipc_file) { break descriptor; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.context("Fresh account did not publish its local IPC")?;
+        let client = Client3::new(descriptor, doc.public.account_id, doc.public.device_id)?;
+        retained = Some(client.clone());
+        for _ in 0..2 {
+            let view = client.command(serde_json::json!({"op":"catalogue"})).await
+                .context("Fresh account catalogue before storage migrations")?;
+            ensure!(!view["instance"].as_str().context("Owner instance")?.is_empty());
+            ensure!(view["pairs"] == serde_json::json!([]) && view["scoped_pairs"] == serde_json::json!([]));
+            ensure!(view["network_ready"] == false && view["network_requested"] == false);
+            let recovery = &view["recovery_discovery"];
+            ensure!(recovery["unavailable"] == true && recovery["enabled"] == false);
+            for name in ["contacts", "preparations", "rooms", "room_replacements"] {
+                ensure!(recovery[name] == serde_json::json!([]), "Pre-migration collection {name}");
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    }.await;
+    let shutdown = if let Some(client) = retained { client.shutdown().await.map(|_| ()) } else { Ok(()) };
+    let completed = match tokio::time::timeout(Duration::from_secs(10), &mut runtime).await {
+        Ok(joined) => joined.context("Fresh account runtime join")?,
+        Err(_) => {
+            runtime.abort();
+            let _ = runtime.await;
+            anyhow::bail!("Fresh catalogue cleanup timeout: primary={check:?}");
+        }
+    };
+    check?;
+    shutdown?;
+    completed?;
+    let lock = kilogram_state::StateDirectoryLock::acquire(&doc.public.state_dir)?;
+    drop(lock);
+    println!("RECOVERY_FRESH_CATALOGUE normal_owner=true empty_catalogue=true discovery_unavailable=true no_network_requested=true normal_close=true");
+    Ok(())
+}
+
 #[tokio::test]
 async fn multi_contact_account_ipc_precedes_failed_data_bind_and_recovers_same_empty_owner()
 -> Result<()> {

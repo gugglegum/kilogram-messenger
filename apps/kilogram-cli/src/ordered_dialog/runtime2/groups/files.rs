@@ -9,7 +9,7 @@ impl Owner2 {
         let context = self.room_context_for(record, peer)?;
         let (snapshot, current) = self.require(context, false)?;
         ensure!(
-            Kind::genesis_mode(&record.genesis)?.1
+            record.current_scoped()?
                 || super::peer(&current.peers[usize::from(1 - snapshot.head.role)]) == peer,
             "Участник изменил устройство или разрешение"
         );
@@ -51,7 +51,7 @@ impl Owner2 {
         let (scope, audience) = match record.kind()? {
             Kind::Group => GroupFileScope::from_roster(head, own, &record.roster)?,
             Kind::Channel => {
-                ensure!(record.genesis.data.creator == identity, "Публиковать может только издатель");
+                ensure!(record.creator() == identity, "Публиковать может только издатель");
                 GroupFileScope::from_channel(self.channel_audience(&record)?.revision, own, &record.roster)?
             }
         };

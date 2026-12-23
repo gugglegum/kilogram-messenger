@@ -16,6 +16,10 @@ const SNAPSHOT_FORMAT: u8 = 1;
 const MAX_ENTRIES: usize = 192;
 const MAX_STORAGE_KEY: usize = 1024;
 const CREDENTIAL_LIMIT: usize = 1024;
+mod recovery;
+mod conversion;
+pub(super) use conversion::{ConversionSeat, ConvertedSeat};
+pub(super) use recovery::Replacement;
 #[cfg(test)]
 mod tests;
 
@@ -124,6 +128,15 @@ impl WorkingMls {
     }
 
     pub fn snapshot(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let raw = self.storage_snapshot()?;
+        if let Some(identity) = &self.room_identity {
+            super::scoped_rooms::combine(identity, &raw)
+        } else {
+            Ok(raw)
+        }
+    }
+
+    pub(super) fn storage_snapshot(&self) -> Result<Zeroizing<Vec<u8>>> {
         let records = self
             .provider
             .storage()
@@ -152,7 +165,7 @@ impl WorkingMls {
             })
             .collect::<Result<_, _>>()?;
         rows.sort_unstable_by(|a, b| a.key.iter().cmp(b.key.iter()));
-        let raw = Zeroizing::new(group::encode(
+        Ok(Zeroizing::new(group::encode(
             &Snapshot {
                 format: SNAPSHOT_FORMAT,
                 storage_version: openmls_traits::storage::CURRENT_VERSION,
@@ -160,12 +173,7 @@ impl WorkingMls {
                 rows: group::Limited::new(rows)?,
             },
             group::SNAPSHOT_LIMIT,
-        )?);
-        if let Some(identity) = &self.room_identity {
-            super::scoped_rooms::combine(identity, &raw)
-        } else {
-            Ok(raw)
-        }
+        )?))
     }
 
     fn group(&self) -> Result<MlsGroup> {
@@ -395,6 +403,16 @@ impl WorkingMls {
     }
 
     pub fn advance(&self, creator: group::Peer, transition: &group::Transition) -> Result<()> {
+        if let group::Change::RecoveredMember { proof } = &transition.change {
+            let candidate = &proof.member.candidate;
+            let creator_leaf = transition.previous_roster.iter().find(|row| row.data.peer == creator)
+                .context("Автор восстановления отсутствует в прежнем составе")?;
+            return self.advance_replacement(&Replacement {
+                parent: transition.parent, before: &transition.previous_roster, after: &transition.roster,
+                holder: creator_leaf, removed: candidate.intent.data.previous.leaf,
+                added: candidate.leaf.leaf(), added_package: candidate.intent.data.package,
+            }, transition.head, &transition.commit);
+        }
         let mut mls = self.group()?;
         ensure!(
             self.current_head(&mls)? == transition.parent,
@@ -421,6 +439,7 @@ impl WorkingMls {
             "MLS Commit scope"
         );
         match transition.change {
+            group::Change::RecoveredMember { .. } => unreachable!("checked replacement uses the exact MLS path"),
             group::Change::Add { .. } | group::Change::ScopedAdd { .. } => {
                 ensure!(staged.queued_proposals().count() == 1 && staged.add_proposals().count() == 1, "Expected MLS Add")
             }

@@ -176,6 +176,7 @@ pub(crate) enum Scope {
         pair_incarnation: Id,
         wire: Id,
         namespace: u8,
+        recovered_epoch: Option<Id>,
     },
 }
 impl Scope {
@@ -184,7 +185,8 @@ impl Scope {
             Self::Legacy(_) => b"kilogram:a3:v5\0".to_vec(),
             Self::Account(_) => b"kilogram:a3:contacts:account/v1\0".to_vec(),
             Self::Contact { .. } => b"kilogram:a3:contacts:context/v1\0".to_vec(),
-            Self::ScopedContact { .. } => b"kilogram:a3:scoped-context/v1\0".to_vec(),
+            Self::ScopedContact { recovered_epoch: None, .. } => b"kilogram:a3:scoped-context/v1\0".to_vec(),
+            Self::ScopedContact { recovered_epoch: Some(_), .. } => b"kilogram:a3:recovered-context/v1\0".to_vec(),
         };
         out.extend(incarnation);
         match self {
@@ -200,14 +202,15 @@ impl Scope {
                 out.extend(account);
                 out.push(namespace);
             }
-            Self::ScopedContact { pair, pair_incarnation, wire, namespace } => {
-                if [pair, pair_incarnation, wire].contains(&[0; 32]) {
+            Self::ScopedContact { pair, pair_incarnation, wire, namespace, recovered_epoch } => {
+                if [pair, pair_incarnation, wire].contains(&[0; 32]) || recovered_epoch == Some([0; 32]) {
                     return Err(Error::Bound("scoped contact crypto scope"));
                 }
                 out.extend(pair);
                 out.extend(pair_incarnation);
                 out.extend(wire);
                 out.push(namespace);
+                if let Some(epoch) = recovered_epoch { out.extend(epoch); }
             }
             Self::Contact {
                 reference,

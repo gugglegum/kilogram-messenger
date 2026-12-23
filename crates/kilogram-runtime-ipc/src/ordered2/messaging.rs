@@ -85,6 +85,7 @@ impl HistoryCursor2 {
         Ok(Self { context:raw[72..104].try_into().map_err(|_|bad())?, view:raw[40..72].try_into().map_err(|_|bad())?, frontiers, raw })
     }
     pub fn completed(&self) -> bool { self.matches_position(self.frontiers) }
+    pub fn view_id(&self) -> Id { self.view }
     // Compare public metadata in the authenticated IPC reply. Only storage verifies the MAC.
     fn matches_position(&self, next: [u64; 2]) -> bool {
         self.raw.starts_with(CURSOR_HEADER)

@@ -58,7 +58,7 @@ impl Owner2 {
                 repaired_revision_dependencies = true;
             }
             let channel = record.kind()? == Kind::Channel;
-            let scoped_mode = Kind::genesis_mode(&record.genesis)?.1;
+            let scoped_mode = record.current_scoped()?;
             let scoped = self.scoped_room_for(&record)?;
             let own = |peer: Peer| scoped.as_ref().map_or(
                 peer.account == account.account && peer.device == device,
@@ -78,21 +78,22 @@ impl Owner2 {
             let mut candidate = None;
             if let Some(incoming) = self.scoped_incoming(&record)?.filter(|incoming| !incoming.declined) {
                 invitation = Some(json!({
-                    "id":hex(&incoming.offer.data.id),
-                    "target":identity(record.genesis.data.creator),
-                    "audience":incoming.offer.data.roster.iter().map(|proof|identity(proof.leaf().data.peer)).collect::<Vec<_>>(),
-                    "ready":0,"expires":incoming.offer.data.expires,
+                    "id":hex(&incoming.offer.header().id),
+                    "target":identity(incoming.offer.header().creator),
+                    "audience":incoming.offer.roster()?.iter().map(|leaf|identity(leaf.data.peer)).collect::<Vec<_>>(),
+                    "ready":0,"expires":incoming.offer.header().expires,
                 }));
             } else if let Some(pending) = scoped.as_ref().and_then(|state| state.pending())
-                && matches!(pending.staged, super::super::scoped_rooms::Control::Offer(_))
-                && deadline_wall.is_some_and(|wall| wall < pending.offer.data.expires)
+                && matches!(pending.staged, super::super::scoped_rooms::Control::Offer(_)
+                    | super::super::scoped_rooms::Control::AnchoredOffer(_))
+                && deadline_wall.is_some_and(|wall| wall < pending.offer.header().expires)
             {
                 invitation = Some(json!({
-                    "id":hex(&pending.offer.data.id),
-                    "target":pending.candidate.as_ref().map_or_else(||identity(record.genesis.data.creator),
+                    "id":hex(&pending.offer.header().id),
+                    "target":pending.candidate.as_ref().map_or_else(||identity(pending.offer.header().creator),
                         |entry|identity(entry.data.proof.leaf().data.peer)),
-                    "audience":pending.offer.data.roster.iter().map(|proof|identity(proof.leaf().data.peer)).collect::<Vec<_>>(),
-                    "ready":usize::from(pending.candidate.is_some()),"expires":pending.offer.data.expires,
+                    "audience":pending.offer.roster()?.iter().map(|leaf|identity(leaf.data.peer)).collect::<Vec<_>>(),
+                    "ready":usize::from(pending.candidate.is_some()),"expires":pending.offer.header().expires,
                 }));
                 candidate = pending.candidate.as_ref().map(|entry|hex(&entry.data.offer));
             }
@@ -111,8 +112,8 @@ impl Owner2 {
                 .map(|member| {
                     let route = if own(member.data.peer) {
                         "Local"
-                    } else if channel && !own(record.genesis.data.creator)
-                        && member.data.peer != record.genesis.data.creator
+                    } else if channel && !own(record.creator())
+                        && member.data.peer != record.creator()
                     {
                         "ChannelRoster"
                     } else if windows.iter().any(|window| window.reader_leaf == member.data.id)
@@ -180,14 +181,16 @@ impl Owner2 {
             let exports = self.repository.group_exports(record.id())?.into_iter()
                 .map(|export| self.export_review_view(export)).collect::<Vec<_>>();
             cards.push(json!({
-                "id":hex(&record.id()),"title":record.genesis.data.title,"head":record.head,
-                "phase":record.phase,"revision":record.revision,"creator":identity(record.genesis.data.creator),
+                "id":hex(&record.id()),"title":record.title().to_owned(),"head":record.head,
+                "phase":record.phase,"revision":record.revision,"creator":identity(record.creator()),
                 "channel_audience":channel_audience,
                 "channel_expired":channel_state.as_ref().map_or(0, |state| state.skipped),
+                "recovery_gap":channel && (self.repository.room_reader_boundary(record.id())?.is_some_and(|value| value.cut.is_some())
+                    || self.repository.resumed_reader_boundary(record.id())?.is_some()),
                 "channel_window_exhausted":record.phase == Phase::Active
                     && record.local.as_ref().is_some_and(|leaf| windows.iter().any(|window|
                         window.reader_leaf == leaf.data.id && window.requested == record.head)),
-                "is_creator":own(record.genesis.data.creator),"members":members,"invitation":invitation,
+                "is_creator":own(record.creator()),"members":members,"invitation":invitation,
                 "scoped":scoped_mode,"scoped_candidate":candidate,
                 "scoped_binding":binding,
                 "waiting":record.gaps.len(), "waiting_revisions":waiting_revisions, "unavailable_revisions":unavailable_revisions,

@@ -32,6 +32,7 @@ pub struct FreshRoute2 {
     base: RouteConfig2,
     lan: Option<DirectLan2>,
     internet: bool,
+    isolated_loopback: bool,
 }
 impl From<RouteConfig2> for FreshRoute2 {
     fn from(base: RouteConfig2) -> Self {
@@ -39,10 +40,21 @@ impl From<RouteConfig2> for FreshRoute2 {
             base,
             lan: None,
             internet: false,
+            isolated_loopback: false,
         }
     }
 }
 impl FreshRoute2 {
+    pub fn isolated_loopback(bind: SocketAddr) -> Result<Self> {
+        ensure!(matches!(bind, SocketAddr::V4(addr) if addr.ip().is_loopback()),
+            "The isolated account requires a loopback IPv4 bind");
+        let mut route = Self::from(RouteConfig2 {
+            policy: RoutePolicy::DirectOnly, bind: Some(bind), relay: None,
+        });
+        route.isolated_loopback = true;
+        Ok(route)
+    }
+
     pub fn new(base: RouteConfig2, peer: Option<Ipv4Addr>) -> Result<Self> {
         let Some(peer) = peer else {
             if base.policy == RoutePolicy::Auto
@@ -58,6 +70,7 @@ impl FreshRoute2 {
                     base,
                     lan: None,
                     internet: true,
+                    isolated_loopback: false,
                 });
             }
             return Ok(base.into());
@@ -73,6 +86,7 @@ impl FreshRoute2 {
             base,
             lan: Some(DirectLan2::new(*bind.ip(), peer)?),
             internet: false,
+            isolated_loopback: false,
         })
     }
     pub fn base(&self) -> &RouteConfig2 {
@@ -92,6 +106,13 @@ impl FreshRoute2 {
         }
     }
     pub fn remote(&self, locator: &ParsedRuntimeLocator2) -> Result<EndpointAddr> {
+        if self.isolated_loopback {
+            let fields = locator.fields();
+            ensure!(fields.relay.is_none() && !fields.ips.is_empty()
+                && fields.ips.iter().all(|address| matches!(address, SocketAddr::V4(addr)
+                    if addr.ip().is_loopback() && addr.port() != 0)),
+                "The isolated account rejects non-loopback peer addresses");
+        }
         let Some(lan) = self.lan else {
             if self.internet {
                 let mut base = self.base.clone();
@@ -314,7 +335,7 @@ pub async fn bind_account_revisions(config: &FreshRoute2, files: bool, group_fil
         config.base(),
         config.effective()?,
         false,
-        config.lan().is_some(),
+        config.lan().is_some() || config.isolated_loopback,
         files,
         group_files,
         channels,
@@ -348,6 +369,29 @@ fn alpns(existing: bool, files: bool, group_files: bool, channels: bool, revisio
 
 pub fn enable_scoped_identity(endpoint: &Endpoint, files: bool, group_files: bool, channels: bool,
     revisions: bool, replies: bool, reactions: bool) {
+    let protocols = scoped_identity_protocols(files, group_files, channels, revisions, replies, reactions);
+    endpoint.set_alpns(protocols);
+}
+
+pub fn enable_account_recovery(
+    endpoint: &Endpoint,
+    files: bool,
+    group_files: bool,
+    channels: bool,
+    revisions: bool,
+    replies: bool,
+    reactions: bool,
+    enabled: bool,
+) {
+    let mut protocols = scoped_identity_protocols(files, group_files, channels, revisions, replies, reactions);
+    if enabled {
+        protocols.push(kilogram_protocol::recovery_direct_v1::ALPN.to_vec());
+    }
+    endpoint.set_alpns(protocols);
+}
+
+fn scoped_identity_protocols(files: bool, group_files: bool, channels: bool,
+    revisions: bool, replies: bool, reactions: bool) -> Vec<Vec<u8>> {
     let mut protocols = alpns(false, files, group_files, channels, revisions);
     protocols.insert(0, wire::SCOPED_DIRECT_ALPN.to_vec());
     if replies {
@@ -358,7 +402,7 @@ pub fn enable_scoped_identity(endpoint: &Endpoint, files: bool, group_files: boo
         protocols.insert(0, kilogram_protocol::reactions_v1::ALPN.to_vec());
         protocols.insert(0, kilogram_protocol::reactions_v1::SCOPED_ALPN.to_vec());
     }
-    endpoint.set_alpns(protocols);
+    protocols
 }
 async fn bind_alpns(
     config: &RouteConfig2,

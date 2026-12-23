@@ -233,8 +233,13 @@ async fn outgoing(
         .as_ref()
         .and_then(|d| d.address(peer))
         .or(saved)
-        .unwrap_or(EndpointAddr::new(peer))
-        .with_relay_url(relay.parse()?);
+        .unwrap_or(EndpointAddr::new(peer));
+    let address = if host.policy == RoutePolicy::DirectOnly {
+        host.check_fixture_control_peer(&address)?;
+        address
+    } else {
+        address.with_relay_url(relay.parse()?)
+    };
     let public = host
         .ui
         .network(exchange(
@@ -290,14 +295,21 @@ async fn run_open(host: Arc<Host>, network: account_network::HostNetwork) -> Res
         match host
             .ui
             .network(async {
-                Ok(availability::builder_for(
-                    &network.key,
-                    &network.relay,
-                    host.policy,
-                    host.ui.diagnostic_input(),
-                )?
-                .bind()
-                .await?)
+                let builder = if host.policy == RoutePolicy::DirectOnly {
+                    use iroh::{endpoint::presets, endpoint::{NetReportConfig, PortmapperConfig}};
+                    Endpoint::builder(presets::Minimal)
+                        .clear_address_lookup()
+                        .clear_ip_transports()
+                        .clear_relay_transports()
+                        .portmapper_config(PortmapperConfig::Disabled)
+                        .net_report_config(NetReportConfig::minimal())
+                        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>()?)?
+                        .secret_key(SecretKey::from_bytes(&kilogram_runtime_ipc::ordered2::id(&network.key)?))
+                        .alpns(vec![ALPN.to_vec()])
+                } else {
+                    availability::builder_for(&network.key, &network.relay, host.policy, host.ui.diagnostic_input())?
+                };
+                Ok(builder.bind().await?)
             })
             .await
         {

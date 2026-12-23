@@ -517,7 +517,10 @@ impl Owner2 {
             }
         }
         let count = items.len();
-        if db::scoped_context_index(c).is_some() {
+        let scoped = db::scoped_context_index(c).is_some();
+        let wake_sender = scoped && s.head.role == 0
+            && items.iter().any(|item| matches!(item.body, db::HistoryBody::Text(_)));
+        if scoped {
             s.profile.next_author_sequence.checked_add(count as u64)
                 .context("Scoped author sequence exhausted")?;
         }
@@ -579,6 +582,9 @@ impl Owner2 {
                 (count as u64, 0),
             )?;
             self.cache_native(c, hash, trial)?;
+            if wake_sender {
+                self.direct_text_ready[context_index(c)].send_replace(());
+            }
             self.stats.materialized += count as u64;
             Ok(true)
         })();

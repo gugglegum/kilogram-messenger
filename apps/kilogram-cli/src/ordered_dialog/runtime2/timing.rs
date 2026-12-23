@@ -92,6 +92,7 @@ pub(super) enum Event {
     AdmissionFailed = 10,
     InboundStage = 11,
     IncomingAddressValidated = 12,
+    LinkBranchError = 13,
 }
 const EVENT_CAP: usize = 512;
 struct Events {
@@ -128,6 +129,31 @@ pub(super) fn event(kind: Event, slot: u8, value: u64) {
         events.push(kind, slot, value);
     }
 }
+/// Diagnostic-only branch, typed error family, and validity at observation.
+/// No request, address, error string, or application bytes are retained.
+pub(super) fn link_branch_error(link: &super::admission::Link2, branch: u64, error: &anyhow::Error) {
+    if !enabled() {
+        return;
+    }
+    let family = if error.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
+        1
+    } else if error.downcast_ref::<iroh::endpoint::ConnectionError>().is_some() {
+        2
+    } else if error.downcast_ref::<iroh::endpoint::ReadError>().is_some() {
+        3
+    } else if error.downcast_ref::<iroh::endpoint::ReadExactError>().is_some() {
+        4
+    } else if error.downcast_ref::<std::io::Error>().is_some() {
+        5
+    } else {
+        0
+    };
+    let invalid = !link.valid.load(std::sync::atomic::Ordering::Acquire);
+    let expired = Instant::now() >= link.deadline;
+    event(Event::LinkBranchError, link.c,
+        (branch << 8) | (family << 2) | (u64::from(invalid) << 1) | u64::from(expired));
+}
+
 fn enabled() -> bool {
     cfg!(debug_assertions)
         && *ENABLED

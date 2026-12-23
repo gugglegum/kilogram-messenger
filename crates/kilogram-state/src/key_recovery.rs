@@ -30,13 +30,25 @@ pub(crate) const MAX_RECOVERY_PACKAGE_BYTES: usize = 64 * 1024;
 pub(crate) const MIN_RECOVERY_PASSPHRASE_BYTES: usize = 16;
 pub(crate) const MAX_RECOVERY_PASSPHRASE_BYTES: usize = 4096;
 const RECOVERY_AAD_DOMAIN: &[u8] = b"kilogram:vault-key-recovery-aad:v1\0";
+mod catalogue;
+mod prepared_direct;
+mod prepared_room;
 mod scoped;
 mod scoped_kit;
+pub use catalogue::{
+    RecoveryCardState, RecoveryCatalogue, RecoveryContact, RecoveryPairAddress, RecoveryRoom,
+    RecoveryRoomRole,
+};
+pub use prepared_direct::{PreparationTarget, PreparedDirect};
+pub use prepared_room::{PreparedRoom, PreparedRoomRoute};
 pub use scoped::{
     ScopedRecoveryCompanion, ScopedRecoveryDescriptor, ScopedRecoveryPeerPin,
     ScopedRecoveryTransition,
 };
-pub use scoped_kit::{SCOPED_BUNDLE_CAP, ScopedRecoveryFiles, ScopedRecoveryKitError, VerifiedScopedRecovery};
+pub use scoped_kit::{
+    KnownScopedRecovery, SCOPED_BUNDLE_CAP, SCOPED_RECOVERY_PRIOR_CAP, ScopedRecoveryFiles,
+    SCOPED_WITNESS_CAP, ScopedRecoveryInspection, ScopedRecoveryKitError, VerifiedScopedRecovery,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VaultRecoveryWitness {

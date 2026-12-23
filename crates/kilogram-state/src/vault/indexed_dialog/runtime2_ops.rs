@@ -206,7 +206,7 @@ impl<
             .ok_or(Error::Integrity("runtime record absent"))?;
         unpack(&raw, bytes)
     }
-    fn rt_head(&mut self, c: u8) -> Result<RuntimeHead> {
+    pub(in crate::vault::indexed_dialog) fn rt_head(&mut self, c: u8) -> Result<RuntimeHead> {
         let h: RuntimeHead = self.rt_read(c, b"head", HEAD_BYTES)?;
         h.check()?;
         if h.context != self.root.context_id(c)? || h.role > 1 {
@@ -244,10 +244,13 @@ impl<
         let incarnation = self.root.scoped_incarnation(c)?;
         let device_revision = incarnation.map(|_| self.scoped_profile(c)
             .map(|profile| profile.enrollment.authority_revision)).transpose()?;
+        let recovery_epoch = scoped_contacts::ScopedSlot::from_tag(c)
+            .and_then(|slot| self.root.contacts.as_ref()?.recovery.as_ref()?.active_scope(slot));
         let binding = history::GlobalRequestBinding {
             context,
             incarnation,
             device_revision,
+            recovery_epoch,
             kind: body.kind(),
             digest,
         };
@@ -256,7 +259,7 @@ impl<
             key.namespace = Namespace::GlobalRequest;
             if let Some(raw) = self.get(key)? {
                 let old = history::decode_global_request(&raw)?;
-                let initial_scoped_compatibility = old.device_revision.is_none()
+                let initial_scoped_compatibility = binding.recovery_epoch.is_none() && old.device_revision.is_none()
                     && old.incarnation.is_some() && self.scoped_active_boundary(c)?.is_none()
                     && history::GlobalRequestBinding { device_revision: None, ..binding } == old;
                 if old != binding && !initial_scoped_compatibility {
@@ -381,7 +384,8 @@ impl<
                 | RuntimeOperation::RetireReply { .. } | RuntimeOperation::QueueReaction { .. } | RuntimeOperation::RetireReaction { .. }
                 | RuntimeOperation::RetireRevision { .. } | RuntimeOperation::Materialize { .. }
                 | RuntimeOperation::AcceptPending { .. } | RuntimeOperation::Drain { .. }
-                | RuntimeOperation::RenewConsent { .. }) && self.scoped_advance_pending(c)?
+                | RuntimeOperation::RenewConsent { .. })
+                && (self.scoped_advance_pending(c)? || self.root.direct_recovery_frozen(c))
             {
                 return Err(Error::PolicyRejected("scoped successor frontier staged"));
             }

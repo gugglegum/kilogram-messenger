@@ -2,7 +2,7 @@
 //! No profile, writer, signer, consent engine or network endpoint is duplicated.
 use super::super::decision::selection::Binding;
 use super::super::decision::{Input, Intent};
-use super::super::desktop::{FileIntent, FileStatus, Port, Read};
+use super::super::desktop::{ArchiveRead, FileIntent, FileStatus, Port, Read, ReadTask};
 use super::*;
 #[path = "group_presenter.rs"]
 mod group_presenter;
@@ -187,32 +187,47 @@ fn readers(host: &Arc<Host>, port: &Arc<Port>) -> Result<Vec<std::thread::JoinHa
                     let Some(host) = weak_host.upgrade() else {
                         break;
                     };
+                    if matches!(&request.task, ReadTask::Archive(_))
+                        && !port.archive_is_current(request.id, &request.target) { continue; }
                     let context = artifact::hex(&request.target.context.context);
-                    let result = (|| -> Result<(Value, u64)> {
+                    let bound = (|| -> Result<ContextRef3> {
                         host.ui.check_open()?;
                         let choices = display::choices(&host.catalogue()?)?;
-                        ensure!(
-                            choices.values().any(|b| b == &request.target),
-                            "Conversation identity changed"
-                        );
-                        let target = ContextRef3 {
+                        ensure!(choices.values().any(|b| b == &request.target), "Conversation identity changed");
+                        Ok(ContextRef3 {
                             relationship: artifact::hex(&request.target.context.relationship),
                             context: context.clone(),
-                        };
-                        let status = host
-                            .client
-                            .blocking(json!({"op":"context-status","target":target}))?;
-                        let role = status["role"].as_u64().context("History author role")?;
-                        let page = host.client.blocking(
-                        json!({"op":"history","target":target,"cursor":request.cursor,"limit":8,"projected":true}),
-                    )?;
-                        ensure!(
-                            page["target"] == serde_json::to_value(&target)?,
-                            "History target response mismatch"
-                        );
-                        Ok((page, role))
+                        })
                     })();
-                    port.read_result(request.id, &context, result);
+                    match request.task {
+                        ReadTask::History { cursor } => {
+                            let result = bound.and_then(|target| {
+                                let status = host.client.blocking(json!({"op":"context-status","target":target}))?;
+                                let role = status["role"].as_u64().context("History author role")?;
+                                let page = host.client.blocking(
+                                    json!({"op":"history","target":target,"cursor":cursor,"limit":8,"projected":true}),
+                                )?;
+                                ensure!(page["target"] == serde_json::to_value(&target)?, "History target response mismatch");
+                                Ok((page, role))
+                            });
+                            port.read_result(request.id, &context, result);
+                        }
+                        ReadTask::Archive(task) => {
+                            let result = bound.and_then(|target| {
+                                ensure!(port.archive_is_current(request.id, &request.target), "Archive read cancelled");
+                                let request = match &task {
+                                    ArchiveRead::Generations => json!({"op":"archived-direct-generations","target":target}),
+                                    ArchiveRead::Page { generation, cursor } => json!({
+                                        "op":"archived-direct-page","target":target,"generation":generation,"cursor":cursor,
+                                    }),
+                                };
+                                let value = host.client.blocking(request)?;
+                                ensure!(value["target"] == serde_json::to_value(&target)?, "Archived history target response mismatch");
+                                Ok(value)
+                            });
+                            port.archive_result(request.id, request.target, task, result);
+                        }
+                    }
                 }
             })
     })
@@ -351,6 +366,78 @@ pub(super) async fn run(host: Arc<Host>) -> Result<()> {
                     let result = tokio::task::spawn_blocking(move ||
                         run_scoped_disclosure(&worker, &observe, selected, command)
                     ).await.map_err(anyhow::Error::from).and_then(|result| result);
+                    (key, action, false, result)
+                });
+                continue;
+            }
+            if let Intent::RecoveryDiscovery { expected, enabled, scope } = &input.intent {
+                let key = String::from("recovery-discovery-settings");
+                if !busy.insert(key.clone()) {
+                    port.complete(action, Some("Настройка ещё сохраняется".into()));
+                    continue;
+                }
+                let client = host.client.clone();
+                let (expected, enabled, scope) = (*expected, *enabled, *scope);
+                let request = artifact::id()?;
+                jobs.spawn(async move {
+                    let result = client.command(json!({"op":"recovery-discovery-settings","action":request,
+                        "expected":expected,"enabled":enabled,"scope":scope})).await
+                        .and_then(|value| {
+                            let confirmed = if let Some(scope) = scope {
+                                value["contacts"].as_array().is_some_and(|contacts| contacts.iter().any(|entry| {
+                                    serde_json::from_value::<kilogram_state::indexed_dialog::RecoveryScope>(entry["scope"].clone())
+                                        .is_ok_and(|reported| reported == scope)
+                                        && entry["allowed"].as_bool() == Some(enabled)
+                                })) || value["rooms"].as_array().is_some_and(|rooms| rooms.iter().any(|entry| {
+                                    let policy = &entry["policy"];
+                                    serde_json::from_value::<kilogram_state::indexed_dialog::RecoveryScope>(policy["scope"].clone())
+                                        .is_ok_and(|reported| reported == scope) && policy["allowed"].as_bool() == Some(enabled)
+                                })) || value["room_replacements"].as_array().is_some_and(|rooms| rooms.iter().any(|entry| {
+                                    serde_json::from_value::<kilogram_state::indexed_dialog::RecoveryScope>(entry["scope"].clone())
+                                        .is_ok_and(|reported| reported == scope) && entry["allowed"].as_bool() == Some(enabled)
+                                }))
+                            } else {
+                                value["enabled"].as_bool() == Some(enabled)
+                            };
+                            ensure!(confirmed, "Сохранение настройки не подтверждено");
+                            Ok(())
+                        });
+                    (key, action, false, result)
+                });
+                continue;
+            }
+            let recovery_action = match &input.intent {
+                Intent::RecoveryPrepare { target, request } =>
+                    Some(json!({"op":"recovery-prepare","target":target,"request":request})),
+                Intent::RecoveryReplaceRoom { scope, expected, request } =>
+                    Some(json!({"op":"recovery-replace-room","scope":scope,"expected":expected,"request":request})),
+                Intent::RecoveryPrepareRoom { room, request } =>
+                    Some(json!({"op":"recovery-prepare-room","room":room,"request":request})),
+                Intent::RecoveryPropose { scope, expected } =>
+                    Some(json!({"op":"recovery-propose","scope":scope,"expected":expected})),
+                Intent::RecoveryRefuse { scope, expected, displayed } =>
+                    Some(json!({"op":"recovery-refuse","scope":scope,"expected":expected,"displayed":displayed})),
+                Intent::RecoveryReview { scope, expected, displayed } =>
+                    Some(json!({"op":"recovery-review","scope":scope,"expected":expected,"displayed":displayed})),
+                Intent::RecoveryFinal { scope, expected, displayed } =>
+                    Some(json!({"op":"recovery-final","scope":scope,"expected":expected,"displayed":displayed})),
+                _ => None,
+            };
+            if let Some(mut recovery_action) = recovery_action {
+                let key = String::from("recovery-preparation");
+                if !busy.insert(key.clone()) {
+                    port.complete(action, Some("Подготовка ещё сохраняется".into()));
+                    continue;
+                }
+                let client = host.client.clone();
+                let identifier = artifact::id()?;
+                recovery_action["action"] = json!(identifier);
+                jobs.spawn(async move {
+                    let result = client.command(recovery_action).await.and_then(|value| {
+                            ensure!(value["accepted"].as_str() == Some(identifier.as_str()),
+                                "Сохранение подготовки не подтверждено");
+                            Ok(())
+                        });
                     (key, action, false, result)
                 });
                 continue;
@@ -564,6 +651,14 @@ async fn file_presenter(host: Arc<Host>, port: Arc<Port>) {
     let mut export_acks = BTreeMap::<String, BTreeSet<String>>::new();
     let mut unknown = BTreeMap::<String, (ContextRef3, [u8; 16])>::new();
     while !host.ui.stop.load(Ordering::Acquire) {
+        if let Some(input) = port.next_archive_file() {
+            let reply = if input.check(&port, &host.ui.prompts.selection).is_ok() {
+                host.client.command(input.request()).await
+            } else {
+                Ok(json!({"state":"changed"}))
+            };
+            port.finish_archive_file(input, reply);
+        }
         if let Some(input) = port.next_file_command() {
             let target = target_for(&input.target.binding);
             let context = target.context.clone();

@@ -125,6 +125,11 @@ pub(super) async fn pull_one(
     let result =
         tokio::time::timeout_at(deadline(link), run_pull(handle, connection, link, io, plan)).await;
     drop(permit);
+    match &result {
+        Ok(Err(error)) => super::super::timing::link_branch_error(link, 10, error),
+        Err(_) => super::super::timing::event(super::super::timing::Event::LinkBranchError, link.c, 10 << 8 | 1 << 2),
+        Ok(Ok(())) => (),
+    }
     Ok(Some(matches!(result, Ok(Ok(())))))
 }
 
@@ -326,7 +331,7 @@ impl Owner2 {
         let is_channel = record.kind()? == kilogram_protocol::channels_v1::Kind::Channel;
         ensure!(
             if is_channel {
-                request.scope.is_channel() && author == record.genesis.data.creator
+                request.scope.is_channel() && author == record.creator()
                     && self.leases[context_index(link.c)].as_ref().is_some_and(|lease| {
                         super::super::group_transfer::supports_channels(&lease.connection)
                     })
@@ -469,8 +474,6 @@ impl Owner2 {
             let Some(record) = self.repository.group_record(copy.scope.group)? else {
                 continue;
             };
-            if !kilogram_protocol::channels_v1::Kind::genesis_mode(&record.genesis)?.1
-                && !claims.certificates.contains(&copy.scope.author.peer.certificate) { continue; }
             let Some(local) = &record.local else {
                 continue;
             };
@@ -485,6 +488,13 @@ impl Owner2 {
             let db::groups::Application::File(signed) = row.event else {
                 continue;
             };
+            // A channel descriptor carries a membership revision, while
+            // its signed publication carries the actual origin Head.
+            if !record.scoped_at(signed.data.scope.origin)?
+                && !claims.certificates.contains(&copy.scope.author.peer.certificate)
+            {
+                continue;
+            }
             let request = PartRequest {
                 binding: link.binding,
                 round: shared_admin::random()?,

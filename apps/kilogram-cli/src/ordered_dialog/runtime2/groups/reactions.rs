@@ -55,7 +55,7 @@ impl Owner2 {
     fn reaction_room_gate(&mut self, record: &Record) -> Result<PublicationGate> {
         ensure!(record.phase == Phase::Active, "Переписка недоступна");
         let own = self.group_self_for(record)?;
-        let publisher = (record.kind()? == Kind::Channel).then_some(record.genesis.data.creator);
+        let publisher = (record.kind()? == Kind::Channel).then_some(record.creator());
         ensure!(
             publisher != Some(own),
             "Издатель не реагирует на свою публикацию"
@@ -169,7 +169,7 @@ impl Owner2 {
         let domain = db::reactions::room_domain(&record, &tag)?;
         let actor = db::reactions::room_actor(local)?;
         let private = record.kind()? == Kind::Channel;
-        let publisher = record.genesis.data.creator;
+        let publisher = record.creator();
         let actors = record
             .roster
             .iter()
@@ -413,7 +413,7 @@ impl Owner2 {
         let publisher = record
             .roster
             .iter()
-            .find(|leaf| leaf.data.peer == record.genesis.data.creator)
+            .find(|leaf| leaf.data.peer == record.creator())
             .context("Издатель недоступен")?;
         ensure!(
             reader != publisher,
@@ -472,7 +472,7 @@ impl Owner2 {
         ciphertext: &[u8],
     ) -> Result<Option<Packet>> {
         let room = record.id();
-        let publisher = record.genesis.data.creator;
+        let publisher = record.creator();
         let own = self.group_self_for(&record)?;
         ensure!(
             record.phase == Phase::Active && own == publisher && from != publisher,
@@ -548,7 +548,7 @@ impl Owner2 {
         request: [u8; 16],
     ) -> Result<Option<Packet>> {
         let own = self.group_self_for(record)?;
-        let publisher = record.genesis.data.creator;
+        let publisher = record.creator();
         ensure!(
             record.phase == Phase::Active && own == publisher && from != publisher,
             "Only the publisher serves reader readback"
@@ -614,7 +614,7 @@ impl Owner2 {
     ) -> Result<()> {
         let own = self.group_self_for(&record)?;
         ensure!(
-            record.phase == Phase::Active && from == record.genesis.data.creator && own != from,
+            record.phase == Phase::Active && from == record.creator() && own != from,
             "Reaction receipt must be issued by the publisher"
         );
         let (current, previous) = self.repository.channel_reaction_pending(record.id())?;

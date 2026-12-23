@@ -333,6 +333,7 @@ pub(super) async fn sync(host: Arc<Host>, card: String, pair: Arc<Pair>, endpoin
         Ok(state.packet()?.map(|packet| Exchange { version: 1, token, packet }))
     }).await??;
     let Some(request) = request else { return Ok(()); };
+    host.check_fixture_control_peer(&address)?;
     let connection = timeout(Duration::from_secs(5), endpoint.connect(address, ALPN)).await??;
     let _close = ControlConnection(connection.clone());
     control_route(&connection, host.policy, &host.ui, "scoped-upgrade").await?;

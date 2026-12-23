@@ -19,7 +19,7 @@ impl Owner2 {
         let matches = match destination {
             Destination::Group { head, leaf, .. } => record.head == head && local.data.id == leaf,
             Destination::Channel { audience, leaf, .. } => {
-                record.genesis.data.creator == local.data.peer
+                record.creator() == local.data.peer
                     && local.data.id == leaf
                     && self.channel_audience(&record)? == audience
             }
@@ -63,7 +63,7 @@ impl Owner2 {
             .collect();
         if record.kind()? == Kind::Channel {
             ensure!(
-                own == record.genesis.data.creator,
+                own == record.creator(),
                 "Публиковать может только издатель"
             );
             self.room_audience(&record, &roster, Some(own))?;

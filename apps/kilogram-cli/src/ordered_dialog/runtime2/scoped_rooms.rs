@@ -6,9 +6,19 @@ use kilogram_protocol::channels_v1::Kind;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+mod admitted;
+mod anchored_invitation;
+mod recovered_identity;
+pub(super) use anchored_invitation::{AnchoredOffer, Invitation};
+mod returned_member;
+pub(in crate::ordered_dialog::runtime2) use recovered_identity::{ConfirmedMember, MemberProof, ResumedMember};
+pub(in crate::ordered_dialog::runtime2) use returned_member::ReturnedMember;
+
 const VERSION: u8 = 1;
+const RECOVERED_VERSION: u8 = 2;
 const OFFER_DOMAIN: &[u8] = b"scoped-room/v1/offer";
 const CANDIDATE_DOMAIN: &[u8] = b"scoped-room/v1/candidate";
+const ANCHORED_INCOMING_PREFIX: &[u8] = b"KILOGRAM-SCOPE-ROOM-OFFER/2\0";
 const INCOMING_PREFIX: &[u8] = b"KILOGRAM-SCOPE-ROOM-OFFER/1\0";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -23,6 +33,7 @@ pub(super) enum Control {
     BindInstalled { request: [u8; 16] },
     Finalized { room: group::Id, offer: group::Id, head: group::Head },
     BindFinalized { request: [u8; 16] },
+    AnchoredOffer(Box<group::Signed<AnchoredOffer>>),
 }
 
 #[cfg(test)]
@@ -39,6 +50,7 @@ impl Control {
             Self::BindInstalled { .. } => "bind-installed",
             Self::Finalized { .. } => "finalized",
             Self::BindFinalized { .. } => "bind-finalized",
+            Self::AnchoredOffer(_) => "anchored-offer",
         }
     }
 }
@@ -47,18 +59,29 @@ impl Control {
 #[serde(deny_unknown_fields)]
 pub(super) struct Incoming {
     pub contact: db::contacts::ContextRef,
-    pub offer: group::Signed<Offer>,
+    pub offer: Invitation,
     pub declined: bool,
 }
 
 impl Incoming {
     pub(super) fn store(&self) -> Result<Vec<u8>> {
-        Ok([INCOMING_PREFIX, group::encode(self, group::MAX_CONTROL)?.as_slice()].concat())
+        match &self.offer {
+            Invitation::Original(offer) => Ok([INCOMING_PREFIX,
+                &group::encode(&(&self.contact, offer, self.declined), group::MAX_CONTROL)?].concat()),
+            Invitation::Anchored(_) => Ok([ANCHORED_INCOMING_PREFIX,
+                &group::encode(self, group::MAX_CONTROL)?].concat()),
+        }
     }
 
     pub(super) fn load(raw: &[u8]) -> Result<Option<Self>> {
-        let Some(payload) = raw.strip_prefix(INCOMING_PREFIX) else { return Ok(None); };
-        Ok(Some(group::decode(payload, group::MAX_CONTROL)?))
+        if let Some(payload) = raw.strip_prefix(INCOMING_PREFIX) {
+            let (contact, offer, declined) = group::decode(payload, group::MAX_CONTROL)?;
+            return Ok(Some(Self { contact, offer: Invitation::Original(offer), declined }));
+        }
+        let Some(payload) = raw.strip_prefix(ANCHORED_INCOMING_PREFIX) else { return Ok(None); };
+        let current: Self = group::decode(payload, group::MAX_CONTROL)?;
+        ensure!(matches!(current.offer, Invitation::Anchored(_)));
+        Ok(Some(current))
     }
 }
 
@@ -129,23 +152,21 @@ impl Candidate {
     }
 
     pub(super) fn verify(
-        envelope: &group::Signed<Self>, invitation: &group::Signed<Offer>,
+        envelope: &group::Signed<Self>, invitation: &Invitation,
         credentials: [&wire::RootVerifiedCredential; 2], wall: u64,
     ) -> Result<scoped::CarrierIntent> {
-        let offer = &invitation.data;
-        let room = offer.genesis.data.group;
-        let creator = offer.genesis.data.creator;
-        let kind = Offer::verify(invitation, offer.direct, credentials, wall)?;
+        let offer = invitation.header();
+        let room = offer.room;
+        let creator = offer.creator;
+        let kind = invitation.verify(offer.direct, credentials, wall)?;
         let entrant = &envelope.data.proof;
         let leaf = &entrant.leaf().data;
-        ensure!(envelope.data.offer == Offer::reference(invitation)? && leaf.id == offer.entrant
+        ensure!(envelope.data.offer == invitation.reference()? && leaf.id == offer.entrant
             && leaf.invitation == offer.id && !envelope.data.package.is_empty(), "Scoped candidate invitation changed");
         entrant.verify(kind, room, creator)?;
         envelope.verify(leaf.peer.device, CANDIDATE_DOMAIN, group::MAX_CONTROL)?;
-        let publisher = offer.roster.iter().find(|proof| proof.leaf().data.peer == creator).context("Missing room creator leaf")?;
         let approval = &envelope.data.route;
-        let expected = scoped::CarrierIntent::capture(room, kind, creator, offer.head, [publisher, entrant],
-            offer.direct, credentials, approval.data.request, approval.data.expires)?;
+        let expected = invitation.carrier(entrant, kind, credentials, approval.data.request, approval.data.expires)?;
         ensure!(expected == approval.data && wall < expected.expires
             && Some(expected.expires) == offer.expires.checked_add(group::DELIVERY_TTL),
             "Scoped candidate carrier changed");
@@ -173,7 +194,7 @@ pub(super) struct InstalledInvitation {
 #[derive(Serialize, Deserialize)]
 struct RetiredRoute {
     route: Route,
-    proof: scoped::ScopedLeafProof,
+    proof: MemberProof,
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -197,9 +218,9 @@ impl LocalKeys {
 #[serde(deny_unknown_fields)]
 pub(super) struct RoomIdentity {
     version: u8,
-    local: scoped::ScopedLeafProof,
+    local: MemberProof,
     keys: LocalKeys,
-    proofs: group::Limited<scoped::ScopedLeafProof, {group::MEMBERS}>,
+    proofs: group::Limited<MemberProof, {group::MEMBERS}>,
     routes: group::Limited<Route, {group::MEMBERS - 1}>,
     retired: group::Limited<RetiredRoute, {group::MEMBERS - 1}>,
     control: Option<PendingControl>,
@@ -209,7 +230,7 @@ pub(super) struct RoomIdentity {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct PendingControl {
     pub contact: db::contacts::ContextRef,
-    pub offer: group::Signed<Offer>,
+    pub offer: Invitation,
     pub candidate: Option<group::Signed<Candidate>>,
     pub staged: Control,
 }
@@ -248,27 +269,202 @@ impl PendingBind {
 impl RoomIdentity {
     pub(super) fn singleton(local: scoped::ScopedLeafProof, keys: LocalKeys) -> Result<Self> {
         ensure!(local.leaf().data.peer.device == *keys.signer().device_id().as_bytes(), "Scoped room local signing identity");
-        Ok(Self { version: VERSION, local: local.clone(), keys, proofs: group::Limited::new(vec![local])?,
+        Self::new(MemberProof::Ordinary(local), keys, VERSION)
+    }
+
+    pub(super) fn from_converted(local: scoped::ScopedLeafProof, keys: LocalKeys,
+        members: Vec<scoped::ScopedLeafProof>) -> Result<Self> {
+        let mut result = Self::new(MemberProof::Ordinary(local.clone()), keys, RECOVERED_VERSION)?;
+        for member in members.into_iter().filter(|row| row != &local) { result.add_proof(member)?; }
+        Ok(result)
+    }
+
+    fn new(local: MemberProof, keys: LocalKeys, version: u8) -> Result<Self> {
+        ensure!(local.leaf().data.peer.device == *keys.signer().device_id().as_bytes(), "Scoped room local signing identity");
+        Ok(Self { version, local: local.clone(), keys, proofs: group::Limited::new(vec![local])?,
             routes: Default::default(), retired: Default::default(), control: None, bind: None })
     }
 
     pub(super) fn local(&self) -> &group::Signed<group::Leaf> { self.local.leaf() }
 
-    pub(super) fn proofs(&self) -> group::Limited<scoped::ScopedLeafProof, {group::MEMBERS}> { self.proofs.clone() }
+    pub(super) fn proofs(&self) -> Result<group::Limited<scoped::ScopedLeafProof, {group::MEMBERS}>> {
+        let values = self.proofs.iter().map(|proof| proof.as_ordinary().map(Clone::clone)).collect::<Result<Vec<_>>>()?;
+        Ok(group::Limited::new(values)?)
+    }
+
+    pub(super) fn has_recovery_proofs(&self) -> bool { self.version == RECOVERED_VERSION }
+
+    pub(super) fn check_record(&self, record: &db::groups::Record) -> Result<()> {
+        self.local.check_record(record)?;
+        for value in self.proofs.iter() { value.check_record(record)?; }
+        Ok(())
+    }
+
+    pub(super) fn install_recovered_creator(
+        &mut self,
+        record: &db::groups::Record,
+        proof: recovered_identity::ConfirmedMember,
+    ) -> Result<()> {
+        let member = MemberProof::Confirmed(Box::new(proof));
+        member.check_record(record)?;
+        ensure!(record.roster.contains(member.leaf()) && record.creator() == member.leaf().data.peer
+            && member.leaf().data.id != self.local.leaf().data.id,
+            "Сохранённый новый создатель изменился");
+        self.retire_members(&record.roster);
+        self.control = None;
+        self.bind = None;
+        self.add_member(member)?;
+        self.version = RECOVERED_VERSION;
+        self.verify_roster(record.kind()?, record.id(), record.creator(), &record.roster)
+    }
+
+    pub(super) fn recovered_creator(
+        record: &db::groups::Record,
+        proof: recovered_identity::ConfirmedMember,
+        keys: LocalKeys,
+        opening: &group::Signed<kilogram_protocol::scoped_room_admission_v2::AdmissionOrigin>,
+    ) -> Result<Self> {
+        let mut state = Self::new(MemberProof::Confirmed(Box::new(proof)), keys, RECOVERED_VERSION)?;
+        ensure!(record.local.as_ref() == Some(state.local()) && record.creator() == state.local().data.peer,
+            "Назначение нового создателя изменилось");
+        state.add_policy_survivors(record, opening)?;
+        state.check_record(record)?;
+        state.verify_roster(record.kind()?, record.id(), record.creator(), &record.roster)?;
+        Ok(state)
+    }
+
+    pub(super) fn resumed_reader(
+        record: &db::groups::Record, reader: ResumedMember, keys: LocalKeys, publisher: ConfirmedMember,
+        opening: &group::Signed<kilogram_protocol::scoped_room_admission_v2::AdmissionOrigin>,
+        other: Vec<scoped::ScopedLeafProof>,
+    ) -> Result<Self> {
+        let mut identity = Self::new(MemberProof::Resumed(Box::new(reader)), keys, RECOVERED_VERSION)?;
+        ensure!(record.local.as_ref() == Some(identity.local()) && record.creator() != identity.local().data.peer,
+            "Назначение вернувшегося читателя изменилось");
+        identity.add_member(MemberProof::Confirmed(Box::new(publisher)))?;
+        let own = identity.local().data.id;
+        for leaf in record.roster.iter().filter(|leaf| {
+            leaf.data.id != own && leaf.data.peer != record.creator() && opening.data.roster.contains(leaf)
+        }) {
+            let proof = admitted::AdmittedMember::from_opening(opening, leaf)?;
+            identity.add_member(MemberProof::Admitted(Box::new(proof)))?;
+        }
+        for proof in other { identity.add_proof(proof)?; }
+        identity.check_record(record)?;
+        identity.verify_roster(record.kind()?, record.id(), record.creator(), &record.roster)?;
+        Ok(identity)
+    }
+
+    pub(super) fn install_resumed_reader(&mut self, record: &db::groups::Record, proof: ResumedMember) -> Result<()> {
+        let member = MemberProof::Resumed(Box::new(proof));
+        member.check_record(record)?;
+        ensure!(record.roster.contains(member.leaf()) && record.creator() != member.leaf().data.peer
+            && record.local.as_ref() == Some(self.local()), "Участие читателя изменилось");
+        self.retire_members(&record.roster);
+        self.control = None;
+        self.bind = None;
+        self.add_member(member)?;
+        self.version = RECOVERED_VERSION;
+        self.verify_roster(record.kind()?, record.id(), record.creator(), &record.roster)
+    }
+
+    pub(super) fn returned_member(
+        record: &db::groups::Record, returned: ReturnedMember, keys: LocalKeys,
+        opening: &group::Signed<kilogram_protocol::scoped_room_admission_v2::AdmissionOrigin>,
+    ) -> Result<Self> {
+        let mut identity = Self::new(MemberProof::Returned(Box::new(returned)), keys, RECOVERED_VERSION)?;
+        ensure!(record.local.as_ref() == Some(identity.local()) && record.creator() != identity.local().data.peer);
+        identity.add_policy_survivors(record, opening)?;
+        identity.check_record(record)?;
+        identity.verify_roster(record.kind()?, record.id(), record.creator(), &record.roster)?;
+        Ok(identity)
+    }
+
+    fn add_policy_survivors(&mut self, record: &db::groups::Record,
+        opening: &group::Signed<kilogram_protocol::scoped_room_admission_v2::AdmissionOrigin>,
+    ) -> Result<()> {
+        let own = self.local().data.id;
+        for leaf in record.roster.iter().filter(|leaf| leaf.data.id != own) {
+            let member = admitted::AdmittedMember::from_opening(opening, leaf)?;
+            self.add_member(MemberProof::Admitted(Box::new(member)))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn install_returned_member(&mut self, record: &db::groups::Record, returned: ReturnedMember) -> Result<()> {
+        let value = MemberProof::Returned(Box::new(returned));
+        value.check_record(record)?;
+        ensure!(record.roster.contains(value.leaf()) && record.creator() != value.leaf().data.peer
+            && record.local.as_ref() == Some(self.local()), "Участие в комнате изменилось");
+        self.retire_members(&record.roster);
+        self.control = None;
+        self.bind = None;
+        self.add_member(value)?;
+        self.version = RECOVERED_VERSION;
+        self.verify_roster(record.kind()?, record.id(), record.creator(), &record.roster)
+    }
 
     pub(super) fn pending(&self) -> Option<&PendingControl> { self.control.as_ref() }
 
-    pub(super) fn set_pending(&mut self, pending: Option<PendingControl>) { self.control = pending; }
+    pub(super) fn set_pending(&mut self, pending: Option<PendingControl>) {
+        if pending.as_ref().is_some_and(|entry| matches!(entry.offer, Invitation::Anchored(_))) {
+            self.version = RECOVERED_VERSION;
+        }
+        self.control = pending;
+    }
+
+    pub(super) fn add_invited_members(&mut self, invitation: &Invitation) -> Result<()> {
+        match invitation {
+            Invitation::Original(invite) => {
+                for proof in invite.data.roster.iter() { self.add_proof(proof.clone())?; }
+            }
+            Invitation::Anchored(invite) => {
+                for leaf in invite.data.origin.data.roster.iter() {
+                    let proof = admitted::AdmittedMember::from_opening(&invite.data.origin, leaf)?;
+                    self.add_member(MemberProof::Admitted(Box::new(proof)))?;
+                }
+                self.version = RECOVERED_VERSION;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn current_invitation_origin(
+        &self, record: &db::groups::Record,
+    ) -> Result<kilogram_protocol::scoped_room_admission_v2::AdmissionOrigin> {
+        self.check_record(record)?;
+        let kind = record.kind()?;
+        let creator = record.creator();
+        self.verify_roster(kind, record.id(), creator, &record.roster)?;
+        let grants = record.roster.iter().map(|leaf| {
+            let proof = self.proof(leaf.data.id)?;
+            ensure!(proof.leaf() == leaf);
+            Ok(group::Limited::new(proof.verify(kind, record.id(), creator)?.encode()?)?)
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(kilogram_protocol::scoped_room_admission_v2::AdmissionOrigin {
+            room: record.id(), genesis_digest: record.genesis_digest()?, kind: kind.into(),
+            title: record.title().to_owned(), head: record.head, creator, roster: record.roster.clone(),
+            grants: group::Limited::new(grants)?,
+        })
+    }
 
     pub(super) fn pending_bind(&self) -> Option<&PendingBind> { self.bind.as_ref() }
 
     pub(super) fn set_bind(&mut self, bind: Option<PendingBind>) { self.bind = bind; }
 
-    pub(super) fn proof(&self, leaf: group::Id) -> Result<&scoped::ScopedLeafProof> {
+    pub(super) fn ordinary_surviving_proof(&self, leaf: group::Id) -> Result<&scoped::ScopedLeafProof> {
+        self.proof(leaf)?.as_ordinary()
+    }
+
+    pub(super) fn proof(&self, leaf: group::Id) -> Result<&MemberProof> {
         self.proofs.iter().find(|proof| proof.leaf().data.id == leaf).context("Участник больше не входит в состав комнаты")
     }
 
     pub(super) fn add_proof(&mut self, proof: scoped::ScopedLeafProof) -> Result<()> {
+        self.add_member(MemberProof::Ordinary(proof))
+    }
+
+    fn add_member(&mut self, proof: MemberProof) -> Result<()> {
         ensure!(self.proofs.iter().all(|known| known.leaf().data.id != proof.leaf().data.id
             && known.leaf().data.peer.account != proof.leaf().data.peer.account), "Scoped room leaf already exists");
         self.proofs.push(proof)?;
@@ -346,6 +542,10 @@ impl RoomIdentity {
             self.add_proof(proof.as_ref().clone())?;
         }
         self.retire_members(&next.roster);
+        if let group::Change::RecoveredMember { proof } = &next.change {
+            self.add_member(MemberProof::Returned(Box::new(ReturnedMember::from_transition(proof))))?;
+            self.version = RECOVERED_VERSION;
+        }
         self.verify_roster(kind, next.group, creator, &next.roster)
     }
 
@@ -360,13 +560,13 @@ impl RoomIdentity {
 
     pub(super) fn signer(&self) -> Result<kilogram_identity::DeviceIdentity> {
         let signer = self.keys.signer();
-        ensure!(self.version == VERSION && self.local().data.peer.device == *signer.device_id().as_bytes(), "Scoped room signing identity changed");
+        ensure!(matches!(self.version, VERSION | RECOVERED_VERSION) && self.local().data.peer.device == *signer.device_id().as_bytes(), "Scoped room signing identity changed");
         Ok(signer)
     }
 
     pub(super) fn recovery_descriptor(&self, record: &db::groups::Record) -> Result<kilogram_state::ScopedRecoveryDescriptor> {
         let kind = record.kind()?;
-        let creator = record.genesis.data.creator;
+        let creator = record.creator();
         let room = record.id();
         let local = self.local.verify(kind, room, creator)?.floor();
         let mut peers = Vec::new();
@@ -405,7 +605,7 @@ impl RoomIdentity {
         wall: u64,
     ) -> Result<group::Peer> {
         let kind = record.kind()?;
-        let creator = record.genesis.data.creator;
+        let creator = record.creator();
         self.verify_roster(kind, record.id(), creator, &record.roster)?;
         let own = self.local();
         ensure!(record.local.as_ref() == Some(own), "Local signed leaf changed");
@@ -418,9 +618,9 @@ impl RoomIdentity {
         &self, record: &db::groups::Record, direct: db::contacts::ContextRef,
         credentials: [&wire::RootVerifiedCredential; 2], wall: u64, target: group::Peer,
     ) -> Result<group::Peer> {
-        ensure!(self.local().data.peer == record.genesis.data.creator && record.local.as_ref() == Some(self.local())
+        ensure!(self.local().data.peer == record.creator() && record.local.as_ref() == Some(self.local())
             && !record.roster.iter().any(|leaf| leaf.data.peer == target), "Removal carrier is limited to a retired leaf");
-        self.verify_roster(record.kind()?, record.id(), record.genesis.data.creator, &record.roster)?;
+        self.verify_roster(record.kind()?, record.id(), record.creator(), &record.roster)?;
         let entry = self.retired.iter().find(|entry| entry.route.direct_slot == direct && entry.proof.leaf().data.peer == target)
             .context("No removal carrier for this retired leaf")?;
         self.check_route(record, direct, credentials, wall, &entry.route, &entry.proof)
@@ -429,10 +629,10 @@ impl RoomIdentity {
     fn check_route(
         &self, record: &db::groups::Record, direct: db::contacts::ContextRef,
         credentials: [&wire::RootVerifiedCredential; 2], wall: u64,
-        route: &Route, other: &scoped::ScopedLeafProof,
+        route: &Route, other: &MemberProof,
     ) -> Result<group::Peer> {
         let kind = record.kind()?;
-        let creator = record.genesis.data.creator;
+        let creator = record.creator();
         let own = self.local();
         let peer = other.leaf().data.peer;
         ensure!(kind == Kind::Group || own.data.peer == creator || peer == creator, "Channel carrier is not a publisher/subscriber pair");
@@ -442,11 +642,17 @@ impl RoomIdentity {
             "Room carrier context or permission changed");
         let known_certificates = credentials.map(wire::RootVerifiedCredential::reference);
         ensure!(intent.direct_credentials == known_certificates, "Room carrier device generation changed");
-        let aligned = |leaves| scoped::CarrierIntent::capture(record.id(), kind, creator, intent.head, leaves,
+        let local = self.local.carrier_leaf(kind, record.id(), creator)?;
+        let admitted_peer = other.carrier_leaf(kind, record.id(), creator)?;
+        let aligned = |leaves| scoped::CarrierIntent::capture_admitted(record.id(), kind, creator, intent.head, leaves,
             direct.context, credentials, intent.request, intent.expires).is_ok_and(|captured| captured == *intent);
-        let ordered = if aligned([&self.local, other]) { [&self.local, other] } else { [other, &self.local] };
+        let ordered = if aligned([&local, &admitted_peer]) {
+            [&local, &admitted_peer]
+        } else {
+            [&admitted_peer, &local]
+        };
         ensure!(aligned(ordered), "Room carrier bound to a different incarnation");
-        route.approval.check(ordered, creator, wall)?;
+        route.approval.check_admitted(ordered, creator, wall)?;
         verify_ancestor(record, intent.head)?;
         Ok(peer)
     }
@@ -454,51 +660,330 @@ impl RoomIdentity {
 
 pub(super) fn verify_ancestor(record: &db::groups::Record, captured: group::Head) -> Result<()> {
         let mut expected = record.closure.as_ref().map_or(record.head, |closure| closure.data.parent);
-        for (parent, child, _) in record.transitions.iter().rev() {
-            if expected == captured { break; }
-            if *child == expected { expected = *parent; }
-        }
+    // A replacement is an independent checked transition in the same room.
+    // Normal membership history and replacement history share the epoch order.
+    while expected != captured {
+        let Some(parent) = record.creator_history.transition_to(expected).map(|row| row.parent)
+            .or_else(|| record.transitions.iter().rev().find(|(_, child, _)| *child == expected).map(|row| row.0))
+        else { break; };
+        ensure!(parent.epoch < expected.epoch, "Room carrier transition is not ordered");
+        expected = parent;
+    }
         ensure!(expected == captured, "Room carrier head proof is unavailable");
         Ok(())
 }
 
+// The scoped room snapshot has a separate header after the creator proof
+// changes. The preceding bytes remain canonical for every ordinary room.
+
 #[derive(Serialize, Deserialize)]
-struct ScopedSnapshot {
-    identity: RoomIdentity,
+#[serde(deny_unknown_fields)]
+struct LegacyRetiredRoute {
+    route: Route,
+    proof: scoped::ScopedLeafProof,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyIdentity {
+    version: u8,
+    local: scoped::ScopedLeafProof,
+    keys: LocalKeys,
+    proofs: group::Limited<scoped::ScopedLeafProof, { group::MEMBERS }>,
+    routes: group::Limited<Route, { group::MEMBERS - 1 }>,
+    retired: group::Limited<LegacyRetiredRoute, { group::MEMBERS - 1 }>,
+    control: Option<LegacyPendingControl>,
+    bind: Option<PendingBind>,
+}
+
+impl LegacyIdentity {
+    fn current(self) -> Result<RoomIdentity> {
+        ensure!(
+            self.version == VERSION,
+            "Версия удостоверений комнаты изменилась"
+        );
+        let proofs = self
+            .proofs
+            .into_vec()
+            .into_iter()
+            .map(MemberProof::Ordinary)
+            .collect();
+        let retired = self
+            .retired
+            .into_vec()
+            .into_iter()
+            .map(|value| RetiredRoute {
+                route: value.route,
+                proof: MemberProof::Ordinary(value.proof),
+            })
+            .collect();
+        Ok(RoomIdentity {
+            version: self.version,
+            local: MemberProof::Ordinary(self.local),
+            keys: self.keys,
+            proofs: group::Limited::new(proofs)?,
+            routes: self.routes,
+            retired: group::Limited::new(retired)?,
+            control: self.control.map(LegacyPendingControl::current),
+            bind: self.bind,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct LegacyRetiredRef<'a> {
+    route: &'a Route,
+    proof: &'a scoped::ScopedLeafProof,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyPendingControl {
+    contact: db::contacts::ContextRef,
+    offer: group::Signed<Offer>,
+    candidate: Option<group::Signed<Candidate>>,
+    staged: Control,
+}
+
+impl LegacyPendingControl {
+    fn current(self) -> PendingControl {
+        PendingControl { contact: self.contact, offer: Invitation::Original(self.offer),
+            candidate: self.candidate, staged: self.staged }
+    }
+}
+
+#[derive(Serialize)]
+struct LegacyPendingControlRef<'a> {
+    contact: &'a db::contacts::ContextRef,
+    offer: &'a group::Signed<Offer>,
+    candidate: &'a Option<group::Signed<Candidate>>,
+    staged: &'a Control,
+}
+
+#[derive(Serialize)]
+struct LegacyIdentityRef<'a> {
+    version: u8,
+    local: &'a scoped::ScopedLeafProof,
+    keys: &'a LocalKeys,
+    proofs: Vec<&'a scoped::ScopedLeafProof>,
+    routes: &'a group::Limited<Route, { group::MEMBERS - 1 }>,
+    retired: Vec<LegacyRetiredRef<'a>>,
+    control: Option<LegacyPendingControlRef<'a>>,
+    bind: &'a Option<PendingBind>,
+}
+
+impl RoomIdentity {
+    fn legacy(&self) -> Result<LegacyIdentityRef<'_>> {
+        Ok(LegacyIdentityRef {
+            version: self.version,
+            local: self.local.as_ordinary()?,
+            keys: &self.keys,
+            proofs: self
+                .proofs
+                .iter()
+                .map(MemberProof::as_ordinary)
+                .collect::<Result<_>>()?,
+            routes: &self.routes,
+            retired: self
+                .retired
+                .iter()
+                .map(|old| {
+                    Ok(LegacyRetiredRef {
+                        route: &old.route,
+                        proof: old.proof.as_ordinary()?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+            control: self.control.as_ref().map(|pending| {
+                let Invitation::Original(offer) = &pending.offer else {
+                    anyhow::bail!("Устаревший формат не поддерживает приглашение от текущего состава");
+                };
+                Ok(LegacyPendingControlRef { contact: &pending.contact, offer, candidate: &pending.candidate, staged: &pending.staged })
+            }).transpose()?,
+            bind: &self.bind,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyScopedSnapshot {
+    identity: LegacyIdentity,
     mls: Vec<u8>,
 }
 
 pub(super) const PREFIX: &[u8] = b"KILOGRAM-SCOPE-MLS/1\0";
 pub(super) const TERMINAL_PREFIX: &[u8] = group::scoped::TERMINAL_IDENTITY_PREFIX;
+const RECOVERED_TERMINAL_PREFIX: &[u8] = group::scoped::RECOVERED_TERMINAL_IDENTITY_PREFIX;
 
 pub(super) fn terminal(raw: &[u8]) -> Result<Option<RoomIdentity>> {
-    let Some(payload) = raw.strip_prefix(TERMINAL_PREFIX) else { return Ok(None); };
-    let state: RoomIdentity = group::decode(payload, group::SNAPSHOT_LIMIT)?;
-    ensure!(state.pending().is_none(), "Terminal room has an active invitation");
+    let state: RoomIdentity = if let Some(payload) = raw.strip_prefix(TERMINAL_PREFIX) {
+        group::decode::<LegacyIdentity>(payload, group::SNAPSHOT_LIMIT)?.current()?
+    } else if let Some(payload) = raw.strip_prefix(RECOVERED_TERMINAL_PREFIX) {
+        let state: RoomIdentity = group::decode(payload, group::SNAPSHOT_LIMIT)?;
+        ensure!(
+            state.version == RECOVERED_VERSION,
+            "Версия закрытой комнаты изменилась"
+        );
+        state
+    } else {
+        return Ok(None);
+    };
+    ensure!(
+        state.pending().is_none(),
+        "Terminal room has an active invitation"
+    );
     state.signer()?;
     Ok(Some(state))
+}
+
+fn prefix_snapshot<T: Serialize>(prefix: &[u8], value: &T) -> Result<Zeroizing<Vec<u8>>> {
+    let raw = Zeroizing::new(group::encode(value, group::SNAPSHOT_LIMIT - prefix.len())?);
+    let mut snapshot = Zeroizing::new(Vec::with_capacity(prefix.len() + raw.len()));
+    snapshot.extend_from_slice(prefix);
+    snapshot.extend_from_slice(&raw);
+    Ok(snapshot)
 }
 
 pub(super) fn store_terminal(mut identity: RoomIdentity) -> Result<Vec<u8>> {
     identity.set_pending(None);
     identity.set_bind(None);
-    let raw = Zeroizing::new(group::encode(&identity, group::SNAPSHOT_LIMIT - TERMINAL_PREFIX.len())?);
-    Ok([TERMINAL_PREFIX, raw.as_slice()].concat())
+    let encoded = if identity.version == VERSION {
+        prefix_snapshot(TERMINAL_PREFIX, &identity.legacy()?)?
+    } else {
+        prefix_snapshot(RECOVERED_TERMINAL_PREFIX, &identity)?
+    };
+    Ok(encoded.to_vec())
 }
 
 pub(super) fn split(raw: &[u8]) -> Result<Option<(RoomIdentity, Zeroizing<Vec<u8>>)>> {
-    let Some(payload) = raw.strip_prefix(PREFIX) else { return Ok(None); };
-    let value: ScopedSnapshot = group::decode(payload, group::SNAPSHOT_LIMIT)?;
-    value.identity.signer()?;
-    Ok(Some((value.identity, Zeroizing::new(value.mls))))
+    let (identity, mls) = if let Some(payload) = raw.strip_prefix(PREFIX) {
+        let value: LegacyScopedSnapshot = group::decode(payload, group::SNAPSHOT_LIMIT)?;
+        (value.identity.current()?, value.mls)
+    } else if let Some(value) = scoped::borrowed_recovered_snapshot(raw)? {
+        let identity: RoomIdentity = group::decode(value.identity, group::SNAPSHOT_LIMIT)?;
+        ensure!(
+            identity.version == RECOVERED_VERSION,
+            "Версия восстановленной комнаты изменилась"
+        );
+        (identity, value.mls.to_vec())
+    } else {
+        return Ok(None);
+    };
+    identity.signer()?;
+    Ok(Some((identity, Zeroizing::new(mls))))
 }
 
 pub(super) fn combine(identity: &RoomIdentity, mls: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     #[derive(Serialize)]
-    struct Borrowed<'a> { identity: &'a RoomIdentity, mls: &'a [u8] }
-    let raw = Zeroizing::new(group::encode(&Borrowed { identity, mls }, group::SNAPSHOT_LIMIT - PREFIX.len())?);
-    let mut snapshot = Zeroizing::new(Vec::with_capacity(PREFIX.len() + raw.len()));
-    snapshot.extend_from_slice(PREFIX);
-    snapshot.extend_from_slice(&raw);
-    Ok(snapshot)
+    struct Borrowed<'a, T> {
+        identity: T,
+        mls: &'a [u8],
+    }
+    if identity.version == VERSION {
+        prefix_snapshot(
+            PREFIX,
+            &Borrowed {
+                identity: identity.legacy()?,
+                mls,
+            },
+        )
+    } else {
+        let raw = Zeroizing::new(group::encode(identity, group::SNAPSHOT_LIMIT)?);
+        Ok(scoped::recovered_snapshot(scoped::RecoveredSnapshot {
+            identity: &raw,
+            mls,
+        })?)
+    }
+}
+
+#[cfg(test)]
+mod recovery_codec_tests {
+    use super::*;
+    use kilogram_identity::{
+        AccountRootState, DeviceCapability, DeviceEncryptionIdentity, DeviceIdentity,
+        ScopedAuthorityNonce, ScopedIdentityScope, ScopedPurpose,
+    };
+
+    #[test]
+    fn ordinary_scoped_room_snapshot_uses_the_previous_exact_encoding() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = AccountRootState::create(&parent.path().join("root"))?;
+        let authority = DeviceIdentity::generate()?;
+        let cert = root.issue_device_certificate(
+            authority.device_id(),
+            DeviceEncryptionIdentity::generate()?.public_key(),
+            &DeviceCapability::MESSAGING,
+        )?;
+        let local = DeviceIdentity::generate()?;
+        let nonce = ScopedAuthorityNonce::generate()?;
+        let room = [103; 32];
+        let member = [104; 32];
+        let scope = ScopedIdentityScope {
+            purpose: ScopedPurpose::Group,
+            id: room,
+            incarnation: member,
+        };
+        let grant = root.prepare_scoped_grant(
+            &cert,
+            scope,
+            &nonce,
+            1,
+            Some((
+                local.device_id(),
+                DeviceEncryptionIdentity::generate()?.public_key(),
+            )),
+        )?;
+        let peer = scoped::peer(&grant)?;
+        let leaf = group::Signed::new(
+            &local,
+            group::LEAF,
+            group::Leaf {
+                group: room,
+                id: member,
+                peer,
+                invitation: [0; 32],
+                signature_key: [105; 32],
+            },
+            1024,
+        )?;
+        let proof = scoped::ScopedLeafProof::from_grant(Kind::Group, peer, leaf, &grant)?;
+        let legacy = LegacyIdentity {
+            version: VERSION,
+            local: proof.clone(),
+            keys: LocalKeys::new(&local, &nonce),
+            proofs: group::Limited::new(vec![proof.clone()])?,
+            routes: Default::default(),
+            retired: Default::default(),
+            control: None,
+            bind: None,
+        };
+        let terminal_before = prefix_snapshot(TERMINAL_PREFIX, &legacy)?;
+        let mls = vec![1, 2, 3];
+        let before = prefix_snapshot(
+            PREFIX,
+            &LegacyScopedSnapshot {
+                identity: legacy,
+                mls: mls.clone(),
+            },
+        )?;
+        let current = RoomIdentity::singleton(proof, LocalKeys::new(&local, &nonce))?;
+        assert_eq!(&*combine(&current, &mls)?, &*before);
+        assert_eq!(store_terminal(current)?, terminal_before.to_vec());
+        let (opened, value) = split(&before)?.context("ordinary scoped snapshot missing")?;
+        assert_eq!(value.to_vec(), mls);
+        assert_eq!(&*combine(&opened, &value)?, &*before);
+        assert!(scoped::borrowed_recovered_snapshot(&before)?.is_none());
+
+        let encoded = scoped::recovered_snapshot(scoped::RecoveredSnapshot {
+            identity: &[4, 5],
+            mls: &mls,
+        })?;
+        let split =
+            scoped::borrowed_recovered_snapshot(&encoded)?.context("recovered snapshot missing")?;
+        assert_eq!(split.identity, &[4, 5]);
+        assert_eq!(split.mls, &mls);
+        let mut trailing = encoded.to_vec();
+        trailing.push(0);
+        assert!(scoped::borrowed_recovered_snapshot(&trailing).is_err());
+        Ok(())
+    }
 }

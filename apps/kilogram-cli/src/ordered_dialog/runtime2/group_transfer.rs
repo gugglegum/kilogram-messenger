@@ -1,5 +1,5 @@
 //! Bounded turn of group delivery on an already authenticated primary contact link.
-use super::{admission::Link2, runtime::Handle2, *};
+use super::{admission::Link2, owner::Owner2, runtime::Handle2, *};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use kilogram_protocol::groups_v1::{self as group, Packet, Payload};
 use std::{
@@ -115,9 +115,15 @@ async fn receive_packet(
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
         let started = Instant::now();
         let owned = link.clone();
-        let result = handle
-            .call(move |owner| owner.group_ingest(&owned, packet))
-            .await;
+        let result = if matches!(&packet.data.payload,
+            Payload::ScopedControl { control } if Owner2::legacy_preparation_payload(control))
+        {
+            let permit = super::recovery_readout::StreamTurn::for_link(link);
+            let turn = permit.0.clone();
+            handle.call(move |owner| owner.group_ingest_with_turn(&owned, packet, Some(&turn))).await
+        } else {
+            handle.call(move |owner| owner.group_ingest(&owned, packet)).await
+        };
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
         if is_reaction {
             eprintln!("reaction_room_ingress context={} elapsed_ms={} response={}",

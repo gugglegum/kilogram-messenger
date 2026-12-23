@@ -592,7 +592,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 file::FileEvent::verify(&signed, scope, &descriptor).map_err(|_| Error::Conflict)?;
             }
             kilogram_protocol::channels_v1::Kind::Channel => {
-                let publisher = record.roster.iter().find(|leaf| leaf.data.peer == record.genesis.data.creator)
+                let publisher = record.roster.iter().find(|leaf| leaf.data.peer == record.creator())
                     .ok_or(Error::Conflict)?;
                 let state = self.channel_state(group)?.ok_or(Error::Conflict)?;
                 let (expected, audience) = GroupFileScope::from_channel(state.membership, publisher, &record.roster)

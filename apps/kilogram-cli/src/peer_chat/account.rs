@@ -33,6 +33,7 @@ mod scoped_advance;
 #[path = "account/scoped_upgrade.rs"]
 mod scoped_upgrade;
 pub(super) use scoped_control::ScopedNotice;
+pub(crate) use scoped_fresh::recovery_contact_labels;
 fn trace(stage: &str) {
     if cfg!(debug_assertions)
         && std::env::var("KILOGRAM_TEST_ACCOUNT_STAGES").is_ok_and(|v| v == "1")
@@ -107,6 +108,21 @@ struct Host {
     composers: Mutex<Option<kilogram_first_dialog::composer::Handle>>,
 }
 impl Host {
+    fn check_control_peer(&self, address: &EndpointAddr) -> Result<()> {
+        check_address(address, self.doc.route.relay.as_deref().context("Маршрут аккаунта")?)?;
+        self.check_fixture_control_peer(address)
+    }
+
+    fn check_fixture_control_peer(&self, address: &EndpointAddr) -> Result<()> {
+        if self.policy == RoutePolicy::DirectOnly {
+            ensure!(!address.addrs.is_empty() && address.addrs.iter().all(|transport|
+                matches!(transport, iroh::TransportAddr::Ip(std::net::SocketAddr::V4(ip))
+                    if ip.ip().is_loopback() && ip.port() != 0)),
+                "The isolated account rejects non-loopback control addresses");
+        }
+        Ok(())
+    }
+
     fn scoped_messenger_slot(&self, relationship: &str) -> Result<ScopedMessengerSlot> {
         let mut slots = self.scoped_messengers.lock()
             .map_err(|_| anyhow::anyhow!("Scoped send state unavailable"))?;
@@ -545,7 +561,24 @@ pub(super) async fn run(
         doc.route.bind = Some(address);
     }
     doc.validate()?;
-    let start_doc = doc.clone();
+    let mut start_doc = doc.clone();
+    let isolated = std::env::var_os("KILOGRAM_RECOVERY_TEST_DHT").is_some();
+    if isolated {
+        let qualified = {
+            #[cfg(debug_assertions)]
+            { ui.qualification }
+            #[cfg(not(debug_assertions))]
+            { false }
+        };
+        ensure!(qualified && !diagnostic && relay.is_none(),
+            "Loopback recovery requires the disposable qualified desktop");
+        start_doc.route = ProfileRoute2 {
+            policy: ProfileRoutePolicy2::DirectOnly,
+            bind: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
+            relay: None,
+            lan_peer_ipv4: None,
+        };
+    }
     let cancel = ui.stop.clone();
     let runtime_cli = ui.cli_exe()?;
     let mut session =
@@ -560,7 +593,9 @@ pub(super) async fn run(
         changes: Arc::new(tokio::sync::Notify::new()),
         endpoint: Mutex::new(None),
         permits: control_budget::ControlBudget::new(),
-        policy: if diagnostic {
+        policy: if isolated {
+            RoutePolicy::DirectOnly
+        } else if diagnostic {
             RoutePolicy::RelayOnly
         } else {
             RoutePolicy::Auto
@@ -620,6 +655,7 @@ pub(super) async fn run(
                         prepare_reactions(&host.client, &mut profile).await?;
                         prepare_forwarding(&host.client, &mut profile).await?;
                         prepare_notifications(&host.client, &mut profile).await?;
+                        prepare_recovery_continuity(&host.client, &mut profile).await?;
                     }
                 } else {
                     ensure!(profile.header.replies.is_none(), "Replies initialization requires available protected composer");
@@ -992,6 +1028,32 @@ async fn prepare_notifications(client: &Client3, profile: &mut Profile) -> Resul
     #[cfg(debug_assertions)]
     interrupt_account_upgrade(profile, "KILOGRAM_TEST_NOTIFICATIONS_INIT_STOP", "notifications", "vault-written")?;
     profile.finish_notifications(&pending)
+}
+
+async fn prepare_recovery_continuity(client: &Client3, profile: &mut Profile) -> Result<()> {
+    let layout = client.command(json!({"op":"recovery-continuity-layout"})).await?;
+    let pending = match profile.header.recovery_continuity.clone() {
+        Some(header) => header,
+        None => {
+            ensure!(layout["upgrade"].is_null(), "Missing recovery continuity profile fence");
+            profile.begin_recovery_continuity(
+                layout["generation"].as_u64().context("Recovery continuity predecessor generation")?,
+                layout["digest"].as_str().context("Recovery continuity predecessor digest")?.to_owned(),
+            )?
+        }
+    };
+    let expected = json!({"source_generation":pending.source_generation,"source_digest":pending.source_digest,"token":pending.token});
+    if pending.ready {
+        ensure!(layout["upgrade"] == expected, "Recovery continuity profile/DB fence mismatch");
+        return Ok(());
+    }
+    #[cfg(debug_assertions)]
+    interrupt_account_upgrade(profile, "KILOGRAM_TEST_RECOVERY_CONTINUITY_INIT_STOP", "recovery-continuity", "profile-written")?;
+    let completed = client.command(json!({"op":"initialize-recovery-continuity","token":pending.token})).await?;
+    ensure!(completed["upgrade"] == expected, "Recovery continuity initialization readback mismatch");
+    #[cfg(debug_assertions)]
+    interrupt_account_upgrade(profile, "KILOGRAM_TEST_RECOVERY_CONTINUITY_INIT_STOP", "recovery-continuity", "vault-written")?;
+    profile.finish_recovery_continuity(&pending)
 }
 
 #[cfg(debug_assertions)]

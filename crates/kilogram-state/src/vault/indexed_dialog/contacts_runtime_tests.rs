@@ -232,7 +232,8 @@ fn groups_migration_and_send_publish_only_with_the_atomic_vault_commit() -> Resu
     })?;
     let wire_id = group::frame_id(&packet).unwrap();
     let record = groups::Record {
-        genesis, revision:1, head, phase:groups::Phase::Active,
+        creator_history: Default::default(),
+        origin: groups::RoomOrigin::Original(genesis), revision:1, head, phase:groups::Phase::Active,
         roster:group::Limited::new(vec![leaf.clone()]).unwrap(), local:Some(leaf), pending:None,
         frontier:group::Limited::new(vec![groups::Frontier { member:event.data.member, sequence:1, event:event_id }]).unwrap(),
         events:group::Limited::new(vec![groups::Position { epoch:1, height:1, event:event_id }]).unwrap(),

@@ -68,6 +68,29 @@ impl ContextRef3 {
         Ok(())
     }
 }
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryPreparationView {
+    pub target: ContextRef3,
+    pub permission: Option<String>,
+    pub displayed: Option<String>,
+    pub waiting: bool,
+    pub expired: bool,
+    #[serde(default)]
+    pub renew_after_replacement: bool,
+    pub approved: bool,
+    pub ready: bool,
+    pub can_cancel: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "choice", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum RecoveryPrepareAction {
+    Allow { previous: Option<String> },
+    Approve { displayed: String },
+    Cancel { permission: String },
+}
 #[derive(Clone)]
 pub struct Client3 {
     descriptor: RuntimeIpcDescriptor,

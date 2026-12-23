@@ -53,7 +53,7 @@ impl AppHandle {
     }
 }
 #[cfg(debug_assertions)]
-fn qualification_home(home: &Path) -> Result<()> {
+pub(crate) fn qualification_home(home: &Path) -> Result<()> {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../.tmp/usable-peer-chat")
         .canonicalize()?;
@@ -148,10 +148,14 @@ impl AppHandle {
                 ui.tools=Some(crate::peer_app::ToolPaths::from_directory(&options.helper_directory)?);
                 let port=ui.desktop.as_ref().context("Desktop port")?.clone();
                 let setup_path=options.home.join("setup.json");
-                let exists=setup_path.try_exists()?;
+                #[cfg(windows)]
+                let recovery_pending=crate::account_recovery::has_interrupted_recovery(&options.home)?;
+                #[cfg(not(windows))]
+                let recovery_pending=false;
+                let exists=setup_path.try_exists()? && !recovery_pending;
                 if !exists {
-                    ensure!(!options.home.try_exists()? || std::fs::read_dir(&options.home)?.next().is_none(),"Непустая папка без известного профиля; данные сохранены");
-                    port.update(|s|{s.view.lifecycle=Lifecycle::Welcome;s.view.notice="Ваши сообщения хранятся на ваших устройствах".into();});
+                    ensure!(recovery_pending || !options.home.try_exists()? || std::fs::read_dir(&options.home)?.next().is_none(),"Непустая папка без известного профиля; данные сохранены");
+                    port.update(|s|{s.view.lifecycle=Lifecycle::Welcome;s.view.recovery_pending=recovery_pending;s.view.notice="Ваши сообщения хранятся на ваших устройствах".into();});
                     let mut create=port.create.0.lock().map_err(|_|anyhow::anyhow!("Creation input"))?;
                     while !*create && !ui.stop.load(Ordering::Acquire) {
                         create=port.create.1.wait_timeout(create,Duration::from_millis(100)).map_err(|_|anyhow::anyhow!("Creation wait"))?.0;
@@ -229,7 +233,7 @@ impl AppHandle {
             .try_lock()
             .map_err(|_| anyhow::anyhow!("Creation busy"))?;
         ensure!(
-            state.view.lifecycle == Lifecycle::Welcome,
+            state.view.lifecycle == Lifecycle::Welcome && !state.view.recovery_pending,
             "Account creation is not offered"
         );
         let revision = state
@@ -569,6 +573,112 @@ impl AppHandle {
         self.submit(decision::Intent::ScopedRecovery(operation, passphrase), None, String::new())
     }
 
+    pub fn recovery_discovery(&self, expected: u64, enabled: bool) -> Result<u64> {
+        self.set_recovery_discovery(expected, enabled, None)
+    }
+
+    pub fn recovery_propose(
+        &self, scope: kilogram_state::indexed_dialog::RecoveryScope, expected: u64,
+    ) -> Result<u64> {
+        ensure!(self.view().is_some_and(|view| view.lifecycle == Lifecycle::Ready
+            && view.recovery_discovery.is_some_and(|current| current.generation == expected
+                && current.contacts.iter().any(|entry| entry.scope == scope && entry.may_propose))),
+            "Подготовленная связь изменилась");
+        self.submit(decision::Intent::RecoveryPropose { scope, expected }, None, String::new())
+    }
+
+    pub fn recovery_refuse(&self, scope: kilogram_state::indexed_dialog::RecoveryScope, expected: u64, displayed: String) -> Result<u64> {
+        self.scope(&self.port.scope)?;
+        self.submit(decision::Intent::RecoveryRefuse { scope, expected, displayed }, None, String::new())
+    }
+
+    pub fn recovery_review(
+        &self, scope: kilogram_state::indexed_dialog::RecoveryScope, expected: u64, displayed: String,
+    ) -> Result<u64> {
+        ensure!(self.view().is_some_and(|view| view.lifecycle == Lifecycle::Ready
+            && view.recovery_discovery.is_some_and(|current| current.generation == expected
+                && current.contacts.iter().any(|entry| entry.scope == scope && entry.propose_review.as_ref() == Some(&displayed)))),
+            "Показанная смена устройства изменилась");
+        self.submit(decision::Intent::RecoveryReview { scope, expected, displayed }, None, String::new())
+    }
+
+    pub fn recovery_final(
+        &self,
+        scope: kilogram_state::indexed_dialog::RecoveryScope,
+        expected: u64,
+        displayed: String,
+    ) -> Result<u64> {
+        self.submit(decision::Intent::RecoveryFinal { scope, expected, displayed }, None, String::new())
+    }
+
+    pub fn recovery_prepare(
+        &self,
+        target: kilogram_runtime_ipc::account3::ContextRef3,
+        request: kilogram_runtime_ipc::account3::RecoveryPrepareAction,
+    ) -> Result<u64> {
+        use kilogram_runtime_ipc::account3::RecoveryPrepareAction as Prepare;
+        ensure!(self.view().is_some_and(|view| view.lifecycle == Lifecycle::Ready
+            && view.recovery_discovery.is_some_and(|current| current.preparations.iter().any(|entry| {
+                entry.target == target && match &request {
+                    Prepare::Allow { previous } => !entry.ready
+                        && &entry.permission == previous
+                        && (previous.is_none() || entry.expired || entry.renew_after_replacement),
+                    Prepare::Approve { displayed } => entry.displayed.as_ref() == Some(displayed),
+                    Prepare::Cancel { permission } => entry.can_cancel
+                        && entry.permission.as_ref() == Some(permission),
+                }
+            }))), "Подготовка для этой переписки изменилась");
+        self.submit(decision::Intent::RecoveryPrepare { target, request }, None, String::new())
+    }
+
+    pub fn recovery_replace_room(
+        &self, expected: u64, scope: kilogram_state::indexed_dialog::RecoveryScope,
+        request: crate::peer_app::RoomReplacementChoice,
+    ) -> Result<u64> {
+        ensure!(self.view().is_some_and(|view| view.lifecycle == Lifecycle::Ready
+            && view.recovery_discovery.is_some_and(|current| current.generation == expected
+                && current.room_replacements.iter().any(|entry| entry.scope == scope && entry.choice.as_ref() == Some(&request)))),
+            "Выбранное восстановление комнаты изменилось");
+        self.submit(decision::Intent::RecoveryReplaceRoom { scope, expected, request }, None, String::new())
+    }
+
+    pub fn recovery_prepare_room(&self, room: String, request: crate::peer_app::RoomPreparationAction) -> Result<u64> {
+        use crate::peer_app::RoomPreparationAction as Choice;
+        ensure!(self.view().is_some_and(|view| view.lifecycle == Lifecycle::Ready
+            && view.recovery_discovery.is_some_and(|current| current.rooms.iter().any(|entry| {
+                entry.room == room && match &request {
+                    Choice::Listen { head, previous, .. } => entry.legacy.is_none()
+                        && &entry.head == head && &entry.listener == previous,
+                    Choice::Prepare { head, holder, .. } => entry.creator && entry.policy.is_none()
+                        && &entry.head == head && entry.holders.iter().any(|choice| &choice.leaf == holder),
+                    Choice::Approve { displayed } => entry.listener.is_some()
+                        && entry.policy.as_ref().and_then(|policy| policy.displayed.as_ref()) == Some(displayed),
+                    Choice::Legacy { head, generation, selected } => current.generation == *generation
+                        && entry.head == *head
+                        && entry.legacy.as_ref().is_some_and(|legacy| legacy.actions.contains(selected)),
+                }
+            }))), "Подготовка для этой комнаты изменилась");
+        self.submit(decision::Intent::RecoveryPrepareRoom { room, request }, None, String::new())
+    }
+
+    pub fn recovery_contact_permission(
+        &self, expected: u64, enabled: bool, scope: kilogram_state::indexed_dialog::RecoveryScope,
+    ) -> Result<u64> {
+        self.set_recovery_discovery(expected, enabled, Some(scope))
+    }
+
+    fn set_recovery_discovery(
+        &self, expected: u64, enabled: bool, scope: Option<kilogram_state::indexed_dialog::RecoveryScope>,
+    ) -> Result<u64> {
+        ensure!(self.view().is_some_and(|view| view.lifecycle == Lifecycle::Ready
+            && view.recovery_discovery.is_some_and(|current| current.generation == expected
+                && scope.is_none_or(|target| current.contacts.iter().any(|entry| entry.scope == target)
+                    || current.rooms.iter().any(|entry| entry.policy.as_ref().is_some_and(|policy| policy.scope == Some(target)))
+                    || current.room_replacements.iter().any(|entry| entry.scope == target && entry.show_permission)))),
+            "Настройка сетевого поиска изменилась");
+        self.submit(decision::Intent::RecoveryDiscovery { expected, enabled, scope }, None, String::new())
+    }
+
     pub fn disclosure_choices(&self) -> Result<Vec<ScopedDisclosureChoice>> {
         use crate::ordered_dialog::runtime2::scoped_disclosure::Selector;
         let view = self.view().context("Контакты обновляются")?;
@@ -665,7 +775,7 @@ impl AppHandle {
             .try_send(Read {
                 id,
                 target: choice.choice.binding.clone(),
-                cursor,
+                task: ReadTask::History { cursor },
             })
             .map_err(|e| anyhow::anyhow!("History not queued: {e}"));
         if result.is_err() {

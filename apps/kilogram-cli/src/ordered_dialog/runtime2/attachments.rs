@@ -266,6 +266,119 @@ fn export_result(result: &Result<()>) -> Export {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::ordered_dialog::runtime2) struct ArchivedFileSource {
+    pub generation: u64,
+    pub event: Id,
+    pub attachment: Id,
+    pub object: Id,
+    pub revision: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+pub(in crate::ordered_dialog::runtime2) enum ArchivedFileWork {
+    Export {
+        request: Id,
+        destination: String,
+        conflict: Option<Id>,
+    },
+    Status { request: Id },
+    Cancel { request: Id },
+    Check { request: Id, discard: bool },
+    Close { request: Id, manual: bool },
+}
+
+impl Owner2 {
+    pub(in crate::ordered_dialog::runtime2) fn archived_file_work(
+        &mut self,
+        current: db::contacts::ContextRef,
+        shown: ArchivedFileSource,
+        work: ArchivedFileWork,
+    ) -> Result<serde_json::Value> {
+        let (copy, descriptor) = self
+            .repository
+            .archived_direct_local_file(current, shown.generation, shown.event)?
+            .context("Проверенная местная копия прежнего файла недоступна")?;
+        ensure!(
+            copy.object == shown.object
+                && descriptor.attachment_id == shown.attachment,
+            "Копия прежнего файла изменилась"
+        );
+
+        let request = match work {
+            ArchivedFileWork::Export { request, destination, conflict } => {
+                ensure!(
+                    request != [0; 32] && !destination.is_empty() && destination.len() <= 4096,
+                    "Недопустимый путь сохранения"
+                );
+                ensure!(self.repository.export_operation(request)?.is_none(),
+                    "Это сохранение уже учтено, проверьте его состояние");
+                if let Some(previous) = conflict {
+                    let pending = self.repository.export_operation(previous)?
+                        .context("Подтверждённое сохранение недоступно")?;
+                    let Export::TrackedConflict(content) = pending.result else {
+                        anyhow::bail!("Подтверждённое сохранение изменилось");
+                    };
+                    ensure!(pending.object == copy.object && pending.destination == destination
+                        && content.revision.checked_add(1) == Some(copy.revision)
+                        && (shown.revision == copy.revision || shown.revision == content.revision),
+                        "Выбранное сохранение изменилось");
+                } else {
+                    ensure!(copy.revision == shown.revision, "Копия прежнего файла изменилась");
+                    ensure!(self.repository.archived_export_review(copy.object)?.is_none(),
+                        "Сначала проверьте прежнее сохранение");
+                }
+                // BeginTrackedExport verifies the conflict's request, same
+                // object, revision, content and destination in the Vault.
+                let id = self.start_file_export(request, copy.object, copy.revision,
+                    descriptor, destination, conflict.is_some(), conflict)?;
+                return Ok(serde_json::json!({"id": hex(&id), "state": "writing"}));
+            }
+            ArchivedFileWork::Status { request }
+            | ArchivedFileWork::Cancel { request }
+            | ArchivedFileWork::Check { request, .. }
+            | ArchivedFileWork::Close { request, .. } => request,
+        };
+
+        let operation = self.repository.export_operation(request)?;
+        if operation.is_none() && matches!(work, ArchivedFileWork::Status { .. }) {
+            return Ok(serde_json::json!({"state": "absent", "acknowledge": false}));
+        }
+        // BeginTrackedExport advances the copy revision. Readback follows the
+        // accepted request and the same verified archived object and original.
+        // Active and sealed generations can share an ordinal, so comparing
+        // only that ordinal would admit a different copy's export.
+        let saved = operation.context("Запись сохранения недоступна")?;
+        ensure!(saved.object == shown.object, "Выбранное сохранение изменилось");
+        match work {
+            ArchivedFileWork::Status { .. } => {
+                if self.files.as_ref().is_some_and(|files| files.pending.iter().any(|work|
+                    matches!(work, Pending::CheckExport { id, .. } if *id == request)))
+                {
+                    return Ok(serde_json::json!({"state": "checking-export", "acknowledge": false}));
+                }
+                let (state, acknowledge) = self.file_export_status(copy.context, request)?;
+                Ok(serde_json::json!({"state": state, "acknowledge": acknowledge}))
+            }
+            ArchivedFileWork::Cancel { .. } => {
+                self.cancel_file_export(copy.context, request)?;
+                Ok(serde_json::json!({"state": "cancelling"}))
+            }
+            ArchivedFileWork::Check { discard, .. } => {
+                self.check_file_export(request, discard)?;
+                Ok(serde_json::json!({"state": "checking-export"}))
+            }
+            ArchivedFileWork::Close { manual, .. } => {
+                self.acknowledge_file_export(copy.context, request, manual)?;
+                Ok(serde_json::json!({"accepted": true}))
+            }
+            ArchivedFileWork::Export { .. } => unreachable!("handled above"),
+        }
+    }
+}
+
 fn export_status(result: &Export) -> &'static str {
     match result {
         Export::Pending | Export::TrackedPending(_) => "writing",
@@ -656,7 +769,7 @@ impl Owner2 {
     ) -> Result<Id> {
         let record = self.group_record_exact(from, head)?;
         ensure!(record.kind()? == kilogram_protocol::channels_v1::Kind::Channel
-            && record.genesis.data.creator.device != *self.device.device_id().as_bytes(),
+            && record.creator() != self.group_self_for(&record)?,
             "Выберите проверенный файл подписчика канала");
         let copy = self.group_copy(from, source)?;
         ensure!(copy.revision == revision, "Исходная копия изменилась");

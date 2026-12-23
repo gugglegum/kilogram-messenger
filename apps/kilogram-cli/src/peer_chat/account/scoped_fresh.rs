@@ -43,7 +43,7 @@ impl Ticket {
             "Версия или срок контекстного приглашения");
         kilogram_runtime_ipc::ordered2::id(&self.token)?;
         kilogram_runtime_ipc::ordered2::id(&self.offer)?;
-        check_address(&self.endpoint, host.doc.route.relay.as_deref().context("Маршрут аккаунта")?)
+        host.check_control_peer(&self.endpoint)
     }
 
     fn text(&self) -> Result<Zeroizing<String>> {
@@ -105,13 +105,17 @@ impl Store {
     }
 
     fn read(host: &Host) -> Result<Self> {
-        let path = Self::path(host);
+        Self::read_profile(&host.doc.home, &host.doc.public.claim)
+    }
+
+    fn read_profile(home: &Path, claim: &str) -> Result<Self> {
+        let path = home.join("scoped-contacts.sealed");
         if !path.try_exists()? {
-            return Ok(Self { version: 1, claim: host.doc.public.claim.clone(), records: Default::default() });
+            return Ok(Self { version: 1, claim: claim.into(), records: Default::default() });
         }
         let raw = model::read(&path, STORE_CAP)?;
         let value: Self = serde_json::from_slice(&account_network::unprotect(&raw)?)?;
-        ensure!(value.version == 1 && value.claim == host.doc.public.claim, "Сохранённые приглашения принадлежат другому профилю");
+        ensure!(value.version == 1 && value.claim == claim, "Сохранённые приглашения принадлежат другому профилю");
         for (index, record) in value.records.iter().enumerate() {
             if let Some(record) = record {
                 ensure!(usize::from(record.slot) == index, "Неверная позиция контакта");
@@ -137,9 +141,22 @@ impl Store {
         }
         ensure!(!self.records.iter().flatten().any(|record| ready(catalogue, &record.card).is_none()),
             "Сначала завершите текущее приглашение");
-        (old..self.records.len()).rev().find(|slot| self.records[*slot].is_none())
+        let reserved = catalogue["recovered_catalogue"]["contacts"].as_array();
+        (old..self.records.len()).rev().find(|slot| self.records[*slot].is_none()
+            && !reserved.is_some_and(|rows| rows.iter().any(|row| row["slot"].as_u64() == Some(*slot as u64))))
             .and_then(|slot| u8::try_from(slot).ok()).context("Все карточки контактов заняты")
     }
+}
+
+pub(crate) fn recovery_contact_labels(home: &Path, claim: &str) -> Result<[Option<([u8; 32], String)>; 4]> {
+    let store = Store::read_profile(home, claim)?;
+    let mut labels: [Option<([u8; 32], String)>; 4] = Default::default();
+    for (index, record) in store.records.into_iter().enumerate() {
+        if let Some(record) = record {
+            labels[index] = Some((kilogram_runtime_ipc::ordered2::id(&record.card)?, record.alias));
+        }
+    }
+    Ok(labels)
 }
 
 impl Entry {
@@ -326,7 +343,7 @@ pub(super) async fn serve(host: Arc<Host>, connection: &iroh::endpoint::Connecti
     let (mut output, mut input) = timeout(Duration::from_secs(10), connection.accept_bi()).await??;
     let request: Exchange = serde_json::from_slice(&read(&mut input).await?)?;
     ensure!(request.version == 1 && request.address.id == peer && request.address.addrs.len() <= 16, "Режим или адрес приглашения");
-    check_address(&request.address, host.doc.route.relay.as_deref().context("Маршрут аккаунта")?)?;
+    host.check_control_peer(&request.address)?;
     let reply = tokio::task::spawn_blocking(move || -> Result<_> {
         host.ui.check_open()?;
         let _guard = host.scoped_new.lock().map_err(|_| anyhow::anyhow!("Хранилище приглашений занято"))?;
@@ -372,6 +389,7 @@ pub(super) async fn sync(host: Arc<Host>, endpoint: Endpoint, card: String, remo
             packet: current.packet(&before, &catalogue)? }))
     }).await??;
     let Some(request) = request else { return Ok(()); };
+    host.check_fixture_control_peer(&remote)?;
     let connection = timeout(Duration::from_secs(6), endpoint.connect(remote, ALPN)).await??;
     let _close = ControlConnection(connection.clone());
     control_route(&connection, host.policy, &host.ui, "scoped-invite").await?;

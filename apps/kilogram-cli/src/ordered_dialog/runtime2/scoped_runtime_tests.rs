@@ -5,6 +5,10 @@ use kilogram_state::StateDirectoryLock;
 
 #[path = "scoped_runtime_advance_tests.rs"]
 mod advance;
+#[path = "scoped_runtime_room_preparation_tests.rs"]
+mod room_preparation;
+#[path = "scoped_runtime_recovery_gui_topology_tests.rs"]
+mod recovery_gui_topology;
 #[cfg(all(feature = "verification-scoped-fixture", debug_assertions))]
 #[path = "scoped_runtime_counter_tests.rs"]
 mod counters;
@@ -42,6 +46,15 @@ struct TestRoot {
 
 fn account(path: &std::path::Path, tag: u8, route: &transport::RouteConfig2) -> Result<TestRoot> {
     let root = AccountRootState::create(path.join("root"))?;
+    account_with_root(path.join("data"), tag, route, root)
+}
+
+fn account_with_root(
+    store: std::path::PathBuf,
+    tag: u8,
+    route: &transport::RouteConfig2,
+    root: AccountRootState,
+) -> Result<TestRoot> {
     let device = DeviceIdentity::generate()?;
     let encryption = DeviceEncryptionIdentity::generate()?;
     let certificate = root.issue_device_certificate(
@@ -50,7 +63,6 @@ fn account(path: &std::path::Path, tag: u8, route: &transport::RouteConfig2) -> 
         &DeviceCapability::MESSAGING,
     )?;
     let authority = root.authority_snapshot()?;
-    let store = path.join("data");
     std::fs::create_dir(&store)?;
     let mut repository = db::RuntimeRepository::create_account(
         StateDirectoryLock::acquire(&store)?,
@@ -370,6 +382,13 @@ async fn room_view_id(actor: &Handle2, room: Id, field: &'static str) -> Result<
 }
 
 async fn add_scoped_member(actors: &Accounts, room: Id, direct: u8, node: usize, previous: usize) -> Result<db::groups::Record> {
+    let root = actors._dir.path().join(["a", "b", "c"][node]).join("root");
+    add_scoped_member_using_root(actors, room, direct, node, previous, root).await
+}
+
+async fn add_scoped_member_using_root(
+    actors: &Accounts, room: Id, direct: u8, node: usize, previous: usize, root: std::path::PathBuf,
+) -> Result<db::groups::Record> {
     use db::groups::Phase;
     let record = room_record(&actors.handles[0], room, Phase::Active, previous).await?;
     let head = record.head;
@@ -390,7 +409,6 @@ async fn add_scoped_member(actors: &Accounts, room: Id, direct: u8, node: usize,
     assert_eq!(offered.head, head);
     let invitation = parse_id(&room_view_id(&actors.handles[node], room, "invitation").await?)?;
     assert_eq!(parse_id(&room_view_id(&actors.handles[0], room, "invitation").await?)?, invitation);
-    let root = actors._dir.path().join(["a", "b", "c"][node]).join("root");
     actors.handles[node].call(move |owner| owner.join_room(&root, room, head, invitation, true)).await?;
     println!("SCOPED_ROOM_JOIN node={node} previous_members={previous}");
     let candidate = parse_id(&room_view_id(&actors.handles[0], room, "scoped_candidate").await?)?;
@@ -494,16 +512,52 @@ async fn online_scoped_accounts_config(mesh: bool, another_pair: bool, reading: 
 }
 
 async fn online_scoped_accounts_features(mesh: bool, another_pair: bool, reading: bool, replies: bool, reactions: bool) -> Result<OnlineScoped> {
-    ensure!(!mesh || another_pair, "Mesh requires the other scoped pair");
     let dir = tempfile::tempdir()?;
     let route = kilogram_transport_iroh::ordered2::RouteConfig2 {
         policy: kilogram_transport_iroh::RoutePolicy::DirectOnly,
         bind: Some("127.0.0.1:0".parse()?),
         relay: None,
     };
-    let mut a = account(&dir.path().join("a"), 11, &route).context("Initialize A")?;
-    let mut b = account(&dir.path().join("b"), 21, &route).context("Initialize B")?;
-    let mut c = account(&dir.path().join("c"), 31, &route).context("Initialize C")?;
+    let a = account(&dir.path().join("a"), 11, &route).context("Initialize A")?;
+    online_scoped_fixture(dir, route, a, mesh, another_pair, reading, replies, reactions).await
+}
+
+async fn online_scoped_fixture(
+    dir: tempfile::TempDir,
+    route: transport::RouteConfig2,
+    a: TestRoot,
+    mesh: bool,
+    another_pair: bool,
+    reading: bool,
+    replies: bool,
+    reactions: bool,
+) -> Result<OnlineScoped> {
+    let b = account(&dir.path().join("b"), 21, &route).context("Initialize B")?;
+    let c = account(&dir.path().join("c"), 31, &route).context("Initialize C")?;
+    online_scoped_fixture_with_accounts(
+        dir, route, [a, b, c], mesh, another_pair, reading, replies, reactions, FixtureAdmission::Ordinary,
+    ).await.map(|(fixture, _)| fixture)
+}
+
+#[derive(Clone, Copy)]
+enum FixtureAdmission {
+    Ordinary,
+    ReserveForRecovery,
+}
+
+async fn online_scoped_fixture_with_accounts(
+    dir: tempfile::TempDir,
+    route: transport::RouteConfig2,
+    [mut a, mut b, mut c]: [TestRoot; 3],
+    mesh: bool,
+    another_pair: bool,
+    reading: bool,
+    replies: bool,
+    reactions: bool,
+    admission: FixtureAdmission,
+) -> Result<(OnlineScoped, [DialBudget; 3])> {
+    ensure!(!mesh || another_pair, "Mesh requires the other scoped pair");
+    let bound = fixture_loopback_route(&route)?;
     let (active, revoked) =
         install_pair(&mut a, &mut b, 0, 0, 70).context("Install scoped pair A/B")?;
     let unrelated_revocation = if another_pair {
@@ -529,6 +583,7 @@ async fn online_scoped_accounts_features(mesh: bool, another_pair: bool, reading
     let mut slots = Vec::new();
     for (node, account) in [a, b, c].into_iter().enumerate() {
         let mut owner = account.owner;
+        owner.route = bound.clone();
         owner
             .recover()
             .with_context(|| format!("Reopen scoped Owner {node}"))?;
@@ -537,7 +592,7 @@ async fn online_scoped_accounts_features(mesh: bool, another_pair: bool, reading
         owner.start_files(&dir.path().join(["a", "b", "c"][node]))?;
         owner.account_network_requested = true;
         let endpoint =
-            transport::bind_account_revisions(&route.clone().into(), false, false, true, true)
+            transport::bind_account_revisions(&bound, false, false, true, true)
                 .await?;
         transport::enable_scoped_identity(&endpoint, false, false, true, true, replies, reactions);
         let values = enabled
@@ -581,26 +636,47 @@ async fn online_scoped_accounts_features(mesh: bool, another_pair: bool, reading
         endpoints,
         _dir: dir,
     };
+    let mut budgets = Vec::new();
     for (node, owner) in owners.into_iter().enumerate() {
         actors.resources.push(owner.resources.clone());
         let (handle, thread) = owner_thread(owner)?;
         let (stop, stopping) = tokio::sync::watch::channel(false);
         let mut tasks = tokio::task::JoinSet::new();
-        start_transport(
+        let initially_enabled: &[u8] = match admission {
+            FixtureAdmission::Ordinary => &slots[node],
+            FixtureAdmission::ReserveForRecovery => &[],
+        };
+        let budget = start_transport(
             &mut tasks,
             &handle,
             &actors.endpoints[node],
             None,
-            &slots[node],
+            initially_enabled,
             None,
-            stopping,
+            stopping.clone(),
         );
+        let budget = match admission {
+            FixtureAdmission::Ordinary => budget,
+            FixtureAdmission::ReserveForRecovery => {
+                // Match account startup so two stale ordinary lanes cannot
+                // occupy both TLS permits before the recovery listener acts.
+                let budget = budget.reserve_incoming_handshake();
+                for &context in &slots[node] {
+                    crate::ordered_dialog::runtime2::runtime::spawn_manual(
+                        &mut tasks, &handle, &actors.endpoints[node], context, &budget, stopping.clone(),
+                    );
+                }
+                budget
+            }
+        };
+        budgets.push(budget);
         actors.handles.push(handle);
         actors.threads.push(thread);
         actors.tasks.push(tasks);
         actors.stops.push(stop);
     }
-    Ok(OnlineScoped { actors, slots, active, revoked, unrelated_revocation })
+    let budgets = <[DialBudget; 3]>::try_from(budgets).map_err(|_| anyhow::anyhow!("Expected exactly three account budgets"))?;
+    Ok((OnlineScoped { actors, slots, active, revoked, unrelated_revocation }, budgets))
 }
 
 async fn exchange_scoped_messages() -> Result<()> {

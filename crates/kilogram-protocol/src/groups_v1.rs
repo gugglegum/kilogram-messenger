@@ -232,13 +232,14 @@ pub enum Change {
     Remove { member: Id },
     ChannelRotate,
     ScopedAdd { invitation: Id, member: Id, proof: Box<scoped::ScopedLeafProof> },
+    RecoveredMember { proof: Box<crate::recovery_room_v1::LostMemberTransition> },
 }
 
 impl Change {
     pub fn added(&self) -> Option<(Id, Id)> {
         match self {
             Self::Add { invitation, member } | Self::ScopedAdd { invitation, member, .. } => Some((*invitation, *member)),
-            Self::Remove { .. } | Self::ChannelRotate => None,
+            Self::Remove { .. } | Self::ChannelRotate | Self::RecoveredMember { .. } => None,
         }
     }
 }

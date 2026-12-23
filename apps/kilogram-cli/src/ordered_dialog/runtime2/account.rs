@@ -160,6 +160,23 @@ pub(super) fn route(
         RoutePolicy,
         ordered2::{FreshRoute2, RouteConfig2},
     };
+    if let Some(raw) = std::env::var_os("KILOGRAM_RECOVERY_TEST_DHT") {
+        #[cfg(not(debug_assertions))]
+        {
+            drop(raw);
+            anyhow::bail!("Recovery qualification requires the verification image");
+        }
+        #[cfg(debug_assertions)]
+        {
+            ensure!(std::env::var("KILOGRAM_GUI_QUALIFICATION").is_ok_and(|value| value == "1")
+                && matches!(doc.route.policy, P::DirectOnly) && doc.route.relay.is_none(),
+                "Isolated GUI recovery requires a direct loopback profile");
+            crate::peer_chat::desktop::qualification_home(&doc.home)?;
+            let route = FreshRoute2::isolated_loopback(doc.route.bind.context("Missing isolated bind")?)?;
+            super::recovery_topology::isolated(&raw, &route)?;
+            return Ok(route);
+        }
+    }
     FreshRoute2::new(
         RouteConfig2 {
             policy: match doc.route.policy {
@@ -216,7 +233,8 @@ pub async fn run(doc: Profile3Document) -> Result<()> {
         "account Device pin"
     );
     let enabled = repo.registered_context_slots()?;
-    let owner = owner::Owner2::new(repo, route, enabled)?;
+    let mut owner = owner::Owner2::new(repo, route, enabled)?;
+    owner.recovery_root_dir = Some(doc.public.account_root_dir.clone());
     let account = doc.public.account_id;
     // Neither control nor data bind is a prerequisite for local authenticated IPC.
     let instance = shared_admin::random()?;
@@ -370,6 +388,9 @@ async fn network(
             Err(error) => return Err(error),
         }
     };
+    let recovery_route_supported = scoped
+        && route.lan().is_none()
+        && route.effective()? != kilogram_transport_iroh::RoutePolicy::RelayOnly;
     let mut tasks = tokio::task::JoinSet::new();
     let budget = start_transport(
         &mut tasks,
@@ -380,9 +401,17 @@ async fn network(
         None,
         stop.clone(),
     );
+    let budget = if recovery_route_supported {
+        budget.reserve_incoming_handshake()
+    } else {
+        budget
+    };
     if scoped {
         kilogram_transport_iroh::ordered2::enable_scoped_identity(&endpoint, files, group_files, channels, revisions, replies, reactions);
     }
+    let mut recovery_advertised = false;
+    let (routes_stop, routes_stopping) = watch::channel(false);
+    let mut recovery_worker = None;
     let mut started = [false; MAX_CONTEXTS];
     let result=async{
         let initial_address=endpoint.addr();
@@ -390,7 +419,7 @@ async fn network(
         loop{
             drop(changed.borrow_and_update());
             let address=endpoint.addr();
-            let active=handle.call(move|owner|{
+            let (active, recovery)=handle.call(move|owner|{
                 let mut active=Vec::new();
                 for c in owner.enabled.clone(){
                     if !owner.repository.installed(c)?||!owner.repository.relationship_ready(c)?{continue;}
@@ -401,8 +430,24 @@ async fn network(
                     }
                 }
                 active.sort_by_key(|&context| (owner.mixed_standby(context), context));
-                Ok(active)
+                let preparing_room = recovery_route_supported && now().is_ok_and(|wall| owner.room_preparation_listener_needed(wall));
+                let recovery = recovery_route_supported && !owner.needs_reopen && (preparing_room
+                    || owner.repository.recovery_settings().is_ok_and(|settings| settings.allows_network())
+                    || now().is_ok_and(|wall| wall < owner.recovery_preparation_until)
+                );
+                Ok((active,recovery))
             }).await?;
+            if recovery != recovery_advertised {
+                kilogram_transport_iroh::ordered2::enable_account_recovery(
+                    &endpoint, files, group_files, channels, revisions, replies, reactions, recovery,
+                );
+                recovery_advertised = recovery;
+            }
+            if recovery && recovery_worker.is_none() {
+                recovery_worker = Some(tokio::spawn(super::account_rendezvous::run(
+                    handle.clone(), route.clone(), endpoint.clone(), instance, routes_stopping.clone(),
+                )));
+            }
             for c in active{if !started[context_index(c)]{spawn_manual(&mut tasks,&handle,&endpoint,c,&budget,stop.clone());started[context_index(c)]=true;}}
             tokio::select!{biased;
                 _=stop.wait_for(|v|*v)=>break,
@@ -412,8 +457,13 @@ async fn network(
             }
         }Ok::<_,anyhow::Error>(())
     }.await;
+    routes_stop.send_replace(true);
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    let recovery_result = match recovery_worker {
+        Some(worker) => worker.await.context("Recovery discovery worker join").and_then(|result| result),
+        None => Ok(()),
+    };
     endpoint.close().await;
     let reset = handle
         .call(|owner| {
@@ -424,5 +474,6 @@ async fn network(
         .await;
     result?;
     reset?;
+    recovery_result?;
     Ok(())
 }

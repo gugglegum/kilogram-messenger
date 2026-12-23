@@ -40,7 +40,7 @@ impl Owner2 {
                 let state = self.scoped_room_for(&record)?.context("Комната использует прежнее удостоверение")?;
                 ensure!(record.phase == db::groups::Phase::Active && state.local().data.id == *leaf,
                     "Удостоверение комнаты изменилось");
-                let grant = state.proof(*leaf)?.verify(record.kind()?, *room, record.genesis.data.creator)?;
+                let grant = state.proof(*leaf)?.verify(record.kind()?, *room, record.creator())?;
                 Ok(Available { context: *room, credential: wire::RootVerifiedCredential::from_scoped(&grant)?,
                     signer: state.signer()? })
             }

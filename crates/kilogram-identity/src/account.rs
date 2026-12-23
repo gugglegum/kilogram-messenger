@@ -15,6 +15,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{DeviceId, DeviceState, IdentityError, SECRET_KEY_BYTES, open_new_secret_file};
 
 mod scoped;
+pub use scoped::ScopedCatalogueWitness;
 pub use scoped::{
     MAX_SCOPED_GRANT_BYTES, ScopedAdvanceClaim, ScopedAdvanceFrontier, ScopedAuthorityAdvance,
     ScopedAuthorityFloor, ScopedAuthorityNonce, ScopedGrant,
@@ -269,7 +270,7 @@ pub struct AccountRecoveryPhrase(Zeroizing<String>);
 
 impl AccountRecoveryPhrase {
     pub fn parse(value: &str) -> Result<Self, IdentityError> {
-        let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        let normalized = Zeroizing::new(value.split_whitespace().collect::<Vec<_>>().join(" "));
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &normalized)
             .map_err(|error| IdentityError::InvalidAccountRecoveryPhrase(error.to_string()))?;
         if mnemonic.word_count() != 24 {

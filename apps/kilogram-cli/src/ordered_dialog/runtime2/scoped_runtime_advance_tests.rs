@@ -4,6 +4,9 @@ use super::*;
 use crate::ordered_dialog::runtime2::owner_scoped::advance::{AdvanceApproval, PreparedAdvanceOffer, protect_successor_provider, successor_hello, successor_transcript};
 use kilogram_identity::{ScopedAdvanceClaim, ScopedAdvanceFrontier, ScopedAuthorityAdvance, VerifiedScopedGrant};
 
+#[path = "scoped_runtime_recovery_commit_tests.rs"]
+pub(super) mod recovery_commit;
+
 const REQUEST: [u8; 16] = [197; 16];
 const ORIGINAL: [u8; 16] = [198; 16];
 const SUCCESSOR: [u8; 16] = [199; 16];

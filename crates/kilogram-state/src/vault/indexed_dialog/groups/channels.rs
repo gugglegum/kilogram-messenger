@@ -18,7 +18,29 @@ pub struct ChannelEpoch {
     pub waiting_decision: Option<group::Decision>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum RecoveryPrefix {
+    Complete,
+    UnknownSuffix,
+    ConflictingDecision,
+}
+
 impl ChannelEpoch {
+    /// Only the checked local epoch is used. Even a full set of positions
+    /// does not displace a known different signed decision.
+    pub fn recovery_prefix(&self, decision: Id) -> RecoveryPrefix {
+        if self.waiting_decision.is_some() {
+            return RecoveryPrefix::ConflictingDecision;
+        }
+        match &self.prefix {
+            Some(prefix) if prefix.data.decision != decision => RecoveryPrefix::ConflictingDecision,
+            Some(prefix) if prefix.data.positions == self.positions => RecoveryPrefix::Complete,
+            // Ordinary publication 65 necessarily rotates to another Head.
+            None if self.positions.len() == channel::EPOCH_PUBLICATIONS => RecoveryPrefix::Complete,
+            _ => RecoveryPrefix::UnknownSuffix,
+        }
+    }
+
     pub fn new(head: group::Head) -> Self {
         Self {
             head,
@@ -129,9 +151,7 @@ fn original_intent_key(id: Id, request: group::RequestId) -> Result<Key> {
 
 impl RuntimeRepository {
     pub fn channel_windows(&self, id: Id) -> Result<ChannelWindows> {
-        self.read_groups(|work| {
-            Ok(work.get(windows_key(id)?)?.as_deref().map(decode).transpose()?.unwrap_or_default())
-        })
+        self.read_groups(|work| work.read_channel_windows(id))
     }
 
     pub fn channel_state(&self, id: Id) -> Result<Option<ChannelState>> {
@@ -166,7 +186,11 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         self.get(state_key(id)?)?.as_deref().map(decode).transpose()
     }
 
-    fn channel_epoch(&mut self, id: Id, head: group::Head) -> Result<ChannelEpoch> {
+    pub(in crate::vault::indexed_dialog::groups) fn read_channel_windows(&mut self, id: Id) -> Result<ChannelWindows> {
+        Ok(self.get(windows_key(id)?)?.as_deref().map(decode).transpose()?.unwrap_or_default())
+    }
+
+    pub(super) fn channel_epoch(&mut self, id: Id, head: group::Head) -> Result<ChannelEpoch> {
         let epoch: ChannelEpoch = self
             .get(epoch_key(id, head)?)?
             .as_deref()
@@ -191,7 +215,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             return Err(Error::UnsupportedRuntimeProfile);
         }
         let id = record.id();
-        let publisher = record.genesis.data.creator;
+        let publisher = record.creator();
         let old = self.group_record(id)?;
         let prior_state = self.channel_state(id)?;
         if let Some(windows) = &channel_change.windows {
@@ -289,7 +313,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             if epoch.head != record.head && old.as_ref().is_none_or(|old| epoch.head != old.head) {
                 return Err(Error::Conflict);
             }
-            epoch.check(id, publisher)?;
+            epoch.check(id, record.creator_at(epoch.head))?;
             let existing = self.channel_epoch(id, epoch.head)?;
             if !epoch.positions.starts_with(&existing.positions)
                 || epoch.positions.len() > existing.positions.len() + 1
@@ -310,9 +334,13 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
     }
 
     pub(in crate::vault::indexed_dialog) fn apply_channel(
-        &mut self,
-        operation: Apply,
-        change: ChannelApply,
+        &mut self, operation: Apply, change: ChannelApply,
+    ) -> Result<()> {
+        self.apply_channel_with_retained_boundary(operation, change, None)
+    }
+
+    pub(super) fn apply_channel_with_retained_boundary(
+        &mut self, operation: Apply, change: ChannelApply, preserve: Option<group::Head>,
     ) -> Result<()> {
         let id = operation.record.id();
         let prior = self.group_record(id)?;
@@ -328,11 +356,13 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         }
         if let Some(old) = &prior
             && old.head != operation.record.head
+            && preserve != Some(old.head)
             && !operation
                 .record
                 .transitions
                 .iter()
                 .any(|entry| entry.0 == old.head)
+            && operation.record.creator_history.newest_child() != Some(operation.record.head)
             && !operation
                 .record
                 .closure
@@ -412,7 +442,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         if !self.root.layout.supports_channels()
             || record.kind()? != channel::Kind::Channel
             || !record.local.as_ref().is_some_and(|leaf| {
-                leaf.data.peer == record.genesis.data.creator
+                leaf.data.peer == record.creator()
                     && leaf.data.id == intent.publisher_leaf
             })
             || self.get(request_key(id, intent.request)?)?.is_some()

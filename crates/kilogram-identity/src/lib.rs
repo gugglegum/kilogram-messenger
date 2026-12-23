@@ -29,7 +29,7 @@ pub use account::{
     verify_device_authorization_with_snapshot,
 };
 pub use account::{
-    MAX_SCOPED_GRANT_BYTES, ScopedAdvanceClaim, ScopedAdvanceFrontier, ScopedAuthorityAdvance,
+    ScopedCatalogueWitness, MAX_SCOPED_GRANT_BYTES, ScopedAdvanceClaim, ScopedAdvanceFrontier, ScopedAuthorityAdvance,
     ScopedAuthorityFloor, ScopedAuthorityNonce, ScopedGrant,
     ScopedIdentityScope, ScopedPurpose, ScopedRecoveryWitness, VerifiedScopedGrant,
 };

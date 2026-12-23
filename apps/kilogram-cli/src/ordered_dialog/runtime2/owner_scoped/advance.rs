@@ -8,6 +8,7 @@ mod packet;
 mod ready;
 mod round;
 pub(crate) use lane::LaneContribution;
+pub(in crate::ordered_dialog::runtime2) use lane::stage_native_lane;
 pub(crate) use packet::{AdvancePacketProof, CompletedPermission};
 pub(crate) use ready::{AdvanceReady, StagedAdvanceReady};
 pub(crate) use round::{AdvanceDraftBasis, AdvanceRound};
@@ -32,7 +33,7 @@ pub(crate) struct AdvanceApproval {
     pub membership: Option<[Vec<u8>; 2]>,
 }
 
-fn advance_permission_start(expires: u64) -> u64 {
+pub(crate) fn advance_permission_start(expires: u64) -> u64 {
     expires.saturating_sub(ADVANCE_APPROVAL_TTL + 30)
 }
 
@@ -116,8 +117,23 @@ pub(in crate::ordered_dialog::runtime2) fn successor_transcript(
     Ok((transcript, pair))
 }
 
+#[cfg(test)]
 pub(in crate::ordered_dialog::runtime2) fn protect_successor_provider(
     old: &db::RuntimeSnapshot,
+    spec: db::RuntimeContextSpec,
+    initial_pair: Vec<u8>,
+    offer: Vec<u8>,
+    grant: Vec<u8>,
+    native: &Native2,
+    keys: &db::ScopedPairKeys,
+    wall: u64,
+) -> Result<db::ScopedAdvanceLane> {
+    seal_new_lane(&old.profile, &old.head, spec, initial_pair, offer, grant, native, keys, wall)
+}
+
+fn seal_new_lane(
+    profile: &db::RuntimeProfile,
+    head: &db::RuntimeHead,
     spec: db::RuntimeContextSpec,
     initial_pair: Vec<u8>,
     offer: Vec<u8>,
@@ -129,12 +145,12 @@ pub(in crate::ordered_dialog::runtime2) fn protect_successor_provider(
     let mut selection = db::RuntimeSelection {
         initial_pair, selected_consent: spec.consent.clone(), offer, grant, proof: Vec::new(),
     };
-    handshake::proof(&mut selection, old.head.context)?;
+    handshake::proof(&mut selection, head.context)?;
     let selection_check = handshake::selection_for_spec(&spec, &selection, None)?;
-    ensure!(Some(selection_check.e()) != old.head.epoch && selection_check.c() == old.head.context,
+    ensure!(Some(selection_check.e()) != head.epoch && selection_check.c() == head.context,
         "Новая сессия устройства не подтверждена");
     let mut lane = db::ScopedAdvanceLane { spec, selection, pre_native: Vec::new() };
-    let (profile, head) = lane.successor_state(&old.profile, &old.head, wall)?;
+    let (profile, head) = lane.successor_state(profile, head, wall)?;
     lane.pre_native = native.seal(&profile, &head, &keys.encryption())?;
     Ok(lane)
 }

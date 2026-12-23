@@ -8,7 +8,9 @@ pub use crate::peer_chat::desktop::notifications::FixtureReply as NotificationFi
 pub use crate::ordered_dialog::runtime2::notifications::{Body as NotificationBody, Card as NotificationCard, parse_token as notification_token};
 pub use kilogram_state::indexed_dialog::notifications::{Change as NotificationChange, MuteTarget as NotificationMuteTarget, Update as NotificationUpdate};
 pub use crate::peer_chat::desktop::{
-    AccountView, ActionReceipt, AppHandle, CancelOffer, ChoiceRef, CloseReport, ContactRef,
+    AccountView, ActionReceipt, AppHandle, ArchiveContent, ArchiveFileAction, ArchiveFileReply, ArchiveResult,
+    ArchivedFile, ArchivedLocalCopy, ArchivedOriginal, ArchivedPage, SavedFileRef,
+    CancelOffer, ChoiceRef, CloseReport, ContactRef,
     ContactSetup, ContactView, ConversationView, Decision, DecisionKind, DecisionOffer, DecisionView, DraftRef,
     DraftWrite, FileCard, FileStatus, HistoryAttachment, HistoryBatch, HistoryRow, Lifecycle, OpenOptions, OwnerView, PageRef, PendingSend,
     PresentedCancel, PresentedDecision, PresentedTarget, RecoveryWords, SendPresentation, SendRef,
@@ -81,3 +83,9 @@ pub async fn run_terminal(
 ) -> Result<()> {
     Box::pin(crate::peer_chat::run(home, join, relay, jsonl)).await
 }
+
+pub use crate::peer_chat::desktop::{LegacyRoomPreparationAction, LegacyRoomPreparationState, LegacyRoomPreparationView,
+    RoomHolderChoice, RoomPolicyView, RoomPreparationAction, RoomPreparationView};
+
+pub use crate::peer_chat::desktop::{RoomReplacementChoice, RoomReplacementView};
+pub use kilogram_state::indexed_dialog::RecoveryScope;

@@ -49,8 +49,32 @@ enum Command {
     ForwardingLayout,
     InitializeForwarding { token: String },
     NotificationsLayout,
+    RecoveryContinuityLayout,
+    InitializeRecoveryContinuity { token: String },
+    RecoveryDiscoverySettings {
+        expected: u64,
+        enabled: bool,
+        #[serde(default)]
+        scope: Option<db::RecoveryScope>,
+        action: String,
+    },
+    RecoveryPrepare {
+        target: ContextRef3,
+        request: kilogram_runtime_ipc::account3::RecoveryPrepareAction,
+        action: String,
+    },
+    RecoveryReplaceRoom { scope: db::RecoveryScope, expected: u64, request: crate::peer_app::RoomReplacementChoice, action: String },
+    RecoveryPrepareRoom { room: String, request: crate::peer_app::RoomPreparationAction, action: String },
+    RecoveryPropose {
+        scope: db::RecoveryScope,
+        expected: u64,
+        action: String,
+    },
     InitializeNotifications { token: String },
     Notifications { request: super::super::notifications::Request },
+    RecoveryReview { scope: db::RecoveryScope, expected: u64, displayed: String, action: String },
+    RecoveryFinal { scope: db::RecoveryScope, expected: u64, displayed: String, action: String },
+    RecoveryRefuse { scope: db::RecoveryScope, expected: u64, displayed: String, action: String },
     ForwardDestination { target: db::reading::Target },
     ForwardStatus,
     ForwardPrepare {
@@ -271,6 +295,13 @@ enum Command {
     DirectRevisionStatus { target: ContextRef3, revision: kilogram_protocol::revisions_v1::Revision },
     DirectVersionHistory { target: ContextRef3, event: String, offset: usize, cursor: Option<String> },
     DirectRevisionTarget { target: ContextRef3, event: String },
+    ArchivedDirectGenerations { target: ContextRef3 },
+    ArchivedDirectPage { target: ContextRef3, generation: u64, cursor: Option<String> },
+    ArchivedDirectFile {
+        target: ContextRef3,
+        source: super::super::attachments::ArchivedFileSource,
+        work: super::super::attachments::ArchivedFileWork,
+    },
     History {
         target: ContextRef3,
         cursor: Option<String>,
@@ -455,30 +486,27 @@ fn selected_record(
     );
     Ok(pair)
 }
-fn history_readiness<T>(read: std::result::Result<T, db::Error>, sources: u64) -> Result<bool> {
+fn history_if_ready<T>(read: std::result::Result<T, db::Error>, sources: u64) -> Result<Option<T>> {
     match read {
-        Ok(_) => Ok(true),
+        Ok(position) => Ok(Some(position)),
         // A newly installed context can precede its authenticated history Init.
         // Missing history with existing sources, corruption and bad cursors
         // remain errors; this flag never invents an empty authenticated page.
-        Err(db::Error::HistoryUnavailable) if sources == 0 => Ok(false),
+        Err(db::Error::HistoryUnavailable) if sources == 0 => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 #[test]
 fn desktop_history_readiness_waits_only_for_fresh_missing_index() -> Result<()> {
-    assert!(history_readiness(Ok(()), 0)?);
-    assert!(history_readiness(Ok(()), 1)?);
-    assert!(!history_readiness::<()>(
-        Err(db::Error::HistoryUnavailable),
-        0
-    )?);
+    assert!(history_if_ready(Ok(()), 0)?.is_some());
+    assert!(history_if_ready(Ok(()), 1)?.is_some());
+    assert!(history_if_ready::<()>(Err(db::Error::HistoryUnavailable), 0)?.is_none());
     for (error, sources) in [
         (db::Error::HistoryUnavailable, 1),
         (db::Error::Integrity("fixture corruption"), 0),
         (db::Error::InvalidCursor, 0),
     ] {
-        assert!(history_readiness::<()>(Err(error), sources).is_err());
+        assert!(history_if_ready::<()>(Err(error), sources).is_err());
     }
     Ok(())
 }
@@ -488,8 +516,8 @@ fn status(owner: &mut owner::Owner2, c: u8) -> Result<Json> {
     }
     let s = owner.snapshot(c)?;
     let counts = owner.repository.counts(c)?;
-    let history_ready =
-        history_readiness(owner.repository.history_position(c, None), counts.sources)?;
+    let history = history_if_ready(owner.repository.history_position(c, None), counts.sources)?;
+    let history_segment = owner.repository.direct_history_segment(c)?;
     let current = owner.require(c, false);
     let connected = if let Ok((snapshot, _)) = &current {
         owner.live_lease(c, snapshot).is_ok()
@@ -517,7 +545,8 @@ fn status(owner: &mut owner::Owner2, c: u8) -> Result<Json> {
     let accepts_originals = current.is_ok() && !legacy_retained && !s.scoped_advance_pending;
     let (waiting_revisions, unavailable_revisions) = owner.repository.revision_counts(db::revisions::Location::Contact(c))?;
     Ok(
-        json!({"installed":true,"history_ready":history_ready,"context":hex(&s.head.context),"role":s.head.role,"active":s.head.active,"phase":s.head.phase,
+        json!({"installed":true,"history_ready":history.is_some(),"history_view":history.map(|position| hex(&position.view)),
+        "history_segment":history_segment,"context":hex(&s.head.context),"role":s.head.role,"active":s.head.active,"phase":s.head.phase,
         "connected":connected,"permission_current":current.is_ok(),"permission_error":current.err().map(|e|format!("{e:#}")),
         "identity_mode":if db::scoped_context_index(c).is_some() { "scoped" } else { "legacy" },
         "accepts_originals":accepts_originals,"legacy_retained":legacy_retained,
@@ -770,6 +799,121 @@ fn execute(
                 commit_pair(owner, &token, Some(header.source_generation), db::AccountOperation::InitializeNotifications(upgrade))?;
             }
             group_layout_json(owner.repository.notifications_layout()?)
+        }
+        Command::RecoveryContinuityLayout => group_layout_json(owner.repository.recovery_continuity_layout()?),
+        Command::InitializeRecoveryContinuity { token } => {
+            ensure!(!owner.account_network_requested, "Recovery continuity conversion at account startup only");
+            let header = Profile::read_header(&doc.home)?.recovery_continuity.context("Missing recovery continuity initialization")?;
+            ensure!(!header.ready && header.token == token, "Exact recovery continuity initialization token");
+            let upgrade = groups_upgrade(&header)?;
+            if owner.repository.recovery_continuity_layout()?.upgrade.as_ref() != Some(&upgrade) {
+                commit_pair(owner, &token, Some(header.source_generation), db::AccountOperation::InitializeRecoveryContinuity(upgrade))?;
+            }
+            group_layout_json(owner.repository.recovery_continuity_layout()?)
+        }
+        Command::RecoveryDiscoverySettings { expected, enabled, scope, action } => {
+            let result = owner.set_recovery_network(expected, enabled, scope, parse_id(&action)?)?;
+            Ok(serde_json::to_value(result)?)
+        }
+        Command::RecoveryPrepare { target, request, action } => {
+            use kilogram_runtime_ipc::account3::RecoveryPrepareAction as Prepare;
+            let target = reference(&target)?;
+            let action = parse_id(&action)?;
+            match request {
+                Prepare::Allow { previous } => owner.allow_recovery_preparation(
+                    target, previous.as_deref().map(parse_id).transpose()?, action,
+                )?,
+                Prepare::Approve { displayed } => owner.approve_recovery_preparation(target, parse_id(&displayed)?, action)?,
+                Prepare::Cancel { permission } => owner.cancel_recovery_preparation(target, parse_id(&permission)?, action)?,
+            }
+            Ok(serde_json::json!({"accepted":hex(&action)}))
+        }
+        Command::RecoveryReplaceRoom { scope, expected, request, action } => {
+            use crate::peer_app::RoomReplacementChoice as Choice;
+            let action = parse_id(&action)?;
+            match request {
+                Choice::ReserveCreator { displayed } => {
+                    let turn = super::super::recovery_readout::StreamTurn::bounded();
+                    owner.reserve_room_candidate_keys(scope, expected, parse_id(&displayed)?, action, &turn.0)?;
+                }
+                Choice::ReserveMember { displayed } => {
+                    let turn = super::super::recovery_readout::StreamTurn::bounded();
+                    owner.reserve_lost_member_keys(scope, expected, parse_id(&displayed)?, action, &turn.0)?;
+                }
+                Choice::StageMemberIssuer { displayed, .. } | Choice::RenewMemberIssuer { displayed, .. } => {
+                    let turn = super::super::recovery_readout::StreamTurn::bounded();
+                    owner.approve_observed_lost_member(scope, expected, parse_id(&displayed)?, action, &turn.0)?;
+                }
+                Choice::ConfirmReturnedMember { displayed } => {
+                    let turn = super::super::recovery_readout::StreamTurn::bounded();
+                    owner.approve_observed_lost_member_welcome(scope, expected, parse_id(&displayed)?, action, &turn.0)?;
+                }
+                Choice::StageHolder { displayed } => owner.approve_observed_room_creator_offer(scope, expected, parse_id(&displayed)?, action)?,
+                Choice::ApproveCreator { displayed } => owner.approve_observed_room_candidate_stage(scope, expected, parse_id(&displayed)?, action)?,
+                Choice::RenewHolder { displayed } => owner.approve_holder_stage_renewal(scope, expected, parse_id(&displayed)?, action)?,
+                Choice::RenewCreator { displayed } => owner.approve_candidate_stage_renewal(scope, expected, parse_id(&displayed)?, action)?,
+                Choice::RequestCut { displayed, .. } => owner.accept_room_reader_cut(scope, expected, parse_id(&displayed)?, action)?,
+                Choice::ApproveCut { displayed, .. } => owner.endorse_room_reader_cut(scope, expected, parse_id(&displayed)?, action)?,
+                Choice::ResumeReaderRequest { displayed, .. } => {
+                    let turn = super::super::recovery_readout::StreamTurn::bounded();
+                    owner.request_room_resume_reader(scope, expected, parse_id(&displayed)?, action, &turn.0)?;
+                }
+                Choice::ResumeHolderOffer { displayed, .. } => {
+                    let turn = super::super::recovery_readout::StreamTurn::bounded();
+                    owner.approve_holder_resume_offer(scope, expected, parse_id(&displayed)?, action, &turn.0)?;
+                }
+                Choice::ResumePublisherStage { displayed, .. } | Choice::ResumePublisherRenew { displayed, .. } => {
+                    let turn = super::super::recovery_readout::StreamTurn::bounded();
+                    owner.prepare_publisher_resume_stage(scope, expected, parse_id(&displayed)?, action, &turn.0)?;
+                }
+                Choice::ResumeHolderConfirm { displayed, .. } => {
+                    let turn = super::super::recovery_readout::StreamTurn::bounded();
+                    owner.approve_holder_resume_stage(scope, expected, parse_id(&displayed)?, action, &turn.0)?;
+                }
+                Choice::ResumeReaderConfirm { displayed, .. } => {
+                    let turn = super::super::recovery_readout::StreamTurn::bounded();
+                    owner.approve_reader_resume_stage(scope, expected, parse_id(&displayed)?, action, &turn.0)?;
+                }
+            }
+            Ok(serde_json::json!({"accepted":hex(&action)}))
+        }
+        Command::RecoveryPrepareRoom { room, request, action } => {
+            use crate::peer_app::RoomPreparationAction as Choice;
+            let room = parse_id(&room)?;
+            let action = parse_id(&action)?;
+            match request {
+                Choice::Prepare { head, holder, allow_cut } => {
+                    owner.start_room_policy_preparation(room, head, parse_id(&holder)?, allow_cut, action)?;
+                }
+                Choice::Listen { head, previous, allowed } => owner.allow_room_preparation(
+                    room, head, previous.as_deref().map(parse_id).transpose()?, allowed, action,
+                )?,
+                Choice::Approve { displayed } => owner.approve_observed_room_policy(room, parse_id(&displayed)?, action)?,
+                Choice::Legacy { head, generation, selected } => {
+                    owner.choose_legacy_room_preparation(room, head, generation, selected, action)?;
+                }
+            }
+            Ok(serde_json::json!({"accepted":hex(&action)}))
+        }
+        Command::RecoveryPropose { scope, expected, action } => {
+            let action = parse_id(&action)?;
+            owner.begin_recovery_proposal(scope, expected, action)?;
+            Ok(serde_json::json!({"accepted":hex(&action)}))
+        }
+        Command::RecoveryReview { scope, expected, displayed, action } => {
+            let action = parse_id(&action)?;
+            owner.approve_recovery_review(scope, expected, parse_id(&displayed)?, action)?;
+            Ok(serde_json::json!({"accepted":hex(&action)}))
+        }
+        Command::RecoveryRefuse { scope, expected, displayed, action } => {
+            let action = parse_id(&action)?;
+            owner.refuse_staged_direct(scope, expected, parse_id(&displayed)?, action)?;
+            Ok(serde_json::json!({"accepted":hex(&action)}))
+        }
+        Command::RecoveryFinal { scope, expected, displayed, action } => {
+            let action = parse_id(&action)?;
+            owner.approve_native_final(scope, expected, parse_id(&displayed)?, action)?;
+            Ok(serde_json::json!({"accepted":hex(&action)}))
         }
         Command::Notifications { request } => {
             ensure!(raw.len() <= 8 * 1024, "Notification request bound");
@@ -1221,6 +1365,11 @@ fn execute(
         }
         Command::NetworkStart => {
             let profile = Profile::read_header(&doc.home)?;
+            match (profile.recovery_continuity.as_ref(), owner.repository.recovery_continuity_layout()?.upgrade) {
+                (Some(ready), Some(marker)) => ensure!(ready.ready && groups_upgrade(ready)? == marker, "Recovery continuity profile has not reached Ready"),
+                (None, None) => (),
+                _ => anyhow::bail!("Recovery continuity profile/DB fence mismatch"),
+            }
             match (profile.notifications.as_ref(), owner.repository.notifications_layout()?.upgrade) {
                 (Some(ready), Some(marker)) => ensure!(ready.ready && groups_upgrade(ready)? == marker, "Notifications profile has not reached Ready"),
                 (None, None) => (),
@@ -1292,17 +1441,50 @@ fn execute(
                     "active":r.active,"irreversible":r.irreversible,"retired":r.retired,"approved":pair.approved,
                     "metadata_hash":metadata_hash(&bytes),"metadata_length":bytes.len()}));
             }
+            let retained = owner.repository.recovered_catalogue()?;
+            let mut labels = std::collections::BTreeMap::new();
+            let mut statuses = std::collections::BTreeMap::new();
+            if let Some((_, catalogue)) = &retained {
+                for prepared in catalogue.prepared_direct() {
+                    use kilogram_state::PreparationTarget;
+                    let slot = prepared.slot();
+                    let prior = &prepared.anchor().initial;
+                    let status = match owner.repository.direct_recovery_installed_phase(slot, prior)? {
+                        Some(db::DirectRecoveryPhase::LocalCommitted) => "Устройство заменено, ждём подтверждения собеседника",
+                        Some(db::DirectRecoveryPhase::BothCommitted) => "Смена устройства подтверждена",
+                        _ => continue,
+                    };
+                    let source = match prepared.target() {
+                        PreparationTarget::Legacy(source) | PreparationTarget::Scoped(source) => source,
+                    };
+                    let label = catalogue.contacts().iter().find(|row| row.slot == slot)
+                        .context("Отсутствует исходное имя восстановленной связи")?.label.clone();
+                    labels.insert((source.card, prior.scope.id, prior.scope.incarnation, prior.lanes), label);
+                    statuses.insert(slot, status);
+                }
+            }
             let scoped = owner.repository.scoped_pairs()?.into_iter().map(|pair| json!({
                 "relationship": hex(&pair.address.card), "contexts": pair.address.wire.map(|wire| hex(&wire)),
                 "scope": hex(&pair.address.scope.id), "incarnation":hex(&pair.address.scope.incarnation),
                 "ready":pair.ready, "authority_changed":pair.authority_changed,
                 "own":hex(&pair.local_authority), "peer":hex(&pair.peer_authority),
                 "peer_device":hex(&pair.peer_device), "peer_certificate":hex(&pair.peer_certificate),
+                "label": labels.get(&(pair.address.card, pair.address.scope.id, pair.address.scope.incarnation, pair.address.wire)),
             })).collect::<Vec<_>>();
+            let recovered = retained.map(|(_, catalogue)| {
+                let mut preview = crate::recovery_view::RecoveryPreview::from_catalogue(&catalogue);
+                for row in &mut preview.contacts {
+                    if let Some(status) = row.slot.and_then(|slot| statuses.get(&slot)) {
+                        row.status = (*status).into();
+                    }
+                }
+                preview
+            });
             Ok(
                 json!({"version":3,"pid":std::process::id(),"instance":hex(&instance),"account":hex(&p.account),"incarnation":hex(&p.incarnation),
                 "claim":hex(&p.claim),"device":hex(&p.enrollment.device),"certificate":hex(&wire::hash(b"",&p.enrollment.certificate)),
-                "generation":owner.repository.generation(),"pairs":pairs,"scoped_pairs":scoped,"network_ready":owner.endpoint.is_some(),"network_requested":owner.account_network_requested,"network_waiting":owner.account_network_waiting,"resources":owner.resources.snapshot(),"window":owner.window.account_snapshot()}),
+                "generation":owner.repository.generation(),"pairs":pairs,"scoped_pairs":scoped,"recovered_catalogue":recovered,"recovery_discovery":owner.discovery_settings_view()?,
+                "network_ready":owner.endpoint.is_some(),"network_requested":owner.account_network_requested,"network_waiting":owner.account_network_waiting,"resources":owner.resources.snapshot(),"window":owner.window.account_snapshot()}),
             )
         }
         Command::Metadata {
@@ -1615,6 +1797,21 @@ fn execute(
             let snapshot = owner.snapshot(c)?;
             let Some(row) = owner.repository.history_point(c, parse_id(&event)?)? else { return Ok(Json::Null); };
             owner.direct_version_target(&snapshot, &row)
+        }
+        Command::ArchivedDirectGenerations { target } => {
+            let generations = owner.repository.archived_direct_generations(reference(&target)?)?;
+            Ok(json!({"target":target,"generations":generations}))
+        }
+        Command::ArchivedDirectFile { target, source, work } => {
+            owner.archived_file_work(reference(&target)?, source, work)
+        }
+        Command::ArchivedDirectPage { target, generation, cursor } => {
+            let cursor = cursor.as_deref().map(db::HistoryCursor::from_base64).transpose()?;
+            let context = reference(&target)?;
+            let page = owner.repository.archived_direct_page(context, generation, cursor.as_ref(), 2)?;
+            let value = json!({"target":target,"generation":generation,"page":page});
+            ensure!(serde_json::to_vec(&value)?.len() <= 46 * 1024, "Размер страницы прежней истории");
+            Ok(value)
         }
         Command::History {
             target,

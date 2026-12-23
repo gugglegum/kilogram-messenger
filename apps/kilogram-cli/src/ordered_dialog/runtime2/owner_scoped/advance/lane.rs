@@ -29,15 +29,15 @@ fn control_offer_fields(offer: &wire::ParsedControl2, spec: &db::RuntimeContextS
 }
 
 fn open_offered_provider_profile(
-    old: &db::RuntimeSnapshot,
+    basis: (&db::RuntimeProfile, &db::RuntimeHead),
     spec: &db::RuntimeContextSpec,
     offer: Id,
 ) -> Result<(db::RuntimeProfile, db::RuntimeHead)> {
-    ensure!(old.head.role == 0 && spec.role == 0, "Неверная роль подготовки устройства");
+    ensure!(basis.1.role == 0 && spec.role == 0, "Неверная роль подготовки устройства");
     let credential = wire::ParsedCredentialBundle::parse(&spec.credentials[0])?.verify_root()?;
-    let mut profile = old.profile.clone();
+    let mut profile = basis.0.clone();
     profile.enrollment.certificate = credential.certificate().encode()?;
-    let mut head = old.head.clone();
+    let mut head = basis.1.clone();
     head.phase = 1;
     head.native_generation = 1;
     head.offer = Some(offer);
@@ -64,11 +64,30 @@ pub(in crate::ordered_dialog::runtime2) fn advance_lane(
     provider: &mut Option<Vec<u8>>,
     wall: u64,
 ) -> Result<Option<db::ScopedAdvanceLane>> {
+    stage_native_lane(
+        (&old.profile, &old.head), spec, keys, request, endpoints, locator_ref, binding,
+        own, peer, provider, wall,
+    )
+}
+
+pub(in crate::ordered_dialog::runtime2) fn stage_native_lane(
+    basis: (&db::RuntimeProfile, &db::RuntimeHead),
+    spec: &db::RuntimeContextSpec,
+    keys: &db::ScopedPairKeys,
+    request: [u8; 16],
+    endpoints: [Id; 2],
+    locator_ref: Id,
+    binding: Id,
+    own: &mut LaneContribution,
+    peer: &LaneContribution,
+    provider: &mut Option<Vec<u8>>,
+    wall: u64,
+) -> Result<Option<db::ScopedAdvanceLane>> {
     own.check_bytes()?;
     peer.check_bytes()?;
-    let c = old.head.context;
+    let c = basis.1.context;
     let role = usize::from(spec.role);
-    ensure!(role <= 1 && spec.role == old.head.role && endpoints[0] != endpoints[1], "Выбранная сессия устройства изменилась");
+    ensure!(role <= 1 && spec.role == basis.1.role && endpoints[0] != endpoints[1], "Выбранная сессия устройства изменилась");
     let device = keys.signing();
     if own.hello.is_empty() {
         own.hello = successor_hello(c, spec, endpoints, locator_ref, binding, request, &device)?.raw().to_vec();
@@ -102,7 +121,7 @@ pub(in crate::ordered_dialog::runtime2) fn advance_lane(
     let (t, initial_pair) = successor_transcript(c, spec, binding, hellos.each_ref(), proofs.each_ref())?;
     if role == 0 && own.control.is_empty() {
         let (native, offer) = handshake::prepare_native_offer(c, spec.certs, t, &device)?;
-        let (profile, head) = open_offered_provider_profile(old, spec, offer.id())?;
+        let (profile, head) = open_offered_provider_profile(basis, spec, offer.id())?;
         *provider = Some(native.seal(&profile, &head, &keys.encryption())?);
         own.control = offer.raw().to_vec();
     }
@@ -112,7 +131,7 @@ pub(in crate::ordered_dialog::runtime2) fn advance_lane(
     control_offer_fields(&offer, spec, c, t)?;
     if role == 1 && own.control.is_empty() {
         let (native, grant) = handshake::prepare_native_grant(c, offer.id(), t, &device)?;
-        let lane = protect_successor_provider(old, spec.clone(), initial_pair, offer_raw.clone(), grant.raw().to_vec(), &native, keys, wall)?;
+        let lane = seal_new_lane(basis.0, basis.1, spec.clone(), initial_pair, offer_raw.clone(), grant.raw().to_vec(), &native, keys, wall)?;
         own.control = grant.raw().to_vec();
         *provider = Some(lane.pre_native.clone());
         return Ok(Some(lane));

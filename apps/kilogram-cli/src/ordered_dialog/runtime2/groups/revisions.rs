@@ -131,7 +131,7 @@ impl Owner2 {
             .iter()
             .map(|leaf| leaf.data.peer)
             .collect::<Vec<_>>();
-        let publisher = (record.kind()? == Kind::Channel).then_some(record.genesis.data.creator);
+        let publisher = (record.kind()? == Kind::Channel).then_some(record.creator());
         let gate = self.room_audience(record, &roster, publisher)?;
         self.require_room_revision_audience(record, &roster)?;
         Ok(gate)
@@ -174,10 +174,10 @@ impl Owner2 {
     }
 
     fn require_room_revision_audience(&mut self, record: &Record, roster: &[Peer]) -> Result<()> {
-        if !Kind::genesis_mode(&record.genesis)?.1 { return self.require_revision_audience(roster); }
+        if !record.current_scoped()? { return self.require_revision_audience(roster); }
         let own = self.group_self_for(record)?;
         let kind = record.kind()?;
-        let publisher = record.genesis.data.creator;
+        let publisher = record.creator();
         for peer in roster.iter().filter(|peer| **peer != own) {
             if kind == Kind::Channel && own != publisher && *peer != publisher { continue; }
             let context = self.room_context_for(record, *peer)?;
@@ -227,7 +227,7 @@ impl Owner2 {
             original == revision.original
                 && original.author == rev::Author::Member(LeafIdentity::from_leaf(&local)?)
                 && own == local.data.peer
-                && (kind == Kind::Group || own == record.genesis.data.creator),
+                && (kind == Kind::Group || own == record.creator()),
             "Редактировать можно только собственный текст"
         );
         let tag = self

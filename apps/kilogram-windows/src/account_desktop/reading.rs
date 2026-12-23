@@ -437,6 +437,7 @@ impl AccountDesktopApp {
         let allowed = focused && !self.closing && !self.close_prompt && !self.add_open
             && !self.notifications.covered()
             && !self.image_viewer.covered(self.frame)
+            && !self.archive.open()
             && !self.forwarding.open()
             && !self.conversation_files.conflict_visible()
             && !self.help_open && !self.decision_open && !self.scope_recovery_open && !self.scope_invite_open

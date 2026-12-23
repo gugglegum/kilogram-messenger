@@ -6,6 +6,7 @@ pub(super) enum Picker {
     GroupImport(PresentedGroup),
     GroupExport(PresentedGroup, String, GroupFile),
     ConversationFiles(conversation_files::Capture, String),
+    ArchiveFile(kilogram_cli::peer_app::SavedFileRef, String),
 }
 
 pub(super) struct ExportSelection {
@@ -413,7 +414,7 @@ impl AccountDesktopApp {
             Picker::Import(_) | Picker::GroupImport(_) => None,
             Picker::Export(_, row) => row.attachment.as_ref().map(|file| file.name.as_str()),
             Picker::GroupExport(_, _, file) => Some(file.name.as_str()),
-            Picker::ConversationFiles(_, name) => Some(name.as_str()),
+            Picker::ConversationFiles(_, name) | Picker::ArchiveFile(_, name) => Some(name.as_str()),
         };
         #[cfg(debug_assertions)]
         let fixture = self
@@ -452,6 +453,7 @@ impl AccountDesktopApp {
                 self.start_group_save(&shown, &event, &file, path);
             }
             Picker::ConversationFiles(capture, _) => self.conversation_files_save(capture, path, None),
+            Picker::ArchiveFile(source, _) => self.save_archived_attachment(source, path),
         }
     }
 }

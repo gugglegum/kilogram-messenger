@@ -27,6 +27,13 @@ pub struct DirectPoint {
     pub before: [u64; 2],
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct SealedDirectAnchor {
+    context: contacts::ContextRef,
+    view: Id,
+    point: DirectPoint,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Point {
     Direct(DirectPoint),
@@ -252,6 +259,26 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             }
         }
         Ok(())
+    }
+
+    pub(super) fn capture_sealed_direct_anchor(&mut self, c: u8) -> Result<Option<SealedDirectAnchor>> {
+        if !self.root.layout.reading() { return Ok(None); }
+        let Some(slot) = self.load_reading(direct_slot(c))? else { return Ok(None); };
+        let Some(Point::Direct(point)) = slot.anchor else { return Ok(None); };
+        let Some(Scope::Direct { context, view }) = slot.scope else {
+            return Err(Error::Integrity("reading anchor scope"));
+        };
+        let known = SealedDirectAnchor { context, view, point };
+        self.sealed_direct_anchor_cursor(c, known)?;
+        Ok(Some(known))
+    }
+
+    pub(super) fn sealed_direct_anchor_cursor(&mut self, c: u8, known: SealedDirectAnchor) -> Result<HistoryCursor> {
+        let (_, heads) = self.history_view(c)?;
+        if known.context != self.reading_direct_target(c)? || known.view != heads.view {
+            return Err(Error::InvalidCursor);
+        }
+        self.reading_direct_cursor_to_end(c, known.point)
     }
 
     pub(super) fn reading_release_direct(&mut self, c: u8) -> Result<()> {

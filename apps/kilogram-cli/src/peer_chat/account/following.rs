@@ -3,11 +3,36 @@
 use super::*;
 use kilogram_runtime_ipc::ordered2::HistoryCursor2;
 
+#[derive(Clone, Copy)]
+struct ObserverHistory {
+    segment: u64,
+    view: [u8; 32],
+    role: u64,
+}
+
+impl ObserverHistory {
+    fn from_status(status: &Value) -> Result<Self> {
+        Ok(Self {
+            segment: status["history_segment"].as_u64().context("History segment")?,
+            view: kilogram_runtime_ipc::ordered2::id(status["history_view"].as_str().context("History view")?)?,
+            role: status["role"].as_u64().context("History role")?,
+        })
+    }
+
+    fn checkpoint_path(self, home: &std::path::Path, context: &str) -> PathBuf {
+        if self.segment == 0 {
+            home.join(format!("peer-history-{context}.cursor"))
+        } else {
+            home.join(format!("peer-history-{context}-recovery-{}.cursor", self.segment))
+        }
+    }
+}
+
 #[derive(Default)]
 struct Position {
+    segment: u64,
     cursor: Option<String>,
     failed: bool,
-    role: Option<u64>,
     pending: Option<(String, Vec<Value>)>,
     path: Option<PathBuf>,
     idle_probe_after: Option<std::time::Instant>,
@@ -18,6 +43,7 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
     let runtime = tokio::runtime::Handle::current();
     let command = |request| runtime.block_on(host.client.command(request));
     let mut positions = BTreeMap::<String, Position>::new();
+    let mut observer_histories = BTreeMap::new();
     let mut scoped = Vec::new();
     let mut next_status = std::time::Instant::now();
     while !host.ui.stop.load(Ordering::Acquire) {
@@ -45,6 +71,10 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                     }
                 }
                 let samples = statuses.keys().map(|key| (key.clone(), sampled_at)).collect();
+                observer_histories = statuses.iter()
+                    .filter(|(_, row)| row["history_ready"] == true)
+                    .map(|(key, row)| Ok((key.clone(), ObserverHistory::from_status(row)?)))
+                    .collect::<Result<_>>()?;
                 let mut upgrades = Vec::new();
                 let scoped_available = host.scoped_enabled.load(Ordering::Acquire);
                 for (id, pair) in pairs {
@@ -159,14 +189,24 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
         }
         for (id, contexts, home, label) in streams {
             for context in contexts {
-                let path = home.join(format!("peer-history-{context}.cursor"));
-                let position=positions.entry(context.clone()).or_insert_with(|| {
-                    if path.exists(){match model::read(&path,367).and_then(|b|Ok(HistoryCursor2::from_checkpoint(std::str::from_utf8(&b)?)?)){
-                        Ok(cursor)=>Position{cursor:Some(cursor.checkpoint()),..Position::default()},
-                        Err(_)=>{host.ui.emit("history_gap","Позиция показа повреждена. История сохранена; /history — проверить её.",json!({"relationship":id,"context":context}));Position{failed:true,..Position::default()}}
-                    }}else{Position::default()}
-                });
-                position.path = Some(path.clone());
+                let Some(&history) = observer_histories.get(&context) else { continue; };
+                let path = history.checkpoint_path(&home, &context);
+                let position = positions.entry(context.clone()).or_default();
+                if history.segment < position.segment { continue; }
+                if position.path.is_none() || history.segment > position.segment {
+                    *position = Position { segment: history.segment, path: Some(path.clone()), ..Position::default() };
+                    if path.exists() {
+                        match model::read(&path, 367).and_then(|raw| {
+                            Ok(HistoryCursor2::from_checkpoint(std::str::from_utf8(&raw)?)?)
+                        }) {
+                            Ok(cursor) => position.cursor = Some(cursor.checkpoint()),
+                            Err(_) => {
+                                position.failed = true;
+                                host.ui.emit("history_gap", "Позиция показа повреждена. История сохранена; /history — проверить её.", json!({"relationship":id,"context":context}));
+                            }
+                        }
+                    }
+                }
                 if position.failed || host.ui.stop.load(Ordering::Acquire) {
                     continue;
                 }
@@ -191,7 +231,7 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                             &context,
                             rows,
                             cursor,
-                            position.role.context("History role")?,
+                            history.role,
                         )? {
                             return Ok(());
                         }
@@ -199,14 +239,6 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                         position.cursor = Some(cursor.clone());
                         position.pending = None;
                         port.observer_checkpointed(&context);
-                    }
-                    if position.role.is_none() {
-                        let s = command(json!({"op":"context-status","target":target}))?;
-                        if s["installed"] != true {
-                            return Ok(());
-                        }
-                        position.role = s["role"].as_u64();
-                        ensure!(position.role.is_some(), "History role");
                     }
                     // A fixed page per context per turn; C cannot consume all
                     // display work ahead of B's newly arrived messages.
@@ -224,7 +256,11 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                     }
                     position.idle_probe_after = None;
                     let cursor = page["cursor"].as_str().context("History checkpoint")?;
-                    let _checked = HistoryCursor2::from_checkpoint(cursor)?;
+                    let checked = HistoryCursor2::from_checkpoint(cursor)?;
+                    if checked.view_id() != history.view {
+                        next_status = std::time::Instant::now();
+                        return Ok(());
+                    }
                     ensure!(
                         page["target"] == serde_json::to_value(&target)?,
                         "History checkpoint target"
@@ -235,7 +271,7 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                             &context,
                             &rows,
                             cursor,
-                            position.role.context("History role")?,
+                            history.role,
                         )? {
                             position.pending = Some((cursor.into(), rows));
                             return Ok(());
@@ -245,7 +281,7 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                             if host.ui.stop.load(Ordering::Acquire) {
                                 return Ok(());
                             }
-                            if row["role"].as_u64() != position.role && row["kind"] != "revision" {
+                            if row["role"].as_u64() != Some(history.role) && row["kind"] != "revision" {
                                 let mut projection = row.clone();
                                 projection["relationship"] = json!(id);
                                 projection["label"] = json!(label);
@@ -262,8 +298,13 @@ pub(super) fn run(host: Arc<Host>) -> Result<()> {
                     // A failed IPC does not advance output or checkpoint. Bad
                     // authenticated cursors remain visibly blocked, not reset.
                     if format!("{error:#}").contains("InvalidCursor") {
-                        position.failed = true;
-                        host.ui.emit("history_gap","История сохранена, но позиция не прошла проверку. /history — прочитать отдельно.",json!({"relationship":id,"context":context}));
+                        let latest = command(json!({"op":"context-status","target":target}));
+                        if latest.is_ok_and(|status| status["history_segment"].as_u64() == Some(history.segment)) {
+                            position.failed = true;
+                            host.ui.emit("history_gap","История сохранена, но позиция не прошла проверку. /history — прочитать отдельно.",json!({"relationship":id,"context":context}));
+                        } else {
+                            next_status = std::time::Instant::now();
+                        }
                     }
                 }
             }

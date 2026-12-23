@@ -14,6 +14,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 mod disclosure;
 mod advance;
+mod recovery;
 pub(in crate::vault::indexed_dialog) use advance::EpochBoundary;
 pub use disclosure::{DisclosureDirection, DisclosureOperation, ScopedDisclosure, ScopedDisclosureChange};
 pub use advance::{ScopedAdvanceBasis, ScopedAdvanceLane, ScopedAdvanceStage, ScopedPermissionRenewal};
@@ -188,6 +189,51 @@ impl ScopedPairPrepare {
         Ok(binding)
     }
 
+    /// The local provider uses the same profile and fresh lane basis at
+    /// preparation and at installation. No predecessor provider is loaded.
+    pub fn recovery_native_basis(
+        &self,
+        incarnation: Id,
+        claim: Id,
+        wire: usize,
+    ) -> Result<(RuntimeProfile, runtime2::RuntimeHead)> {
+        let context = *self.intent.wire.get(wire).ok_or(Error::OwnerMismatch)?;
+        let profile = self.successor_profile(incarnation, claim)?;
+        Ok((profile, runtime2::RuntimeHead::new(context, self.local_role)))
+    }
+
+    fn successor_profile(&self, incarnation: Id, claim: Id) -> Result<RuntimeProfile> {
+        let verified = self.binding()?;
+        let own = verified
+            .credential(self.local_role)
+            .map_err(|_| Error::PolicyRejected("scoped owner grant"))?;
+        let peer = verified
+            .credential(1 - self.local_role)
+            .map_err(|_| Error::PolicyRejected("scoped peer grant"))?;
+        Ok(RuntimeProfile {
+            version: 1,
+            incarnation: incarnation,
+            claim: claim,
+            account: *own.certificate().account_id().as_bytes(),
+            contexts: self.intent.wire,
+            enrollment: RuntimeEnrollment {
+                device: *own.certificate().device_id().as_bytes(),
+                certificate: own.certificate().encode().map_err(|_| Error::Conflict)?,
+                authority: own.authority().encode().map_err(|_| Error::Conflict)?,
+                authority_revision: own.authority().revision(),
+            },
+            peer: Some(RuntimePeerPin {
+                account: *peer.certificate().account_id().as_bytes(),
+                certificate: peer.cert_ref(),
+                authority: peer.authority().encode().map_err(|_| Error::Conflict)?,
+                revision: peer.authority().revision(),
+            }),
+            policy_generation: 1,
+            next_author_sequence: 0,
+            wall_high_water: 0,
+        })
+    }
+
     fn address(&self) -> ScopedPairAddress {
         ScopedPairAddress {
             card: self.card,
@@ -239,6 +285,10 @@ impl Default for ScopedDirectory {
 }
 
 impl ScopedDirectory {
+    pub(super) fn empty_at_revision(revision: u64) -> Self {
+        Self { revision, ..Self::default() }
+    }
+
     pub fn crypto_addresses(
         &self,
     ) -> std::sync::Arc<[Option<ScopedPairAddress>; contacts::MAX_RELATIONSHIPS]> {
@@ -505,6 +555,7 @@ fn prepare_request(candidate: &ScopedPairPrepare) -> Result<(Key, history::Globa
             context: candidate.intent.wire[0],
             incarnation: Some(candidate.intent.scope.incarnation),
             device_revision: None,
+            recovery_epoch: None,
             kind: PAIR_REQUEST_KIND,
             digest,
         },
@@ -991,35 +1042,7 @@ where
         slot: ScopedSlot,
         candidate: &ScopedPairPrepare,
     ) -> Result<()> {
-        let verified = candidate.binding()?;
-        let own = verified
-            .credential(candidate.local_role)
-            .map_err(|_| Error::PolicyRejected("scoped owner grant"))?;
-        let peer = verified
-            .credential(1 - candidate.local_role)
-            .map_err(|_| Error::PolicyRejected("scoped peer grant"))?;
-        let profile = RuntimeProfile {
-            version: 1,
-            incarnation: self.root.incarnation,
-            claim: self.root.claim,
-            account: *own.certificate().account_id().as_bytes(),
-            contexts: candidate.intent.wire,
-            enrollment: RuntimeEnrollment {
-                device: *own.certificate().device_id().as_bytes(),
-                certificate: own.certificate().encode().map_err(|_| Error::Conflict)?,
-                authority: own.authority().encode().map_err(|_| Error::Conflict)?,
-                authority_revision: own.authority().revision(),
-            },
-            peer: Some(RuntimePeerPin {
-                account: *peer.certificate().account_id().as_bytes(),
-                certificate: peer.cert_ref(),
-                authority: peer.authority().encode().map_err(|_| Error::Conflict)?,
-                revision: peer.authority().revision(),
-            }),
-            policy_generation: 1,
-            next_author_sequence: 0,
-            wall_high_water: 0,
-        };
+        let profile = candidate.successor_profile(self.root.incarnation, self.root.claim)?;
         for i in [slot.ordinal(), slot.ordinal() + 1] {
             self.put_scoped_profile(
                 ScopedSlot::from_ordinal(i).ok_or(Error::OwnerMismatch)?,
@@ -1393,7 +1416,7 @@ where
             .get(slot.logical_slot())
             .cloned();
         match (legacy, &candidate.cutover) {
-            (None, None) => {}
+            (None, None) => self.check_recovered_contact_slot(slot.logical_slot())?,
             (Some(old), Some(intent)) if old.active && old.contexts == intent.legacy_wire => {
                 for pending in next.slots().filter(|slot| slot.wire_slot() == 0) {
                     if !self.scoped_ready(pending.tag())?

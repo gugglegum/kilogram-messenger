@@ -88,6 +88,11 @@ enum Command {
         widget: String,
         id: u64,
     },
+    ScrollRecoveryForm {
+        widget: String,
+        id: u64,
+        points: i16,
+    },
     ScrollGroupHistory {
         widget: String,
         id: u64,
@@ -440,6 +445,23 @@ impl Qualification {
                     },
                 ]);
             }
+            Command::ScrollRecoveryForm { widget, id, points } => {
+                ensure!(matches!(widget.as_str(), "scope-recovery-viewport" | "account-restore-viewport"),
+                    "Scroll requires a displayed recovery form");
+                let anchor = self.widgets.get(&widget).context("No displayed recovery form")?;
+                ensure!(anchor.id.value() == id && anchor.eligible_center && (1..=240).contains(&points.unsigned_abs()),
+                    "Recovery form scroll geometry changed or exceeded bounds");
+                isolate_modeled_motion(input);
+                input.events.extend([
+                    egui::Event::PointerMoved(anchor.rect.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, f32::from(points)),
+                        modifiers: Default::default(),
+                    },
+                ]);
+                self.inspect = Some(seq);
+            }
             Command::ScrollGroupHistory { widget, id, points } => {
                 ensure!(
                     widget.starts_with("group-file:") || widget.starts_with("group-row:"),
@@ -463,6 +485,9 @@ impl Qualification {
             }
             Command::Text { widget, id, text, replace } => {
                 ensure!(text.len() <= 16383, "Text input bound");
+                let secret_entry = matches!(widget.as_str(), "account-restore-words" | "account-restore-password"
+                    | "account-prepare-words" | "scope-recovery-passphrase");
+                ensure!(!secret_entry || (secret_visible && self.background), "Protected synthetic input requires a disposable secret screen");
                 let widget = self.widgets.get(&widget).context("No displayed editor")?;
                 ensure!(
                     widget.id.value() == id
@@ -479,7 +504,7 @@ impl Qualification {
                         modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() },
                     });
                 }
-                input.events.push(egui::Event::Paste(text));
+                input.events.push(if secret_entry { egui::Event::Text(text) } else { egui::Event::Paste(text) });
                 self.inspect = Some(seq);
             }
             Command::Enter | Command::Escape => {
@@ -731,6 +756,8 @@ pub(super) mod tests {
                 home: PathBuf::new(),
                 helpers: PathBuf::new(),
                 relay: None,
+                notification_mode: Default::default(),
+                notification_probe_cleanup: None,
                 qualification: background.map(|position| Prepared {
                     directory: PathBuf::new(),
                     file_fixture_root: PathBuf::new(),
@@ -945,6 +972,61 @@ impl AccountDesktopApp {
         snapshot["scoped_invites"] = json!(view.scoped_invites);
         snapshot["scoped_advance"] = json!(view.scoped_advance);
         snapshot["scoped_recovery"] = json!(view.scoped_recovery);
+        snapshot["scope_recovery_action"] = json!(self.scope_recovery_receipt.map(|(request, complete)| {
+            json!({"request":request,"complete":complete})
+        }));
+        snapshot["recovery_discovery"] = json!(view.recovery_discovery.as_ref().map(|settings| {
+            use kilogram_cli::peer_app::RoomReplacementChoice as Choice;
+            let preparations = settings.preparations.iter().map(|item| json!({
+                "card": item.target.relationship, "selected": item.displayed.is_some(),
+                "ready": item.ready, "approved": item.approved, "waiting": item.waiting,
+            })).collect::<Vec<_>>();
+            let contacts = settings.contacts.iter().map(|item| json!({
+                "card": item.card, "slot": item.slot, "allowed": item.allowed,
+                "may_propose": item.may_propose, "propose_review": item.propose_review.is_some(),
+                "final_review": item.final_review.is_some(), "reviewed": item.reviewed,
+                "directions_ready": item.directions_ready, "peer_proven": item.peer_proven,
+                "proposal_pending": item.proposal_pending,
+            })).collect::<Vec<_>>();
+            let rooms = settings.rooms.iter().map(|entry| json!({
+                "room": entry.room, "listening": entry.listener.is_some(), "policy": entry.policy.as_ref().map(|policy| json!({
+                    "allowed": policy.allowed, "holder": policy.holder_position, "allow_cut": policy.allow_cut,
+                    "ready": policy.ready, "displayed": policy.displayed.is_some(),
+                })),
+                "legacy": entry.legacy.as_ref().map(|legacy| json!({
+                    "state": legacy.state,
+                    "actions": legacy.actions,
+                })),
+            })).collect::<Vec<_>>();
+            let replacements = settings.room_replacements.iter().filter_map(|row| {
+                let kilogram_cli::peer_app::RecoveryScope::Room { room, .. } = row.scope else { return None; };
+                let room = kilogram_first_dialog::artifact::hex(&room);
+                let (action, through, reader) = match &row.choice {
+                    Some(Choice::ReserveCreator { .. }) => (Some("find"), None, None),
+                    Some(Choice::ReserveMember { .. }) => (Some("return-member"), None, None),
+                    Some(Choice::StageMemberIssuer { place, .. }) => (Some("stage-member"), None, Some(*place)),
+                    Some(Choice::RenewMemberIssuer { place, .. }) => (Some("renew-member"), None, Some(*place)),
+                    Some(Choice::ConfirmReturnedMember { .. }) => (Some("confirm-member"), None, None),
+                    Some(Choice::StageHolder { .. }) => (Some("holder"), None, None),
+                    Some(Choice::ApproveCreator { .. }) => (Some("confirm"), None, None),
+                    Some(Choice::RenewHolder { .. }) => (Some("renew-holder"), None, None),
+                    Some(Choice::RenewCreator { .. }) => (Some("renew-creator"), None, None),
+                    Some(Choice::RequestCut { saved_through, .. }) => (Some("request-cut"), *saved_through, None),
+                    Some(Choice::ResumeReaderRequest { saved_through, .. }) => (Some("resume-reader-request"), *saved_through, None),
+                    Some(Choice::ResumeHolderOffer { saved_through, .. }) => (Some("resume-holder-offer"), *saved_through, None),
+                    Some(Choice::ResumePublisherStage { saved_through, .. }) => (Some("resume-publisher-stage"), *saved_through, None),
+                    Some(Choice::ResumePublisherRenew { saved_through, .. }) => (Some("resume-publisher-renew"), *saved_through, None),
+                    Some(Choice::ResumeHolderConfirm { saved_through, .. }) => (Some("resume-holder-confirm"), *saved_through, None),
+                    Some(Choice::ResumeReaderConfirm { saved_through, .. }) => (Some("resume-reader-confirm"), *saved_through, None),
+                    Some(Choice::ApproveCut { saved_through, reader_position, .. }) => (Some("approve-cut"), *saved_through, Some(*reader_position)),
+                    None => (None, None, None),
+                };
+                Some(json!({"room": room, "action": action, "saved_through": through, "reader": reader,
+                    "changed": row.changed, "allowed": row.allowed, "show_permission": row.show_permission}))
+            }).collect::<Vec<_>>();
+            json!({"enabled": settings.enabled, "unavailable": settings.unavailable, "preparations": preparations,
+                "contacts": contacts, "rooms": rooms, "replacements": replacements})
+        }));
         snapshot["scoped_disclosure"] = json!(view.scoped_disclosure);
         snapshot["composer_context_capacity"] = json!(view.composers.as_ref().map(|drafts| drafts.context_capacity));
         if let Some(contacts) = snapshot["contacts"].as_array_mut() {

@@ -13,6 +13,8 @@ pub const MAX_SCOPED_GRANT_BYTES: usize = 1024;
 const MESSAGING: &[DeviceCapability] = &DeviceCapability::MESSAGING;
 
 mod advance;
+mod catalogue_witness;
+pub use catalogue_witness::ScopedCatalogueWitness;
 pub use advance::{ScopedAdvanceClaim, ScopedAdvanceFrontier, ScopedAuthorityAdvance};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -117,6 +119,23 @@ pub struct ScopedRecoveryWitness {
 }
 
 impl ScopedRecoveryWitness {
+    /// Return the publication pin only when both signed witnesses identify
+    /// the same Root checkpoint.
+    pub fn publication(
+        &self,
+        root: &AccountRootRecoveryWitness,
+    ) -> Result<(u64, [u8; 32]), IdentityError> {
+        self.verify()?;
+        root.verify()?;
+        if self.binding.root != root.account_id()
+            || &self.binding.package != root.package_id()
+            || self.binding.authority_revision != root.authority_revision()
+        {
+            return Err(IdentityError::ScopedRecoveryMismatch);
+        }
+        Ok((self.binding.scoped_revision, self.binding.companion))
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, IdentityError> {
         self.verify()?;
         Ok(postcard::to_allocvec(self)?)
@@ -158,14 +177,10 @@ impl ScopedRecoveryWitness {
         companion_raw: &[u8],
         local_floor: Option<&Self>,
     ) -> Result<u64, IdentityError> {
-        self.verify()?;
+        let (revision, companion) = self.publication(root_witness)?;
         root_witness.verify_package(package)?;
         let binding = &self.binding;
-        if binding.root != package.account_id()
-            || binding.package != package.package_id()?
-            || binding.authority_revision != package.authority_revision()
-            || binding.companion != *blake3::hash(companion_raw).as_bytes()
-        {
+        if companion != *blake3::hash(companion_raw).as_bytes() {
             return Err(IdentityError::ScopedRecoveryMismatch);
         }
         if let Some(known) = local_floor {
@@ -180,7 +195,7 @@ impl ScopedRecoveryWitness {
                 return Err(IdentityError::ScopedRecoveryMismatch);
             }
         }
-        Ok(binding.scoped_revision)
+        Ok(revision)
     }
 }
 

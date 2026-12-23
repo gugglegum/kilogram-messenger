@@ -10,7 +10,13 @@ mod types;
 pub use types::*;
 #[path = "desktop/session.rs"]
 mod session;
+#[cfg(debug_assertions)]
+pub(crate) use session::qualification_home;
 pub use session::AppHandle;
+#[path = "desktop/archive.rs"]
+mod archive;
+pub(in crate::peer_chat) use archive::ArchiveRead;
+pub use archive::{ArchiveContent, ArchiveFileAction, ArchiveFileReply, ArchiveResult, ArchivedFile, ArchivedLocalCopy, ArchivedOriginal, ArchivedPage, SavedFileRef};
 #[cfg(test)]
 pub(crate) use session::{assert_delayed_files_replies, assert_delayed_reply_response, assert_delayed_search_replies};
 #[path = "desktop/drafts.rs"]
@@ -71,6 +77,7 @@ pub(in crate::peer_chat) struct Port {
     pub confirming: AtomicBool,
     secret: Mutex<Option<RecoveryWords>>,
     reads: Mutex<Option<mpsc::SyncSender<Read>>>,
+    archive: Mutex<archive::ArchivePort>,
     composers: Mutex<Option<kilogram_first_dialog::composer::Handle>>,
     abandon_unsaved_drafts: AtomicBool,
     files: Mutex<files::FilePort>,
@@ -110,11 +117,7 @@ impl State {
         let key = update.reference.context_key();
         if self.sends.get(&key).is_some_and(|s| {
             s.reference.same_request(&update.reference)
-                && s.state.is_saved()
-                && matches!(
-                    update.state,
-                    SendState::Checking | SendState::Unconfirmed | SendState::NotFound
-                )
+                && s.state.retains_evidence_over(&update.state)
         }) {
             return;
         }
@@ -173,6 +176,7 @@ impl Port {
             search: Mutex::new(search::SearchPort::default()),
             conversation_files: Mutex::new(conversation_files::FilesPort::default()),
             notifications: Mutex::new(notifications::NotificationPort::default()),
+            archive: Mutex::new(archive::ArchivePort::default()),
             state: Mutex::new(State {
                 next: 0,
                 presented_frame: 0,
@@ -188,6 +192,7 @@ impl Port {
                 view: AccountView {
                     revision: 0,
                     lifecycle: Lifecycle::Opening,
+                    recovery_pending: false,
                     account: None,
                     device: None,
                     owner: None,
@@ -197,6 +202,8 @@ impl Port {
                     control_network_ready: false,
                     problem: None,
                     contacts: Vec::new(),
+                    recovered_catalogue: None,
+                    recovery_discovery: None,
                     scoped_available: false,
                     scoped_upgrades: Vec::new(),
                     scoped_invites: Vec::new(),
@@ -534,7 +541,10 @@ impl Port {
                 s.view.invitation_label = None;
                 s.invitation_contact = None;
             }
+            s.view.recovery_discovery = serde_json::from_value(catalogue["recovery_discovery"].clone()).ok();
             let old = std::mem::take(&mut s.view.contacts);
+            s.view.recovered_catalogue =
+                serde_json::from_value(catalogue["recovered_catalogue"].clone()).unwrap_or_default();
             let mut rows = catalogue["pairs"].as_array().cloned().unwrap_or_default();
             let scoped = catalogue["scoped_pairs"].as_array();
             for entry in scoped.into_iter().flatten().filter(|entry| entry["ready"] == true) {
@@ -574,7 +584,25 @@ impl Port {
                                     v.choice.key() == artifact::hex(&choice.binding.context.context)
                                 })
                             });
+                            let last_segment = old_context.map_or(0, |v| v.history_segment);
+                            // The desktop worker may still hold the previous catalogue
+                            // when the history observer publishes the successor.
+                            let status = if status["history_segment"].as_u64()
+                                .is_some_and(|sample| sample < last_segment)
+                            {
+                                &Value::Null
+                            } else {
+                                status
+                            };
                             let has_sample = status.is_object();
+                            let history_segment = status["history_segment"].as_u64().unwrap_or(last_segment);
+                            let sealed_predecessor = old_context
+                                .is_some_and(|v| history_segment > v.history_segment);
+                            if sealed_predecessor {
+                                s.view.history.retain(|batch| batch.context != context);
+                                s.applied.remove(&context);
+                                s.queries.remove(&context);
+                            }
                             ConversationView {
                                 scoped,
                                 previous: scoped_row.is_some() && !scoped,
@@ -592,12 +620,13 @@ impl Port {
                                 has_history: status["counts"]["sources"]
                                     .as_u64()
                                     .is_some_and(|n| n > 0)
-                                    || old_context.is_some_and(|v| v.has_history),
+                                    || (!sealed_predecessor && old_context.is_some_and(|v| v.has_history)),
                                 history_ready: if has_sample {
                                     status["history_ready"] == true
                                 } else {
                                     old_context.is_some_and(|v| v.history_ready)
                                 },
+                                history_segment,
                                 queue_ready: if has_sample {
                                     status["phase"] == 3
                                         && status["active"] == true
@@ -1169,7 +1198,11 @@ impl Port {
 pub(in crate::peer_chat) struct Read {
     pub id: u64,
     pub target: decision::selection::Binding,
-    pub cursor: Option<String>,
+    pub task: ReadTask,
+}
+pub(in crate::peer_chat) enum ReadTask {
+    History { cursor: Option<String> },
+    Archive(archive::ArchiveRead),
 }
 fn history_row(value: &Value, role: u64) -> Result<HistoryRow> {
     let text = value["text"].as_str().context("History text")?;

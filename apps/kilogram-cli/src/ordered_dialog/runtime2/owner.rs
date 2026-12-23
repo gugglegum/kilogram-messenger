@@ -215,6 +215,7 @@ pub(super) enum Purpose2 {
     Peer,
     DiscoveryLocator { expires: u64 },
     AutoLanPeerHint { deadline: Instant },
+    RecoveryLocator { turn: super::recovery_readout::StreamTurn, expires: u64 },
 }
 
 #[derive(Clone, Copy)]
@@ -236,7 +237,7 @@ pub struct Owner2 {
     pub(super) device: DeviceIdentity,
     pub(super) encryption: DeviceEncryptionIdentity,
     scoped_devices: [Option<(DeviceIdentity, DeviceEncryptionIdentity)>; MAX_CONTEXTS],
-    local_scope_authorized: bool,
+    pub(super) local_scope_authorized: bool,
     pub(super) leases: [Option<Lease2>; MAX_CONTEXTS],
     pub(super) group_file_claims: [Option<kilogram_protocol::attachments_v1::FeatureClaims>; MAX_CONTEXTS],
     pub(super) channel_claims: [Option<kilogram_protocol::attachments_v1::FeatureClaims>; MAX_CONTEXTS],
@@ -251,6 +252,29 @@ pub struct Owner2 {
     pub(super) discovery: Discovery2,
     pub(super) discovery_quota: DiscoveryQuota2,
     pub(super) publication_valid: Arc<AtomicBool>,
+    pub(super) recovery_route_permits: std::collections::BTreeMap<
+        super::account_rendezvous::RouteKey, kilogram_transport_iroh::recovery_discovery::RoutePermit,
+    >,
+    pub(super) recovery_network_unavailable: bool,
+    #[cfg(test)]
+    pub(super) recovery_hold_final_install: bool,
+    #[cfg(test)]
+    pub(super) recovery_hold_provisional_readout: bool,
+    #[cfg(test)]
+    pub(super) recovery_hold_ordinary_route_lookup: bool,
+    #[cfg(test)]
+    pub(super) recovery_drop_ordinary_route_reply: bool,
+    pub(super) recovery_root_dir: Option<std::path::PathBuf>,
+    pub(super) recovery_preparation_permits: [Option<(Id, Arc<AtomicBool>)>; db::contacts::MAX_RELATIONSHIPS],
+    pub(super) recovery_preparation_until: u64,
+    pub(super) room_preparation_permits: std::collections::BTreeMap<
+        Id, super::groups::recovery_policy::RoomPreparationPermit,
+    >,
+    pub(super) legacy_conversion_receiving: Option<super::groups::legacy_conversion::seat_transfer::Receiving>,
+    pub(super) legacy_prefix_receipts: std::collections::BTreeMap<Id, super::groups::legacy_conversion::PendingPrefixReceipt>,
+    pub(super) lost_member_introductions: super::groups::lost_member_holder_pending::PendingLostMemberIntroductions,
+    pub(super) recovery_proposal_permits: std::collections::BTreeMap<db::RecoveryScope, Arc<AtomicBool>>,
+    pub(super) recovery_native_turns: std::collections::BTreeMap<db::RecoveryScope, super::recovery_readout::StreamTurn>,
     pub(super) enabled: Vec<u8>,
     pub(super) endpoint: Option<(Id, EndpointAddr)>,
     pub(super) stats: Stats2,
@@ -259,6 +283,7 @@ pub struct Owner2 {
     pub(super) window: Arc<window::RefWindow2>,
     pub(super) resources: Arc<resources::Resources2>,
     pub(super) transport_changes: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
+    pub(super) direct_text_ready: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
     pub(super) catalogue_changes:tokio::sync::watch::Sender<()>,
     pub(super) account_network_requested:bool,
     pub(super) account_network_waiting:bool,
@@ -415,6 +440,25 @@ impl Owner2 {
             discovery: Discovery2::default(),
             discovery_quota: DiscoveryQuota2::default(),
             publication_valid: Arc::new(AtomicBool::new(true)),
+            recovery_route_permits: Default::default(),
+            recovery_network_unavailable: false,
+            #[cfg(test)]
+            recovery_hold_final_install: false,
+            #[cfg(test)]
+            recovery_hold_provisional_readout: false,
+            #[cfg(test)]
+            recovery_hold_ordinary_route_lookup: false,
+            #[cfg(test)]
+            recovery_drop_ordinary_route_reply: false,
+            recovery_root_dir: None,
+            recovery_preparation_permits: Default::default(),
+            recovery_preparation_until: 0,
+            room_preparation_permits: Default::default(),
+            legacy_conversion_receiving: None,
+            legacy_prefix_receipts: Default::default(),
+            lost_member_introductions: Default::default(),
+            recovery_proposal_permits: Default::default(),
+            recovery_native_turns: Default::default(),
             #[cfg(test)]
             test_lan_advertisement: None,
             #[cfg(test)]
@@ -428,6 +472,7 @@ impl Owner2 {
                 resources::Resources2::default()
             }),
             transport_changes: std::array::from_fn(|_| tokio::sync::watch::channel(()).0),
+            direct_text_ready: std::array::from_fn(|_| tokio::sync::watch::channel(()).0),
             catalogue_changes:tokio::sync::watch::channel(()).0,
             account_network_requested:false,
             files: None,
@@ -465,6 +510,7 @@ impl Owner2 {
                 owner.native(c, &s)?;
             }
         }
+        owner.refresh_recovery_preparation_window()?;
         Ok(owner)
     }
     pub fn account(&mut self) -> Result<AccountId> {
@@ -584,6 +630,10 @@ impl Owner2 {
         }
     }
     pub(super) fn invalidate(&mut self) {
+        self.legacy_conversion_receiving = None;
+        self.legacy_prefix_receipts.clear();
+        self.clear_room_preparation();
+        self.revoke_recovery_dispatches();
         let mask = self
             .leases
             .iter()
@@ -901,6 +951,10 @@ impl Owner2 {
                 {
                     return Err(db::Error::PolicyRejected("LAN discovery import expired"));
                 }
+                if let Purpose2::RecoveryLocator { turn, expires } = &purpose
+                    && (wall >= *expires || turn.check().is_err()) {
+                    return Err(db::Error::PolicyRejected("Recovery locator receipt expired"));
+                }
                 if let Purpose2::AutoLanPeerHint { deadline } = purpose
                     && Instant::now() >= deadline
                 {
@@ -1061,6 +1115,7 @@ impl Owner2 {
                 ).is_ok();
             self.scoped_devices.iter_mut().for_each(|slot| *slot = None);
             self.refresh_registered_contexts()?;
+            self.refresh_recovery_preparation_window()?;
             self.catalogue_changes.send_replace(());
         }
         self.clock_high_water

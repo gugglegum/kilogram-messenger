@@ -60,7 +60,7 @@ impl Owner2 {
                 ensure!(
                     record.phase == db::groups::Phase::Active
                         && (record.kind()? == Kind::Group
-                            || local.data.peer == record.genesis.data.creator),
+                            || local.data.peer == record.creator()),
                     "Ответ может отправить только действующий участник или издатель канала"
                 );
                 let stored = self

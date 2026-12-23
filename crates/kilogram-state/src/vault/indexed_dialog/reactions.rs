@@ -1384,7 +1384,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
             let publisher = record
                 .roster
                 .iter()
-                .find(|leaf| leaf.data.peer == record.genesis.data.creator)
+                .find(|leaf| leaf.data.peer == record.creator())
                 .ok_or(Error::Conflict)?;
             match change {
                 ChannelChange::Enqueue { event, wire_id }

@@ -39,7 +39,7 @@ impl Ticket {
         ensure!(ticket.version == 1 && ticket.endpoint.addrs.len() <= 16
             && now()? < ticket.expires, "Срок или версия ссылки смены устройства");
         for id in [&ticket.token, &ticket.offer, &ticket.scope] { kilogram_runtime_ipc::ordered2::id(id)?; }
-        check_address(&ticket.endpoint, host.doc.route.relay.as_deref().context("Маршрут аккаунта")?)?;
+        host.check_control_peer(&ticket.endpoint)?;
         Ok(ticket)
     }
 
@@ -555,7 +555,7 @@ pub(super) async fn serve(host: Arc<Host>, connection: &iroh::endpoint::Connecti
     let request: Exchange = read(&mut input).await?;
     ensure!(request.version == 1 && request.address.id == peer && request.address.addrs.len() <= 16,
         "Неверный адрес смены устройства");
-    check_address(&request.address, host.doc.route.relay.as_deref().context("Маршрут аккаунта")?)?;
+    host.check_control_peer(&request.address)?;
     let reply = tokio::task::spawn_blocking(move || -> Result<_> {
         let _guard = host.scoped_new.lock().map_err(|_| anyhow::anyhow!("Хранилище подготовки устройства занято"))?;
         let mut entry = Entry::load(&host)?.context("Ссылка смены устройства недоступна")?;
@@ -586,6 +586,7 @@ pub(super) async fn sync(host: Arc<Host>, endpoint: Endpoint, offer: String, rem
         let envelope = entry.outgoing(&before, local, recipient)?;
         Ok(Exchange { version: 1, token: entry.ticket.token.clone(), address, envelope })
     }).await??;
+    host.check_fixture_control_peer(&remote)?;
     let link = timeout(Duration::from_secs(6), endpoint.connect(remote.clone(), ALPN)).await??;
     let acknowledged_locally = request.envelope.packet.received_locators || request.envelope.packet.expired_seen;
     let _close = ControlConnection(link.clone());

@@ -940,7 +940,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         Ok(true)
     }
 
-    fn direct_revision_original(&mut self, c: u8, event: Id) -> Result<Option<wire::Original>> {
+    pub(super) fn direct_revision_original(&mut self, c: u8, event: Id) -> Result<Option<wire::Original>> {
         use kilogram_protocol::ordered_dialog_v2::ParsedCredentialBundle;
         let (_, heads) = self.history_view(c)?;
         let Some((binding, HistoryBody::Text(_) | HistoryBody::Reply(_))) =

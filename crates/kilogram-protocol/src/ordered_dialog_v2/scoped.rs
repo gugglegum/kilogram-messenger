@@ -205,6 +205,14 @@ pub enum ScopedOfferKind {
     RenewPermission {
         previous_consents: [Id; 2],
     },
+    /// Proof preparation after an exact scoped recovery review. Ordinary
+    /// invitation, permission renewal and device advance do not admit it.
+    RecoveryNative {
+        review: Id,
+        previous_epochs: [Id; 2],
+        previous_grants: [Id; 2],
+        next_grants: [Id; 2],
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -301,6 +309,13 @@ impl ScopedPairOffer {
                 && terms.expires.saturating_sub(wall) <= 24 * 3600 && terms.displayed_name.is_none(),
                 "scoped permission renewal offer")?;
         }
+        if let ScopedOfferKind::RecoveryNative { review, previous_epochs, previous_grants, next_grants } = &terms.kind {
+            let pair = |ids: &[Id; 2]| !ids.contains(&[0; 32]) && ids[0] != ids[1];
+            require(*review != [0; 32] && pair(previous_epochs) && pair(previous_grants)
+                && pair(next_grants) && previous_grants != next_grants && next_grants.contains(&floor.digest)
+                && terms.expires.saturating_sub(wall) <= 600 && terms.displayed_name.is_none(),
+                "scoped recovery preparation offer")?;
+        }
         let (device, _) = grant.active_credential()?;
         self.proposal
             .verify(*device.device_id().as_bytes(), PAIR_OFFER, CUTOVER_CAP)
@@ -395,6 +410,9 @@ impl ScopedPairIntent {
             let current = binding.grant_references();
             require(current[role] != previous_grants[role]
                 && current[1 - role] == previous_grants[1 - role], "scoped authority advance roles")?;
+        }
+        if let ScopedOfferKind::RecoveryNative { next_grants, .. } = &offered.kind {
+            require(binding.grant_references() == *next_grants, "scoped recovery preparation roles")?;
         }
         let intent = Self {
             request: offered.request,

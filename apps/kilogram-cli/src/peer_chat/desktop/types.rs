@@ -121,6 +121,7 @@ pub struct ConversationView {
     pub previous: bool,
     pub installed: bool,
     pub history_ready: bool,
+    pub history_segment: u64,
     /// Local context initialization; independent of whether the peer is online.
     pub queue_ready: bool,
     pub has_history: bool,
@@ -301,6 +302,17 @@ impl SendState {
     pub fn is_saved(&self) -> bool {
         matches!(self, Self::Queued | Self::Materialized | Self::Delivered)
     }
+    pub(super) fn retains_evidence_over(&self, newer_sample: &Self) -> bool {
+        matches!(
+            (self, newer_sample),
+            (Self::Delivered, Self::Queued | Self::Materialized)
+                | (Self::Materialized, Self::Queued)
+        ) || self.is_saved()
+            && matches!(
+                newer_sample,
+                Self::Checking | Self::Unconfirmed | Self::NotFound
+            )
+    }
     /// Only request-specific evidence can release an uncertain original send.
     pub fn blocks_new_message(&self) -> bool {
         matches!(
@@ -405,13 +417,10 @@ impl SendPresentation {
         if !self.reference.same_request(&update.reference) {
             return None;
         }
-        if self.state.is_saved()
-            && matches!(
-                update.state,
-                SendState::Checking | SendState::Unconfirmed | SendState::NotFound
-            )
-        {
-            return None; // A lost/late reply cannot undo prior same-ID evidence.
+        if self.state.retains_evidence_over(&update.state) {
+            // A pending projection can still describe this request as
+            // materialized when the receipt already confirms delivery.
+            return None;
         }
         self.state = update.state.clone();
         self.clear_pending = update.draft_clear_pending;
@@ -520,6 +529,7 @@ impl CloseReport {
 pub struct AccountView {
     pub revision: u64,
     pub lifecycle: Lifecycle,
+    pub recovery_pending: bool,
     pub account: Option<String>,
     pub device: Option<String>,
     pub owner: Option<OwnerView>,
@@ -529,6 +539,7 @@ pub struct AccountView {
     pub control_network_ready: bool,
     pub problem: Option<String>,
     pub contacts: Vec<ContactView>,
+    pub recovered_catalogue: Option<crate::recovery_view::RecoveryPreview>,
     pub scoped_available: bool,
     pub scoped_upgrades: Vec<ScopedUpgradeView>,
     pub scoped_invites: Vec<ScopedInviteView>,
@@ -536,6 +547,7 @@ pub struct AccountView {
     pub scoped_advance: Option<ScopedAdvanceView>,
     pub scoped_problem: Option<String>,
     pub scoped_recovery: Option<ScopedRecoveryStatus>,
+    pub recovery_discovery: Option<RecoveryDiscoveryView>,
     pub scoped_disclosure: Option<ScopedDisclosureView>,
     /// A pending contact can be focused without granting any text recipient.
     pub focused_contact: Option<String>,
@@ -670,6 +682,52 @@ pub struct ScopedDisclosureEntry {
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct RecoveryDiscoveryView {
+    pub generation: u64,
+    pub enabled: bool,
+    #[serde(default)]
+    pub unavailable: bool,
+    #[serde(default)]
+    pub contacts: Vec<RecoveryDiscoveryContact>,
+    #[serde(default)]
+    pub preparations: Vec<kilogram_runtime_ipc::account3::RecoveryPreparationView>,
+    #[serde(default)]
+    pub rooms: Vec<RoomPreparationView>,
+    #[serde(default)]
+    pub room_replacements: Vec<RoomReplacementView>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryDiscoveryContact {
+    pub card: String,
+    pub slot: u8,
+    pub scope: kilogram_state::indexed_dialog::RecoveryScope,
+    pub allowed: bool,
+    #[serde(default)]
+    pub may_propose: bool,
+    #[serde(default)]
+    pub proposal_pending: bool,
+    #[serde(default)]
+    pub peer_proven: bool,
+    #[serde(default)]
+    pub propose_review: Option<String>,
+    #[serde(default)]
+    pub final_review: Option<String>,
+    #[serde(default)]
+    pub renewing_final: bool,
+    #[serde(default)]
+    pub refusal: Option<String>,
+    #[serde(default)]
+    pub refusal_state: Option<String>,
+    #[serde(default)]
+    pub reviewed: bool,
+    #[serde(default)]
+    pub directions_ready: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScopedRecoveryStatus {
     pub state: String,
     pub revision: Option<u64>,
@@ -731,4 +789,106 @@ pub struct OpenOptions {
     /// worker independently verifies the repository's disposable GUI case.
     #[cfg(debug_assertions)]
     pub qualification: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomPreparationView {
+    pub room: String,
+    pub title: String,
+    pub head: kilogram_protocol::groups_v1::Head,
+    pub creator: bool,
+    pub holders: Vec<RoomHolderChoice>,
+    pub channel: bool,
+    pub policy: Option<RoomPolicyView>,
+    pub listener: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy: Option<LegacyRoomPreparationView>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LegacyRoomPreparationAction {
+    SelectHolder { seat: usize, displayed: String },
+    SelectLocalSeat { displayed: String },
+    ConfirmPlan { displayed: String },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LegacyRoomPreparationState {
+    ChooseHolder,
+    Invitation,
+    WaitingForPlan,
+    PlanReady,
+    AwaitingParticipants,
+    Applying,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyRoomPreparationView {
+    pub state: LegacyRoomPreparationState,
+    pub actions: Vec<LegacyRoomPreparationAction>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomHolderChoice {
+    pub leaf: String,
+    pub position: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomPolicyView {
+    pub displayed: Option<String>,
+    pub holder_position: usize,
+    pub allow_cut: bool,
+    pub approved: bool,
+    pub ready: bool,
+    pub scope: Option<kilogram_state::indexed_dialog::RecoveryScope>,
+    pub allowed: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "choice", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum RoomPreparationAction {
+    Listen { head: kilogram_protocol::groups_v1::Head, previous: Option<String>, allowed: bool },
+    Prepare { head: kilogram_protocol::groups_v1::Head, holder: String, allow_cut: bool },
+    Approve { displayed: String },
+    Legacy { head: kilogram_protocol::groups_v1::Head, generation: u64, selected: LegacyRoomPreparationAction },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomReplacementView {
+    pub scope: kilogram_state::indexed_dialog::RecoveryScope,
+    pub title: String,
+    pub allowed: bool,
+    pub show_permission: bool,
+    pub choice: Option<RoomReplacementChoice>,
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "choice", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum RoomReplacementChoice {
+    ReserveCreator { displayed: String },
+    ReserveMember { displayed: String },
+    StageMemberIssuer { displayed: String, place: usize },
+    RenewMemberIssuer { displayed: String, place: usize },
+    ConfirmReturnedMember { displayed: String },
+    StageHolder { displayed: String },
+    ApproveCreator { displayed: String },
+    RenewHolder { displayed: String },
+    RenewCreator { displayed: String },
+    RequestCut { displayed: String, saved_through: Option<u32> },
+    ApproveCut { displayed: String, saved_through: Option<u32>, reader_position: usize },
+    ResumeReaderRequest { displayed: String, saved_through: Option<u32> },
+    ResumeHolderOffer { displayed: String, saved_through: Option<u32> },
+    ResumePublisherStage { displayed: String, saved_through: Option<u32> },
+    ResumePublisherRenew { displayed: String, saved_through: Option<u32> },
+    ResumeHolderConfirm { displayed: String, saved_through: Option<u32> },
+    ResumeReaderConfirm { displayed: String, saved_through: Option<u32> },
 }

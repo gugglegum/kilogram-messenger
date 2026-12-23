@@ -5,7 +5,7 @@ use kilogram_protocol::group_files_v1::{self as file, GroupFileScope};
 use store::{ChannelEpoch, ChannelState};
 
 pub(super) fn initial_channel(record: &Record) -> Result<ChannelState> {
-    let genesis = group::encode(&record.genesis, 1024)?;
+    let genesis = group::encode(record.opening()?, 1024)?;
     Ok(ChannelState {
         membership: group::digest(channel::GENESIS, &genesis),
         cursors: Default::default(),
@@ -43,7 +43,7 @@ fn text_intent(
     let local = record
         .local
         .as_ref()
-        .filter(|leaf| leaf.data.peer == record.genesis.data.creator)
+        .filter(|leaf| leaf.data.peer == record.creator())
         .context("Публиковать может только издатель")?;
     Ok(PublicationIntent {
         channel: record.id(),
@@ -218,7 +218,7 @@ impl Owner2 {
         let local = record
             .local
             .as_ref()
-            .filter(|leaf| leaf.data.peer == record.genesis.data.creator)
+            .filter(|leaf| leaf.data.peer == record.creator())
             .context("Публиковать может только издатель")?
             .clone();
         let intent = text_intent(&record, audience, request, draft_stamp, &text)?;
@@ -339,7 +339,7 @@ impl Owner2 {
             return Ok(event);
         }
         let record = self.repository.group_record(id)?.context("Канал недоступен")?;
-        let local = record.local.as_ref().filter(|leaf| leaf.data.peer == record.genesis.data.creator)
+        let local = record.local.as_ref().filter(|leaf| leaf.data.peer == record.creator())
             .context("Публиковать может только издатель")?.clone();
         ensure!(record.kind()? == Kind::Channel && record.phase == Phase::Active
             && self.channel_audience(&record)? == audience, "Состав канала изменился");
@@ -467,7 +467,7 @@ impl Owner2 {
             "Состав канала изменился. Подтвердите новый состав"
         );
         ensure!(
-            self.group_self_for(record)? == record.genesis.data.creator,
+            self.group_self_for(record)? == record.creator(),
             "Издатель канала недоступен"
         );
         let roster: Vec<_> = record.roster.iter().map(|leaf| leaf.data.peer).collect();
@@ -494,7 +494,7 @@ impl Owner2 {
         let local = record
             .local
             .as_ref()
-            .filter(|leaf| leaf.data.peer == record.genesis.data.creator)
+            .filter(|leaf| leaf.data.peer == record.creator())
             .context("Публиковать может только издатель")?
             .clone();
         let (scope, recipients) = self.group_file_scope(intent.group, record.head)?;
@@ -747,7 +747,7 @@ impl Owner2 {
     ) -> Result<()> {
         cursor.check()?;
         ensure!(
-            record.genesis.data.creator == self.group_self_for(&record)?
+            record.creator() == self.group_self_for(&record)?
                 && matches!(record.phase, Phase::Active | Phase::Closed),
             "Only the publisher accepts a channel cursor"
         );
@@ -848,7 +848,7 @@ impl Owner2 {
 
     pub(super) fn note_channel_retirement(&self, change: &mut Change, earliest: Head) -> Result<()> {
         let record = &change.apply.record;
-        if !record.local.as_ref().is_some_and(|leaf| leaf.data.peer == record.genesis.data.creator) {
+        if !record.local.as_ref().is_some_and(|leaf| leaf.data.peer == record.creator()) {
             return Ok(());
         }
         let state = match &change.channel.state {
@@ -880,7 +880,7 @@ impl Owner2 {
         window.check()?;
         let Some(local) = &record.local else { return Ok(()); };
         if record.phase != Phase::Active
-            || local.data.peer == record.genesis.data.creator
+            || local.data.peer == record.creator()
             || record.head != window.requested
             || local.data.id != window.reader_leaf
         {
@@ -905,7 +905,7 @@ impl Owner2 {
     ) -> Result<Option<Packet>> {
         let id = record.id();
         let own = self.group_self_for(record)?;
-        let publisher = record.genesis.data.creator;
+        let publisher = record.creator();
         if own != publisher {
             if target != publisher {
                 return Ok(None);
@@ -1089,7 +1089,7 @@ impl Owner2 {
     ) -> Result<()> {
         let record = &change.apply.record;
         prefix.verify(
-            record.genesis.data.creator.device,
+            record.creator_at(prefix.data.parent).device,
             channel::PREFIX,
             channel::PREFIX_LIMIT,
         )?;
@@ -1114,7 +1114,7 @@ impl Owner2 {
     ) -> Result<()> {
         let record = &mut change.apply.record;
         skip.verify(
-            record.genesis.data.creator.device,
+            record.creator().device,
             channel::POSITION,
             channel::PREFIX_LIMIT,
         )?;
@@ -1136,7 +1136,7 @@ impl Owner2 {
         let publisher = record
             .roster
             .iter()
-            .find(|member| member.data.peer == record.genesis.data.creator)
+            .find(|member| member.data.peer == record.creator())
             .context("Missing channel publisher")?;
         let frontier = Frontier {
             member: publisher.data.id,
@@ -1191,7 +1191,7 @@ impl Owner2 {
         let publisher = record
             .roster
             .iter()
-            .find(|member| member.data.peer == record.genesis.data.creator)
+            .find(|member| member.data.peer == record.creator())
             .context("Missing channel publisher")?;
         header.verify(
             publisher.data.peer.device,

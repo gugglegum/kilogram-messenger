@@ -236,7 +236,12 @@ pub(super) async fn route(
                         let handle = handle.clone();
                         let link = link.clone();
                         jobs.spawn(async move {
-                            let _ = tokio::time::timeout_at(deadline(&link), serve(&handle, &link, send, receive)).await;
+                            let observed = tokio::time::timeout_at(deadline(&link), serve(&handle, &link, send, receive)).await;
+                            match &observed {
+                                Ok(Err(error)) => super::timing::link_branch_error(&link, 11, error),
+                                Err(_) => super::timing::event(super::timing::Event::LinkBranchError, link.c, 11 << 8 | 1 << 2),
+                                Ok(Ok(())) => (),
+                            }
                         });
                     }
                     FILE_LANE => drop((send, receive)),

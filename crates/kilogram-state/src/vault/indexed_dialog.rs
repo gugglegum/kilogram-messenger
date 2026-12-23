@@ -27,6 +27,20 @@ pub mod contacts;
 mod contacts_root;
 #[path = "indexed_dialog/contacts_runtime.rs"]
 mod contacts_runtime;
+mod recovery;
+mod recovery_root;
+pub use recovery::{PreparationPermission as DirectRecoveryPreparationPermission, EditPreparationPermission as EditDirectRecoveryPreparationPermission, PreparationProgress as DirectRecoveryPreparationProgress, SavePreparationProgress as SaveDirectRecoveryPreparationProgress};
+pub use recovery::{NativeFinalReadout as DirectNativeFinalReadout, NativePeerEvidence as DirectNativePeerEvidence, PromoteNative as PromoteDirectNative};
+pub use recovery::{ObservedProvisionalRefusal, SaveObservedProvisionalRefusal, NativeCheckpoint as DirectNativeCheckpoint, SaveNativeCheckpoint as SaveDirectNativeCheckpoint,
+    ReviewBasis as DirectRecoveryReviewBasis};
+pub use recovery::{EditReview as EditDirectRecoveryReview, ReviewEdit as DirectRecoveryReviewEdit,
+    StoredReview as StoredDirectRecoveryReview, VotedDirection as VotedRecoveryDirection};
+pub use recovery::{LocalProposal as LocalRecoveryProposal, StoreLocalProposal as StoreLocalRecoveryProposal, ProposalSource as DirectRecoveryProposalSource, PeerCandidate as RecoveryPeerCandidate, StorePeerCandidate as StoreRecoveryPeerCandidate};
+pub use recovery::{Edit as RecoverySettingsEdit, ReadyDirect as ReadyDirectRecovery, Scope as RecoveryScope, Settings as RecoverySettings, Update as RecoverySettingsUpdate};
+pub use recovery::{ConsentUpdate as DirectRecoveryConsent, Cutover as DirectRecoveryCutover, CutoverPhase as DirectRecoveryPhase, RenewStagedConsent as RenewStagedDirectConsent, Selection as DirectRecoverySelection};
+pub use recovery::{RouteReserve as RecoveryRouteReserve, RouteWatermark as RecoveryRouteWatermark};
+pub use recovery::{ActiveDirectRoute, CancelProvisionalDirectFinal, OutcomeStorage as DirectRecoveryOutcomeStorage, RefusalSource as DirectRecoveryRefusalSource, ResumeRefusedConsent as ResumeRefusedDirectConsent, SaveDirectRecoveryRefusal};
+pub use recovery::{CommitLocal as CommitDirectRecovery, PeerCommit as DirectRecoveryPeerCommit, PeerPrepared as DirectRecoveryPeerPrepared, SaveStage as SaveDirectRecoveryStage, Stage as DirectRecoveryStage};
 mod scoped_contacts;
 pub mod groups;
 pub mod reading;
@@ -157,6 +171,7 @@ struct Crypto {
     account: Id,
     contacts: Option<(contacts::Directory, bool)>,
     scoped: Option<std::sync::Arc<[Option<scoped_contacts::ScopedPairAddress>; contacts::MAX_RELATIONSHIPS]>>,
+    recovery: Option<std::sync::Arc<recovery_root::RecoveryRoot>>,
 }
 impl std::ops::Deref for Crypto {
     type Target = CryptoKeys;
@@ -182,6 +197,7 @@ impl Crypto {
             account,
             contacts: None,
             scoped: None,
+            recovery: None,
         }
     }
     fn with_contacts(
@@ -211,6 +227,7 @@ impl Crypto {
                 pair_incarnation: pair.scope.incarnation,
                 wire: pair.wire[slot.wire_slot()],
                 namespace,
+                recovered_epoch: self.recovery.as_ref().and_then(|root| root.active_scope(slot)),
             });
         }
         // Existing prefix encodings use their original one-byte slot.
@@ -334,6 +351,7 @@ enum RootLayout {
     RuntimeReactions17,
     RuntimeForwarding18,
     RuntimeNotifications19,
+    RuntimeRecovery20,
 }
 impl RootLayout {
     fn is_contacts(self) -> bool {
@@ -365,23 +383,23 @@ impl RootLayout {
     }
 
     fn reading(self) -> bool {
-        matches!(self, Self::RuntimeReading15 | Self::RuntimeReplies16 | Self::RuntimeReactions17 | Self::RuntimeForwarding18 | Self::RuntimeNotifications19)
+        self == Self::RuntimeReading15 || self.replies()
     }
 
     fn replies(self) -> bool {
-        matches!(self, Self::RuntimeReplies16 | Self::RuntimeReactions17 | Self::RuntimeForwarding18 | Self::RuntimeNotifications19)
+        self == Self::RuntimeReplies16 || self.reactions()
     }
 
     fn reactions(self) -> bool {
-        matches!(self, Self::RuntimeReactions17 | Self::RuntimeForwarding18 | Self::RuntimeNotifications19)
+        self == Self::RuntimeReactions17 || self.forwarding()
     }
 
     fn forwarding(self) -> bool {
-        matches!(self, Self::RuntimeForwarding18 | Self::RuntimeNotifications19)
+        self == Self::RuntimeForwarding18 || self.notifications()
     }
 
     fn notifications(self) -> bool {
-        self == Self::RuntimeNotifications19
+        matches!(self, Self::RuntimeNotifications19 | Self::RuntimeRecovery20)
     }
 }
 
@@ -411,7 +429,7 @@ impl Root {
             RootLayout::Component5 => out.push(5),
             RootLayout::Runtime6 => out.extend_from_slice(b"\x06KGOD2RT\0\x00\x01"),
             RootLayout::Migrated7 => out.extend_from_slice(b"\x07KGOD2MG\0\x00\x01"),
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 | RootLayout::RuntimeNotifications19 => return self.encode_contacts(),
+            _ => return self.encode_contacts(),
         }
         for id in [
             self.incarnation,
@@ -439,7 +457,7 @@ impl Root {
         if raw.len() > 32 * 1024 {
             return Err(Error::Integrity("anchor cap"));
         }
-        if matches!(raw.first(), Some(8..=19)) {
+        if matches!(raw.first(), Some(8..=20)) {
             return Self::decode_contacts(raw);
         }
         let mut r = Reader::new(raw);
@@ -560,7 +578,7 @@ impl Root {
                     return Err(Error::Integrity("migrated root layout"));
                 }
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 | RootLayout::RuntimeNotifications19 => return Err(Error::UnsupportedRuntimeProfile),
+            _ => return Err(Error::UnsupportedRuntimeProfile),
         }
         let (used, reserved) = self.totals()?;
         for c in 0..2 {
@@ -1119,7 +1137,7 @@ impl IndexedDialogVault {
             RootLayout::Runtime6 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
             }
-            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 | RootLayout::RuntimeNotifications19 => {
+            RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 | RootLayout::RuntimeNotifications19 | RootLayout::RuntimeRecovery20 => {
                 matches!(&input, CommitInput::Runtime2(_) | CommitInput::Contacts(_))
                     || (self.root.layout.forwarding() && matches!(&input, CommitInput::Forward(_)))
             }
@@ -1302,7 +1320,7 @@ impl IndexedDialogVault {
         // retain a separate 32 MiB arena while this single writer is in flight.
         let runtime_buffers = if matches!(
             self.root.layout,
-            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 | RootLayout::RuntimeNotifications19
+            RootLayout::Runtime6 | RootLayout::Migrated7 | RootLayout::RuntimeContacts8 | RootLayout::RuntimeAttachments9 | RootLayout::RuntimeGroups10 | RootLayout::RuntimeGroupFiles11 | RootLayout::RuntimeChannels12 | RootLayout::RuntimeRevisions13 | RootLayout::RuntimeScoped14 | RootLayout::RuntimeReading15 | RootLayout::RuntimeReplies16 | RootLayout::RuntimeReactions17 | RootLayout::RuntimeForwarding18 | RootLayout::RuntimeNotifications19 | RootLayout::RuntimeRecovery20
         ) {
             32 * 1024 * 1024
         } else {
@@ -1646,6 +1664,12 @@ impl<
             {
                 return Err(Error::Bound("group metadata layout"));
             }
+        } else if key.namespace == Namespace::Recovery {
+            if self.root.layout != RootLayout::RuntimeRecovery20
+                || usize::from(key.context) != contacts::MAX_CONTEXTS
+            {
+                return Err(Error::Bound("recovery metadata layout"));
+            }
         } else if key.namespace == Namespace::Account {
             if !self.root.layout.is_contacts()
                 || usize::from(key.context) != contacts::MAX_CONTEXTS
@@ -1836,6 +1860,9 @@ impl<
         Ok(())
     }
     fn put(&mut self, key: Key, value: &[u8], reserved: u64, internal: bool) -> Result<()> {
+        if key.namespace == Namespace::Recovery && !internal {
+            return Err(Error::RuntimeWriterRequired);
+        }
         if key.namespace == Namespace::Reaction && (!internal || !self.root.layout.reactions()) {
             return Err(Error::RuntimeWriterRequired);
         }

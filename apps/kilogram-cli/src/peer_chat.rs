@@ -28,6 +28,7 @@ use tokio::time::timeout;
 use zeroize::Zeroizing;
 #[path = "peer_chat/account.rs"]
 mod account;
+pub(crate) use account::recovery_contact_labels;
 #[path = "peer_chat/account_network.rs"]
 mod account_network;
 #[path = "peer_chat/availability.rs"]
