@@ -1,11 +1,20 @@
 # Fresh portable kit only. No installer, profile copying, deployment or updater.
-param([Parameter(Mandatory)][string]$Out,[string]$Images='target/verification-scale',[Parameter(Mandatory)][string]$BuildReceipt)
+param([Parameter(Mandatory)][string]$Out,[string]$Images,[Parameter(Mandatory)][string]$BuildReceipt)
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1"
-$repo=Split-Path $PSScriptRoot -Parent;$Out=[IO.Path]::GetFullPath($Out);$Images=[IO.Path]::GetFullPath($Images)
+$repo=Split-Path $PSScriptRoot -Parent;$Out=[IO.Path]::GetFullPath($Out)
 if(!$Out.StartsWith(([IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat'))+'\'),[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $Out)){throw 'Fresh own kit directory required'}
 $receipt=Get-Content -LiteralPath $BuildReceipt -Raw|ConvertFrom-Json
 if($receipt.exit -ne 0 -or !$receipt.source_unchanged -or $receipt.error -or $receipt.forced -or !$receipt.empty_owned_job){throw 'Successful source-bound clean build required'}
+if ($receipt.profile -isnot [string] -or $receipt.profile -cnotin @('verification','verification-scale')) {
+    throw 'Unexpected build profile in receipt'
+}
+if ($Images) {
+    $Images=[IO.Path]::GetFullPath($Images)
+} else {
+    $targetDir=if($env:CARGO_TARGET_DIR){[IO.Path]::GetFullPath($env:CARGO_TARGET_DIR,$repo)}else{Join-Path $repo 'target'}
+    $Images=Join-Path $targetDir $receipt.profile
+}
 $names=@('kilogram-peer.exe','kilogram-cli.exe','kilogram-bootstrap.exe')
 foreach($name in $names){if((Get-FileHash -LiteralPath (Join-Path $Images $name)).Hash -ine $receipt.images.$name){throw 'Image differs from build receipt'}}
 [void][IO.Directory]::CreateDirectory($Out)

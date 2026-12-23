@@ -5,7 +5,10 @@ $targetDir=if($env:CARGO_TARGET_DIR){[IO.Path]::GetFullPath($env:CARGO_TARGET_DI
 if(!$Out.StartsWith(([IO.Path]::GetFullPath((Join-Path $repo '.tmp/usable-peer-chat'))+'\'),[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $Out)){throw 'Fresh own portable kit required'}
 $receipt=Get-Content -LiteralPath $BuildReceipt -Raw|ConvertFrom-Json
 if($receipt.exit -ne 0 -or !$receipt.source_unchanged -or $receipt.error -or $receipt.forced -or !$receipt.empty_owned_job){throw 'Confirmed source-bound clean build required'}
-$names=@('kilogram-windows.exe','kilogram-peer.exe','kilogram-cli.exe','kilogram-bootstrap.exe');$source=Join-Path $targetDir 'verification-scale'
+if ($receipt.profile -isnot [string] -or $receipt.profile -cnotin @('verification','verification-scale')) {
+    throw 'Unexpected build profile in receipt'
+}
+$names=@('kilogram-windows.exe','kilogram-peer.exe','kilogram-cli.exe','kilogram-bootstrap.exe');$source=Join-Path $targetDir $receipt.profile
 foreach($name in $names){if((Get-FileHash -LiteralPath (Join-Path $source $name)).Hash.ToLowerInvariant() -cne $receipt.images.$name){throw 'Image differs from receipt'}}
 $inventoryPath=Join-Path (Split-Path $BuildReceipt -Parent) 'source-inventory.json'
 if((Get-FileHash -LiteralPath $inventoryPath).Hash.ToLowerInvariant() -cne $receipt.source_inventory_sha256){throw 'Source inventory receipt mismatch'}

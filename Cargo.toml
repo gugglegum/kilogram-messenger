@@ -85,17 +85,17 @@ todo = "deny"
 unimplemented = "deny"
 unwrap_used = "deny"
 
-# Full test-harness verification is intentionally separated from the fast
-# incremental development cache. It keeps file/line backtraces while avoiding
-# the multi-generation incremental and full-PDB growth seen in target/debug.
+# Reuse local crate work across ordinary tests and functional builds.
+# Keep line tables for backtraces without full debug symbols.
 [profile.verification]
 inherits = "test"
 debug = "line-tables-only"
-incremental = false
+incremental = true
 
 # Explicit A3-S2 scale-verification amendment: optimize while retaining checks.
 [profile.verification-scale]
 inherits = "verification"
+incremental = false
 opt-level = 3
 debug-assertions = true
 overflow-checks = true

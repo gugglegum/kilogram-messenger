@@ -1,5 +1,5 @@
-# Source-bound optimized build of the four manual-launch desktop product images.
-param([Parameter(Mandatory)][string]$Evidence,[ValidateSet('verification-scale','verification')][string]$Profile='verification-scale')
+# Source-bound functional build of the four manual-launch desktop product images.
+param([Parameter(Mandatory)][string]$Evidence,[ValidateSet('verification-scale','verification')][string]$Profile='verification')
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1"
 $repo=Split-Path $PSScriptRoot -Parent;$Evidence=[IO.Path]::GetFullPath($Evidence)

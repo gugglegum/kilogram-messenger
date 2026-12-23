@@ -5,7 +5,8 @@ param(
     [switch]$PruneVerification,
     [switch]$PruneDebugIncremental,
     [int]$CargoJobs = 0,
-    [double]$WarningGiB = 40
+    [double]$WarningGiB = 40,
+    [double]$IncrementalWarningGiB = 30
 )
 
 Set-StrictMode -Version Latest
@@ -16,6 +17,9 @@ $cargoJobsResolved = Set-KilogramCargoResourcePolicy -RequestedJobs $CargoJobs
 
 if ($VacuumAndWarm -and ($PruneVerification -or $PruneDebugIncremental)) {
     throw 'VacuumAndWarm cannot be combined with a targeted prune.'
+}
+if ($IncrementalWarningGiB -le 0) {
+    throw 'IncrementalWarningGiB must be positive.'
 }
 if ($WarningGiB -le 0) {
     throw 'WarningGiB must be positive.'
@@ -144,13 +148,18 @@ try {
         Remove-VerifiedDebugIncrementalDirectory
     }
 
+    $incrementalBytes = [int64]0
     $rows = foreach ($entry in @(
         @{ Name = 'debug-incremental'; Path = (Join-Path $target 'debug\incremental') },
         @{ Name = 'debug-total'; Path = (Join-Path $target 'debug') },
+        @{ Name = 'verification-incremental'; Path = (Join-Path $target 'verification\incremental') },
         @{ Name = 'verification'; Path = (Join-Path $target 'verification') },
         @{ Name = 'release'; Path = (Join-Path $target 'release') }
     )) {
         $measure = Get-TreeMeasure $entry.Path
+        if ($entry.Name -in @('debug-incremental', 'verification-incremental')) {
+            $incrementalBytes += $measure.Bytes
+        }
         [PSCustomObject]@{
             Name = $entry.Name
             Files = $measure.Files
@@ -163,10 +172,17 @@ try {
     Write-Output "target_files=$($total.Files)"
     Write-Output "target_gib=$([math]::Round($total.Bytes / 1GB, 2))"
     Write-Output "warning_gib=$WarningGiB"
+    Write-Output "incremental_gib=$([math]::Round($incrementalBytes / 1GB, 2))"
+    Write-Output "incremental_warning_gib=$IncrementalWarningGiB"
+    $aboveIncrementalWarning = $incrementalBytes -gt ($IncrementalWarningGiB * 1GB)
+    Write-Output "incremental_above_warning=$aboveIncrementalWarning".ToLowerInvariant()
+    if ($aboveIncrementalWarning) {
+        Write-Warning "Local debug and verification incremental caches exceed $IncrementalWarningGiB GiB. Review inactive configurations before clearing any cache."
+    }
     $aboveWarning = $total.Bytes -gt ($WarningGiB * 1GB)
     Write-Output "cache_above_warning=$aboveWarning".ToLowerInvariant()
     if ($aboveWarning) {
-        Write-Warning "Cargo target exceeds $WarningGiB GiB. Use -PruneDebugIncremental to remove only reproducible incremental generations, -PruneVerification for the disposable test profile, or -VacuumAndWarm for an explicit full reset."
+        Write-Warning "Cargo target exceeds $WarningGiB GiB. Inspect the largest directories first. -PruneVerification removes the entire verification profile, including stable test binaries."
     }
     Write-Output "vacuum_and_warm=$($VacuumAndWarm.IsPresent)".ToLowerInvariant()
     Write-Output "verification_pruned=$($PruneVerification.IsPresent)".ToLowerInvariant()

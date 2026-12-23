@@ -825,15 +825,20 @@ This proves same-host clean-root reproducibility, not reproduction by a second
 independent builder. Signed release provenance and a separately administered
 rebuild remain later public-release work.
 
-Cargo verification now uses a separate non-incremental, line-table-only
-profile, while everyday `cargo check` keeps its fast incremental cache. A
-read-only cache monitor warns at 40 GiB and provides explicit guarded commands
-for pruning only verification output or performing a full reset and warmup.
-The one-time reset reduced `target` from 105.66 GiB to 3.99 GiB after initial
-warmup. Heavy project scripts additionally run at below-normal priority with
-half of the logical processors by default, keeping Windows and local VMs
-responsive during a cold rebuild. Details are in
+The original M0.9.50 cache policy is documented in
 [`docs/RFC-0072-reproducible-offline-release-and-bounded-cargo-cache.md`](docs/RFC-0072-reproducible-offline-release-and-bounded-cargo-cache.md).
+
+For current local development, the stable Windows test runner and both
+peer-chat build scripts default to `verification` with incremental compilation,
+optimization level 0 and line tables. Use the same target directory across edits.
+The scripts default to Idle priority and one Cargo job. Select
+`-Profile verification-scale` explicitly for optimized, non-incremental builds.
+The staging and packaging scripts use the profile recorded in the build receipt.
+
+Run `pwsh -File scripts/cargo-cache-maintenance.ps1` for a read-only report
+on the workspace target. It warns above 30 GiB for the combined debug and
+verification incremental caches and above 40 GiB for the entire target.
+The warnings never delete files. Review any external target separately.
 
 Network-bearing Rust harnesses were compiled only and not executed.
 
