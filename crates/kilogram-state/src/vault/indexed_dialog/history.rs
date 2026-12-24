@@ -283,7 +283,11 @@ impl<
 {
     fn hget(&mut self, key: Key) -> Result<Option<Vec<u8>>> {
         self.history_gets += 1;
-        let value = self.get(key)?;
+        let value = if self.root.layout.is_contacts() && key.namespace.history_metadata() {
+            self.get_metadata(key)?
+        } else {
+            self.get(key)?
+        };
         if self.changed.is_empty() && self.tree.changed.is_empty() {
             self.history_buffer_peak = self.history_buffer_peak.max(self.buffer_bound_bytes());
         }

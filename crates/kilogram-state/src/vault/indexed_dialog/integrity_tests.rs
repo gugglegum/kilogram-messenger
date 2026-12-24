@@ -283,6 +283,16 @@ fn indexed_component_anchor_tamper_never_reinitializes() -> TestResult {
             }
         }
         tx.commit().map_err(db)?;
+        // A warm memo must reject the same damage before another write,
+        // even without closing and reopening the database.
+        assert!(store.published_anchor.is_some());
+        let generation = store.generation();
+        assert!(apply(
+            &mut store,
+            vec![Mutation::put(event(0, 1)?, b"denied".to_vec())],
+            vec![],
+        ).is_err());
+        assert_eq!(store.generation(), generation);
         drop(store);
         assert!(
             IndexedDialogVault::open(

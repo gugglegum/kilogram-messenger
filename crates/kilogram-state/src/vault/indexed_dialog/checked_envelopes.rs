@@ -1,21 +1,24 @@
 //! Memoize successful opens within one open Vault. Always reread the actual
 //! envelope from the current transaction. A key, root or digest alone is not a hit.
-//! A collision replaces one entry, never another scope's proof.
+//! Small LRU sets keep colliding hot paths resident without relaxing the byte checks.
 use super::{Id, Summary, tree::Node};
 use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 pub(super) type Nodes = Checked<(Node, Summary, bool), 1024, 512>;
-pub(super) type Metadata = Checked<(Zeroizing<Vec<u8>>, Id), 64, 8192>;
+pub(super) type Metadata = Checked<(Zeroizing<Vec<u8>>, Id), 128, 4096>;
+
+const WAYS: usize = 8;
 
 struct Entry<T> {
+    address: Id,
     aad: Box<[u8]>,
     raw: Box<[u8]>,
     checked: T,
 }
 
 pub(super) struct Checked<T, const N: usize, const MAX: usize> {
-    slots: Mutex<Vec<Option<Entry<T>>>>,
+    slots: Mutex<Vec<Vec<Entry<T>>>>,
 }
 
 impl<T, const N: usize, const MAX: usize> Default for Checked<T, N, MAX> {
@@ -28,13 +31,17 @@ impl<T, const N: usize, const MAX: usize> Default for Checked<T, N, MAX> {
 
 impl<T: Clone, const N: usize, const MAX: usize> Checked<T, N, MAX> {
     fn index(address: &Id) -> usize {
-        usize::from(u16::from_le_bytes([address[0], address[1]])) % N
+        usize::from(u16::from_le_bytes([address[0], address[1]])) % (N / WAYS)
     }
 
     pub(super) fn lookup(&self, address: &Id, aad: &[u8], raw: &[u8]) -> Option<T> {
-        let slots = self.slots.lock().ok()?;
-        let entry = slots.get(Self::index(address))?.as_ref()?;
-        (entry.aad.as_ref() == aad && entry.raw.as_ref() == raw).then(|| entry.checked.clone())
+        let mut slots = self.slots.lock().ok()?;
+        let set = slots.get_mut(Self::index(address))?;
+        let at = set.iter().position(|e| {
+            e.address == *address && e.aad.as_ref() == aad && e.raw.as_ref() == raw
+        })?;
+        set[..=at].rotate_right(1);
+        Some(set[0].checked.clone())
     }
 
     pub(super) fn remember(
@@ -49,9 +56,16 @@ impl<T: Clone, const N: usize, const MAX: usize> Checked<T, N, MAX> {
         }
         if let Ok(mut slots) = self.slots.lock() {
             if slots.is_empty() {
-                slots.resize_with(N, || None);
+                slots.resize_with(N / WAYS, Vec::new);
             }
-            slots[Self::index(address)] = Some(Entry {
+            let set = &mut slots[Self::index(address)];
+            if let Some(at) = set.iter().position(|e| e.address == *address && e.aad.as_ref() == aad) {
+                set.remove(at);
+            } else if set.len() == WAYS {
+                set.pop();
+            }
+            set.insert(0, Entry {
+                address: *address,
                 aad: aad.into(),
                 raw: raw.into(),
                 checked: checked(),

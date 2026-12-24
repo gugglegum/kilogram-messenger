@@ -204,6 +204,11 @@ impl<
         let key = key(c, name)?;
         match name {
             b"spec" | b"head" | b"selection" => self.get_metadata(key),
+            b"pre-native" => {
+                #[cfg(test)]
+                profile::get(self.profile_work, key.slot()? as u16, key.bytes);
+                profiled!(ValueGet, self.get_verified(key, ReadReuse::EmptyPreNative))
+            }
             _ => self.get(key),
         }
     }

@@ -183,6 +183,7 @@ pub(super) fn fence(
         crypto,
         root,
         backend,
+        published_anchor: None,
         poisoned: false,
         projection_generation: 0,
     };

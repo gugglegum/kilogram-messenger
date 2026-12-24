@@ -299,11 +299,8 @@ impl Crypto {
         h.update(bytes);
         Ok(*h.finalize().as_bytes())
     }
-    fn seal_node(&self, scope: u16, address: Id, plain: &[u8]) -> Result<Vec<u8>> {
-        profiled!(
-            NodeSeal,
-            seal(&self.node, &self.aad(scope, b"node", address)?, plain)
-        )
+    fn seal_node(&self, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+        profiled!(NodeSeal, seal(&self.node, aad, plain))
     }
     fn open_node(&self, aad: &[u8], raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         #[cfg(feature = "verification-scoped-fixture")]
@@ -682,7 +679,22 @@ fn read_root<M: ReadableTable<&'static str, &'static [u8]>>(
     Ok(root)
 }
 
+#[derive(Clone, Copy)]
+enum ReadReuse {
+    Transaction,
+    Metadata,
+    EmptyPreNative,
+}
+
+struct PublishedAnchor {
+    raw: Vec<u8>,
+    canonical: Zeroizing<Vec<u8>>,
+}
+
 pub struct IndexedDialogVault {
+    // Only the last successfully committed root in this open Vault. On a
+    // reopen, quota change or byte mismatch the full decode remains mandatory.
+    published_anchor: Option<PublishedAnchor>,
     vault: EncryptedStateVault,
     _lease: StateDirectoryLock,
     crypto: Crypto,
@@ -818,6 +830,7 @@ impl IndexedDialogVault {
             crypto,
             root,
             backend: control,
+            published_anchor: None,
             poisoned: false,
             projection_generation: 0,
         };
@@ -861,6 +874,7 @@ impl IndexedDialogVault {
             crypto: loaded.crypto,
             root: loaded.root,
             backend: loaded.backend,
+            published_anchor: None,
             poisoned: false,
             projection_generation: 0,
         }
@@ -950,7 +964,7 @@ impl IndexedDialogVault {
         })
     }
     fn write_anchor(&self, tx: &redb::WriteTransaction, root: &Root) -> Result<usize> {
-        let (raw, sentinel) = self.anchor_bytes(root)?;
+        let (raw, sentinel) = self.anchor_bytes(root, &root.encode())?;
         let length = raw.len() + sentinel.len();
         let mut table = tx.open_table(META_TABLE).map_err(db)?;
         table.insert(ANCHOR, raw.as_slice()).map_err(db)?;
@@ -959,12 +973,12 @@ impl IndexedDialogVault {
             .map_err(db)?;
         Ok(length)
     }
-    fn anchor_bytes(&self, root: &Root) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn anchor_bytes(&self, root: &Root, encoded: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         let mut raw = root.incarnation.to_vec();
         raw.extend(seal(
             &self.crypto.value,
             &root_aad(root.incarnation),
-            &root.encode(),
+            encoded,
         )?);
         if raw.len() > 32 * 1024 {
             return Err(Error::Bound("root envelope"));
@@ -1381,7 +1395,8 @@ impl IndexedDialogVault {
             .ok_or(Error::Bound("generation"))?;
         w.root.commit_id = id;
         w.root.request_digest = digest;
-        let (new_anchor, new_sentinel) = self.anchor_bytes(&w.root)?;
+        let canonical = w.root.encode();
+        let (new_anchor, new_sentinel) = self.anchor_bytes(&w.root, &canonical)?;
         let mut plan = Vec::with_capacity((w.tree.plan_bytes + w.plan_bytes + 32768).min(MAX_PLAN));
         plan.push(5);
         plan.extend(expected.to_be_bytes());
@@ -1398,22 +1413,27 @@ impl IndexedDialogVault {
             }
             guard.value().to_vec()
         };
-        let plain = open(
-            &self.crypto.value,
-            &root_aad(self.root.incarnation),
-            old_anchor
-                .get(32..)
-                .ok_or(Error::Integrity("anchor length"))?,
-            32 * 1024,
-        )?;
-        if Root::decode(&plain)?.encode() != self.root.encode() {
-            // A configured quota change is applied below, not a second writer's state.
+        let current = self.root.encode();
+        if !self.published_anchor.as_ref().is_some_and(|prior| {
+            prior.raw == old_anchor && prior.canonical == current
+        }) {
+            let plain = open(
+                &self.crypto.value,
+                &root_aad(self.root.incarnation),
+                old_anchor
+                    .get(32..)
+                    .ok_or(Error::Integrity("anchor length"))?,
+                32 * 1024,
+            )?;
             let mut old = Root::decode(&plain)?;
-            for c in 0..self.root.context_count() {
-                old.ledger_mut(c as u8)?.quota = self.root.ledger(c as u8)?.quota;
-            }
-            if old.encode() != self.root.encode() {
-                return Err(Error::StaleGeneration);
+            if old.encode() != current {
+                // A configured quota change is applied below, not a second writer's state.
+                for c in 0..self.root.context_count() {
+                    old.ledger_mut(c as u8)?.quota = self.root.ledger(c as u8)?.quota;
+                }
+                if old.encode() != current {
+                    return Err(Error::StaleGeneration);
+                }
             }
         }
         let old_sentinel = meta
@@ -1549,6 +1569,7 @@ impl IndexedDialogVault {
             }
             return Err(e);
         }
+        self.published_anchor = Some(PublishedAnchor { raw: new_anchor, canonical });
         self.root = new_root;
         self.crypto = self.crypto.rebind(&self.root)?;
         if projection_changed {
@@ -1670,14 +1691,14 @@ impl<
     fn get(&mut self, key: Key) -> Result<Option<Vec<u8>>> {
         #[cfg(test)]
         profile::get(self.profile_work, key.slot()? as u16, key.bytes);
-        profiled!(ValueGet, self.get_verified(key, false))
+        profiled!(ValueGet, self.get_verified(key, ReadReuse::Transaction))
     }
-    // Only the explicit profile and public negotiation records use this path.
-    // No pre-native state, message, receipt, file, draft, or secret key material.
+    // Explicit runtime metadata and typed history indexes only. Never cache
+    // decrypted message bodies, queue items, drafts, native state or file keys.
     fn get_metadata(&mut self, key: Key) -> Result<Option<Vec<u8>>> {
         #[cfg(test)]
         profile::get(self.profile_work, key.slot()? as u16, key.bytes);
-        profiled!(ValueGet, self.get_verified(key, true))
+        profiled!(ValueGet, self.get_verified(key, ReadReuse::Metadata))
     }
     fn check_key(&self, key: Key) -> Result<()> {
         if key.namespace == Namespace::Reaction {
@@ -1722,7 +1743,7 @@ impl<
     fn value_charge(&self, length: usize) -> u64 {
         length as u64 + 41 + 32 + 2 * self.tree.node_cap() as u64
     }
-    fn get_verified(&mut self, key: Key, metadata: bool) -> Result<Option<Vec<u8>>> {
+    fn get_verified(&mut self, key: Key, reuse: ReadReuse) -> Result<Option<Vec<u8>>> {
         let slot = key.slot()?;
         self.check_key(key)?;
         if self.root.incarnation != self.crypto.incarnation
@@ -1780,9 +1801,12 @@ impl<
             g.value().to_vec()
         };
         let aad = self.crypto.aad(scope, b"value", address)?;
-        let reusable = metadata
-            && matches!(key.namespace, Namespace::Runtime | Namespace::Account)
-            && !self.changed.contains_key(&address);
+        let reusable = !self.changed.contains_key(&address) && match reuse {
+            ReadReuse::Transaction => false,
+            ReadReuse::Metadata => matches!(key.namespace, Namespace::Runtime | Namespace::Account)
+                || (self.root.layout.is_contacts() && key.namespace.history_metadata()),
+            ReadReuse::EmptyPreNative => key.namespace == Namespace::Runtime && length == 9,
+        };
         if reusable
             && let Some((plain, digest)) = self.crypto.checked_metadata.lookup(&address, &aad, &raw)
         {
@@ -1816,7 +1840,11 @@ impl<
         {
             return Err(Error::Integrity("author scope"));
         }
-        if reusable {
+        // A pre-session key blob is never retained. Only the canonical
+        // RTM2 encoding of Option::<Vec<u8>>::None may survive a transaction.
+        if reusable && (!matches!(reuse, ReadReuse::EmptyPreNative)
+            || plain.as_slice() == b"RTM2\0\0\0\x01\0")
+        {
             self.crypto.checked_metadata.remember(&address, &aad, &raw, || (plain.clone(), hash));
         }
         let result = plain.to_vec();

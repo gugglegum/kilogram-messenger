@@ -200,6 +200,13 @@ pub enum Namespace {
     Recovery = 35,
 }
 impl Namespace {
+    // Only via typed history reads in the contacts layout. Event stores
+    // the signed wire ciphertext. The plaintext lives in Projection.
+    pub(super) fn history_metadata(self) -> bool {
+        matches!(self, Self::Control | Self::Current | Self::Auth | Self::Admission
+            | Self::Event | Self::LaneA | Self::LaneB | Self::ReceiptA | Self::ReceiptB)
+    }
+
     pub(crate) fn mutable(self) -> bool {
         matches!(
             self,

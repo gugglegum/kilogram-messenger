@@ -210,7 +210,10 @@ fn history_read_node_reuse_never_crosses_transaction_corruption_boundary() -> Te
         let values = tx.open_table(VALUES)?;
         let mut w = Work::new(&nodes, &values, &store.crypto, store.root.clone());
         w.tree.enable_read_reuse();
-        assert_eq!(w.get(key)?, Some(b"verified".to_vec()));
+        let (out, stats) = profile::capture(|| w.get(key));
+        assert_eq!(out?, Some(b"verified".to_vec()));
+        assert_eq!(stats.phases[profile::Phase::NodeOpen as usize].calls, 0);
+        assert_eq!(stats.phases[profile::Phase::ValueOpen as usize].calls, 1);
     }
     let address = store.crypto.address(key.slot()? as u16, b"node", &[0; 34])?;
     let tx = store.vault.database.begin_write()?;
@@ -246,6 +249,20 @@ fn envelope_memo_requires_fresh_bytes_scope_and_prefix() -> TestResult {
     assert!(cache.lookup(&address, b"scope2", b"raw").is_none());
     assert!(cache.lookup(&address, b"scope1", b"raX").is_none());
     cache.remember(&address, b"scope1", &[1; 8193], || panic!("oversized envelope"));
+    // Fill one set with identical envelopes at distinct addresses. A hit
+    // refreshes only that address and eviction cannot turn a miss into a hit.
+    let collisions = super::checked_envelopes::Checked::<u8, 8, 4>::default();
+    for n in 0..8 {
+        collisions.remember(&[n; 32], b"a", b"raw", || n);
+    }
+    assert_eq!(collisions.lookup(&[0; 32], b"a", b"raw"), Some(0));
+    assert_eq!(collisions.lookup(&[9; 32], b"a", b"raw"), None);
+    collisions.remember(&[8; 32], b"a", b"raw", || 8);
+    assert_eq!(collisions.lookup(&[1; 32], b"a", b"raw"), None);
+    assert_eq!(collisions.lookup(&[0; 32], b"a", b"raw"), Some(0));
+    collisions.remember(&[0; 32], b"a", b"next", || 9);
+    assert_eq!(collisions.lookup(&[0; 32], b"a", b"raw"), None);
+    assert_eq!(collisions.lookup(&[0; 32], b"a", b"next"), Some(9));
     for bits in 0..=256u16 {
         let key = [0xa5; 32];
         let mut expected = key;

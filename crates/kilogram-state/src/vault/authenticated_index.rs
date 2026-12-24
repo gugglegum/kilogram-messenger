@@ -410,15 +410,24 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         Ok(summary)
     }
     /// No placeholder can reach a database/plan: the common engine calls this
-    /// before reading changed node bytes. Persisted/old nodes always use AEAD open.
+    /// before reading changed node bytes. A newly sealed node can be reused
+    /// only if a later read sees the exact envelope under the same address,
+    /// associated data and expected proof. This never publishes a pending root.
     pub fn seal_changes(&mut self) -> Result<()> {
         let cap = self.node_cap();
         for (address, scope) in &self.pending_scopes {
-            let (node, _) = self
+            let (node, summary) = self
                 .decoded
                 .get(address)
                 .ok_or(Error::Integrity("pending node missing"))?;
-            let raw = self.crypto.seal_node(*scope, *address, &node.encode())?;
+            let encoded = node.encode();
+            let canonical = Node::decode(&encoded)?;
+            let contacts = self.crypto.contacts.is_some();
+            if (!contacts && encoded[34] >= 2) || canonical.summary(&self.crypto, *scope)? != *summary {
+                return Err(Error::Integrity("pending node proof"));
+            }
+            let aad = self.crypto.aad(*scope, b"node", *address)?;
+            let raw = self.crypto.seal_node(&aad, &encoded)?;
             let slot = self
                 .changed
                 .get_mut(address)
@@ -426,6 +435,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             if slot.as_ref().is_none_or(|old| old.len() != raw.len()) || raw.len() > cap {
                 return Err(Error::Integrity("pending node envelope bound"));
             }
+            self.crypto.checked_nodes.remember(address, &aad, &raw, || (canonical, *summary, contacts));
             *slot = Some(raw);
         }
         Ok(())

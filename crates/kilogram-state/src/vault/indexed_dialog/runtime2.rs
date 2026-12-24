@@ -530,8 +530,6 @@ impl RuntimeRepository {
         })
     }
     pub fn snapshot(&mut self, c: u8) -> Result<RuntimeSnapshot> {
-        #[cfg(feature = "verification-scoped-fixture")]
-        super::direct_probe::snapshot();
         self.store.root.context_id(c)?;
         if self.store.poisoned {
             return Err(Error::ReopenRequired);
@@ -542,8 +540,16 @@ impl RuntimeRepository {
         let nodes = tx.open_table(NODES).map_err(db)?;
         let values = tx.open_table(VALUES).map_err(db)?;
         let mut w = Work::new(&nodes, &values, &self.store.crypto, self.store.root.clone());
-        w.runtime_scope = Some(c);
         w.tree.enable_read_reuse();
+        self.snapshot_in(c, &mut w)
+    }
+    fn snapshot_in<
+        N: ReadableTable<&'static [u8], &'static [u8]>,
+        V: ReadableTable<&'static [u8], &'static [u8]>,
+    >(&self, c: u8, w: &mut Work<'_, N, V>) -> Result<RuntimeSnapshot> {
+        #[cfg(feature = "verification-scoped-fixture")]
+        super::direct_probe::snapshot();
+        w.runtime_scope = Some(c);
         let profile = w.runtime_profile()?;
         profile.enrollment.check()?;
         if profile.policy_generation == 0 {

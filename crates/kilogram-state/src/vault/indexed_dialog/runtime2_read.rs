@@ -100,7 +100,7 @@ impl RuntimeRepository {
         })
     }
     pub fn installed(&mut self, c: u8) -> Result<bool> {
-        Ok(self.store.get(key(c, b"spec")?)?.is_some())
+        read_work!(self, w, { Ok(w.runtime_record(c, b"spec")?.is_some()) })
     }
     pub fn native(&mut self, c: u8) -> Result<Option<Vec<u8>>> {
         let snapshot = self.snapshot(c)?;
@@ -143,20 +143,21 @@ impl RuntimeRepository {
     }
     /// 0 queued, 1 materialized, 2 durably acknowledged by the opposite receiver.
     pub fn request_delivery(&mut self, c: u8, request: [u8; 16]) -> Result<Option<u8>> {
-        let Some((outcome, _)) = self.request_body(c, request)? else {
-            return Ok(None);
-        };
-        let Some(id) = outcome.event else {
-            return Ok(Some(0));
-        };
-        let role = self.snapshot(c)?.head.role;
-        let row = self
-            .history_point(c, id)?
-            .ok_or(Error::Integrity("request source/projection"))?;
-        if row.role != role || row.request != request {
-            return Err(Error::Integrity("request owner binding"));
-        }
+        // Prove the request, exact original and receipt/debt against a
+        // single read snapshot. Plaintext reuse ends with this transaction.
         read_work!(self, w, {
+            let Some((outcome, _)) = w.runtime_request(c, request)? else {
+                return Ok(None);
+            };
+            let Some(id) = outcome.event else {
+                return Ok(Some(0));
+            };
+            let role = self.snapshot_in(c, &mut w)?.head.role;
+            let row = w.exact_history_point(c, id)?
+                .ok_or(Error::Integrity("request source/projection"))?;
+            if row.role != role || row.request != request {
+                return Err(Error::Integrity("request owner binding"));
+            }
             let receipt = w.runtime_receipt_at_position(c, role, row.ordinal)?;
             let debt = w.get(Key::ordinal(c, Namespace::Undelivered, row.ordinal)?)?;
             if receipt.is_some() == debt.is_some() {
