@@ -760,17 +760,21 @@ impl Owner2 {
         )?;
         Ok(())
     }
-    pub(super) fn ack_query(&mut self, c: u8) -> Result<Option<PreparedBody2>> {
+    pub(super) fn ack_query(&mut self, c: u8, end: u64) -> Result<Option<PreparedBody2>> {
         let _timing = timing::span(timing::Metric::AckQuery);
-        let (s, _) = self.require(c, true)?;
-        let selected = self.selected(&s)?;
         let count = self.repository.counts(c)?.debt.min(16) as usize;
         if count == 0 {
             return Ok(None);
         }
+        let (s, _) = self.require(c, true)?;
+        let selected = self.selected(&s)?;
         let references = self.window.reserve(c, count)?;
-        let debt = self.repository.debt_page(c, 1, count)?;
+        let mut debt = self.repository.debt_page(c, 1, count)?;
         ensure!(debt.len() == count, "debt page cardinality");
+        debt.retain(|entry| entry.ordinal < end);
+        if debt.is_empty() {
+            return Ok(None);
+        }
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
         for item in &debt {
             eprintln!("ack_trace_query c={c} n={} event={}", item.ordinal, hex(&item.id));

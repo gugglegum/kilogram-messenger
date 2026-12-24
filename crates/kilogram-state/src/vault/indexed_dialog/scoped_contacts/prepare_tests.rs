@@ -381,3 +381,23 @@ fn scoped_pair_prepare_commits_once_and_reopens_exact_original() -> Result<()> {
         AccountOperation::ReserveScopedRecovery { revision }, &mut || Ok(())), Err(Error::StaleGeneration)));
     Ok(())
 }
+
+#[test]
+fn initial_author_binding_is_exact_and_slot_local() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut pair, _, _, _) = prepare_pair(dir.path())?;
+    let checked = CheckedPairs::default();
+    let first = ScopedSlot::from_ordinal(0).ok_or(Error::OwnerMismatch)?;
+    let other = ScopedSlot::from_ordinal(2).ok_or(Error::OwnerMismatch)?;
+    let raw = runtime2::packed(&pair, PAIR_METADATA_CAP)?;
+    let good = checked.original(first, &raw)?;
+    assert!(std::sync::Arc::ptr_eq(&good, &checked.original(first, &raw)?));
+    assert!(!std::sync::Arc::ptr_eq(&good, &checked.original(other, &raw)?));
+    pair.approvals.swap(0, 1);
+    assert!(checked.original(first, &runtime2::packed(&pair, PAIR_METADATA_CAP)?).is_err());
+    pair.approvals.swap(0, 1);
+    pair.grants[0][0] ^= 1;
+    assert!(checked.original(first, &runtime2::packed(&pair, PAIR_METADATA_CAP)?).is_err());
+    assert!(std::sync::Arc::ptr_eq(&good, &checked.original(first, &raw)?));
+    Ok(())
+}

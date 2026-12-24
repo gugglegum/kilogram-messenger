@@ -27,8 +27,10 @@ pub(super) fn bit(key: Id, at: u16) -> bool {
 }
 pub(super) fn prefix(mut key: Id, bits: u16) -> Id {
     profiled!(Prefix, {
-        for at in bits..256 {
-            key[usize::from(at / 8)] &= !(0x80 >> (at % 8));
+        let whole = usize::from(bits / 8);
+        if whole < key.len() {
+            key[whole] &= !(u8::MAX >> (bits % 8));
+            key[whole + 1..].fill(0);
         }
         key
     })
@@ -317,7 +319,21 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             }
             guard.value().to_vec()
         };
-        let plain = self.crypto.open_node(scope, address, &raw)?;
+        let aad = self.crypto.aad(scope, b"node", address)?;
+        let contacts = self.crypto.contacts.is_some();
+        let reusable = !self.changed.contains_key(&address);
+        if reusable
+            && let Some((node, summary, mode)) = self.crypto.checked_nodes.lookup(&address, &aad, &raw)
+            && mode == contacts
+        {
+            if summary != expected || node.bits < entrance.1 || prefix(node.prefix, entrance.1) != entrance.0 {
+                return Err(Error::Integrity("node proof"));
+            }
+            self.remember(address, node.clone(), expected)?;
+            self.reuse(address, scope, node.clone(), expected);
+            return Ok(node);
+        }
+        let plain = self.crypto.open_node(&aad, &raw)?;
         let n = profiled!(
             NodeProof,
             (|| {
@@ -334,6 +350,9 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
                 Ok(n)
             })()
         )?;
+        if reusable {
+            self.crypto.checked_nodes.remember(&address, &aad, &raw, || (n.clone(), expected, contacts));
+        }
         self.remember(address, n.clone(), expected)?;
         self.reuse(address, scope, n.clone(), expected);
         Ok(n)

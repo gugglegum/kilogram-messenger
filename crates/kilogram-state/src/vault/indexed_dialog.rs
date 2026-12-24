@@ -70,8 +70,13 @@ pub mod migration7;
 #[cfg(test)]
 #[path = "indexed_dialog/profile.rs"]
 mod profile;
+#[cfg(feature = "verification-scoped-fixture")]
+#[path = "indexed_dialog/direct_probe.rs"]
+pub mod direct_probe;
 #[path = "indexed_dialog/runtime2.rs"]
 mod runtime2;
+#[path = "indexed_dialog/checked_envelopes.rs"]
+mod checked_envelopes;
 #[path = "authenticated_index.rs"]
 mod tree;
 #[path = "indexed_dialog/types.rs"]
@@ -166,6 +171,9 @@ struct CryptoKeys {
     // Shared only by Work snapshots of this open Vault. Contains no stage bytes.
     checked_direct_stage: std::sync::Mutex<Option<(Id, Id)>>,
     checked_history_auth: history::protocol2::CheckedHistoryAuth,
+    checked_nodes: checked_envelopes::Nodes,
+    checked_metadata: checked_envelopes::Metadata,
+    checked_pairs: scoped_contacts::CheckedPairs,
 }
 #[derive(Clone)]
 struct Crypto {
@@ -197,6 +205,9 @@ impl Crypto {
                 cursor: Zeroizing::new(blake3::derive_key("kilogram a3 v5 cursor", master)),
                 checked_direct_stage: std::sync::Mutex::new(None),
                 checked_history_auth: Default::default(),
+                checked_nodes: Default::default(),
+                checked_metadata: Default::default(),
+                checked_pairs: Default::default(),
             }),
             incarnation,
             contexts,
@@ -294,12 +305,14 @@ impl Crypto {
             seal(&self.node, &self.aad(scope, b"node", address)?, plain)
         )
     }
-    fn open_node(&self, scope: u16, address: Id, raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    fn open_node(&self, aad: &[u8], raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        #[cfg(feature = "verification-scoped-fixture")]
+        direct_probe::opened(true, raw);
         profiled!(
             NodeOpen,
             open(
                 &self.node,
-                &self.aad(scope, b"node", address)?,
+                aad,
                 raw,
                 if self.contacts.is_some() {
                     types::CONTACT_NODE_CAP
@@ -1657,7 +1670,14 @@ impl<
     fn get(&mut self, key: Key) -> Result<Option<Vec<u8>>> {
         #[cfg(test)]
         profile::get(self.profile_work, key.slot()? as u16, key.bytes);
-        profiled!(ValueGet, self.get_verified(key))
+        profiled!(ValueGet, self.get_verified(key, false))
+    }
+    // Only the explicit profile and public negotiation records use this path.
+    // No pre-native state, message, receipt, file, draft, or secret key material.
+    fn get_metadata(&mut self, key: Key) -> Result<Option<Vec<u8>>> {
+        #[cfg(test)]
+        profile::get(self.profile_work, key.slot()? as u16, key.bytes);
+        profiled!(ValueGet, self.get_verified(key, true))
     }
     fn check_key(&self, key: Key) -> Result<()> {
         if key.namespace == Namespace::Reaction {
@@ -1702,7 +1722,7 @@ impl<
     fn value_charge(&self, length: usize) -> u64 {
         length as u64 + 41 + 32 + 2 * self.tree.node_cap() as u64
     }
-    fn get_verified(&mut self, key: Key) -> Result<Option<Vec<u8>>> {
+    fn get_verified(&mut self, key: Key, metadata: bool) -> Result<Option<Vec<u8>>> {
         let slot = key.slot()?;
         self.check_key(key)?;
         if self.root.incarnation != self.crypto.incarnation
@@ -1759,13 +1779,29 @@ impl<
             }
             g.value().to_vec()
         };
+        let aad = self.crypto.aad(scope, b"value", address)?;
+        let reusable = metadata
+            && matches!(key.namespace, Namespace::Runtime | Namespace::Account)
+            && !self.changed.contains_key(&address);
+        if reusable
+            && let Some((plain, digest)) = self.crypto.checked_metadata.lookup(&address, &aad, &raw)
+        {
+            if digest != hash || plain.len() as u64 != length {
+                return Err(Error::Integrity("metadata digest/length"));
+            }
+            let result = plain.to_vec();
+            self.verified_values.insert(scope, key.bytes, root, version, Some(plain));
+            return Ok(Some(result));
+        }
         #[cfg(test)]
         profile::value_open(key.namespace as usize, raw.len());
+        #[cfg(feature = "verification-scoped-fixture")]
+        direct_probe::opened(false, &raw);
         let plain = profiled!(
             ValueOpen,
             open(
                 &self.crypto.value,
-                &self.crypto.aad(slot as u16, b"value", address)?,
+                &aad,
                 &raw,
                 MAX_VALUE + 41,
             )
@@ -1779,6 +1815,9 @@ impl<
             && !self.valid_global_scope(key.namespace, owner, &plain)?
         {
             return Err(Error::Integrity("author scope"));
+        }
+        if reusable {
+            self.crypto.checked_metadata.remember(&address, &aad, &raw, || (plain.clone(), hash));
         }
         let result = plain.to_vec();
         self.verified_values

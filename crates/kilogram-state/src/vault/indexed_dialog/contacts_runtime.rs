@@ -771,7 +771,7 @@ impl<
 
     pub(super) fn account_profile(&mut self) -> Result<RuntimeAccountProfile> {
         let raw = self
-            .get(account_key()?)?
+            .get_metadata(account_key()?)?
             .ok_or(Error::Integrity("account catalogue missing"))?;
         let profile: RuntimeAccountProfile = runtime2::unpack(&raw, ACCOUNT_BYTES)?;
         profile.check(&self.root)?;

@@ -200,9 +200,16 @@ impl<
     V: ReadableTable<&'static [u8], &'static [u8]>,
 > Work<'a, N, V>
 {
+    pub(super) fn runtime_record(&mut self, c: u8, name: &[u8]) -> Result<Option<Vec<u8>>> {
+        let key = key(c, name)?;
+        match name {
+            b"spec" | b"head" | b"selection" => self.get_metadata(key),
+            _ => self.get(key),
+        }
+    }
     fn rt_read<T: DeserializeOwned>(&mut self, c: u8, name: &[u8], bytes: usize) -> Result<T> {
         let raw = self
-            .get(key(c, name)?)?
+            .runtime_record(c, name)?
             .ok_or(Error::Integrity("runtime record absent"))?;
         unpack(&raw, bytes)
     }

@@ -1,0 +1,61 @@
+//! Memoize successful opens within one open Vault. Always reread the actual
+//! envelope from the current transaction. A key, root or digest alone is not a hit.
+//! A collision replaces one entry, never another scope's proof.
+use super::{Id, Summary, tree::Node};
+use std::sync::Mutex;
+use zeroize::Zeroizing;
+
+pub(super) type Nodes = Checked<(Node, Summary, bool), 1024, 512>;
+pub(super) type Metadata = Checked<(Zeroizing<Vec<u8>>, Id), 64, 8192>;
+
+struct Entry<T> {
+    aad: Box<[u8]>,
+    raw: Box<[u8]>,
+    checked: T,
+}
+
+pub(super) struct Checked<T, const N: usize, const MAX: usize> {
+    slots: Mutex<Vec<Option<Entry<T>>>>,
+}
+
+impl<T, const N: usize, const MAX: usize> Default for Checked<T, N, MAX> {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl<T: Clone, const N: usize, const MAX: usize> Checked<T, N, MAX> {
+    fn index(address: &Id) -> usize {
+        usize::from(u16::from_le_bytes([address[0], address[1]])) % N
+    }
+
+    pub(super) fn lookup(&self, address: &Id, aad: &[u8], raw: &[u8]) -> Option<T> {
+        let slots = self.slots.lock().ok()?;
+        let entry = slots.get(Self::index(address))?.as_ref()?;
+        (entry.aad.as_ref() == aad && entry.raw.as_ref() == raw).then(|| entry.checked.clone())
+    }
+
+    pub(super) fn remember(
+        &self,
+        address: &Id,
+        aad: &[u8],
+        raw: &[u8],
+        checked: impl FnOnce() -> T,
+    ) {
+        if raw.len() > MAX || aad.len() > 512 {
+            return;
+        }
+        if let Ok(mut slots) = self.slots.lock() {
+            if slots.is_empty() {
+                slots.resize_with(N, || None);
+            }
+            slots[Self::index(address)] = Some(Entry {
+                aad: aad.into(),
+                raw: raw.into(),
+                checked: checked(),
+            });
+        }
+    }
+}

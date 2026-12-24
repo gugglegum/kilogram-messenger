@@ -530,12 +530,14 @@ impl RuntimeRepository {
         })
     }
     pub fn snapshot(&mut self, c: u8) -> Result<RuntimeSnapshot> {
+        #[cfg(feature = "verification-scoped-fixture")]
+        super::direct_probe::snapshot();
         self.store.root.context_id(c)?;
         if self.store.poisoned {
             return Err(Error::ReopenRequired);
         }
-        // One immutable read transaction and its bounded verified-node reuse.
-        // No metadata/cache entry crosses a transaction or a root generation.
+        // Rebuild every snapshot against the current root. Only verified opens
+        // of byte-identical envelopes may be reused across transactions.
         let tx = self.store.vault.database.begin_read().map_err(db)?;
         let nodes = tx.open_table(NODES).map_err(db)?;
         let values = tx.open_table(VALUES).map_err(db)?;
@@ -548,8 +550,7 @@ impl RuntimeRepository {
             return Err(Error::Integrity("runtime marker binding"));
         }
         let mut read = |name: &[u8]| -> Result<Vec<u8>> {
-            w.get(key(c, name)?)?
-                .ok_or(Error::Integrity("runtime record missing"))
+            w.runtime_record(c, name)?.ok_or(Error::Integrity("runtime record missing"))
         };
         let spec: RuntimeContextSpec = unpack(&read(b"spec")?, SPEC_BYTES)?;
         spec.check(&profile)?;

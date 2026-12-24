@@ -234,3 +234,25 @@ fn history_read_node_reuse_never_crosses_transaction_corruption_boundary() -> Te
     assert!(matches!(w.get(key), Err(Error::Integrity(_))));
     Ok(())
 }
+
+#[test]
+fn envelope_memo_requires_fresh_bytes_scope_and_prefix() -> TestResult {
+    use super::checked_envelopes::Metadata;
+    let cache = Metadata::default();
+    let address = id(955);
+    let checked = (Zeroizing::new(b"metadata".to_vec()), id(956));
+    cache.remember(&address, b"scope1", b"raw", || checked.clone());
+    assert_eq!(cache.lookup(&address, b"scope1", b"raw"), Some(checked));
+    assert!(cache.lookup(&address, b"scope2", b"raw").is_none());
+    assert!(cache.lookup(&address, b"scope1", b"raX").is_none());
+    cache.remember(&address, b"scope1", &[1; 8193], || panic!("oversized envelope"));
+    for bits in 0..=256u16 {
+        let key = [0xa5; 32];
+        let mut expected = key;
+        for at in bits..256 {
+            expected[usize::from(at / 8)] &= !(0x80 >> (at % 8));
+        }
+        assert_eq!(tree::prefix(key, bits), expected);
+    }
+    Ok(())
+}

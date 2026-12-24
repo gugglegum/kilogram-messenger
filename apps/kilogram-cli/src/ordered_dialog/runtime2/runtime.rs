@@ -984,21 +984,39 @@ async fn take_delivery(handle: &Handle2, c: u8, body: Value) -> Result<Vec<Id>> 
     }
     Ok(ids)
 }
+// Only query receipts for the prefix visible to the live selection. Empty
+// is different from a retained suffix (e.g. lost ACK or held delivery).
+enum LiveRound {
+    Empty,
+    Retained(u64),
+    Sent(u64),
+}
+
 async fn push_live_a(
     handle: &Handle2,
     connection: &Connection,
     link: &Link2,
     cursor: &mut u64,
-) -> Result<bool> {
+) -> Result<LiveRound> {
     let _timing = timing::span(timing::Metric::PushLive);
     let c = link.c;
     let first = *cursor;
-    let Some(window) = handle
-        .call(move |owner| owner.live_window(c, first))
-        .await?
-    else {
+    let (window, retained) = handle
+        .call(move |owner| {
+            if owner.repository.counts(c)?.debt == 0 {
+                return Ok((None, LiveRound::Empty));
+            }
+            if let Some(window) = owner.live_window(c, first)? {
+                return Ok((Some(window), LiveRound::Empty));
+            }
+            let role = owner.snapshot(c)?.head.role;
+            let end = owner.repository.frontiers(c)?.next[usize::from(role)];
+            Ok((None, LiveRound::Retained(end)))
+        })
+        .await?;
+    let Some(window) = window else {
         *cursor = 1;
-        return Ok(false);
+        return Ok(retained);
     };
     let body = window.bodies.first().context("live window page")?;
     let last = wire::tagged_items(&body.fields(7)?[6], wire::MAX_EVENT)?
@@ -1045,16 +1063,18 @@ async fn push_live_a(
     .await
     .context("live window deadline")??;
     *cursor = next;
-    Ok(true)
+    Ok(LiveRound::Sent(next))
 }
 async fn data_round_a(
     handle: &Handle2,
     connection: &Connection,
     link: &Link2,
     live_cursor: &mut u64,
+    ready: &tokio::sync::watch::Receiver<()>,
 ) -> Result<bool> {
     let _timing = timing::span(timing::Metric::DataRound);
-    let mut active = push_live_a(handle, connection, link, live_cursor).await?;
+    let mut live = push_live_a(handle, connection, link, live_cursor).await?;
+    let mut active = matches!(live, LiveRound::Sent(_));
     let c = link.c;
     let request = shared_admin::random()?;
     let owned = link.clone();
@@ -1161,6 +1181,12 @@ async fn data_round_a(
         }
         _ => anyhow::bail!("Head response kind"),
     }
+    // A materialization can finish during Head. Offer one page before
+    // AckBatch, never a second page, without consuming a concurrent wake.
+    if matches!(live, LiveRound::Empty) && ready.has_changed().context("Owner stopped")? {
+        live = push_live_a(handle, connection, link, live_cursor).await?;
+        active |= matches!(live, LiveRound::Sent(_));
+    }
     let request = shared_admin::random()?;
     let owned = link.clone();
     let (dispatch, progress) = handle
@@ -1183,7 +1209,11 @@ async fn data_round_a(
             .call(move |owner| owner.ack_progress(c, progress))
             .await?;
     }
-    if let Some(body) = handle.call(move |owner| owner.ack_query(c)).await? {
+    // If the first debt appeared even later, next_turn observes the
+    // unconsumed wake. Do not query for a message not yet offered.
+    if let LiveRound::Sent(end) | LiveRound::Retained(end) = live
+        && let Some(body) = handle.call(move |owner| owner.ack_query(c, end)).await?
+    {
         active = true;
         let reply = rpc(
             connection,
@@ -1811,7 +1841,7 @@ async fn outbound_with_handshake(
                     // A turn checks current authority and retained debt. This
                     // hint only skips the next sleep after a local commit.
                     text_ready.borrow_and_update();
-                    let active = data_round_a(handle, &connection, &link, &mut cursor).await?;
+                    let active = data_round_a(handle, &connection, &link, &mut cursor, &text_ready).await?;
                     link_events::next_turn(&mut signal, &mut text_ready, &link, active).await?;
                 }
                 #[allow(unreachable_code)]

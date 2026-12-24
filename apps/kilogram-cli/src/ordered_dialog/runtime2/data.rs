@@ -873,6 +873,8 @@ impl Owner2 {
                 (0, count as u64),
             )?;
             self.cache_native(c, hash, private)?;
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            db::direct_probe::readable();
             // The matching durable receipts can become ready after the peer's
             // last data round. Publish only to this context.
             self.direct_text_ready[context_index(c)].send_replace(());

@@ -164,6 +164,40 @@ impl ScopedCutoverDecision {
     }
 }
 
+// ScopedPairPrepare::binding is a pure check of these exact public grants,
+// intent and signed approvals. One positive entry per logical pair in this
+// open Vault. Never a source of policy, current authority or event validity.
+struct CheckedPair {
+    bytes: zeroize::Zeroizing<Vec<u8>>,
+    binding: std::sync::Arc<ScopedPairBinding>,
+}
+
+#[derive(Default)]
+pub(super) struct CheckedPairs(
+    std::sync::Mutex<[Option<CheckedPair>; contacts::MAX_RELATIONSHIPS]>,
+);
+
+impl CheckedPairs {
+    fn original(&self, first: ScopedSlot, raw: &[u8]) -> Result<std::sync::Arc<ScopedPairBinding>> {
+        let slot = first.logical_slot();
+        if let Ok(entries) = self.0.lock()
+            && let Some(entry) = &entries[slot]
+            && entry.bytes.as_slice() == raw
+        {
+            return Ok(entry.binding.clone());
+        }
+        let pair: ScopedPairPrepare = runtime2::unpack(raw, PAIR_METADATA_CAP)?;
+        let binding = std::sync::Arc::new(pair.binding()?);
+        if let Ok(mut entries) = self.0.lock() {
+            entries[slot] = Some(CheckedPair {
+                bytes: zeroize::Zeroizing::new(raw.to_vec()),
+                binding: binding.clone(),
+            });
+        }
+        Ok(binding)
+    }
+}
+
 impl ScopedPairPrepare {
     pub fn binding(&self) -> Result<ScopedPairBinding> {
         if self.local_role > 1 {
@@ -927,7 +961,7 @@ where
 
     pub(super) fn scoped_profile(&mut self, c: u8) -> Result<RuntimeProfile> {
         let slot = ScopedSlot::from_tag(c).ok_or(Error::OwnerMismatch)?;
-        let raw = self.get(profile_key(slot)?)?.ok_or(Error::OwnerMismatch)?;
+        let raw = self.get_metadata(profile_key(slot)?)?.ok_or(Error::OwnerMismatch)?;
         let profile: RuntimeProfile = runtime2::unpack(&raw, PROFILE_CAP)?;
         let ctx = self.root.context_id(c)?;
         if profile.version != 1
@@ -950,16 +984,18 @@ where
             return Ok(None);
         };
         let first = ScopedSlot::from_ordinal(slot.ordinal() / 2 * 2).ok_or(Error::OwnerMismatch)?;
-        let initial = self.scoped_preparation(first)?;
+        let prepared = self.get(pending_key(first)?)?.ok_or(Error::OwnerMismatch)?;
         let event = ParsedEvent2::parse(raw)
             .map_err(|_| Error::PolicyRejected("scoped author event"))?;
         let binding = if let Some(epoch) = self.scoped_history_boundary(c, event.core().e)? {
+            let initial: ScopedPairPrepare = runtime2::unpack(&prepared, PAIR_METADATA_CAP)?;
             let [a, b] = epoch.grants.each_ref().map(|grant| ScopedGrant::decode(grant)
                 .map_err(|_| Error::Integrity("saved scoped event authority")));
-            ScopedPairBinding::from_confirmed_grants(initial.intent.wire, [a?, b?])
-                .map_err(|_| Error::Integrity("saved scoped event roles"))?
+            let checked = ScopedPairBinding::from_confirmed_grants(initial.intent.wire, [a?, b?])
+                .map_err(|_| Error::Integrity("saved scoped event roles"))?;
+            std::sync::Arc::new(checked)
         } else {
-            initial.binding()?
+            self.crypto.checked_pairs.original(first, &prepared)?
         };
         let author = binding
             .verify_author(slot.wire_slot() as u8, &event)

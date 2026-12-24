@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(feature = "verification-scoped-fixture")]
+#[path = "scoped_direct_latency_tests.rs"]
+mod latency;
+
 #[path = "prepared_test_pair.rs"]
 pub(super) mod prepared;
 #[cfg(feature = "verification-idle-probe")]
