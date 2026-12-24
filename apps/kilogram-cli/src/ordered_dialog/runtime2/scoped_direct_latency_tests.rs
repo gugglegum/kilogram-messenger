@@ -134,18 +134,161 @@ async fn series(actors: &Accounts) -> Result<()> {
     Ok(())
 }
 
+// The receiver mailbox is held only while the other real Owner produces
+// three signed originals. The ordinary network can replay them afterwards.
+async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
+    let c = db::scoped_context_at(0).context("first lane")?;
+    let handles = &actors.handles;
+    for h in handles {
+        on_commit(h, 60, async || {
+            h.call(move |o| Ok(o.snapshot(c)?.head.active)).await
+        })
+        .await?;
+    }
+    let links = [bound(&handles[0], c).await?, bound(&handles[1], c).await?];
+    ensure!(links[0].0 != links[1].0 && links[0].1 == links[1].1);
+    let (held, waiting) = tokio::sync::oneshot::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<[Vec<u8>; 3]>(1);
+    let reader = handles[1].call(move |o| {
+        held.send(()).map_err(|_| anyhow::anyhow!("sender stopped"))?;
+        let [first, second, third] = rx.recv_timeout(Duration::from_secs(12))?;
+        let event = wire::ParsedEvent2::parse(&first)?;
+        let role = event.core().role;
+        let n = event.core().n;
+        let generation = o.repository.generation();
+        let last = o.repository.last_commit()?;
+        let credit = serde_json::to_value(o.repository.credits()?)?;
+        let receipts = o.repository.counts(c)?.receipts;
+        let native = o.snapshot(c)?.head.native_hash;
+        o.test_reaction_authority_read_failure = Some((c, "ReceiveText"));
+        let failed = o.ingest_live_text(c, first.clone(), &Default::default());
+        o.test_reaction_authority_read_failure = None;
+        let error = failed.err().context("staged receive unexpectedly committed")?;
+        ensure!(matches!(error.downcast_ref::<db::Error>(),
+            Some(db::Error::PolicyRejected("AuthorityReadFailure"))), "{error:#}");
+        ensure!(o.repository.generation() == generation && o.repository.last_commit()? == last);
+        ensure!(serde_json::to_value(o.repository.credits()?)? == credit);
+        ensure!(o.snapshot(c)?.head.native_hash == native);
+        ensure!(o.repository.pending_status(c)? == (0, false));
+        // The point receipt reader requires an existing source. Prove
+        // absence against the committed counters and the bounded page.
+        ensure!(o.repository.source(c, role, n)?.is_none());
+        ensure!(o.repository.counts(c)?.receipts == receipts);
+        ensure!(o.repository.receipts(c, n, 1)?.is_empty());
+        let id = o.ingest_live_text(c, first.clone(), &Default::default())?;
+        ensure!(id == event.id() && o.repository.generation() == generation + 1);
+        ensure!(o.repository.pending_status(c)? == (0, false));
+        ensure!(o.ingest_live_text(c, first, &Default::default())? == id);
+        ensure!(o.repository.generation() == generation + 1);
+        let late = o.ingest_live_text(c, third, &Default::default())?;
+        ensure!(o.repository.pending(c, n + 2)?.is_some() && !o.drain(c)?);
+        ensure!(o.repository.history_point(c, late)?.is_none());
+        let middle = o.ingest_live_text(c, second, &Default::default())?;
+        ensure!(o.drain(c)? && o.repository.pending_status(c)? == (0, false));
+        for (offset, expected) in [id, middle, late].into_iter().enumerate() {
+            let item = o.repository.history_point(c, expected)?.context("missing after gap")?;
+            ensure!(item.request == [180 + offset as u8; 16]);
+            let receipt = o.repository.receipt(c, role, n + offset as u64)?.context("missing receipt")?;
+            ensure!(wire::ParsedReceipt2::parse(&receipt)?.fields().event == expected);
+        }
+        eprintln!("DIRECT_ATOMIC gate_refused=true unchanged=true retry_generations=1 replay_generations=0 gap_order=1,3,2 receipts=3");
+        Ok(())
+    });
+    let writer = async {
+        waiting.await?;
+        handles[0]
+            .call(move |o| {
+                let role = o.snapshot(c)?.head.role;
+                let n = o.repository.frontiers(c)?.next[usize::from(role)];
+                let mut rows = [Vec::new(), Vec::new(), Vec::new()];
+                for (offset, raw) in rows.iter_mut().enumerate() {
+                    o.queue(c, [180 + offset as u8; 16], format!("atomic {offset}"))?;
+                    ensure!(o.materialize(c)?);
+                    *raw = o
+                        .repository
+                        .source(c, role, n + offset as u64)?
+                        .context("missing source")?
+                        .raw;
+                }
+                tx.send(rows)
+                    .map_err(|_| anyhow::anyhow!("receiver stopped"))?;
+                Ok(())
+            })
+            .await
+    };
+    tokio::try_join!(reader, writer)?;
+    // Cross live traffic in both directions. The original three receipts
+    // must also retire from the real sender's debt, without reconnecting.
+    let send = async |index: usize| -> Result<()> {
+        handles[index]
+            .call(move |o| {
+                o.queue(c, [190 + index as u8; 16], "crossing".into())?;
+                Ok(())
+            })
+            .await
+    };
+    tokio::try_join!(send(0), send(1))?;
+    for (index, h) in handles.iter().enumerate() {
+        let request = [190 + index as u8; 16];
+        on_commit(h, 30, async || {
+            h.call(move |o| {
+                Ok(o.repository.request_delivery(c, request)? == Some(2)
+                    && o.repository.counts(c)?.debt == 0)
+            })
+            .await
+        })
+        .await?;
+        let id = h
+            .call(move |o| {
+                o.repository
+                    .request(c, request)?
+                    .context("missing crossing request")?
+                    .0
+                    .event
+                    .context("missing crossing original")
+            })
+            .await?;
+        handles[1 - index]
+            .call(move |o| {
+                let row = o
+                    .repository
+                    .history_point(c, id)?
+                    .context("missing crossing readback")?;
+                ensure!(row.request == request && row.text == "crossing");
+                Ok(())
+            })
+            .await?;
+        ensure!(bound(h, c).await? == links[index]);
+    }
+    eprintln!("DIRECT_CROSS exact=2 debt=0 original_binding=true");
+    Ok(())
+}
+
+#[test]
+fn direct_atomic_refusal_gap_and_crossed_delivery() -> Result<()> {
+    run_pair(true)
+}
+
 #[test]
 fn direct_delivery_cold_and_live() -> Result<()> {
+    run_pair(false)
+}
+
+fn run_pair(faults: bool) -> Result<()> {
     std::thread::Builder::new()
         .name("live-direct".into())
         .stack_size(12 * 1024 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
                 .block_on(async {
                     let mut actors = prepared::Pair::new()?.live().await?;
-                    let result = series(&actors).await;
+                    let result = if faults {
+                        atomic_and_gap(&actors).await
+                    } else {
+                        series(&actors).await
+                    };
                     let closed = actors.close().await;
                     result.and(closed)
                 })

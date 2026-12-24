@@ -97,7 +97,7 @@ pub(super) async fn notify(
 
 pub(super) async fn next_turn(
     stream: &mut Stream,
-    local: &mut watch::Receiver<()>,
+    local: &mut watch::Receiver<u64>,
     link: &Link2,
     active: bool,
 ) -> Result<()> {

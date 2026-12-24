@@ -47,7 +47,7 @@ pub(super) struct Handle2 {
     pub(super) stored: tokio::sync::watch::Sender<()>,
     pub(super) catalogue_changes: tokio::sync::watch::Sender<()>,
     transport_changes: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
-    direct_text_ready: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
+    direct_text_ready: [tokio::sync::watch::Sender<u64>; MAX_CONTEXTS],
     pub(super) diagnostics: Arc<Counters>,
     pub(super) file_pull: Arc<Semaphore>,
     pub(super) file_serve: Arc<Semaphore>,
@@ -982,11 +982,18 @@ async fn take_delivery(handle: &Handle2, c: u8, body: Value) -> Result<Vec<Id>> 
         .await?;
     let records = Arc::new(records);
     let mut ids = Vec::with_capacity(items.len());
+    let single = items.len() == 1;
     for raw in items {
         let records = records.clone();
         ids.push(
             handle
-                .call(move |owner| owner.ingest(c, raw, &records, false, None))
+                .call(move |owner| {
+                    if single {
+                        owner.ingest_live_text(c, raw, &records)
+                    } else {
+                        owner.ingest(c, raw, &records, false, None)
+                    }
+                })
                 .await?,
         );
     }
@@ -1000,7 +1007,7 @@ enum LiveRound {
     Sent(u64),
 }
 
-async fn push_live_a(
+async fn push_live(
     handle: &Handle2,
     connection: &Connection,
     link: &Link2,
@@ -1037,6 +1044,10 @@ async fn push_live_a(
         .context("live cursor")?;
     tokio::time::timeout(Duration::from_secs(15), async {
         hooks::transport_barrier(c, wire::FrameKind::Deliver, &window.ids).await?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        if timing::instant().is_some() {
+            eprintln!("od2_direct_push c={c} first={first} next={next}");
+        }
         for body in window.bodies.iter().take(1) {
             let expected = wire::tagged_items(&body.fields(7)?[6], wire::MAX_EVENT)?
                 .into_iter()
@@ -1073,21 +1084,21 @@ async fn push_live_a(
     *cursor = next;
     Ok(LiveRound::Sent(next))
 }
-async fn data_round_a(
+async fn exchange_heads(
     handle: &Handle2,
     connection: &Connection,
     link: &Link2,
-    live_cursor: &mut u64,
-    ready: &tokio::sync::watch::Receiver<()>,
 ) -> Result<bool> {
-    let _timing = timing::span(timing::Metric::DataRound);
-    let mut live = push_live_a(handle, connection, link, live_cursor).await?;
-    let mut active = matches!(live, LiveRound::Sent(_));
     let c = link.c;
+    let mut active = false;
     let request = shared_admin::random()?;
     let owned = link.clone();
     let dispatch = handle
         .call(move |owner| {
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            if timing::instant().is_some() {
+                eprintln!("od2_direct_head c={c}");
+            }
             let body = owner.head_body(c)?;
             owner.frame(&owned, wire::FrameKind::Head, body, request, None)
         })
@@ -1189,10 +1200,33 @@ async fn data_round_a(
         }
         _ => anyhow::bail!("Head response kind"),
     }
+    Ok(active)
+}
+
+async fn data_round_a(
+    handle: &Handle2,
+    connection: &Connection,
+    link: &Link2,
+    live_cursor: &mut u64,
+    full_round: bool,
+    ready: &tokio::sync::watch::Receiver<u64>,
+) -> Result<bool> {
+    let _timing = timing::span(timing::Metric::DataRound);
+    let mut live = push_live(handle, connection, link, live_cursor).await?;
+    let mut active = matches!(live, LiveRound::Sent(_));
+    let c = link.c;
+    // A parked link has already reconciled its cursors. A new hint first
+    // gets one opportunity to push and exchange signed receipts. Always
+    // drain a full round next, even on an empty or coalesced wake.
+    if full_round {
+        active |= exchange_heads(handle, connection, link).await?;
+    } else {
+        active = true;
+    }
     // A materialization can finish during Head. Offer one page before
     // AckBatch, never a second page, without consuming a concurrent wake.
     if matches!(live, LiveRound::Empty) && ready.has_changed().context("Owner stopped")? {
-        live = push_live_a(handle, connection, link, live_cursor).await?;
+        live = push_live(handle, connection, link, live_cursor).await?;
         active |= matches!(live, LiveRound::Sent(_));
     }
     let request = shared_admin::random()?;
@@ -1258,7 +1292,67 @@ async fn data_round_a(
     Ok(active)
 }
 type PendingDelivery2 = ([u8; 16], Vec<Id>, Vec<Id>, window::RefPermit2, Instant);
-async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut data: Option<mpsc::Receiver<file_transfer::Stream>>) -> Result<()> {
+async fn next_data(
+    connection: &Connection,
+    data: &mut Option<mpsc::Receiver<file_transfer::Stream>>,
+) -> Result<file_transfer::Stream> {
+    match data {
+        Some(rx) => rx.recv().await.context("Data stream router closed"),
+        None => Ok(connection.accept_bi().await?),
+    }
+}
+
+// One outstanding reverse RPC. Only Deliver is permitted on this side.
+// A signed Complete proves acceptance of the exact batch, never readability.
+async fn serve_reverse(
+    handle: &Handle2,
+    connection: &Connection,
+    link: &Link2,
+    mut data: Option<mpsc::Receiver<file_transfer::Stream>>,
+) -> Result<()> {
+    let c = link.c;
+    loop {
+        let (mut send, mut receive) =
+            tokio::time::timeout_at(link.deadline.into(), next_data(connection, &mut data))
+                .await??;
+        let end = link.deadline.min(Instant::now() + Duration::from_secs(15));
+        tokio::time::timeout_at(end.into(), async {
+            send.set_priority(0)?;
+            let frame = transport::read(&mut receive).await?;
+            ensure!(
+                frame.body().kind() == wire::FrameKind::Deliver,
+                "Reverse Deliver only"
+            );
+            verify(handle, link, &frame).await?;
+            let request = frame.request();
+            let ids = take_delivery(handle, c, frame.body().value().clone()).await?;
+            let body = handle
+                .call(move |owner| owner.complete_body(c, request, &ids))
+                .await?;
+            let reply = sign(handle, link, wire::FrameKind::Complete, body, request).await?;
+            hooks::transport_barrier(c, wire::FrameKind::Complete, &[]).await?;
+            reply.check(connection)?;
+            write_data_prefix(connection, &mut send).await?;
+            transport::write(&mut send, &reply.frame).await
+        })
+        .await
+        .context("reverse delivery deadline")??;
+    }
+}
+
+struct ReverseWake {
+    ready: tokio::sync::watch::Receiver<u64>,
+    sent: u64,
+    wake: tokio::sync::watch::Sender<()>,
+}
+
+async fn serve_b(
+    handle: &Handle2,
+    connection: &Connection,
+    link: &Link2,
+    mut data: Option<mpsc::Receiver<file_transfer::Stream>>,
+    mut reverse: ReverseWake,
+) -> Result<()> {
     let _timing = timing::span(timing::Metric::ServerSession);
     let c = link.c;
     let mut pending: Option<PrefixPlan2> = None;
@@ -1270,17 +1364,38 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
         // Waiting for a first stream is idle. Once a stream or a multi-frame
         // transaction exists, retain the original whole-round time limit.
         let limit = Instant::now() + Duration::from_secs(15);
-        let parked = pending.is_none()
-            && pending_delivery.is_none() && pending_reaction_status.is_none();
-        let accept_until = if parked { link.deadline } else { limit.min(link.deadline) };
+        let parked =
+            pending.is_none() && pending_delivery.is_none() && pending_reaction_status.is_none();
+        let accept_until = if parked {
+            link.deadline
+        } else {
+            limit.min(link.deadline)
+        };
         let routed = data.is_some();
-        let (mut send, mut receive) = tokio::time::timeout_at(accept_until.into(), async {
-            if let Some(data) = &mut data {
-                data.recv().await.context("Data stream router closed")
-            } else {
-                Ok(connection.accept_bi().await?)
+        // Serialize both live selectors on one cursor. Never preempt an
+        // outstanding prefix/Complete/status exchange. The separate notifier
+        // can wait for credit without blocking incoming RPCs here.
+        let (mut send, mut receive) = tokio::select! {
+            biased;
+            res = tokio::time::timeout_at(accept_until.into(), next_data(connection, &mut data)) => {
+                res.context("data stream deadline")??
             }
-        }).await.context("data stream deadline")??;
+            changed = reverse.ready.changed(), if parked => {
+                changed.context("Owner stopped")?;
+                let version = *reverse.ready.borrow_and_update();
+                if version != reverse.sent {
+                    reverse.sent = version;
+                    let end = link.deadline.min(Instant::now() + Duration::from_secs(15));
+                    tokio::time::timeout_at(end.into(),
+                        push_live(handle, connection, link, &mut live_cursor))
+                        .await.context("reverse push deadline")??;
+                }
+                // Also wake the ordinary round for repair, retained suffixes
+                // and receipts. Coalescing never advances a durable cursor.
+                reverse.wake.send_replace(());
+                continue;
+            }
+        };
         let end = if parked { Instant::now() + Duration::from_secs(15) } else { limit };
         tokio::time::timeout_at(end.min(link.deadline).into(), async {
             send.set_priority(0)?;
@@ -1667,7 +1782,10 @@ pub(super) fn start_transport(
                             let _peer=handle.resources.peer(peer)?;
                             drop(handshake);drop(handshake_count);
                             let ready = handle.direct_text_ready[context_index(c)].subscribe();
-                            let signal = link_events::listen(&connection, &link, ready).await?;
+                            let sent = *ready.borrow();
+                            let (wake, events) = tokio::sync::watch::channel(());
+                            let reverse = ReverseWake { ready, sent, wake };
+                            let signal = link_events::listen(&connection, &link, events).await?;
                             let notify = link_events::notify(&handle, &connection, &link, signal);
                             let session = async {
                             if group_transfer::supports_files(&connection) {
@@ -1681,13 +1799,13 @@ pub(super) fn start_transport(
                                         .inspect_err(|error| timing::link_branch_error(&link, 2, error))
                                 };
                                 let data = async {
-                                    serve_b(&handle,&connection,&link,Some(rx)).await
+                                    serve_b(&handle,&connection,&link,Some(rx),reverse).await
                                         .inspect_err(|error| timing::link_branch_error(&link, 3, error))
                                 };
                                 let rooms = group_transfer::run(&handle, &connection, &link, true);
                                 tokio::try_join!(route, pull, data, rooms).map(|_| ())
                             } else {
-                                serve_b(&handle,&connection,&link,None).await
+                                serve_b(&handle,&connection,&link,None,reverse).await
                             }
                             };
                             tokio::try_join!(notify, session).map(|_| ())
@@ -1847,11 +1965,17 @@ async fn outbound_with_handshake(
             let data = async {
                 let mut cursor = 1;
                 let mut text_ready = handle.direct_text_ready[context_index(c)].subscribe();
+                let mut full_round = true;
                 loop {
                     // A turn checks current authority and retained debt. This
                     // hint only skips the next sleep after a local commit.
                     text_ready.borrow_and_update();
-                    let active = data_round_a(handle, &connection, &link, &mut cursor, &text_ready).await?;
+                    let active = data_round_a(
+                        handle, &connection, &link, &mut cursor, full_round, &text_ready,
+                    ).await?;
+                    // Initial admission and every unfinished exchange owe Head.
+                    // Only a new wake from a fully parked session may defer it.
+                    full_round = active;
                     link_events::next_turn(&mut signal, &mut text_ready, &link, active).await?;
                 }
                 #[allow(unreachable_code)]
@@ -1895,16 +2019,18 @@ async fn outbound_with_handshake(
                     tokio::try_join!(pull, rooms)?;
                     Ok::<_, anyhow::Error>(())
                 };
+                let (tx, rx) = mpsc::channel(2);
+                let reverse = serve_reverse(handle, &connection, &link, Some(rx));
                 let route = async {
-                    file_transfer::route(handle, &connection, &link, None).await
+                    file_transfer::route(handle, &connection, &link, Some(tx)).await
                         .inspect_err(|error| timing::link_branch_error(&link, 8, error))
                 };
                 let data_status = async {
                     data.await.inspect_err(|error| timing::link_branch_error(&link, 9, error))
                 };
-                tokio::try_join!(route, auxiliary, data_status)?;
+                tokio::try_join!(route, auxiliary, data_status, reverse)?;
             } else {
-                data.await?;
+                tokio::try_join!(data, serve_reverse(handle, &connection, &link, None))?;
             }
             Ok(())
         }

@@ -123,6 +123,31 @@ impl RuntimeOperation {
             }
             Self::Ready { raw, .. } if raw.len() > 1024 => return Err(Error::Bound("Ready")),
             Self::Queue { text, .. } if text.len() > 4096 => return Err(Error::Bound("Text")),
+            Self::ReceiveText {
+                rows,
+                native,
+                context,
+                ..
+            } => {
+                let [r] = rows.as_slice() else {
+                    return Err(Error::Bound("single live text"));
+                };
+                row(r)?;
+                native.check_bound()?;
+                let e = read_event2(&r.source)?;
+                if scoped_context_index(*context).is_none()
+                    || e.kind != 3
+                    || e.n == 0
+                    || e.author != r.readable_author_ref
+                    || r.receiver_receipt.is_none()
+                    || r.attachment.is_some()
+                    || r.revision.is_some()
+                    || r.reply.is_some()
+                    || r.reaction.is_some()
+                {
+                    return Err(Error::Conflict);
+                }
+            }
             Self::Materialize { rows, native, .. } | Self::Drain { rows, native, .. } => {
                 if rows.is_empty() || rows.len() > 4 {
                     return Err(Error::Bound("runtime native batch"));
@@ -186,6 +211,7 @@ impl RuntimeOperation {
             | Self::Materialize { context, fence, .. }
             | Self::AcceptPending { context, fence, .. }
             | Self::Drain { context, fence, .. }
+            | Self::ReceiveText { context, fence, .. }
             | Self::Acknowledge { context, fence, .. }
             | Self::Repair { context, fence, .. }
             | Self::AckProgress { context, fence, .. }
@@ -396,6 +422,7 @@ impl<
                 | RuntimeOperation::RetireReply { .. } | RuntimeOperation::QueueReaction { .. } | RuntimeOperation::RetireReaction { .. }
                 | RuntimeOperation::RetireRevision { .. } | RuntimeOperation::Materialize { .. }
                 | RuntimeOperation::AcceptPending { .. } | RuntimeOperation::Drain { .. }
+                | RuntimeOperation::ReceiveText { .. }
                 | RuntimeOperation::RenewConsent { .. })
                 && (self.scoped_advance_pending(c)? || self.root.direct_recovery_frozen(c))
             {
@@ -466,6 +493,26 @@ impl<
             } => {
                 self.runtime_retry_native(*c, rows, native)?;
                 self.rt_native_link(*c)?;
+            }
+            RuntimeOperation::ReceiveText {
+                context,
+                rows,
+                native,
+                ..
+            } => {
+                self.runtime_retry_native(*context, rows, native)?;
+                self.rt_native_link(*context)?;
+                let e = read_event2(&rows[0].source)?;
+                let admission = self
+                    .get(Key::hash(*context, Namespace::Admission, e.id)?)?
+                    .ok_or(Error::Integrity("missing live admission"))?;
+                if admission.len() != 65
+                    || admission[0] != 5
+                    || admission[1..33] != e.author
+                    || admission[33..] != e.author
+                {
+                    return Err(Error::Integrity("live admission correspondence"));
+                }
             }
             RuntimeOperation::AcceptPending {
                 context,
@@ -777,6 +824,7 @@ impl<
             _ => None,
         };
         let sending = matches!(&op, RuntimeOperation::Materialize { .. });
+        let live_text = matches!(&op, RuntimeOperation::ReceiveText { .. });
         match op {
             RuntimeOperation::RenewConsent {
                 expected_ref, raw, ..
@@ -1093,7 +1141,8 @@ impl<
                 self.runtime_queue_body(c, h.role, intent.request, HistoryBody::ReplyRevision(revision))?;
             }
             RuntimeOperation::Materialize { rows, native, .. }
-            | RuntimeOperation::Drain { rows, native, .. } => {
+            | RuntimeOperation::Drain { rows, native, .. }
+            | RuntimeOperation::ReceiveText { rows, native, .. } => {
                 Self::rt_active(&h)?;
                 let role = read_event2(&rows[0].source)?.role;
                 if role != if sending { h.role } else { 1 - h.role } {
@@ -1106,6 +1155,30 @@ impl<
                     }
                     if !sending {
                         self.check_retained_legacy_event(c, h.role, &e)?;
+                    }
+                    if live_text {
+                        // Do not skip credit reservation, evidence capture, or the
+                        // ordinary TextBatch checks. The staged ticket is consumed
+                        // below, before any dirty page is published.
+                        if self.root.ledger(c)?.pending_status() != (0, false) {
+                            return Err(Error::Conflict);
+                        }
+                        let auth = row
+                            .auth
+                            .iter()
+                            .filter(|a| a.id == e.author)
+                            .cloned()
+                            .collect();
+                        self.history2_apply(
+                            c,
+                            HistoryProtocol2Operation::AcceptPending {
+                                source: row.source.clone(),
+                                head: false,
+                                grant: None,
+                                admission_author_ref: e.author,
+                                auth,
+                            },
+                        )?;
                     }
                     if e.role == h.role {
                         if e.sequence != p.next_author_sequence {

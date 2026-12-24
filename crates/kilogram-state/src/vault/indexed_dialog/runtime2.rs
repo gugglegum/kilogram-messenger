@@ -393,6 +393,14 @@ pub enum RuntimeOperation {
     QueueReplyRevision { context: u8, fence: RuntimeFence, revision: HistoryRevision },
     QueueReaction { context: u8, fence: RuntimeFence, request: [u8; 16], intent: kilogram_protocol::reactions_v1::Intent },
     RetireReaction { context: u8, fence: RuntimeFence, request: [u8; 16], sequence: u64 },
+    /// A single in-order live text. Appended to keep existing commit encodings.
+    /// Both admission and native advancement belong to the same transaction.
+    ReceiveText {
+        context: u8,
+        fence: RuntimeFence,
+        rows: Vec<HistoryReadable2>,
+        native: HistoryNativeTransition,
+    },
 }
 
 /// Owns the exclusive profile lock; never exposes a writable component vault.

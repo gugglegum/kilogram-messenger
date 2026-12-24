@@ -31,6 +31,11 @@ impl TrialView2 {
         }
     }
 }
+enum Incoming2 {
+    Pending(u64, db::PendingView),
+    Live(wire::VerifiedEvent2, wire::RootVerifiedCredential),
+}
+
 impl Owner2 {
     #[cfg(test)]
     pub(super) fn trial_pagination_retractions(
@@ -298,11 +303,26 @@ impl Owner2 {
         chosen: &db::RuntimeSelection,
         verified: &wire::VerifiedEvent2,
     ) -> Result<(db::HistoryBody, Option<reactions::Body>)> {
+        self.receive_if_ready(c, s, private, selected, chosen, verified)?
+            .context("NeedParent")
+    }
+
+    fn receive_if_ready(
+        &mut self,
+        c: u8,
+        s: &db::RuntimeSnapshot,
+        private: &mut Native2,
+        selected: &wire::StaticSelection2,
+        chosen: &db::RuntimeSelection,
+        verified: &wire::VerifiedEvent2,
+    ) -> Result<Option<(db::HistoryBody, Option<reactions::Body>)>> {
         let _timing = timing::span(timing::Metric::TrialReceive);
         let event = verified.event();
         let meta = event.meta();
         for parent in &event.core().parents {
-            ensure!(self.trial_parent(c, *parent)?, "NeedParent");
+            if !self.trial_parent(c, *parent)? {
+                return Ok(None);
+            }
         }
         let seen = self.seen(c, &meta)?;
         let step = private.guard()?.preflight_receive(
@@ -393,7 +413,7 @@ impl Owner2 {
         };
         private.guard_mut()?.apply(step, &meta, event.id(), seen)?;
         self.record_trial(event, seen)?;
-        Ok((body, reaction))
+        Ok(Some((body, reaction)))
     }
     pub fn queue(
         &mut self,
@@ -581,7 +601,9 @@ impl Owner2 {
             )?;
             self.cache_native(c, hash, trial)?;
             // All durable originals and control events need a turn on either role.
-            self.direct_text_ready[context_index(c)].send_replace(());
+            // Only materialization advances the outbound counter. Receipt wakes
+            // on the same watch must not erase a concurrent outbound hint.
+            self.direct_text_ready[context_index(c)].send_modify(|n| *n = n.wrapping_add(1));
             self.stats.materialized += count as u64;
             Ok(true)
         })();
@@ -635,6 +657,27 @@ impl Owner2 {
         supplied: &BTreeMap<Id, Vec<u8>>,
         head: bool,
         grant: Option<Id>,
+    ) -> Result<Id> {
+        self.accept_event(c, raw, supplied, head, grant, false)
+    }
+
+    pub(super) fn ingest_live_text(
+        &mut self,
+        c: u8,
+        raw: Vec<u8>,
+        supplied: &BTreeMap<Id, Vec<u8>>,
+    ) -> Result<Id> {
+        self.accept_event(c, raw, supplied, false, None, true)
+    }
+
+    fn accept_event(
+        &mut self,
+        c: u8,
+        raw: Vec<u8>,
+        supplied: &BTreeMap<Id, Vec<u8>>,
+        head: bool,
+        grant: Option<Id>,
+        single_live: bool,
     ) -> Result<Id> {
         let _timing = timing::span(timing::Metric::IngestOperation);
         let (s, current) = self.require(c, true)?;
@@ -698,6 +741,27 @@ impl Owner2 {
                 "Invalid attachment payload");
         }
         let peer = &current.peers[usize::from(1 - s.head.role)];
+        // This path is only for a single ordinary live text. Do not combine
+        // repair, a backlog, a changed signing grant, or a suspended drain.
+        if single_live
+            && event.core().kind == 3
+            && db::scoped_context_index(c).is_some()
+            && original.reference() == peer.reference()
+            && self.repository.pending_status(c)? == (0, false)
+        {
+            let schedule = hooks::load()?;
+            if !(schedule.applies(c) && schedule.suspend_drain)
+                && self.receive_rows(
+                    c,
+                    &s,
+                    &current,
+                    &selected,
+                    Incoming2::Live(verified, original.clone()),
+                )?
+            {
+                return Ok(event.id());
+            }
+        }
         self.commit(
             &s,
             db::RuntimeOperation::AcceptPending {
@@ -750,13 +814,31 @@ impl Owner2 {
         let Some((first, pending)) = self.repository.next_pending(c)? else {
             return Ok(false);
         };
-        let mut first_pending = Some(pending);
-        let mut private = self.native(c, &s)?;
+        let selected = self.selected(&s)?;
+        self.receive_rows(c, &s, &current, &selected, Incoming2::Pending(first, pending))
+    }
+
+    fn receive_rows(
+        &mut self,
+        c: u8,
+        s: &db::RuntimeSnapshot,
+        current: &policy::Current2,
+        selected: &wire::StaticSelection2,
+        incoming: Incoming2,
+    ) -> Result<bool> {
+        let (first, live) = match &incoming {
+            Incoming2::Pending(n, _) => (*n, false),
+            Incoming2::Live(event, _) => (event.event().core().n, true),
+        };
+        let mut first_item = Some(incoming);
+        let mut private = self.native(c, s)?;
+        if live && private.guard()?.peer().next != first {
+            return Ok(false);
+        }
         ensure!(
             private.guard()?.peer().next == first,
             "Native/readable frontier mismatch"
         );
-        let selected = self.selected(&s)?;
         ensure!(self.trial_view.is_none(), "nested native batch");
         self.trial_view = Some(TrialView2::new(c));
         let result = (|| -> Result<bool> {
@@ -764,37 +846,40 @@ impl Owner2 {
             let peer = &current.peers[usize::from(1 - s.head.role)];
             let mut rows = Vec::with_capacity(4);
             let mut events = Vec::with_capacity(4);
-            for offset in 0..4 {
+            let limit = if live { 1 } else { 4 };
+            for offset in 0..limit {
                 let n = first.checked_add(offset).context("pending ordinal")?;
-                let pending = if let Some(row) = first_pending.take() {
-                    row
+                let item = if let Some(item) = first_item.take() {
+                    item
                 } else if let Some(row) = self.repository.pending(c, n)? {
-                    row
+                    Incoming2::Pending(n, row)
                 } else {
                     break;
                 };
-                let event = wire::ParsedEvent2::parse(&pending.body)?;
-                let original = self.credential(c, event.core().author_auth, &BTreeMap::new(), &current)?;
-                let verified = event.clone().verify(&selected, &original)?;
-                let mut missing = false;
-                for id in &event.core().parents {
-                    if !self.trial_parent(c, *id)? {
-                        missing = true;
-                        break;
+                let (verified, original) = match item {
+                    Incoming2::Live(event, credential) => (event, credential),
+                    Incoming2::Pending(_, row) => {
+                        let event = wire::ParsedEvent2::parse(&row.body)?;
+                        let credential = self.credential(
+                            c,
+                            event.core().author_auth,
+                            &BTreeMap::new(),
+                            current,
+                        )?;
+                        (event.verify(selected, &credential)?, credential)
                     }
-                }
-                if missing {
-                    break;
-                }
-                let (body, reaction) = match self.trial_receive(
+                };
+                let event = verified.event();
+                let (body, reaction) = match self.receive_if_ready(
                     c,
-                    &s,
+                    s,
                     &mut private,
-                    &selected,
+                    selected,
                     &s.selection,
                     &verified,
                 ) {
-                    Ok(body) => body,
+                    Ok(Some(body)) => body,
+                    Ok(None) => break,
                     Err(error) => {
                         if error.downcast_ref::<db::Error>().is_none()
                             && !matches!(
@@ -804,9 +889,9 @@ impl Owner2 {
                         {
                             self.block(
                                 c,
-                                &s,
+                                s,
                                 "invalid signed pending",
-                                vec![pending.body.clone(), original.raw().to_vec()],
+                                vec![event.raw().to_vec(), original.raw().to_vec()],
                             )?;
                         }
                         return Err(error);
@@ -828,16 +913,19 @@ impl Owner2 {
                     },
                     self.context_device(c)?,
                 )?;
-                receipt.clone().verify(&verified, &selected, own)?;
+                receipt.clone().verify(&verified, selected, own)?;
                 let (text, attachment, revision, reply) = match body {
                     db::HistoryBody::Reaction(_) => (String::new(), None, None, None),
                     db::HistoryBody::Text(text) => (text, None, None, None),
                     db::HistoryBody::File(file) => (String::new(), Some(file), None, None),
-                    db::HistoryBody::Revision(revision) | db::HistoryBody::ReplyRevision(revision) => (String::new(), None, Some(revision), None),
+                    db::HistoryBody::Revision(revision)
+                    | db::HistoryBody::ReplyRevision(revision) => {
+                        (String::new(), None, Some(revision), None)
+                    }
                     db::HistoryBody::Reply(reply) => (String::new(), None, None, Some(reply)),
                 };
                 rows.push(db::HistoryReadable2 {
-                    source: pending.body,
+                    source: event.raw().to_vec(),
                     text,
                     auth: auth(&[own, peer]),
                     readable_author_ref: peer.reference(),
@@ -847,7 +935,7 @@ impl Owner2 {
                     reply,
                     reaction,
                 });
-                events.push((event, private.guard()?.clone()));
+                events.push((event.clone(), private.guard()?.clone()));
             }
             if rows.is_empty() {
                 return Ok(false);
@@ -861,27 +949,34 @@ impl Owner2 {
             let after = private.seal(&s.profile, &target, self.context_encryption(c)?)?;
             self.stats.max_native_bytes = self.stats.max_native_bytes.max(after.len());
             let hash = wire::hash(b"", &after);
-            self.commit(
-                &s,
+            let native = db::HistoryNativeTransition {
+                before_hash: s.head.native_hash,
+                after_blob: after,
+                frame_ids: events.iter().map(|(event, _)| event.id()).collect(),
+            };
+            let fence = s.fence(now()?);
+            let operation = if live {
+                db::RuntimeOperation::ReceiveText {
+                    context: c,
+                    fence,
+                    rows,
+                    native,
+                }
+            } else {
                 db::RuntimeOperation::Drain {
                     context: c,
-                    fence: s.fence(now()?),
+                    fence,
                     rows,
-                    native: db::HistoryNativeTransition {
-                        before_hash: s.head.native_hash,
-                        after_blob: after,
-                        frame_ids: events.iter().map(|(event, _)| event.id()).collect(),
-                    },
-                },
-                Purpose2::Peer,
-                (0, count as u64),
-            )?;
+                    native,
+                }
+            };
+            self.commit(s, operation, Purpose2::Peer, (0, count as u64))?;
             self.cache_native(c, hash, private)?;
             #[cfg(all(test, feature = "verification-scoped-fixture"))]
             db::direct_probe::readable();
             // The matching durable receipts can become ready after the peer's
             // last data round. Publish only to this context.
-            self.direct_text_ready[context_index(c)].send_replace(());
+            self.direct_text_ready[context_index(c)].send_modify(|_| {});
             for (event, guard) in events {
                 eprintln!(
                     "od2_readable_commit context={c} role={} n={} g={} index={} id={} own_g={} own_index={} own_first={} rotate_due={}",

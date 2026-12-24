@@ -290,7 +290,7 @@ pub struct Owner2 {
     pub(super) window: Arc<window::RefWindow2>,
     pub(super) resources: Arc<resources::Resources2>,
     pub(super) transport_changes: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
-    pub(super) direct_text_ready: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
+    pub(super) direct_text_ready: [tokio::sync::watch::Sender<u64>; MAX_CONTEXTS],
     pub(super) catalogue_changes:tokio::sync::watch::Sender<()>,
     pub(super) account_network_requested:bool,
     pub(super) account_network_waiting:bool,
@@ -482,7 +482,7 @@ impl Owner2 {
                 resources::Resources2::default()
             }),
             transport_changes: std::array::from_fn(|_| tokio::sync::watch::channel(()).0),
-            direct_text_ready: std::array::from_fn(|_| tokio::sync::watch::channel(()).0),
+            direct_text_ready: std::array::from_fn(|_| tokio::sync::watch::channel(0).0),
             catalogue_changes:tokio::sync::watch::channel(()).0,
             account_network_requested:false,
             files: None,
@@ -871,7 +871,8 @@ impl Owner2 {
             db::RuntimeOperation::Queue { .. } | db::RuntimeOperation::AcceptPending { .. }
             | db::RuntimeOperation::PeerHead { .. } | db::RuntimeOperation::AckProgress { .. }
             | db::RuntimeOperation::Acknowledge { .. } | db::RuntimeOperation::Repair { .. }
-            | db::RuntimeOperation::Materialize { .. } | db::RuntimeOperation::Drain { .. });
+            | db::RuntimeOperation::Materialize { .. } | db::RuntimeOperation::Drain { .. }
+            | db::RuntimeOperation::ReceiveText { .. });
         let name = match &op {
             db::RuntimeOperation::InstallContext { .. } => "InstallContext",
             db::RuntimeOperation::PinAuthority { .. } => "PinAuthority",
@@ -895,6 +896,7 @@ impl Owner2 {
             db::RuntimeOperation::Materialize { .. } => "Materialize",
             db::RuntimeOperation::AcceptPending { .. } => "AcceptPending",
             db::RuntimeOperation::Drain { .. } => "Drain",
+            db::RuntimeOperation::ReceiveText { .. } => "ReceiveText",
             db::RuntimeOperation::Acknowledge { .. } => "Acknowledge",
             db::RuntimeOperation::Repair { .. } => "Repair",
             db::RuntimeOperation::AckProgress { .. } => "AckProgress",

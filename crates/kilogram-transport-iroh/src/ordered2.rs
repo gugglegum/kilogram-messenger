@@ -350,7 +350,9 @@ pub async fn bind_account_revisions(config: &FreshRoute2, files: bool, group_fil
 }
 // Current endpoints require the wake lane and the phased room turn.
 // Indexed-dialog migration and recovery have their own protocols.
-const EVENTS: &[u8] = b"kg-events/2/";
+// Both sides can initiate a bounded Deliver RPC after admission. Older
+// event routers allowed data streams from the dialing side only.
+const EVENTS: &[u8] = b"kg-events/3/";
 
 pub fn event_alpn(protocol: &[u8]) -> Vec<u8> {
     [EVENTS, protocol].concat()
