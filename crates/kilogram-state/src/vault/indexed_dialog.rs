@@ -165,6 +165,7 @@ struct CryptoKeys {
     cursor: Zeroizing<Id>,
     // Shared only by Work snapshots of this open Vault. Contains no stage bytes.
     checked_direct_stage: std::sync::Mutex<Option<(Id, Id)>>,
+    checked_history_auth: history::protocol2::CheckedHistoryAuth,
 }
 #[derive(Clone)]
 struct Crypto {
@@ -195,6 +196,7 @@ impl Crypto {
                 lookup: Zeroizing::new(blake3::derive_key("kilogram a3 v5 lookup", master)),
                 cursor: Zeroizing::new(blake3::derive_key("kilogram a3 v5 cursor", master)),
                 checked_direct_stage: std::sync::Mutex::new(None),
+                checked_history_auth: Default::default(),
             }),
             incarnation,
             contexts,

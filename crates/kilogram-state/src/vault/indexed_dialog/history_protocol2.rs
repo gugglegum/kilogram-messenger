@@ -252,6 +252,35 @@ fn receipt_raw(value: &[u8]) -> Result<&[u8]> {
     }
     Ok(&value[1..])
 }
+// Only the pure bundle parser is memoized. Retain up to 16 digest/certificate
+// pairs for this open Vault, never the bytes or any mutable admission decision.
+#[derive(Default)]
+pub(in crate::vault::indexed_dialog) struct CheckedHistoryAuth {
+    entries: std::sync::Mutex<[Option<(Id, Id)>; 16]>,
+}
+
+impl CheckedHistoryAuth {
+    fn check(&self, bytes: &[u8], id: Id, cert: Id) -> Result<()> {
+        let key = Some((id, cert));
+        if self.entries.lock().is_ok_and(|entries| entries.contains(&key)) {
+            // Always authenticate the bytes actually read, even for a known reference.
+            if hash_parts(b"", &[bytes]) != id {
+                return Err(Error::Integrity("auth hash/certificate/role"));
+            }
+            return Ok(());
+        }
+        let fields = read_auth_bundle(bytes)?;
+        if fields.id != id || fields.cert != cert {
+            return Err(Error::Integrity("auth hash/certificate/role"));
+        }
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.rotate_right(1);
+            entries[0] = key;
+        }
+        Ok(())
+    }
+}
+
 fn inputs(xs: &[HistoryAuth]) -> Result<BTreeMap<Id, Vec<u8>>> {
     let mut map = BTreeMap::new();
     let mut prev = None;
@@ -788,10 +817,7 @@ impl<
             .cloned()
             .or(stored)
             .ok_or(Error::Integrity("MissingReferencedAuth"))?;
-        let f = read_auth_bundle(&bytes)?;
-        if f.id != id || f.cert != cert {
-            return Err(Error::Integrity("auth hash/certificate/role"));
-        }
+        self.crypto.checked_history_auth.check(&bytes, id, cert)?;
         Ok(HistoryAuth { id, bytes })
     }
     fn check_scope(&self, e: &EventFields, b: &StoredBinding, p: &FreshFields) -> Result<()> {

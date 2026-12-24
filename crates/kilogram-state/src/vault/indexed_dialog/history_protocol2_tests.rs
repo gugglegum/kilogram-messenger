@@ -18,6 +18,38 @@ fn optional(id: Option<Id>) -> J {
     id.map_or(J::Null, |id| json!(hex(&id)))
 }
 #[test]
+fn history_bundle_memo_requires_exact_bytes_and_certificate() -> TestResult {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../kilogram-protocol/tests/data/s3-differential.json"
+    );
+    let vectors: Vec<J> = serde_json::from_slice(&std::fs::read(path)?)?;
+    let bundle = |name: &str| -> TestResult<Vec<u8>> {
+        let v = vectors.iter().find(|v| v["name"] == name).ok_or("vector")?;
+        unhex(v["raw"].as_str().ok_or("raw")?)
+    };
+    let original = bundle("D04-O")?;
+    let other = bundle("D04-A")?;
+    let a = read_auth_bundle(&original)?;
+    let b = read_auth_bundle(&other)?;
+    assert_eq!(a.cert, b.cert);
+    assert_ne!(a.id, b.id);
+    let memo = CheckedHistoryAuth::default();
+    memo.check(&original, a.id, a.cert)?;
+    memo.check(&original, a.id, a.cert)?;
+    assert!(memo.check(&other, a.id, a.cert).is_err());
+    assert!(memo.check(&original, a.id, read_auth_bundle(&bundle("D04-R")?)?.cert).is_err());
+    let malformed = bundle("D09-overlong")?;
+    let bad_id = hash_parts(b"", &[&malformed]);
+    for _ in 0..2 {
+        assert!(memo.check(&malformed, bad_id, a.cert).is_err());
+    }
+    memo.check(&other, b.id, b.cert)?;
+    memo.check(&original, a.id, a.cert)?;
+    Ok(())
+}
+
+#[test]
 fn a3_s3_differential_37_state_reader() -> TestResult {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),

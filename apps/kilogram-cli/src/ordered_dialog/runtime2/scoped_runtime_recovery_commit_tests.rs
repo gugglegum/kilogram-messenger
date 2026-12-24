@@ -233,8 +233,10 @@ async fn run(actors: &mut Accounts, slots: &[Vec<u8>], case: RecoveryCase) -> Re
     progress::on_commit(sender, 30, async || {
         sender
             .call(move |owner| {
-                Ok(owner.repository.request_delivery(c, original)? == Some(2)
-                    && owner.repository.counts(c)?.debt == 0)
+                let counts = owner.repository.counts(c)?;
+                Ok(counts.queued == 0
+                    && counts.debt == 0
+                    && owner.repository.request_delivery(c, original)? == Some(2))
             })
             .await
     })
@@ -335,6 +337,12 @@ async fn run(actors: &mut Accounts, slots: &[Vec<u8>], case: RecoveryCase) -> Re
             wall,
         )?,
     ];
+    if case == RecoveryCase::ExactCommit {
+        // Drain the obsolete pair before long, serialized cutover fixture jobs
+        // can strand an ordinary reconnect in the same Owner queue.
+        start_recovery_only_streams(actors, node_for_role).await?;
+        println!("RECOVERY_COMMIT_BOUNDARY drained_ordinary_listeners=2 new_endpoints=2 ordinary_owner_retained=true");
+    }
     let mut prepared = Vec::new();
     for (index, row) in ready_pairs.into_iter().enumerate() {
         let node = node_for_role[index];
@@ -894,8 +902,10 @@ async fn successor_ordinary_messages(actors: &Accounts, nodes: [usize; 2], slots
         actors.handles[node].call(move |owner| owner.queue(c, request, body.into())).await?;
         progress::on_commit(&actors.handles[node], 30, async || {
             actors.handles[node].call(move |owner| {
-                Ok(owner.repository.request_delivery(c, request)? == Some(2)
-                    && owner.repository.counts(c)?.debt == 0)
+                let counts = owner.repository.counts(c)?;
+                Ok(counts.queued == 0
+                    && counts.debt == 0
+                    && owner.repository.request_delivery(c, request)? == Some(2))
             }).await
         }).await.context("exact recovered sender acknowledgement")?;
         let event = actors.handles[node].call(move |owner| {
@@ -1320,7 +1330,8 @@ async fn prove_mutual_refusal(
     let (second_scope, second_slot, _) = &prepared[1];
     let (second_scope, second_slot) = (*second_scope, *second_slot);
     let contexts = [lanes[nodes[0]][0], lanes[nodes[1]][0]];
-    start_refusal_only_streams(actors, nodes).await?;
+    start_recovery_only_streams(actors, nodes).await?;
+    println!("RECOVERY_REFUSAL_BOUNDARY drained_ordinary_listeners=2 new_endpoints=2 ordinary_owner_retained=true");
 
     let first_refusal = actors.handles[nodes[0]].call(move |owner| {
         let settings = owner.repository.recovery_settings()?.generation;
@@ -1402,10 +1413,10 @@ async fn prove_mutual_refusal(
     Ok(())
 }
 
-// Isolate the exact refusal exchange from ordinary fixture traffic. These
+// Isolate the exact recovery exchange from ordinary fixture traffic. These
 // remain production listeners and both Accounts retain their original Owner
 // and Vault. The scope of this test is authenticated readback, not discovery.
-async fn start_refusal_only_streams(actors: &mut Accounts, nodes: [usize; 2]) -> Result<()> {
+async fn start_recovery_only_streams(actors: &mut Accounts, nodes: [usize; 2]) -> Result<()> {
     for node in nodes {
         actors.stops[node].send_replace(true);
     }
@@ -1429,7 +1440,6 @@ async fn start_refusal_only_streams(actors: &mut Accounts, nodes: [usize; 2]) ->
     for node in nodes {
         super::super::room_preparation::move_to_fresh_endpoint(actors, node, &route).await?;
     }
-    println!("RECOVERY_REFUSAL_BOUNDARY drained_ordinary_listeners=2 new_endpoints=2 ordinary_owner_retained=true");
     Ok(())
 }
 
