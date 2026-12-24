@@ -30,7 +30,15 @@ pub(super) fn selection_for_spec(
     chosen: &db::RuntimeSelection,
     sid: Option<String>,
 ) -> Result<wire::StaticSelection2> {
-    let peers = pair_credentials(chosen)?;
+    selection_with_peers(spec, chosen, sid, pair_credentials(chosen)?)
+}
+
+fn selection_with_peers(
+    spec: &db::RuntimeContextSpec,
+    chosen: &db::RuntimeSelection,
+    sid: Option<String>,
+    peers: [wire::RootVerifiedCredential; 2],
+) -> Result<wire::StaticSelection2> {
     ensure!(
         peers.iter().map(|c| c.cert_ref()).collect::<Vec<_>>() == spec.certs,
         "selected certificate pins"
@@ -129,24 +137,14 @@ impl Owner2 {
             peers.iter().map(|p| p.cert_ref()).collect::<Vec<_>>() == s.spec.certs,
             "historical pair certificate pins"
         );
-        let consent = wire::ParsedConsent2::parse(&s.selection.selected_consent)?;
-        let (t, _) = wire::verify_initial_pair2(
-            s.head.context,
-            &consent,
-            &s.selection.initial_pair,
-            &peers,
-            &s.spec.membership,
-        )?;
         let offer = wire::ParsedControl2::parse(&s.selection.offer)?;
         offer.require_kind(1)?;
-        offer.verify(peers[0].certificate().device_id())?;
         let body = offer.body().fields(8)?;
         ensure!(
             s.head.offer == Some(offer.id())
                 && body[0].fixed::<32>()? == s.head.context
                 && body[1].fixed::<32>()? == s.spec.certs[0]
-                && body[2].fixed::<32>()? == s.spec.certs[1]
-                && body[3].fixed::<32>()? == t,
+                && body[2].fixed::<32>()? == s.spec.certs[1],
             "restored Offer scope"
         );
         if s.head.phase == 1 {
@@ -154,13 +152,36 @@ impl Owner2 {
                 s.selection.grant.is_empty() && s.selection.proof.is_empty(),
                 "OfferedA controls"
             );
+            let consent = wire::ParsedConsent2::parse(&s.selection.selected_consent)?;
+            let (t, _) = wire::verify_initial_pair2(
+                s.head.context,
+                &consent,
+                &s.selection.initial_pair,
+                &peers,
+                &s.spec.membership,
+            )?;
+            offer.verify(peers[0].certificate().device_id())?;
+            ensure!(body[3].fixed::<32>()? == t, "restored Offer transcript");
             return Ok(());
         }
-        let selected = selection(s, &s.selection, s.head.sid.clone())?;
+        // Fresh proof verification already authenticates both controls,
+        // consent, initial transcript and membership. Require the exact bytes
+        // before relying on it, including on an in-process repository reopen.
         let parsed = wire::decode(&s.selection.proof, wire::MAX_PROOF)?;
+        let fields = parsed.fields(6)?;
         ensure!(
-            parsed.fields(6)?[3].bytes()? == s.selection.selected_consent
-                && s.head.dialog == Some(selected.d())
+            fields[2].fixed::<32>()? == s.head.context
+                && fields[3].bytes()? == s.selection.selected_consent
+                && fields[4].bytes()? == s.selection.offer
+                && fields[5].bytes()? == s.selection.grant,
+            "restored controls differ from selected proof"
+        );
+        let selected = match self.known_selection(s)? {
+            Some(selected) => selected,
+            None => selection_with_peers(&s.spec, &s.selection, s.head.sid.clone(), peers.clone())?,
+        };
+        ensure!(
+            s.head.dialog == Some(selected.d())
                 && s.head.epoch == Some(selected.e())
                 && s.head.mode_ref == Some(selected.proof().q())
                 && s.head.grant == Some(wire::ParsedControl2::parse(&s.selection.grant)?.id()),
@@ -169,12 +190,11 @@ impl Owner2 {
         if s.head.phase == 2 {
             return Ok(());
         }
-        let originals = pair_credentials(&s.selection)?;
         let mut genesis = [None, None];
         for role in 0..2 {
             if let Some(source) = self.repository.source(c, role as u8, 0)? {
                 let event = wire::ParsedEvent2::parse(&source.raw)?;
-                event.clone().verify(&selected, &originals[role])?;
+                event.clone().verify(&selected, &peers[role])?;
                 genesis[role] = Some(event.id());
             }
         }

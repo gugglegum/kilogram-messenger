@@ -159,6 +159,15 @@ fn enabled() -> bool {
         && *ENABLED
             .get_or_init(|| std::env::var("KILOGRAM_TEST_OD2_TIMINGS").is_ok_and(|s| s == "1"))
 }
+#[cfg(all(test, feature = "verification-scoped-fixture"))]
+pub(super) fn phase(name: &'static str, c: u8) {
+    static START: OnceLock<Instant> = OnceLock::new();
+    if enabled() {
+        let us = START.get_or_init(Instant::now).elapsed().as_micros();
+        eprintln!("od2_phase us={us} c={c} name={name}");
+    }
+}
+
 pub(super) fn instant() -> Option<Instant> {
     enabled().then(Instant::now)
 }

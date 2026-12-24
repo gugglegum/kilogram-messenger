@@ -138,7 +138,10 @@ impl Pair {
             owner.diagnostics = Arc::new(diagnostics::Counters::contacts(true));
             let endpoint =
                 transport::bind_account_revisions(&self.route, false, false, true, true).await?;
-            transport::enable_scoped_identity(&endpoint, false, false, true, true, false, false);
+            // Announce exactly the capabilities installed in this fixture.
+            let replies = owner.repository.replies_layout()?.upgrade.is_some();
+            let reactions = owner.repository.reactions_layout()?.upgrade.is_some();
+            transport::enable_scoped_identity(&endpoint, false, false, true, true, replies, reactions);
             actors.endpoints.push(endpoint);
         }
         // One primary lane suffices for both send directions and all file/room cases.

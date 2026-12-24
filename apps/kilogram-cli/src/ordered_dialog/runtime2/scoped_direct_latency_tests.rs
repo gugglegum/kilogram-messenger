@@ -111,6 +111,26 @@ async fn series(actors: &Accounts) -> Result<()> {
             hex(&event)
         );
     }
+    // Outside all timed intervals. A reusable static proof is not a
+    // grant for another directory entry, changed control, or expired consent.
+    for h in handles {
+        h.call(move |o| {
+            let mut s = o.snapshot(c)?;
+            ensure!(o.known_selection(&s)?.is_some());
+            ensure!(o.current(&s, u64::MAX).is_err());
+            let reference = s.context_ref.take().context("scoped directory pin")?;
+            ensure!(o.known_selection(&s)?.is_none());
+            s.context_ref = Some(reference);
+            s.spec.certs[0][0] ^= 1;
+            ensure!(o.known_selection(&s)?.is_none());
+            s.spec.certs[0][0] ^= 1;
+            s.selection.grant[0] ^= 1;
+            ensure!(o.known_selection(&s)?.is_none());
+            ensure!(o.restore_controls(c, &s).is_err());
+            Ok(())
+        })
+        .await?;
+    }
     Ok(())
 }
 

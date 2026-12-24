@@ -497,6 +497,8 @@ async fn admit_a(
     let (remote, route, pair, hint_deadline) =
         handle.call(move |owner| dial_peer(owner, c)).await?;
     let deadline = hint_deadline.map_or(deadline, |end| deadline.min(end));
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    timing::phase("Connect", c);
     handle.diagnostics.stage(c, DialStage::Connect);
     let (enable_files, fenced, enable_groups, enable_group_files, enable_channels, enable_revisions, revision_required, enable_replies, enable_reactions) = handle.call(move |owner| {
         let groups = owner.repository.groups_layout().is_ok_and(|layout| layout.upgrade.is_some());
@@ -783,7 +785,10 @@ async fn fresh_a(handle: &Handle2, connection: &Connection, link: &Link2) -> Res
         // Confirm that same epoch on the newly authenticated transport before
         // entering the data and receipt path.
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
-        eprintln!("ack_trace_resume_ready c={c}");
+        {
+            timing::phase("resume_ready", c);
+            eprintln!("ack_trace_resume_ready c={c}");
+        }
         exchange_ready_a(handle, connection, link).await?;
         return Ok(true);
     }
@@ -881,7 +886,10 @@ async fn exchange_ready_a(handle: &Handle2, connection: &Connection, link: &Link
     let raw = reply.body().value().fields(4)?[3].bytes()?.to_vec();
     handle.call(move |owner| owner.accept_ready(c, raw)).await?;
     #[cfg(all(test, feature = "verification-scoped-fixture"))]
-    eprintln!("ack_trace_ready_accepted c={c}");
+    {
+        timing::phase("ready_accepted", c);
+        eprintln!("ack_trace_ready_accepted c={c}");
+    }
     Ok(())
 }
 async fn take_prefix(
@@ -1833,6 +1841,8 @@ async fn outbound_with_handshake(
                 .inspect_err(|error| timing::link_branch_error(&link, 4, error));
             handle.diagnostics.fresh(c, fresh.is_ok());
             let resumed = fresh?;
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            timing::phase("Serving", c);
             handle.diagnostics.stage(c, DialStage::Serving);
             let data = async {
                 let mut cursor = 1;
@@ -1850,11 +1860,17 @@ async fn outbound_with_handshake(
             if group_transfer::supports_files(&connection) {
                 let negotiate = || async {
                     #[cfg(all(test, feature = "verification-scoped-fixture"))]
-                    eprintln!("ack_trace_negotiate_begin c={c}");
+                    {
+                        timing::phase("negotiate_begin", c);
+                        eprintln!("ack_trace_negotiate_begin c={c}");
+                    }
                     file_transfer::negotiate(handle, &connection, &link).await
                         .inspect_err(|error| timing::link_branch_error(&link, 7, error))?;
                     #[cfg(all(test, feature = "verification-scoped-fixture"))]
-                    eprintln!("ack_trace_negotiate_end c={c}");
+                    {
+                        timing::phase("negotiate_end", c);
+                        eprintln!("ack_trace_negotiate_end c={c}");
+                    }
                     Ok::<_, anyhow::Error>(())
                 };
                 let parallel_negotiation = resumed || group_transfer::supports_replies(&connection);

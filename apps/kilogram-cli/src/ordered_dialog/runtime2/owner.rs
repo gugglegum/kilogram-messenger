@@ -688,6 +688,8 @@ impl Owner2 {
         }
         let c = context_index(s.context_ordinal);
         let raw = postcard::to_allocvec(&(
+            s.context_ordinal,
+            s.context_ref,
             s.head.context,
             s.head.role,
             s.profile.policy_generation,
@@ -714,8 +716,31 @@ impl Owner2 {
     pub(super) fn selected(&mut self, s: &db::RuntimeSnapshot) -> Result<wire::StaticSelection2> {
         let _timing = timing::span(timing::Metric::Selected);
         let c = context_index(s.context_ordinal);
+        let key = Self::selection_key(s)?;
+        if self.selection_cache[c].as_ref().is_none_or(|(old, _)| *old != key) {
+            self.selection_cache[c] = Some((key, policy::selected(s)?));
+        }
+        Ok(self.selection_cache[c].as_ref().context("selected cache")?.1.clone())
+    }
+
+    // Restoration can reuse a previously checked static proof. On a miss
+    // it must still be possible to validate a historical (offline) pair.
+    pub(super) fn known_selection(&self, s: &db::RuntimeSnapshot) -> Result<Option<wire::StaticSelection2>> {
+        let key = Self::selection_key(s)?;
+        Ok(self.selection_cache[context_index(s.context_ordinal)]
+            .as_ref()
+            .filter(|(old, _)| *old == key)
+            .map(|(_, selection)| selection.clone()))
+    }
+
+    fn selection_key(s: &db::RuntimeSnapshot) -> Result<Id> {
         let raw = postcard::to_allocvec(&(
+            s.context_ordinal,
+            s.context_ref,
+            s.head.role,
+            &s.directory_peer,
             &s.selection,
+            &s.spec.certs,
             &s.spec.credentials,
             &s.spec.membership,
             s.head.context,
@@ -724,18 +749,7 @@ impl Owner2 {
             &s.head.sid,
             s.head.mode_ref,
         ))?;
-        let key = wire::hash(b"kg:od2:selected-crypto-cache\0", &raw);
-        if self.selection_cache[c]
-            .as_ref()
-            .is_none_or(|(old, _)| *old != key)
-        {
-            self.selection_cache[c] = Some((key, policy::selected(s)?));
-        }
-        Ok(self.selection_cache[c]
-            .as_ref()
-            .context("selected cache")?
-            .1
-            .clone())
+        Ok(wire::hash(b"kg:od2:selected-crypto-cache\0", &raw))
     }
     pub(super) fn commit(
         &mut self,
@@ -1098,6 +1112,8 @@ impl Owner2 {
         Ok(result?)
     }
     pub(super) fn recover(&mut self) -> Result<()> {
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        timing::phase("recover", 255);
         self.notifications = Default::default();
         self.search.invalidate();
         self.reply_preview = None;
@@ -1114,10 +1130,13 @@ impl Owner2 {
             }
         }
         self.native_cache.iter_mut().for_each(|slot| *slot = None);
-        self.current_cache.iter_mut().for_each(|slot| *slot = None);
-        self.selection_cache.iter_mut().for_each(|slot| *slot = None);
+        // Only public verification results can survive a repository reopen.
+        // current() always checks the live authority, clock and consent interval.
+        // Both keys bind the newly read directory, credentials and lane.
         self.credential_cache.clear();
         self.repository.reopen()?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        timing::phase("reopened", 255);
         if self.repository.is_contacts(){
             let material = self.repository.device_material()?;
             let certificate = kilogram_identity::DeviceCertificate::decode_and_verify(
@@ -1175,6 +1194,8 @@ impl Owner2 {
         }
         self.needs_reopen = false;
         self.stats.reopens += 1;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        timing::phase("recovered", 255);
         eprintln!(
             "od2_recovered generation={} same_directory_lock=true",
             self.repository.generation()
