@@ -155,6 +155,20 @@ pub struct ResultTicket {
     gate: Arc<Gate>,
 }
 
+impl ResultTicket {
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+}
+
+struct Completion(Arc<tokio::sync::Notify>);
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 impl Drop for ResultTicket {
     fn drop(&mut self) {
         self.gate.stop();
@@ -165,6 +179,7 @@ impl Drop for ResultTicket {
 /// A retired socket blocks a second actor until its address is released.
 #[derive(Default)]
 pub struct Discovery {
+    completed: Arc<tokio::sync::Notify>,
     generation: u64,
     active: Option<Running>,
     retired: Option<SocketAddrV4>,
@@ -253,6 +268,11 @@ impl Gate {
 }
 
 impl Discovery {
+    /// Coalesced wake only. poll() still enforces the generation, gate and deadline.
+    pub async fn completed(&self) {
+        self.completed.notified().await;
+    }
+
     pub fn start(&mut self, topology: &Topology, route: &FreshRoute2) -> Result<()> {
         topology.check_route(route)?;
         self.maintain();
@@ -371,7 +391,11 @@ impl Discovery {
         let gate = Arc::new(Gate(Mutex::new(true)));
         let job_gate = gate.clone();
         let deadline = Instant::now() + DISPLAY_DEADLINE;
+        let completed = self.completed.clone();
         active.tasks.spawn(async move {
+            // Publish the wake after the result (or sender drop) and permits.
+            let _completion = Completion(completed);
+            let sender = sender;
             // Both permits remain held even after the display deadline or
             // cancellation. Retrying early would leave work in the SDK actor.
             let (_request, _write) = (request, write);

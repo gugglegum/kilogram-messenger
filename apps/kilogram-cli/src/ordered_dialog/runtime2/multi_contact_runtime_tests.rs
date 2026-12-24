@@ -362,7 +362,7 @@ impl Accounts {
                 "owned transport resources did not close: {snapshot}"
             );
         }
-        println!("MULTI_CONTACT_NATIVE_CLEAN nodes=3 connections=0 handshakes=0 peers=0");
+        println!("MULTI_CONTACT_NATIVE_CLEAN nodes={} connections=0 handshakes=0 peers=0", self.resources.len());
         Ok(())
     }
 }

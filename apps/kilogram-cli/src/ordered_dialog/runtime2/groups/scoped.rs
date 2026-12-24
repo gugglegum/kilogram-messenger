@@ -182,6 +182,11 @@ impl Owner2 {
     }
 
     pub(super) fn scoped_pending_packet(&mut self, context: u8, peer: Peer, reference: Option<db::contacts::ContextRef>) -> Result<Option<Packet>> {
+        self.scoped_control_for(context, peer, reference, None)
+    }
+
+    pub(super) fn scoped_control_for(&mut self, context: u8, peer: Peer, reference: Option<db::contacts::ContextRef>,
+        sent: Option<&super::super::group_transfer::SentHints>) -> Result<Option<Packet>> {
         if db::scoped_context_index(context).is_none() { return Ok(None); }
         let reference = reference.context("Scoped control contact")?;
         let wall = now()?;
@@ -205,6 +210,14 @@ impl Owner2 {
                     .and_then(|pending| pending.outgoing().map(|control| (pending.offer.data.head, control)));
                 let membership = state.pending().filter(|pending| pending.contact == reference && wall < pending.offer.header().expires)
                     .map(|pending| (pending.offer.header().head, pending.staged.clone()));
+                if let Some(sent) = sent {
+                    let choices = if binding_first { [binding, membership] } else { [membership, binding] };
+                    for (head, control) in choices.into_iter().flatten() {
+                        let packet = self.sign_scope_control(context, peer.device, record.id(), head, control)?;
+                        if !sent.seen(&packet)? { return Ok(Some(packet)); }
+                    }
+                    continue;
+                }
                 let chosen = if binding_first { binding.or(membership) } else { membership.or(binding) };
                 let Some(chosen) = chosen else { continue };
                 chosen
@@ -213,7 +226,9 @@ impl Owner2 {
             if self.diagnostics.enabled() {
                 eprintln!("scope_room_egress kind={:?} type={}", record.kind()?, control.1.diagnostic_label());
             }
-            return self.sign_scope_control(context, peer.device, record.id(), control.0, control.1).map(Some);
+            let packet = self.sign_scope_control(context, peer.device, record.id(), control.0, control.1)?;
+            if let Some(sent) = sent && sent.seen(&packet)? { continue; }
+            return Ok(Some(packet));
         }
         Ok(None)
     }

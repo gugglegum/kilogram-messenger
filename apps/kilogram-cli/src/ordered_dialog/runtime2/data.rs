@@ -518,13 +518,11 @@ impl Owner2 {
         }
         let count = items.len();
         let scoped = db::scoped_context_index(c).is_some();
-        let wake_sender = scoped && s.head.role == 0
-            && items.iter().any(|item| matches!(item.body, db::HistoryBody::Text(_)));
         if scoped {
             s.profile.next_author_sequence.checked_add(count as u64)
                 .context("Scoped author sequence exhausted")?;
         }
-        let Ok(_permit) = self.window.reserve(c, count) else {
+        let Ok(_permit) = self.window.reserve_or_wake(c, count) else {
             return Ok(false);
         };
         let selected = self.selected(&s)?;
@@ -582,9 +580,8 @@ impl Owner2 {
                 (count as u64, 0),
             )?;
             self.cache_native(c, hash, trial)?;
-            if wake_sender {
-                self.direct_text_ready[context_index(c)].send_replace(());
-            }
+            // All durable originals and control events need a turn on either role.
+            self.direct_text_ready[context_index(c)].send_replace(());
             self.stats.materialized += count as u64;
             Ok(true)
         })();
@@ -867,6 +864,9 @@ impl Owner2 {
                 (0, count as u64),
             )?;
             self.cache_native(c, hash, private)?;
+            // The matching durable receipts can become ready after the peer's
+            // last data round. Publish only to this context.
+            self.direct_text_ready[context_index(c)].send_replace(());
             for (event, guard) in events {
                 eprintln!(
                     "od2_readable_commit context={c} role={} n={} g={} index={} id={} own_g={} own_index={} own_first={} rotate_due={}",

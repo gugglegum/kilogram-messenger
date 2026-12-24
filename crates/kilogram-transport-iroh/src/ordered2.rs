@@ -348,7 +348,37 @@ pub async fn bind_account_revisions(config: &FreshRoute2, files: bool, group_fil
     }
     Ok(endpoint)
 }
+// A separate negotiated ALPN keeps the added post-admission wake lane
+// out of every old decoder. OD1 and recovery have no such extension.
+const EVENTS: &[u8] = b"kg-events/1/";
+
+pub fn event_alpn(protocol: &[u8]) -> Vec<u8> {
+    [EVENTS, protocol].concat()
+}
+
+pub fn base_alpn(protocol: &[u8]) -> &[u8] {
+    protocol.strip_prefix(EVENTS).unwrap_or(protocol)
+}
+
+pub fn event_link(connection: &Connection) -> bool {
+    connection.alpn().starts_with(EVENTS)
+}
+
+fn add_events(protocols: &mut Vec<Vec<u8>>) {
+    let events = protocols.iter()
+        .filter(|p| p.as_slice() != kilogram_protocol::ordered_dialog_v1::ALPN)
+        .map(|p| event_alpn(p))
+        .collect::<Vec<_>>();
+    protocols.extend(events);
+}
+
 fn alpns(existing: bool, files: bool, group_files: bool, channels: bool, revisions: bool) -> Vec<Vec<u8>> {
+    let mut list = base_protocols(existing, files, group_files, channels, revisions);
+    add_events(&mut list);
+    list
+}
+
+fn base_protocols(existing: bool, files: bool, group_files: bool, channels: bool, revisions: bool) -> Vec<Vec<u8>> {
     let mut list = vec![wire::ALPN.to_vec()];
     if existing { list.push(kilogram_protocol::ordered_dialog_v1::ALPN.to_vec()); }
     if files {
@@ -392,7 +422,7 @@ pub fn enable_account_recovery(
 
 fn scoped_identity_protocols(files: bool, group_files: bool, channels: bool,
     revisions: bool, replies: bool, reactions: bool) -> Vec<Vec<u8>> {
-    let mut protocols = alpns(false, files, group_files, channels, revisions);
+    let mut protocols = base_protocols(false, files, group_files, channels, revisions);
     protocols.insert(0, wire::SCOPED_DIRECT_ALPN.to_vec());
     if replies {
         protocols.insert(0, kilogram_protocol::replies_v1::ALPN.to_vec());
@@ -402,6 +432,7 @@ fn scoped_identity_protocols(files: bool, group_files: bool, channels: bool,
         protocols.insert(0, kilogram_protocol::reactions_v1::ALPN.to_vec());
         protocols.insert(0, kilogram_protocol::reactions_v1::SCOPED_ALPN.to_vec());
     }
+    add_events(&mut protocols);
     protocols
 }
 async fn bind_alpns(
@@ -454,7 +485,7 @@ async fn bind_alpns(
 }
 
 pub fn binding(connection: &Connection, local: Id, dialer: bool) -> Result<Id> {
-    let protocol = connection.alpn();
+    let protocol = base_alpn(connection.alpn());
     let groups = protocol == kilogram_protocol::groups_v1::ALPN
         || protocol == kilogram_protocol::group_files_v1::ALPN
         || protocol == kilogram_protocol::channels_v1::ALPN
@@ -473,8 +504,8 @@ pub fn binding(connection: &Connection, local: Id, dialer: bool) -> Result<Id> {
     };
     let mut material = [0; 32];
     let mut context = wire::exporter_context(a, b)?;
-    if groups || scoped {
-        context.extend_from_slice(protocol);
+    if groups || scoped || event_link(connection) {
+        context.extend_from_slice(connection.alpn());
     }
     connection
         .export_keying_material(

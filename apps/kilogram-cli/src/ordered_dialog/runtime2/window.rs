@@ -12,6 +12,9 @@ pub(crate) struct RefWindow2 {
     turns: AtomicUsize,
     pair_turns: [AtomicUsize; 4],
     contacts: bool,
+    blocked: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+    owner: std::sync::OnceLock<std::task::Waker>,
 }
 pub(crate) struct RefPermit2 {
     window: Arc<RefWindow2>,
@@ -38,8 +41,28 @@ impl RefWindow2 {
             turns: AtomicUsize::new(0),
             pair_turns: std::array::from_fn(|_| AtomicUsize::new(0)),
             contacts,
+            blocked: false.into(),
+            released: false.into(),
+            owner: Default::default(),
         })
     }
+    pub(super) fn take_release(&self) -> bool {
+        self.released.swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn bind_owner(&self, waker: std::task::Waker) {
+        let _ = self.owner.set(waker);
+    }
+
+    pub(super) fn reserve_or_wake(self: &Arc<Self>, c: u8, count: usize) -> Result<RefPermit2> {
+        if let Ok(permit) = self.reserve(c, count) {
+            return Ok(permit);
+        }
+        // Arm before the second attempt to cover a release racing the first.
+        self.blocked.store(true, Ordering::Release);
+        self.reserve(c, count)
+    }
+
     pub fn reserve(self: &Arc<Self>, c: u8, count: usize) -> Result<RefPermit2> {
         ensure!(
             context_index(c) < if self.contacts { MAX_CONTEXTS } else { 2 } && count > 0,
@@ -122,6 +145,12 @@ impl Drop for RefPermit2 {
         self.window.current[self.c].fetch_sub(self.count, Ordering::AcqRel);
         self.window.total.fetch_sub(self.count, Ordering::AcqRel);
         self.window.release_turn(self.c);
+        if self.window.blocked.swap(false, Ordering::AcqRel)
+            && let Some(waker) = self.window.owner.get()
+        {
+            self.window.released.store(true, Ordering::Release);
+            waker.wake_by_ref();
+        }
     }
 }
 
@@ -131,12 +160,19 @@ mod tests {
     #[test]
     fn multi_contact_window_is_global_and_noisy_pair_leaves_second_turn_available() -> Result<()> {
         let w = RefWindow2::new_contacts();
+        let waiter = owner_idle::Waiter::new();
+        w.bind_owner(waiter.waker.clone());
         let c = w.reserve(2, 64)?;
+        assert!(w.reserve_or_wake(3, 1).is_err());
+        assert!(!waiter.take_signal());
         assert!(w.reserve(3, 1).is_err());
         let b = w.reserve(0, 64)?;
         assert_eq!(w.total.load(Ordering::Acquire), 128);
         assert!(w.reserve(4, 1).is_err());
         drop(c);
+        assert!(waiter.take_signal());
+        assert!(w.take_release());
+        assert!(!w.take_release());
         let d = w.reserve(4, 64)?;
         assert_eq!(w.account_snapshot().1.iter().sum::<usize>(), 128);
         drop(b);

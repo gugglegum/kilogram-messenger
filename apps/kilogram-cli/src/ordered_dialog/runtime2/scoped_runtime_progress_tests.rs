@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "prepared_test_pair.rs"]
+pub(super) mod prepared;
+
 #[path = "scoped_runtime_idle_tests.rs"]
 mod idle;
 
@@ -32,6 +35,23 @@ async fn active(handle: &Handle2, context: u8) -> Result<()> {
     .await
 }
 
+// Subscribe before reading the durable fact. A wake is never a successful
+// delivery by itself. Retain the old overall limit, including Owner reads.
+async fn on_commit(
+    handle: &Handle2,
+    seconds: u64,
+    mut check: impl AsyncFnMut() -> Result<bool>,
+) -> Result<()> {
+    let mut changes = handle.committed.subscribe();
+    tokio::time::timeout(Duration::from_secs(seconds), async {
+        loop {
+            changes.borrow_and_update();
+            if check().await? { return Ok(()); }
+            changes.changed().await.context("Owner stopped before commit")?;
+        }
+    }).await?
+}
+
 async fn same_direction(
     sender: &Handle2,
     receiver: &Handle2,
@@ -51,7 +71,7 @@ async fn same_direction(
                 Ok(())
             })
             .await?;
-        let delivered = ready("ordinary Direct batch delivery", async || {
+        let delivered = on_commit(sender, 30, async || {
             sender
                 .call(move |o| {
                     for counter in lower..upper {

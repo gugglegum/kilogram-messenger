@@ -413,19 +413,25 @@ async fn network(
     let mut recovery_worker = None;
     let mut started = [false; MAX_CONTEXTS];
     let result=async{
-        let initial_address=endpoint.addr();
+        use iroh::Watcher;
+        let mut addresses = endpoint.watch_addr();
+        let initial_address = addresses.get();
         handle.call(move|owner|{owner.endpoint=Some((instance,initial_address));owner.account_network_waiting=false;Ok(())}).await?;
         loop{
             drop(changed.borrow_and_update());
-            let address=endpoint.addr();
-            let (active, recovery)=handle.call(move|owner|{
+            let address = addresses.get();
+            let (active, recovery, deadline)=handle.call(move|owner|{
                 let mut active=Vec::new();
+                let mut deadlines = Vec::new();
                 for c in owner.enabled.clone(){
                     if !owner.repository.installed(c)?||!owner.repository.relationship_ready(c)?{continue;}
                     active.push(c);
                     // A blocked/expired pair does not suppress another pair's publication.
                     if owner.require(c,false).is_ok()&&owner.locator_needs_rotation(c,instance,&address)?{
                         owner.rotate_locator(c,instance,&address)?;
+                    }
+                    if let Some(at) = owner.publication_deadline(c)? {
+                        deadlines.push(at);
                     }
                 }
                 active.sort_by_key(|&context| (owner.mixed_standby(context), context));
@@ -434,7 +440,11 @@ async fn network(
                     || owner.repository.recovery_settings().is_ok_and(|settings| settings.allows_network())
                     || now().is_ok_and(|wall| wall < owner.recovery_preparation_until)
                 );
-                Ok((active,recovery))
+                if recovery {
+                    deadlines.extend(owner.room_preparation_deadline());
+                    deadlines.push(owner.recovery_preparation_until);
+                }
+                Ok((active, recovery, owner_idle::wall_deadline(deadlines, now()?)))
             }).await?;
             if recovery != recovery_advertised {
                 kilogram_transport_iroh::ordered2::enable_account_recovery(
@@ -452,7 +462,8 @@ async fn network(
                 _=stop.wait_for(|v|*v)=>break,
                 next=tasks.join_next(),if !tasks.is_empty()=>{if let Some(result)=next{result?;anyhow::bail!("account transport worker ended unexpectedly");}},
                 change=changed.changed()=>{change.context("account context watch closed")?;},
-                _=tokio::time::sleep(Duration::from_secs(2))=>{}
+                update=addresses.updated()=>{update.context("account endpoint stopped")?;},
+                _=owner_idle::wait_until(deadline)=>{}
             }
         }Ok::<_,anyhow::Error>(())
     }.await;

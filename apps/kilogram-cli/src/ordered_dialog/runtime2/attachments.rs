@@ -618,7 +618,23 @@ impl Owner2 {
                         revision: 1,
                         file,
                     })?;
-                    self.transport_changes[context_index(context)].send_replace(());
+                    // On manual links a transport change cancels the entire
+                    // dial, including an admitted connection. An event link
+                    // already able to serve files will be woken by the
+                    // materialized original. Preserve the upgrade path for
+                    // older or missing links. No transmission is authorized
+                    // here: queue_file and file_link still verify the proof.
+                    let index = context_index(context);
+                    let ready = self.leases[index].as_ref().is_some_and(|lease| {
+                        lease.valid.load(Ordering::Acquire)
+                            && Instant::now() < lease.deadline
+                            && lease.connection.close_reason().is_none()
+                            && kilogram_transport_iroh::ordered2::event_link(&lease.connection)
+                            && super::group_transfer::supports_files(&lease.connection)
+                    });
+                    if !ready {
+                        self.transport_changes[index].send_replace(());
+                    }
                     Ok("ready")
                 }),
             ),

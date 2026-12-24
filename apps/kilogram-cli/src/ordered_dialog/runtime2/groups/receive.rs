@@ -1,5 +1,18 @@
 use super::*;
+use super::super::group_transfer::SentHints;
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct RoomWake {
+    next: Option<Instant>,
+}
+
+impl RoomWake {
+    fn include(&mut self, instant: Option<Instant>) {
+        self.next = self.next.into_iter().chain(instant).min();
+    }
+}
 
 #[cfg(all(test, windows))]
 mod tests;
@@ -10,21 +23,37 @@ impl Owner2 {
         record: &Record,
         wall: u64,
     ) -> Result<Option<Record>> {
+        self.reconcile_with_schedule(record, wall, &mut RoomWake::default())
+    }
+
+    fn reconcile_with_schedule(
+        &mut self,
+        record: &Record,
+        wall: u64,
+        wake: &mut RoomWake,
+    ) -> Result<Option<Record>> {
         if matches!(record.phase, Phase::Conflict | Phase::Retiring) {
             return Ok(None);
         }
-        let expired_legacy_invite = record
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.offer.data.expires <= wall);
-        let expired_scoped_invite = if let Some(incoming) = self.scoped_incoming(record)? {
-            incoming.offer.header().expires <= wall
+        // Derive the next wake from the very records used for reconciliation.
+        // Do not reopen every protected room for a second scheduling pass.
+        let legacy = record.pending.as_ref().map(|p| p.offer.data.expires);
+        let incoming = self.scoped_incoming(record)?.map(|p| p.offer.header().expires);
+        let state = if incoming.is_none() || record.phase == Phase::Active {
+            self.scoped_room_for(record)?
         } else {
-            self.scoped_room_for(record)?.as_ref().and_then(|state| state.pending())
-                .is_some_and(|pending| pending.offer.header().expires <= wall)
+            None
         };
-        let expired_scoped_bind = record.phase == Phase::Active && self.scoped_room_for(record)?
-            .as_ref().and_then(|state| state.pending_bind()).is_some_and(|pending| pending.expires <= wall);
+        let invite = incoming.or_else(|| state.as_ref()?.pending().map(|p| p.offer.header().expires));
+        let bind = state.as_ref().filter(|_| record.phase == Phase::Active)
+            .and_then(|s| s.pending_bind()).map(|p| p.expires);
+        wake.include(owner_idle::wall_deadline(
+            [legacy, invite, bind].into_iter().flatten().chain(record.debts.iter().map(|d| d.expires)),
+            wall,
+        ));
+        let expired_legacy_invite = legacy.is_some_and(|at| at <= wall);
+        let expired_scoped_invite = invite.is_some_and(|at| at <= wall);
+        let expired_scoped_bind = bind.is_some_and(|at| at <= wall);
         let expired_invite = expired_legacy_invite || expired_scoped_invite;
         let mut expired: Vec<_> = record
             .debts
@@ -78,6 +107,20 @@ impl Owner2 {
         &mut self,
         link: &Link2,
     ) -> Result<Option<Packet>> {
+        self.select_group_outgoing(link, None, &mut RoomWake::default())
+    }
+
+    pub(in crate::ordered_dialog::runtime2) fn next_group_event(
+        &mut self, link: &Link2, sent: &SentHints,
+    ) -> Result<(Option<Packet>, Option<Instant>)> {
+        let mut wake = RoomWake::default();
+        let packet = self.select_group_outgoing(link, Some(sent), &mut wake)?;
+        Ok((packet, wake.next))
+    }
+
+    fn select_group_outgoing(
+        &mut self, link: &Link2, sent: Option<&SentHints>, wake: &mut RoomWake,
+    ) -> Result<Option<Packet>> {
         let (snapshot, authority) = self.group_link_authority(link)?;
         let target = peer(&authority.peers[usize::from(1 - snapshot.head.role)]);
         if self.leases[context_index(link.c)].as_ref().is_some_and(|lease| {
@@ -86,7 +129,19 @@ impl Owner2 {
             self.check_channel_claims(link, &snapshot, &authority)?;
         }
         let turn = self.group_cursor[context_index(link.c)];
-        if turn % 4 == 0 {
+        if let Some(sent) = sent {
+            // Check both alternating disclosure slots before parking. No turn
+            // counter is advanced by a timer on an event link.
+            for _ in 0..2 {
+                let Some(packet) = self.scoped_disclosure_packet(link.c, target)? else { break; };
+                if !sent.seen(&packet)? {
+                    return Ok(Some(packet));
+                }
+            }
+            if let Some(packet) = self.scoped_control_for(link.c, target, snapshot.context_ref, Some(sent))? {
+                return Ok(Some(packet));
+            }
+        } else if turn % 4 == 0 {
             let control = if turn / 4 % 2 == 0 {
                 match self.scoped_disclosure_packet(link.c, target)? {
                     Some(packet) => Some(packet),
@@ -103,15 +158,15 @@ impl Owner2 {
                 return Ok(Some(control));
             }
         }
-        self.group_outgoing_with_link(link.c, target, Some(link))
+        self.group_outgoing_with_link(link.c, target, Some(link), sent, wake)
     }
 
     #[cfg(all(test, windows))]
     fn group_outgoing_for(&mut self, context: u8, target: Peer) -> Result<Option<Packet>> {
-        self.group_outgoing_with_link(context, target, None)
+        self.group_outgoing_with_link(context, target, None, None, &mut RoomWake::default())
     }
 
-    fn group_outgoing_with_link(&mut self, context: u8, target: Peer, link: Option<&Link2>) -> Result<Option<Packet>> {
+    fn group_outgoing_with_link(&mut self, context: u8, target: Peer, link: Option<&Link2>, sent: Option<&SentHints>, wake: &mut RoomWake) -> Result<Option<Packet>> {
         let wall = now()?;
         let mut hint = None;
         let mut records = self.repository.group_records()?;
@@ -129,7 +184,7 @@ impl Owner2 {
         {
             return Ok(Some(packet));
         }
-        let hint_turn = turn % 8 == 0;
+        let hint_turn = sent.is_none() && turn % 8 == 0;
         let file_protocol = self.leases[context_index(context)].as_ref().is_some_and(|lease| {
             super::super::group_transfer::supports_group_files(&lease.connection)
         });
@@ -157,8 +212,24 @@ impl Owner2 {
             if matches!(record.phase, Phase::Conflict | Phase::Retiring) {
                 continue;
             }
-            if self.reconcile_group_deadlines(&record, wall)?.is_some() {
+            if self.reconcile_with_schedule(&record, wall, wake)?.is_some() {
                 return Ok(None);
+            }
+            if sent.is_some() {
+                // Both paths multiplex several pending pieces across turns.
+                let preparing = db::scoped_context_index(context).is_none()
+                    && self.repository.recovery_continuity_ready()
+                    && record.phase == Phase::Active && !record.current_scoped()?
+                    && (target == record.creator() || self.group_self_for(&record)? == record.creator())
+                    && self.repository.legacy_room_local_seat(record.id())?
+                        .is_some_and(|seat| seat.request.data.head == record.head);
+                let awaiting_reader = record.kind()? == Kind::Channel && record.creator() == target
+                    && (record.debts.iter().any(|debt| debt.target == target && wall < debt.expires)
+                        || self.repository.reactions_layout()?.upgrade.is_some()
+                            && self.repository.channel_reaction_pending(record.id())?.1.is_some());
+                if preparing || awaiting_reader {
+                    wake.include(Some(Instant::now() + Duration::from_millis(350)));
+                }
             }
             let record = if self.materialize_room_reaction(&record)? {
                 self.repository.group_record(record.id())?.context("Reaction room record")?
@@ -170,6 +241,7 @@ impl Owner2 {
                     continue;
                 }
                 if let Some(packet) = self.channel_outgoing_for(&record, target, wall, Some(context))? {
+                    if let Some(sent) = sent && sent.seen(&packet)? { continue; }
                     if self.room_reply_route(context, &packet.data.payload)? && self.room_reaction_route(context, &packet.data.payload)? {
                         return Ok(Some(packet));
                     }
@@ -204,7 +276,7 @@ impl Owner2 {
                 })
                 .copied();
             let Some(debt) = selected else {
-                if hint_turn
+                if (hint_turn || sent.is_some())
                     && hint.is_none()
                     && (record.phase == Phase::Active || record.closure.is_some())
                     && record
@@ -212,14 +284,16 @@ impl Owner2 {
                         .iter()
                         .any(|member| member.data.peer == target)
                 {
-                    hint = Some(self.group_packet(
+                    let candidate = self.group_packet(
                         record.id(),
                         record.head,
                         target.device,
                         Payload::HeadHint {
                             ancestors: retained_group_ancestors(&record)?,
                         },
-                    )?);
+                    )?;
+                    if let Some(sent) = sent && sent.seen(&candidate)? { continue; }
+                    hint = Some(candidate);
                 }
                 continue;
             };

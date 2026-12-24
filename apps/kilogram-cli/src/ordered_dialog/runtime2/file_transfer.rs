@@ -179,6 +179,7 @@ async fn negotiate_feature(
     handle
         .call(move |owner| accept_feature(owner, &owned, &raw, kind))
         .await?;
+    handle.stored.send_replace(());
     #[cfg(all(test, feature = "verification-scoped-fixture"))]
     eprintln!("feature_negotiate_end c={} kind={feature}", link.c);
     Ok(())
@@ -249,10 +250,11 @@ pub(super) async fn route(
                         if groups.is_empty() {
                             let handle = handle.clone();
                             let link = link.clone();
+                            let events = kilogram_transport_iroh::ordered2::event_link(connection);
                             groups.spawn(async move {
                                 let deadline = link.deadline.min(Instant::now() + Duration::from_secs(3));
                                 let _ = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),
-                                    super::group_transfer::serve(&handle, &link, send, receive)).await;
+                                    super::group_transfer::serve(&handle, &link, send, receive, events)).await;
                             });
                         }
                     }
@@ -287,6 +289,7 @@ async fn serve(
             let proof = handle
                 .call(move |owner| accept_feature(owner, &owned, &raw, kind))
                 .await?;
+            handle.stored.send_replace(());
             let raw = proof.encode()?;
             let header = feature_header(raw, kind);
             write_frame(&mut send, link, header, &[]).await
@@ -418,32 +421,51 @@ async fn download_io_result<T>(
 }
 
 pub(super) async fn pull(handle: &Handle2, connection: &Connection, link: &Link2) -> Result<()> {
-    const IDLE_RECHECK: Duration = Duration::from_millis(500);
     let mut previous = None;
     let mut previous_group = None;
-    let mut next_direct_probe = Instant::now();
-    let mut next_group_probe = next_direct_probe;
+    let groups = super::group_transfer::supports_group_files(connection);
+    let mut changes = handle.stored.subscribe();
+    let mut direct_ready = true;
+    let mut group_ready = groups;
     let mut group_turn = false;
+    let mut pace_next = false;
     loop {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if !direct_ready && !group_ready {
+            tokio::select! {
+                _ = connection.closed() => anyhow::bail!("File connection ended"),
+                _ = tokio::time::sleep_until(link.deadline.into()) => anyhow::bail!("File lease expired"),
+                result = changes.changed() => result.context("File owner stopped")?,
+            }
+            direct_ready = true;
+            group_ready = groups;
+        }
+        // Keep the transfer pacing only after actual work. Subscribe before
+        // inspecting either source, including the final empty scan.
+        if pace_next {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        pace_next = false;
+        if changes.has_changed()? {
+            changes.borrow_and_update();
+            direct_ready = true;
+            group_ready = groups;
+        }
         ensure!(
             Instant::now() < link.deadline && link.valid.load(Ordering::Acquire),
             "File pull lease expired"
         );
-        if super::group_transfer::supports_group_files(connection) {
-            group_turn = !group_turn;
-            let now = Instant::now();
-            // A known-empty direct lane can yield its turn to room traffic.
-            // When the direct poll is due, the ordinary alternation applies.
-            if (group_turn || now < next_direct_probe) && now >= next_group_probe {
-                match group_parts::pull_one(handle, connection, link, &mut previous_group).await? {
-                    Some(true) => continue,
-                    Some(false) => (),
-                    None => next_group_probe = Instant::now() + IDLE_RECHECK,
+        group_turn = !group_turn;
+        if group_ready && (group_turn || !direct_ready) {
+            match group_parts::pull_one(handle, connection, link, &mut previous_group).await? {
+                Some(true) => {
+                    pace_next = true;
+                    continue;
                 }
+                Some(false) => pace_next = true,
+                None => group_ready = false,
             }
         }
-        if Instant::now() < next_direct_probe {
+        if !direct_ready {
             continue;
         }
         let owned = link.clone();
@@ -451,11 +473,10 @@ pub(super) async fn pull(handle: &Handle2, connection: &Connection, link: &Link2
             .call_file(move |owner| owner.next_file_pull(&owned, previous))
             .await?
         else {
-            // Only empty polls back off. Work, failed attempts, and active
-            // transfers retain their existing per-part cadence and fences.
-            next_direct_probe = Instant::now() + IDLE_RECHECK;
+            direct_ready = false;
             continue;
         };
+        pace_next = true;
         previous = Some(transfer.copy.object);
         let _permit = tokio::time::timeout_at(deadline(link), handle.file_pull.acquire()).await??;
         let started = Instant::now();

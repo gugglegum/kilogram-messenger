@@ -293,6 +293,8 @@ pub struct Owner2 {
     pub(super) scoped_room_cursor: [usize; MAX_CONTEXTS],
     pub(super) disclosure_cursor: [usize; MAX_CONTEXTS],
     pub(super) scoped_text_turn: Option<ScopedTextTurn>,
+    // Set only by a commit with no possible file-pull or room work.
+    pub(super) direct_only_change: Option<(u64, u64)>,
     standby_last_admitted: [Option<Instant>; MAX_CONTEXTS],
     standby_free_since: [Option<Instant>; db::contacts::MAX_RELATIONSHIPS],
     pub(super) group_chain_unavailable: std::collections::BTreeSet<(Id, Id)>,
@@ -429,6 +431,7 @@ impl Owner2 {
             scoped_room_cursor: [0; MAX_CONTEXTS],
             disclosure_cursor: [0; MAX_CONTEXTS],
             scoped_text_turn: None,
+            direct_only_change: None,
             standby_last_admitted: [None; MAX_CONTEXTS],
             standby_free_since: [None; db::contacts::MAX_RELATIONSHIPS],
             group_chain_unavailable: Default::default(),
@@ -843,6 +846,11 @@ impl Owner2 {
         } else {
             None
         };
+        let direct_only = forward.is_none() && matches!(&op,
+            db::RuntimeOperation::Queue { .. } | db::RuntimeOperation::AcceptPending { .. }
+            | db::RuntimeOperation::PeerHead { .. } | db::RuntimeOperation::AckProgress { .. }
+            | db::RuntimeOperation::Acknowledge { .. } | db::RuntimeOperation::Repair { .. }
+            | db::RuntimeOperation::Materialize { .. } | db::RuntimeOperation::Drain { .. });
         let name = match &op {
             db::RuntimeOperation::InstallContext { .. } => "InstallContext",
             db::RuntimeOperation::PinAuthority { .. } => "PinAuthority",
@@ -1075,6 +1083,9 @@ impl Owner2 {
             )?;
         }
         if let Ok(report) = &result {
+            if direct_only && !report.duplicate {
+                self.direct_only_change = Some((s.root_generation, self.repository.generation()));
+            }
             self.notification_effects(report.incoming, Some(s));
         }
         Ok(result?)
@@ -1483,6 +1494,22 @@ impl Owner2 {
         self.exported[context_index(c)] = None;
         Ok(locator.raw().to_vec())
     }
+    pub(super) fn publication_deadline(&mut self, c: u8) -> Result<Option<u64>> {
+        let s = self.snapshot(c)?;
+        let (start, end) = wire::ParsedConsent2::parse(&s.spec.consent)?.interval();
+        let wall = now()?;
+        if wall < start {
+            return Ok(Some(start));
+        }
+        if wall >= end {
+            return Ok(None);
+        }
+        let expires = s.spec.own_locator.as_deref()
+            .map(wire::ParsedRuntimeLocator2::parse).transpose()?
+            .map(|locator| locator.fields().expires);
+        Ok(Some(expires.filter(|at| *at > wall).unwrap_or(end).min(end)))
+    }
+
     pub(super) fn locator_needs_rotation(
         &mut self,
         c: u8,

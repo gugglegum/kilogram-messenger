@@ -1,6 +1,8 @@
-//! Two offline profiles. No endpoint, background transport, room or third account.
-//! Share only the pre-session setup across checks on the two signed lanes.
+//! Local checks use separate stores derived from one closed, pre-session pair.
+//! Only the original disposable pair can be consumed by the loopback check.
 use super::*;
+
+use super::prepared::Pair;
 
 #[test]
 fn paired_owner_parks_until_signed_locator_and_closes_without_senders() -> Result<()> {
@@ -18,30 +20,38 @@ fn paired_owner_parks_until_signed_locator_and_closes_without_senders() -> Resul
 }
 
 async fn check_pair() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let route = transport::RouteConfig2 {
-        policy: kilogram_transport_iroh::RoutePolicy::DirectOnly,
-        bind: Some("127.0.0.1:0".parse()?),
-        relay: None,
-    };
-    let mut a = account(&dir.path().join("a"), 11, &route)?;
-    let mut b = account(&dir.path().join("b"), 21, &route)?;
-    install_pair(&mut a, &mut b, 0, 0, 70)?;
-    for side in [&mut a, &mut b] {
-        side.owner.route = fixture_loopback_route(&route)?;
-        side.owner.recover()?;
-        ensure!(side.owner.enabled.len() == 2);
-    }
+    let mut pair = Pair::new()?;
+    pair.offline(async |[a, b]| check_locators(a, b).await)
+        .await?;
+    // The second branch never sees the first branch's locator or generation.
+    pair.offline(async |owners| {
+        for mut owner in owners {
+            for c in owner.enabled.clone() {
+                ensure!(owner.snapshot(c)?.spec.own_locator.is_none());
+                ensure!(owner.snapshot(c)?.spec.peer_locator.is_none());
+                ensure!(manual_dial(&mut owner, c)? == ManualDial::WaitForChange);
+                ensure!(owner.repository.counts(c)?.sources == 0);
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    pair.check_refusals()?;
+    println!("PREPARED_PAIR introductions=1 offline_branches=2 independent=true");
+    Ok(())
+}
+
+async fn check_locators(mut a: Owner2, mut b: Owner2) -> Result<()> {
     let first = db::scoped_context_at(0).context("First lane")?;
     let other = db::scoped_context_at(1).context("Second lane")?;
-    if a.owner.snapshot(first)?.head.role != 0 {
+    if a.snapshot(first)?.head.role != 0 {
         std::mem::swap(&mut a, &mut b);
     }
     let address = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
         .with_ip_addr("127.0.0.1:41000".parse()?);
-    let signed = b.owner.rotate_locator(first, [42; 32], &address)?;
-    ensure!(manual_dial(&mut b.owner, first)? == ManualDial::WaitForChange);
-    let mut owner = a.owner;
+    let signed = b.rotate_locator(first, [42; 32], &address)?;
+    ensure!(manual_dial(&mut b, first)? == ManualDial::WaitForChange);
+    let mut owner = a;
     owner.account_network_requested = true;
     let initial = owner.repository.generation();
     let (handle, thread) = owner_thread(owner)?;
@@ -104,5 +114,213 @@ async fn check_pair() -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("Paired Owner panicked"))?;
     check??;
+    Ok(())
+}
+
+// Explicit integration case. A single contact and a single authenticated
+// connection are shared between the small protocol transitions.
+#[test]
+#[cfg_attr(
+    not(feature = "verification-scoped-fixture"),
+    ignore = "explicit two-owner loopback integration"
+)]
+fn parked_pair_wakes_both_ways_and_delivers_rooms_and_file() -> Result<()> {
+    std::thread::Builder::new()
+        .name("paired-owner-events".into())
+        .stack_size(12 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    let mut actors = Pair::new()?.live().await?;
+                    let result =
+                        tokio::time::timeout(Duration::from_secs(210), exercise(&actors)).await;
+                    actors.close().await?;
+                    result?
+                })
+        })?
+        .join()
+        .map_err(|_| anyhow::anyhow!("Pair integration panicked"))?
+}
+
+async fn quiet(actors: &Accounts) -> Result<()> {
+    // Observe the wait boundary itself. No status request or timer is sent to
+    // either Owner during the quiet interval. This is not a CPU benchmark.
+    let mut left = actors.handles[0].idle_probe.subscribe();
+    let mut right = actors.handles[1].idle_probe.subscribe();
+    // Require a fresh park from both, so a busy Owner cannot look idle.
+    for h in &actors.handles {
+        h.call(|_| Ok(())).await?;
+    }
+    tokio::time::timeout(Duration::from_secs(8), async {
+        left.recv().await?;
+        right.recv().await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            tokio::select! {
+                _ = left.recv() => {},
+                _ = right.recv() => {},
+                _ = tokio::time::sleep(Duration::from_millis(850)) => break,
+            }
+        }
+    })
+    .await
+    .context("Owners still waking with no pending work")?;
+    println!("PAIR_PARKED owners=2");
+    Ok(())
+}
+
+async fn exercise(actors: &Accounts) -> Result<()> {
+    use kilogram_protocol::channels_v1::Kind;
+    let c = db::scoped_context_at(0).context("First lane")?;
+    let binding = move |o: &mut Owner2| -> Result<_> {
+        o.require(c, true)?;
+        let lease = o.leases[context_index(c)].as_ref().context("No lease")?;
+        ensure!(transport::event_link(&lease.connection));
+        Ok(lease.binding)
+    };
+    let mut original = Vec::new();
+    for h in &actors.handles {
+        on_commit(h, 30, async || {
+            h.call(move |o| Ok(o.snapshot(c)?.head.active)).await
+        })
+        .await?;
+        original.push(h.call(binding).await?);
+    }
+    let a = &actors.handles[0];
+    let b = &actors.handles[1];
+    let role = a
+        .call(move |o| Ok(o.snapshot(c)?.head.role as usize))
+        .await?;
+    quiet(actors).await?;
+    let [dialer, listener] = [&actors.handles[role], &actors.handles[1 - role]];
+    same_direction(listener, dialer, c, c, 71, 0..1).await?;
+    quiet(actors).await?;
+    tiny_file(actors, dialer, listener, c).await?;
+    println!("PAIR_FILE verified=true reported=true");
+    let path = actors._dir.path().join("a/root");
+    let room = a
+        .call(move |o| o.create_scoped_room(&path, [181; 16], "Events".into(), Kind::Group))
+        .await?;
+    let head = add_scoped_member(actors, room, c, 1, 1).await?.head;
+    let id = b
+        .call(move |o| o.send_group(room, head, [183; 16], "Group".into()))
+        .await?;
+    on_commit(a, 75, async || {
+        a.call(move |o| {
+            Ok(o.repository
+                .group_event(room, id)?
+                .is_some_and(|r| !r.waiting))
+        })
+        .await
+    })
+    .await?;
+    println!("PAIR_ROOMS group received event={}", hex(&id));
+    let path = actors._dir.path().join("a/root");
+    let channel = a
+        .call(move |o| o.create_scoped_room(&path, [182; 16], "Updates".into(), Kind::Channel))
+        .await?;
+    add_scoped_member(actors, channel, c, 1, 1).await?;
+    let id = a
+        .call(move |owner| {
+            let view = owner.group_view()?;
+            let card = view["groups"]
+                .as_array()
+                .context("Rooms")?
+                .iter()
+                .find(|card| card["id"] == hex(&channel))
+                .context("Channel")?;
+            let audience = serde_json::from_value(card["channel_audience"].clone())?;
+            owner.publish_channel_text(channel, audience, [184; 16], [185; 32], "Channel".into())
+        })
+        .await?;
+    on_commit(b, 75, async || {
+        b.call(move |o| {
+            Ok(o.repository
+                .group_event(channel, id)?
+                .is_some_and(|r| !r.waiting))
+        })
+        .await
+    })
+    .await?;
+    println!("PAIR_ROOMS channel received event={}", hex(&id));
+    quiet(actors).await?;
+    for (i, h) in actors.handles.iter().enumerate() {
+        ensure!(
+            h.call(binding).await? == original[i],
+            "Unexpected reconnection"
+        );
+    }
+    println!("PAIR_EVENTS same_binding=true direct=2 group=1 channel=1 file_bytes=5");
+    Ok(())
+}
+
+async fn tiny_file(actors: &Accounts, a: &Handle2, b: &Handle2, c: u8) -> Result<()> {
+    let file = actors._dir.path().join("tiny.bin");
+    std::fs::write(&file, b"event")?;
+    let object = a.call(move |o| o.import_file(c, file)).await?;
+    on_commit(a, 30, async || {
+        a.call(move |o| Ok(o.file_outcome(object) == Some("ready")))
+            .await
+    })
+    .await
+    .context("File import")?;
+    a.call(move |o| {
+        let revision = o.file_view(c)?["records"]
+            .as_array()
+            .context("Files")?
+            .iter()
+            .find(|row| row["object"] == hex(&object))
+            .and_then(|r| r["revision"].as_u64())
+            .context("Prepared file")?;
+        o.queue_file(c, object, revision, [63; 16])
+    })
+    .await?;
+    on_commit(b, 60, async || {
+        b.call(move |o| Ok(o.repository.counts(c)?.sources == 4))
+            .await
+    })
+    .await?;
+    on_commit(a, 30, async || {
+        a.call(move |o| {
+            Ok(o.repository.request_delivery(c, [63; 16])? == Some(2)
+                && o.repository.counts(c)?.debt == 0)
+        })
+        .await
+    })
+    .await
+    .context("Missing file acknowledgement")?;
+    let event = a
+        .call(move |o| {
+            o.repository
+                .request_body(c, [63; 16])?
+                .and_then(|(row, _)| row.event)
+                .context("File event")
+        })
+        .await?;
+    println!("PAIR_FILE event={} delivery=2 debt=0", hex(&event));
+    quiet(actors).await?;
+    b.call(move |o| o.download_file(c, event, false)).await?;
+    on_commit(b, 30, async || {
+        b.call(move |o| {
+            Ok(o.file_view(c)?["records"]
+                .as_array()
+                .context("Copies")?
+                .iter()
+                .any(|r| {
+                    r["event"] == hex(&event)
+                        && r["state"] == "verified"
+                        && r["verification_reported"] == true
+                }))
+        })
+        .await
+    })
+    .await
+    .context("File verification receipt")?;
+    quiet(actors).await?;
     Ok(())
 }

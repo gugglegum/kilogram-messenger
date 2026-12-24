@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TICK: Duration = Duration::from_secs(2);
+const RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_ACTIVE: usize = db::contacts::MAX_RELATIONSHIPS * 4;
 const LOOKUP_DELAY: Duration = Duration::from_secs(15);
 const ANNOUNCE_DELAY: Duration = Duration::from_secs(5 * 60);
@@ -113,6 +113,7 @@ struct AccountDiscovery {
     active_readouts: BTreeMap<db::RecoveryScope, tokio::task::AbortHandle>,
     preparation: tokio::task::JoinSet<PreparationKey>,
     preparing: BTreeMap<PreparationKey, Instant>,
+    prepare_due: Option<Instant>,
 }
 
 impl AccountDiscovery {
@@ -126,7 +127,10 @@ impl AccountDiscovery {
                 Err(error) => return Err(error.into()),
             }
         }
-        if !self.preparation.is_empty() || handle.recovery_streams.available_permits() == 0 {
+        self.prepare_due = None;
+        if !self.preparation.is_empty() { return Ok(()); }
+        if handle.recovery_streams.available_permits() == 0 {
+            self.prepare_due = Some(at + RETRY_DELAY);
             return Ok(());
         }
         let (direct, rooms, introductions) = handle.call(|owner| {
@@ -148,11 +152,13 @@ impl AccountDiscovery {
             )))
             .collect::<BTreeMap<_, _>>();
         self.preparing.retain(|key, due| *due > at || available.contains_key(key));
+        self.prepare_due = available.keys().filter_map(|key| self.preparing.get(key).copied()).min();
         let Some((key, dial)) = available.into_iter().filter(|(key, _)| {
             self.preparing.get(key).is_none_or(|due| *due <= at)
         }).min_by_key(|(key, _)| self.preparing.get(key).copied()) else {
             return Ok(());
         };
+        self.prepare_due = None;
         let permit = handle.recovery_streams.clone().try_acquire_owned()?;
         let handle = handle.clone();
         let endpoint = endpoint.clone();
@@ -199,6 +205,14 @@ impl AccountDiscovery {
             key
         });
         Ok(())
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let capacity = self.jobs.values().filter(|job| job.active.is_some()).count() < 2;
+        self.jobs.values().filter_map(|job| match &job.active {
+            Some((_, ticket)) => Some(ticket.deadline().into_std()),
+            None => capacity.then_some(job.due),
+        }).chain(self.prepare_due).min()
     }
 
     fn stop(&mut self) {
@@ -594,7 +608,7 @@ impl AccountDiscovery {
         };
         let key = *key;
         if !self.dht.can_submit(key.publishes) {
-            job.due = now + TICK;
+            job.due = now + RETRY_DELAY;
             return Ok(());
         }
         let observed = job.observed;
@@ -618,7 +632,7 @@ impl AccountDiscovery {
                 .copied()
                 .collect();
             if sockets.is_empty() {
-                job.due = now + TICK;
+                job.due = now + RETRY_DELAY;
                 return Ok(());
             }
             Some(Address::Ip(kilogram_protocol::groups_v1::Limited::new(
@@ -705,20 +719,28 @@ impl AccountDiscovery {
         instance: Id,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
-        let mut tick = tokio::time::interval(TICK);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut changes = handle.catalogue_changes.subscribe();
+        let mut deadline = Some(Instant::now());
         loop {
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|value| *value) => break,
-                _ = changes.changed() => {},
-                _ = tick.tick() => {},
+                change = changes.changed() => if change.is_err() { break; },
+                _ = self.dht.completed() => {},
+                _ = self.readouts.join_next(), if !self.readouts.is_empty() => {},
+                finished = self.preparation.join_next(), if !self.preparation.is_empty() => {
+                    if let Some(Ok(slot)) = finished {
+                        self.preparing.insert(slot, Instant::now() + LOOKUP_DELAY);
+                    }
+                }
+                _ = owner_idle::wait_until(deadline) => {},
             }
             if handle.stop.load(Ordering::Acquire) {
                 break;
             }
-            let _ = self.dispatch_preparation(&handle, &endpoint).await;
+            if self.dispatch_preparation(&handle, &endpoint).await.is_err() {
+                self.prepare_due = Some(Instant::now() + RETRY_DELAY);
+            }
             if self
                 .dispatch(
                     &handle,
@@ -743,6 +765,7 @@ impl AccountDiscovery {
                     })
                     .await;
             }
+            deadline = self.next_deadline();
         }
         self.stop();
         self.preparation.abort_all();
@@ -750,4 +773,27 @@ impl AccountDiscovery {
         while self.readouts.join_next().await.is_some() {}
         self.dht.wait_stopped().await
     }
+}
+
+#[cfg(test)]
+#[test]
+fn discovery_parks_without_work_and_keeps_real_deadlines() {
+    let mut discovery = AccountDiscovery::default();
+    assert_eq!(discovery.next_deadline(), None);
+    let at = Instant::now();
+    discovery.prepare_due = Some(at + LOOKUP_DELAY);
+    let key = RouteKey {
+        scope: db::RecoveryScope::Direct { slot: 0, pair: [1; 32], generation: 1 },
+        generation: 1,
+        record: [2; 32],
+        publishes: false,
+    };
+    discovery.jobs.insert(key, Job {
+        due: at + ANNOUNCE_DELAY, failures: 0, observed: None, active: None,
+    });
+    assert_eq!(discovery.next_deadline(), Some(at + LOOKUP_DELAY));
+    discovery.prepare_due = None;
+    assert_eq!(discovery.next_deadline(), Some(at + ANNOUNCE_DELAY));
+    discovery.stop();
+    assert_eq!(discovery.next_deadline(), None);
 }

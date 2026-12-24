@@ -9,6 +9,18 @@ use std::{
     time::Instant,
 };
 
+pub(super) fn wall_deadline(times: impl IntoIterator<Item = u64>, wall: u64) -> Option<Instant> {
+    let next = times.into_iter().filter(|at| *at > wall).min()?;
+    Instant::now().checked_add(std::time::Duration::from_secs(next - wall))
+}
+
+pub(super) async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
 struct Signal(SyncSender<()>);
 
 impl Wake for Signal {
@@ -189,6 +201,15 @@ mod tests {
             Ready(Some((3, false)))
         );
         assert_eq!(poll_job(&mut text, &mut files, true, &mut cx), Ready(None));
+    }
+
+    #[test]
+    fn only_future_wall_deadlines_schedule_a_wake() {
+        assert!(super::wall_deadline([0, 5, 10], 10).is_none());
+        let before = std::time::Instant::now();
+        let at = super::wall_deadline([0, 5, 20, 12], 10).unwrap();
+        let delta = std::time::Duration::from_secs(2);
+        assert!(before + delta <= at && at <= std::time::Instant::now() + delta);
     }
 
     #[test]

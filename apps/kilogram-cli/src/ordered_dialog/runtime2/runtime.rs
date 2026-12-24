@@ -28,6 +28,9 @@ use std::{
 };
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
+#[path = "link_events.rs"]
+mod link_events;
+
 pub(super) type Job2 = Box<dyn FnOnce(&mut Owner2) + Send>;
 #[derive(Clone)]
 pub(super) struct Handle2 {
@@ -37,7 +40,11 @@ pub(super) struct Handle2 {
     finished: tokio::sync::watch::Receiver<()>,
     #[cfg(test)]
     idle_probe: tokio::sync::broadcast::Sender<Option<Instant>>,
+    #[cfg(test)]
+    committed: tokio::sync::watch::Sender<()>,
     pub(super) resources: Arc<resources::Resources2>,
+    // A local hint only. Never forward a vault-wide change to a peer.
+    pub(super) stored: tokio::sync::watch::Sender<()>,
     pub(super) catalogue_changes: tokio::sync::watch::Sender<()>,
     transport_changes: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
     direct_text_ready: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
@@ -97,6 +104,10 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
     let (file_sender, mut file_receiver) = mpsc::channel::<Job2>(FILE_INBOX);
     let stop = owner.stop.clone();
     let waiter = owner_idle::Waiter::new();
+    owner.window.bind_owner(waiter.waker.clone());
+    let (stored, _) = tokio::sync::watch::channel(());
+    #[cfg(test)]
+    let (committed, _) = tokio::sync::watch::channel(());
     let (lifetime, finished) = tokio::sync::watch::channel(());
     #[cfg(test)]
     let (idle_probe, _) = tokio::sync::broadcast::channel(16);
@@ -108,9 +119,12 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
         finished,
         #[cfg(test)]
         idle_probe: idle_probe.clone(),
+        #[cfg(test)]
+        committed: committed.clone(),
         resources: owner.resources.clone(),
         transport_changes: owner.transport_changes.clone(),
         direct_text_ready: owner.direct_text_ready.clone(),
+        stored: stored.clone(),
         catalogue_changes: owner.catalogue_changes.clone(),
         diagnostics: owner.diagnostics.clone(),
         file_pull: Arc::new(Semaphore::new(1)),
@@ -127,17 +141,22 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
             let mut sweep = owner_idle::Sweep::default();
             let mut next = 0;
             let mut used_text_turn = false;
+            let mut scan = true;
+            let mut last_contexts = 0;
+            let mut last_leases = [None; MAX_CONTEXTS];
             let mut interactive_turns = 0u8;
             let mut receive_turn = [false; MAX_CONTEXTS];
             let mut retry_at = [None; MAX_CONTEXTS];
             let mut last_error: [Option<String>; MAX_CONTEXTS] = std::array::from_fn(|_| None);
             while !stop.load(Ordering::Acquire) {
                 owner.expire_public_import();
+                let before = owner.repository.generation();
+                owner.direct_only_change = None;
                 let turn_start = Instant::now();
                 owner.expire_lan_candidates(turn_start);
                 owner.search.expire(Instant::now());
                 owner.conversation_files.expire(Instant::now());
-                let mut worked = false;
+                let mut job_taken = false;
                 // Text and control need room even when both file directions are
                 // busy. An available file still gets a turn after at most three
                 // interactive jobs, through the same Owner and commit gate.
@@ -154,7 +173,7 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
                             0
                         };
                         job(&mut owner);
-                        worked = true;
+                        job_taken = true;
                     }
                     std::task::Poll::Ready(None) => break,
                     std::task::Poll::Pending => {}
@@ -162,6 +181,7 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
                 if owner.repository.requires_reopen() {
                     owner.needs_reopen = true;
                 }
+                scan |= owner.needs_reopen;
                 if owner.needs_reopen
                     && let Err(e) = owner.recover()
                 {
@@ -169,12 +189,23 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
                     stop.store(true, Ordering::Release);
                     break;
                 }
-                worked |= owner.poll_file_io_with(&mut cx);
+                let mut worked = owner.poll_file_io_with(&mut cx);
                 let active = !owner.enabled.is_empty()
                     && (!owner.repository.is_contacts() || owner.account_network_requested);
                 let contexts = if active { owner.enabled.len() } else { 0 };
                 let mut priority = false;
-                if active {
+                // A read-only job can arrive while a quiet sweep is in flight.
+                // Drain both inboxes, but do not restart every lane on reads.
+                let leases = std::array::from_fn(|i| owner.leases[i].as_ref().map(|l| l.generation));
+                scan |= owner.window.take_release() || worked || last_contexts != contexts
+                    || last_leases != leases || owner.repository.generation() != before
+                    || owner.scoped_text_turn.is_some()
+                    || owner.enabled.iter().take(contexts).any(|&c| {
+                        retry_at[context_index(c)].is_some_and(|at| at <= turn_start)
+                    });
+                last_leases = leases;
+                last_contexts = contexts;
+                if active && scan {
                     // A just-admitted scoped text can use one send or receive turn
                     // before the next ordinary turn. Every lane still has its turn.
                     let immediate = if used_text_turn {
@@ -241,7 +272,20 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
                         worked |= generation != owner.repository.generation();
                     }
                 }
-                if sweep.idle(contexts, worked, priority) {
+                let after = owner.repository.generation();
+                if after != before {
+                    worked = true;
+                    #[cfg(test)]
+                    committed.send_replace(());
+                    // Ambiguous or multiple writes always rescan both sources.
+                    if owner.direct_only_change != Some((before, after)) {
+                        stored.send_replace(());
+                    }
+                }
+                if scan {
+                    scan = !sweep.idle(contexts, worked, priority);
+                }
+                if !scan && !job_taken {
                     let retry = owner.enabled.iter().take(contexts)
                         .filter_map(|&c| retry_at[context_index(c)]).min();
                     let deadline = [
@@ -255,7 +299,7 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
                     #[cfg(test)]
                     let _ = idle_probe.send(deadline);
                     waiter.wait(deadline);
-                } else if worked {
+                } else if worked || job_taken {
                     std::thread::yield_now();
                 }
             }
@@ -434,6 +478,20 @@ fn dial_peer(owner: &mut Owner2, c: u8) -> Result<DialTarget2> {
         hint_deadline,
     ))
 }
+async fn connect_version(
+    endpoint: &Endpoint,
+    remote: iroh::EndpointAddr,
+    protocol: &[u8],
+) -> Result<Connection, iroh::endpoint::ConnectError> {
+    // Only the existing no-application-protocol error can fall back.
+    // The outer deadline, routing and stored feature fences still apply.
+    let events = transport::event_alpn(protocol);
+    match endpoint.connect(remote.clone(), &events).await {
+        Err(error) if unsupported_files_alpn(&error) => endpoint.connect(remote, protocol).await,
+        result => result,
+    }
+}
+
 async fn admit_a(
     handle: &Handle2,
     endpoint: &Endpoint,
@@ -468,7 +526,7 @@ async fn admit_a(
                 } else {
                     kilogram_protocol::reactions_v1::ALPN
                 };
-                match endpoint.connect(remote.clone(), protocol).await {
+                match connect_version(endpoint, remote.clone(), protocol).await {
                     Ok(connection) => return Ok(connection),
                     Err(error) if unsupported_files_alpn(&error) => {}
                     Err(error) => return Err(error),
@@ -476,51 +534,51 @@ async fn admit_a(
             }
             if enable_replies {
                 let protocol = if scoped { kilogram_protocol::replies_v1::SCOPED_ALPN } else { kilogram_protocol::replies_v1::ALPN };
-                match endpoint.connect(remote.clone(), protocol).await {
+                match connect_version(endpoint, remote.clone(), protocol).await {
                     Ok(connection) => return Ok(connection),
                     Err(error) if unsupported_files_alpn(&error) => {}
                     Err(error) => return Err(error),
                 }
             }
             if scoped {
-                return endpoint.connect(remote, wire::SCOPED_DIRECT_ALPN).await;
+                return connect_version(endpoint, remote, wire::SCOPED_DIRECT_ALPN).await;
             }
             if enable_revisions {
-                match endpoint.connect(remote.clone(), kilogram_protocol::revisions_v1::ALPN).await {
+                match connect_version(endpoint, remote.clone(), kilogram_protocol::revisions_v1::ALPN).await {
                     Ok(connection) => return Ok(connection),
                     Err(error) if !revision_required && unsupported_files_alpn(&error) => {}
                     Err(error) => return Err(error),
                 }
             }
             if enable_channels {
-                match endpoint.connect(remote.clone(), kilogram_protocol::channels_v1::ALPN).await {
+                match connect_version(endpoint, remote.clone(), kilogram_protocol::channels_v1::ALPN).await {
                     Ok(connection) => return Ok(connection),
                     Err(error) if unsupported_files_alpn(&error) => {}
                     Err(error) => return Err(error),
                 }
             }
             if enable_group_files {
-                match endpoint.connect(remote.clone(), kilogram_protocol::group_files_v1::ALPN).await {
+                match connect_version(endpoint, remote.clone(), kilogram_protocol::group_files_v1::ALPN).await {
                     Ok(connection) => return Ok(connection),
                     Err(error) if unsupported_files_alpn(&error) => {}
                     Err(error) => return Err(error),
                 }
             }
             if enable_groups {
-                match endpoint.connect(remote.clone(), kilogram_protocol::groups_v1::ALPN).await {
+                match connect_version(endpoint, remote.clone(), kilogram_protocol::groups_v1::ALPN).await {
                     Ok(connection) => return Ok(connection),
                     Err(error) if unsupported_files_alpn(&error) => {}
                     Err(error) => return Err(error),
                 }
             }
             if enable_files {
-                match endpoint.connect(remote.clone(), file_wire::ALPN).await {
+                match connect_version(endpoint, remote.clone(), file_wire::ALPN).await {
                     Ok(connection) => return Ok(connection),
                     Err(error) if !fenced && unsupported_files_alpn(&error) => {}
                     Err(error) => return Err(error),
                 }
             }
-            endpoint.connect(remote, wire::ALPN).await
+            connect_version(endpoint, remote, wire::ALPN).await
         },
     )
     .await
@@ -565,6 +623,7 @@ async fn admit_a(
     closing.1 = false;
     handle.diagnostics.stage(c, DialStage::AuthenticatedLease);
     handle.diagnostics.lease(c);
+    handle.catalogue_changes.send_replace(());
     Ok((connection, link))
 }
 
@@ -673,6 +732,7 @@ async fn admit_b(
     write_admission(connection, &mut send, &own, permit.as_ref()).await?;
     handle.diagnostics.event(Event::InboundLease);
     handle.diagnostics.lease(c);
+    handle.catalogue_changes.send_replace(());
     Ok(link)
 }
 async fn verify(handle: &Handle2, link: &Link2, frame: &wire::ParsedFrame2) -> Result<()> {
@@ -1158,12 +1218,27 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
     let mut pending_delivery: Option<PendingDelivery2> = None;
     let mut pending_reaction_status = None;
     loop {
-        tokio::time::timeout(Duration::from_secs(15), async {
-            let (mut send, frame) = if let Some(data) = &mut data {
-                let (send, mut receive) = data.recv().await.context("Data stream router closed")?;
-                (send, transport::read(&mut receive).await?)
+        // Waiting for a first stream is idle. Once a stream or a multi-frame
+        // transaction exists, retain the original whole-round time limit.
+        let limit = Instant::now() + Duration::from_secs(15);
+        let parked = transport::event_link(connection) && pending.is_none()
+            && pending_delivery.is_none() && pending_reaction_status.is_none();
+        let accept_until = if parked { link.deadline } else { limit.min(link.deadline) };
+        let routed = data.is_some();
+        let (mut send, mut receive) = tokio::time::timeout_at(accept_until.into(), async {
+            if let Some(data) = &mut data {
+                data.recv().await.context("Data stream router closed")
             } else {
-                read_round(connection).await?
+                Ok(connection.accept_bi().await?)
+            }
+        }).await.context("data stream deadline")??;
+        let end = if parked { Instant::now() + Duration::from_secs(15) } else { limit };
+        tokio::time::timeout_at(end.min(link.deadline).into(), async {
+            send.set_priority(0)?;
+            let frame = if routed {
+                transport::read(&mut receive).await?
+            } else {
+                read_data(connection, &mut receive).await?
             };
             #[cfg(all(test, feature = "verification-scoped-fixture"))]
             if frame.body().kind() == wire::FrameKind::Ready {
@@ -1233,7 +1308,7 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
                 wire::FrameKind::Head => {
                     let live_slot_free = pending_delivery.is_none();
                     let prefer_live = send_live && live_slot_free;
-                    let scoped = db::scoped_context_index(c).is_some();
+                    let use_empty_turn = db::scoped_context_index(c).is_some() || transport::event_link(connection);
                     let first = live_cursor;
                     let (live, prefix, tried_live) = handle
                         .call(move |owner| {
@@ -1246,7 +1321,7 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
                             // Keep the alternating repair turn when it has
                             // work. A scoped sender can use an empty turn to
                             // return the same bounded live page immediately.
-                            if scoped && live_slot_free && !prefer_live && prefix.is_none() {
+                            if use_empty_turn && live_slot_free && !prefer_live && prefix.is_none() {
                                 return Ok((owner.live_window(c, first)?, None, true));
                             }
                             Ok((None, prefix, prefer_live))
@@ -1536,6 +1611,10 @@ pub(super) fn start_transport(
                             let peer=handle.call(move|owner|peer_budget_identity(owner,c)).await?;
                             let _peer=handle.resources.peer(peer)?;
                             drop(handshake);drop(handshake_count);
+                            let ready = handle.direct_text_ready[context_index(c)].subscribe();
+                            let signal = link_events::listen(&connection, &link, ready).await?;
+                            let notify = link_events::notify(&handle, &connection, &link, signal);
+                            let session = async {
                             if group_transfer::supports_files(&connection) {
                                 let (tx, rx) = mpsc::channel(2);
                                 let route = async {
@@ -1550,10 +1629,14 @@ pub(super) fn start_transport(
                                     serve_b(&handle,&connection,&link,Some(rx)).await
                                         .inspect_err(|error| timing::link_branch_error(&link, 3, error))
                                 };
-                                tokio::try_join!(route, pull, data).map(|_| ())
+                                let legacy = tokio::sync::Notify::new();
+                                let rooms = group_transfer::run(&handle, &connection, &link, &legacy, true);
+                                tokio::try_join!(route, pull, data, rooms).map(|_| ())
                             } else {
                                 serve_b(&handle,&connection,&link,None).await
                             }
+                            };
+                            tokio::try_join!(notify, session).map(|_| ())
                         },Ok(Err(e))=>Err(e),Err(e)=>Err(e.into())};
                         connection.close(0u32.into(),b"bounded connection ended");result}.await;
                     timing::event(timing::Event::InboundStage,255,if result.is_ok(){6}else{7});
@@ -1615,18 +1698,12 @@ fn manual_dial(owner: &mut Owner2, c: u8) -> Result<ManualDial> {
         return Ok(ManualDial::Retry);
     }
     let snapshot = owner.snapshot(c)?;
-    // Scoped imports, recovery and local role replacement invalidate this
-    // context. Only an initiator with a peer locator can use a dial permit.
-    if db::scoped_context_index(c).is_some()
-        && (snapshot.head.role == 1 || snapshot.spec.peer_locator.is_none())
-    {
+    // Imports and role replacement invalidate either kind of context.
+    // The passive peer is served by accept_bi, never by a dial permit.
+    if snapshot.head.role == 1 || snapshot.spec.peer_locator.is_none() {
         return Ok(ManualDial::WaitForChange);
     }
-    Ok(if snapshot.head.role == 0 {
-        ManualDial::Connect
-    } else {
-        ManualDial::Retry
-    })
+    Ok(ManualDial::Connect)
 }
 
 pub(super) fn spawn_manual(
@@ -1705,6 +1782,7 @@ async fn outbound_with_handshake(
             drop(handshake_count);
             drop(manual_admission);
             handle.diagnostics.stage(c, DialStage::FreshProtocol);
+            let mut signal = link_events::connect(&connection, &link).await?;
             let fresh = fresh_a(handle, &connection, &link).await
                 .inspect_err(|error| timing::link_branch_error(&link, 4, error));
             handle.diagnostics.fresh(c, fresh.is_ok());
@@ -1723,7 +1801,12 @@ async fn outbound_with_handshake(
                     // A turn checks current authority and retained debt. This
                     // hint only skips the next sleep after a local commit.
                     text_ready.borrow_and_update();
-                    if data_round_a(handle, &connection, &link, &mut cursor).await? {
+                    let active = data_round_a(handle, &connection, &link, &mut cursor).await?;
+                    if let Some(stream) = signal.as_mut() {
+                        link_events::next_turn(stream, &mut text_ready, &link, active).await?;
+                        continue;
+                    }
+                    if active {
                         last_activity = Instant::now();
                     }
                     direct_turns += 1;
@@ -1731,7 +1814,7 @@ async fn outbound_with_handshake(
                         group_turn_ready.notify_one();
                         direct_turns = 0;
                     }
-                    // Idle authenticated connections still probe for either
+                    // Compatibility only. Old peers still need a probe for either
                     // peer's next original. Recent data or repair keeps the
                     // faster cadence, and rooms retain their own fallback poll.
                     let delay = if last_activity.elapsed() < ACTIVE_WINDOW {
@@ -1766,7 +1849,7 @@ async fn outbound_with_handshake(
                         .inspect_err(|error| timing::link_branch_error(&link, 5, error))
                 };
                 let rooms = async {
-                    group_transfer::run(handle, &connection, &link, &group_turn_ready).await
+                    group_transfer::run(handle, &connection, &link, &group_turn_ready, false).await
                         .inspect_err(|error| timing::link_branch_error(&link, 6, error))
                 };
                 // Ready Direct sessions can exchange ordinary text and
@@ -1988,8 +2071,20 @@ pub async fn run(profile: config::Profile2) -> Result<()> {
         let directory = profile.locator_directory.clone();
         let enabled = profile.enabled.clone();
         tasks.spawn(async move {
+            use iroh::Watcher;
+            let mut addresses = publication_endpoint.watch_addr();
+            let mut catalogue = publication_handle.catalogue_changes.subscribe();
+            let mut deadline = Some(Instant::now());
             loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    _ = owner_idle::wait_until(deadline) => {},
+                    event = addresses.updated() => if event.is_err() { break; },
+                    event = catalogue.changed() => if event.is_err() { break; },
+                }
+                let address = addresses.get();
+                // This policy verifies the physical interface independently of
+                // Iroh's address set. Keep its fail-closed check on LAN only.
+                deadline = lan.map(|_| Instant::now() + Duration::from_secs(2));
                 if let Some(lan) = lan {
                     let current = lan::verify_interface(lan).is_ok()
                         && publication_route
@@ -2010,7 +2105,7 @@ pub async fn run(profile: config::Profile2) -> Result<()> {
                 }
                 for c in &enabled {
                     let c = *c;
-                    let addr = publication_endpoint.addr();
+                    let addr = address.clone();
                     let publication = publication_handle
                         .call(move |owner| {
                             if owner.locator_needs_rotation(c, instance, &addr)? {
@@ -2021,18 +2116,29 @@ pub async fn run(profile: config::Profile2) -> Result<()> {
                             if owner.exported[context_index(c)]
                                 == Some(wire::hash(wire::DESCRIPTOR, &raw))
                             {
-                                return Ok(None);
+                                return Ok((None, owner.publication_deadline(c)?));
                             }
-                            Ok(Some((id, raw)))
+                            Ok((Some((id, raw)), owner.publication_deadline(c)?))
                         })
                         .await;
-                    if let Ok(Some((id, raw))) = publication
-                        && replace_public(&directory.join(format!("{}.locator", hex(&id))), &raw)
-                            .is_ok()
+                    let Ok((to_write, expires)) = publication else {
+                        // Only failures use a retry. A policy or expiry change
+                        // is still checked by the Owner at the write boundary.
+                        let retry = Instant::now() + Duration::from_secs(2);
+                        deadline = Some(deadline.map_or(retry, |d| d.min(retry)));
+                        continue;
+                    };
+                    if let Ok(wall) = now()
+                        && let Some(at) = owner_idle::wall_deadline(expires, wall)
                     {
-                        let _ = publication_handle
-                            .call(move |owner| owner.mark_exported(c, &raw))
-                            .await;
+                        deadline = Some(deadline.map_or(at, |d| d.min(at)));
+                    }
+                    if let Some((id, raw)) = to_write
+                        && (replace_public(&directory.join(format!("{}.locator", hex(&id))), &raw).is_err()
+                            || publication_handle.call(move |owner| owner.mark_exported(c, &raw)).await.is_err())
+                    {
+                        let retry = Instant::now() + Duration::from_secs(2);
+                        deadline = Some(deadline.map_or(retry, |d| d.min(retry)));
                     }
                 }
             }

@@ -32,6 +32,10 @@ impl Owner2 {
         self.room_preparation_permits.get(&room).filter(|permit| permit.current(head, wall))
     }
 
+    pub(in crate::ordered_dialog::runtime2) fn room_preparation_deadline(&self) -> Option<u64> {
+        self.room_preparation_permits.values().map(|permit| permit.until).min()
+    }
+
     pub(in crate::ordered_dialog::runtime2) fn room_preparation_listener_needed(&mut self, wall: u64) -> bool {
         let repository = &self.repository;
         self.room_preparation_permits.retain(|room, permit| {
