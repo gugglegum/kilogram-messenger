@@ -47,11 +47,11 @@ pub(super) fn current(s: &db::RuntimeSnapshot, wall: u64) -> Result<Current2> {
     ensure!(wall >= s.profile.wall_high_water, "ClockBlocked");
     let own = usize::from(s.head.role);
     let peer = 1 - own;
-    let mut certificates = [Vec::new(), Vec::new()];
+    let mut credentials = Vec::with_capacity(2);
     for (i, raw) in s.spec.credentials.iter().enumerate() {
         let parsed = wire::ParsedCredentialBundle::parse(raw)?;
         ensure!(parsed.cert_ref() == s.spec.certs[i], "certificate pin");
-        certificates[i] = parsed.certificate_raw().to_vec();
+        credentials.push(parsed);
     }
     let pin = s.profile.peer.as_ref().context("peer pin")?;
     ensure!(
@@ -64,9 +64,9 @@ pub(super) fn current(s: &db::RuntimeSnapshot, wall: u64) -> Result<Current2> {
         [&pin.authority, &s.profile.enrollment.authority]
     };
     let mut peers = Vec::with_capacity(2);
-    for i in 0..2 {
+    for (i, parsed) in credentials.into_iter().enumerate() {
         if db::scoped_context_index(s.context_ordinal).is_some() {
-            let credential = wire::ParsedCredentialBundle::parse(&s.spec.credentials[i])?.verify_root()?;
+            let credential = parsed.verify_root()?;
             ensure!(
                 credential.scoped_grant().is_some() && credential.authority().encode()? == *snapshots[i],
                 "Scoped grant and pinned authority must match"
@@ -74,7 +74,7 @@ pub(super) fn current(s: &db::RuntimeSnapshot, wall: u64) -> Result<Current2> {
             peers.push(credential);
         } else {
             peers.push(wire::RootVerifiedCredential::from_parts(
-                DeviceCertificate::decode_and_verify(&certificates[i])?,
+                DeviceCertificate::decode_and_verify(parsed.certificate_raw())?,
                 AccountAuthoritySnapshot::decode_and_verify(snapshots[i])?,
             )?);
         }

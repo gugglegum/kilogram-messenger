@@ -1099,7 +1099,9 @@ async fn data_round_a(
             let request = shared_admin::random()?;
             if let Some((body, plan)) = handle
                 .call(move |owner| {
-                    owner.accept_head(c, &body)?;
+                    if !owner.accept_head(c, &body)? {
+                        return Ok(None);
+                    }
                     owner.grant_repair(c)?;
                     owner.prefix_request(c, request)
                 })
@@ -1320,12 +1322,18 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
                     let first = live_cursor;
                     let (live, prefix, tried_live) = handle
                         .call(move |owner| {
-                            owner.accept_head(c, &body)?;
-                            owner.grant_repair(c)?;
+                            let gap = owner.accept_head(c, &body)?;
+                            if gap {
+                                owner.grant_repair(c)?;
+                            }
                             if prefer_live && let Some(live) = owner.live_window(c, first)? {
                                 return Ok((Some(live), None, true));
                             }
-                            let prefix = owner.prefix_request(c, request)?;
+                            let prefix = if gap {
+                                owner.prefix_request(c, request)?
+                            } else {
+                                None
+                            };
                             // Keep the alternating repair turn when it has
                             // work. A sender can use an empty turn to
                             // return the same bounded live page immediately.

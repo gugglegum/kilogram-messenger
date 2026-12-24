@@ -512,7 +512,16 @@ pub fn verify_initial_pair2(
         require(frame.body().kind() == FrameKind::Hello, "initial Hello")?;
         frame.verify(binding, peers[role].cert.device_id())?;
         let h = headers[role].fields(12)?;
-        let cred = ParsedCredentialBundle::parse(h[7].bytes()?)?.verify_root()?;
+        let raw = h[7].bytes()?;
+        // The evidence already carries root-verified credentials. Equality
+        // of a certificate alone is insufficient to reuse that verification.
+        let historical;
+        let cred = if raw == peers[role].raw() {
+            &peers[role]
+        } else {
+            historical = ParsedCredentialBundle::parse(raw)?.verify_root()?;
+            &historical
+        };
         refs[role] = cred.reference();
         require(
             h[0].fixed::<32>()? == c

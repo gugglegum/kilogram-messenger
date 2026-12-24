@@ -594,6 +594,7 @@ impl Owner2 {
         c: u8,
         id: Id,
         supplied: &BTreeMap<Id, Vec<u8>>,
+        current: &policy::Current2,
     ) -> Result<wire::RootVerifiedCredential> {
         let _timing = timing::span(timing::Metric::Credential);
         if let Some((_, credential)) = self.credential_cache.iter().find(|(old, _)| *old == id) {
@@ -610,9 +611,17 @@ impl Owner2 {
         } else {
             self.repository.authority(c, id)?
         };
-        let parsed = wire::ParsedCredentialBundle::parse(&raw)?;
-        ensure!(parsed.reference() == id, "authority hash");
-        let credential = parsed.verify_root()?;
+        // Preserve the supplied/catalogue lookup and exact reference checks.
+        // A historical credential can differ even with the same certificate.
+        let credential = if let Some(peer) = current.peers.iter().find(|peer| {
+            peer.raw() == raw.as_slice() && peer.reference() == id
+        }) {
+            peer.clone()
+        } else {
+            let parsed = wire::ParsedCredentialBundle::parse(&raw)?;
+            ensure!(parsed.reference() == id, "authority hash");
+            parsed.verify_root()?
+        };
         if self.credential_cache.len() == 8 {
             self.credential_cache.pop_front();
         }
@@ -669,7 +678,7 @@ impl Owner2 {
         if old.as_ref() == Some(&raw) {
             return Ok(event.id());
         }
-        let original = self.credential(c, event.core().author_auth, supplied)?;
+        let original = self.credential(c, event.core().author_auth, supplied, &current)?;
         let verified = event.clone().verify(&selected, &original)?;
         if let Some(old) = old {
             self.block(
@@ -761,7 +770,7 @@ impl Owner2 {
                     break;
                 };
                 let event = wire::ParsedEvent2::parse(&pending.body)?;
-                let original = self.credential(c, event.core().author_auth, &BTreeMap::new())?;
+                let original = self.credential(c, event.core().author_auth, &BTreeMap::new(), &current)?;
                 let verified = event.clone().verify(&selected, &original)?;
                 let mut missing = false;
                 for id in &event.core().parents {
@@ -917,7 +926,7 @@ impl Owner2 {
         supplied: &BTreeMap<Id, Vec<u8>>,
     ) -> Result<()> {
         let _timing = timing::span(timing::Metric::AcknowledgeOperation);
-        let (s, _) = self.require(c, true)?;
+        let (s, current) = self.require(c, true)?;
         let selected = self.selected(&s)?;
         let receipt = wire::ParsedReceipt2::parse(&raw)?;
         let r = receipt.fields();
@@ -930,9 +939,9 @@ impl Owner2 {
             .source(c, r.lane, r.n)?
             .context("receipt source")?;
         let event = wire::ParsedEvent2::parse(&source.raw)?;
-        let author = self.credential(c, event.core().author_auth, &BTreeMap::new())?;
+        let author = self.credential(c, event.core().author_auth, &BTreeMap::new(), &current)?;
         let verified = event.verify(&selected, &author)?;
-        let receiver = self.credential(c, r.receiver_auth, supplied)?;
+        let receiver = self.credential(c, r.receiver_auth, supplied, &current)?;
         receipt.verify(&verified, &selected, &receiver)?;
         self.commit(
             &s,

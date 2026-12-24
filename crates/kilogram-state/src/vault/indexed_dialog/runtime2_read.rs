@@ -295,7 +295,7 @@ impl RuntimeRepository {
             .store
             .get(Key::hash(c, Namespace::Auth, id)?)?
             .ok_or(Error::Integrity("authority missing"))?;
-        if history::protocol2::source::read_auth_bundle(&raw)?.id != id {
+        if self.store.crypto.checked_history_auth.parse(&raw)?.id != id {
             return Err(Error::Integrity("authority reference"));
         }
         Ok(raw)

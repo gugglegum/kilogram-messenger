@@ -260,32 +260,40 @@ pub(in crate::vault::indexed_dialog) struct CheckedHistoryAuth {
 }
 
 impl CheckedHistoryAuth {
-    fn check(&self, bytes: &[u8], id: Id, cert: Id) -> Result<()> {
-        let key = Some((id, cert));
-        if self.entries.lock().is_ok_and(|entries| entries.contains(&key)) {
-            // Always authenticate the bytes actually read, even for a known reference.
-            if hash_parts(b"", &[bytes]) != id {
-                return Err(Error::Integrity("auth hash/certificate/role"));
-            }
-            return Ok(());
+    pub(in crate::vault::indexed_dialog) fn parse(&self, bytes: &[u8]) -> Result<source::AuthFields> {
+        // The digest is computed from the actual bytes, never from a caller's
+        // reference. Only a successful parse can populate this open Vault.
+        if bytes.len() > 16 * 1024 {
+            return read_auth_bundle(bytes);
+        }
+        let id = hash_parts(b"", &[bytes]);
+        if let Ok(entries) = self.entries.lock()
+            && let Some(&(_, cert)) = entries.iter().flatten().find(|(known, _)| *known == id)
+        {
+            return Ok(source::AuthFields { id, cert });
         }
         let fields = read_auth_bundle(bytes)?;
-        if fields.id != id || fields.cert != cert {
-            return Err(Error::Integrity("auth hash/certificate/role"));
-        }
         if let Ok(mut entries) = self.entries.lock() {
             entries.rotate_right(1);
-            entries[0] = key;
+            entries[0] = Some((fields.id, fields.cert));
+        }
+        Ok(fields)
+    }
+
+    fn check(&self, bytes: &[u8], id: Id, cert: Id) -> Result<()> {
+        let fields = self.parse(bytes)?;
+        if fields.id != id || fields.cert != cert {
+            return Err(Error::Integrity("auth hash/certificate/role"));
         }
         Ok(())
     }
 }
 
-fn inputs(xs: &[HistoryAuth]) -> Result<BTreeMap<Id, Vec<u8>>> {
+fn inputs(xs: &[HistoryAuth], checked: &CheckedHistoryAuth) -> Result<BTreeMap<Id, Vec<u8>>> {
     let mut map = BTreeMap::new();
     let mut prev = None;
     for x in xs {
-        let f = read_auth_bundle(&x.bytes)?;
+        let f = checked.parse(&x.bytes)?;
         if x.id != f.id || prev.is_some_and(|p| p >= x.id) {
             return Err(Error::Bound("auth hash/order/duplicate"));
         }
@@ -711,7 +719,7 @@ impl<
                     let epoch = self.scoped_history_boundary(c, source.scope.epoch)?;
                     let position = epoch.as_ref().map_or(Ok(receipt.n), |span| span.position(receipt.role, receipt.n))?;
                     let (binding, proof) = self.proto_epoch_binding(c, epoch)?;
-                    let map = inputs(auth)?;
+                    let map = inputs(auth, &self.crypto.checked_history_auth)?;
                     used(&map, &[receipt.auth])?;
                     self.check_receipt(c, raw, &source, &binding, &proof, &map)?;
                     let stored =
@@ -731,7 +739,7 @@ impl<
                     let e = read_event2(source)?;
                     let (binding, proof) = self.proto_active(c)?;
                     self.check_scope(&e, &binding, &proof)?;
-                    let map = inputs(auth)?;
+                    let map = inputs(auth, &self.crypto.checked_history_auth)?;
                     used(&map, &[e.author, *admission_author_ref])?;
                     for id in [e.author, *admission_author_ref] {
                         self.resolve_auth(
@@ -1013,7 +1021,7 @@ impl<
                     return Err(Error::Conflict);
                 }
             }
-            let map = inputs(&row.auth)?;
+            let map = inputs(&row.auth, &self.crypto.checked_history_auth)?;
             let mut authority = vec![];
             if is_user_event(e.kind) && e.role != b.role {
                 let pending = self.hrequired(Key::ordinal(c, Namespace::Pending, position)?)?;
@@ -1335,7 +1343,7 @@ impl<
                         .cloned()
                         .or(self.hget(auth_key)?)
                         .ok_or(Error::Integrity("F missing"))?;
-                    let auth = read_auth_bundle(&raw)?;
+                    let auth = self.crypto.checked_history_auth.parse(&raw)?;
                     return Ok(auth.id == id && auth.cert == fresh.certs[usize::from(row.role)]);
                 }
                 if key == wire_receipt_key(c, view, row.role, row.ordinal)?
@@ -1355,7 +1363,7 @@ impl<
                         .cloned()
                         .or(self.hget(auth_key)?)
                         .ok_or(Error::Integrity("R missing"))?;
-                    let af = read_auth_bundle(&auth)?;
+                    let af = self.crypto.checked_history_auth.parse(&auth)?;
                     return Ok(r.scope == e.scope
                         && r.q == e.q
                         && r.format == 2
@@ -1466,7 +1474,7 @@ impl<
                 if !is_user_event(e.kind) || e.role == b.role {
                     return Err(Error::Conflict);
                 }
-                let map = inputs(&auth)?;
+                let map = inputs(&auth, &self.crypto.checked_history_auth)?;
                 used(&map, &[e.author, admission_author_ref])?;
                 let empty = BTreeMap::new();
                 let original =
@@ -1535,7 +1543,7 @@ impl<
                     return Err(Error::Conflict);
                 }
                 let r = read_receipt2(&raw)?;
-                let map = inputs(&auth)?;
+                let map = inputs(&auth, &self.crypto.checked_history_auth)?;
                 used(&map, &[r.auth])?;
                 if r.role != b.role {
                     return Err(Error::Conflict);

@@ -73,6 +73,10 @@ pub(super) fn scope(selected: &wire::StaticSelection2) -> Result<Vec<Value>> {
         b(selected.sid().context("SID")?.as_bytes()),
     ])
 }
+fn needs_prefix_repair(readable_next: u64, previous_next: u64, advertised_next: u64) -> bool {
+    readable_next < previous_next.max(advertised_next)
+}
+
 fn cursor(next: u64, last: Option<Id>) -> Value {
     a([u(next), opt(last.map(b))])
 }
@@ -170,8 +174,8 @@ impl Owner2 {
     pub(super) fn delivery_items(&mut self, c: u8, body: &Value) -> Result<AuthenticatedItems2> {
         let _timing = timing::span(timing::Metric::DeliveryItems);
         let f = body.fields(7)?;
-        self.check_scope(c, f)?;
         let s = self.snapshot(c)?;
+        Self::check_selected_scope(&self.selected(&s)?, f)?;
         ensure!(
             f[4].uint()? == u64::from(1 - s.head.role),
             "Deliver peer lane"
@@ -263,8 +267,7 @@ impl Owner2 {
         let body = wire::FrameBody2::parse(kind, &wire::encode(&body, wire::MAX_WIRE - 4)?)?;
         let frame = wire::ParsedFrame2::sign(body, link.binding, request, self.context_device(link.c)?)?;
         let peer = wire::ParsedRuntimeLocator2::parse(
-            self.repository
-                .snapshot(link.c)?
+            snapshot
                 .spec
                 .peer_locator
                 .as_deref()
@@ -284,7 +287,9 @@ impl Owner2 {
     }
     pub(super) fn check_scope(&mut self, c: u8, body: &[Value]) -> Result<()> {
         let s = self.snapshot(c)?;
-        let selected = self.selected(&s)?;
+        Self::check_selected_scope(&self.selected(&s)?, body)
+    }
+    fn check_selected_scope(selected: &wire::StaticSelection2, body: &[Value]) -> Result<()> {
         ensure!(
             body.len() >= 4
                 && body[0].fixed::<32>()? == selected.c()
@@ -328,11 +333,14 @@ impl Owner2 {
         ]);
         Ok(a(body))
     }
-    pub(super) fn accept_head(&mut self, c: u8, body: &Value) -> Result<(u64, Option<Id>, u64)> {
+    /// Return whether the peer has a source beyond our readable prefix.
+    /// Consume this hint in the same Owner job, before any incoming write.
+    pub(super) fn accept_head(&mut self, c: u8, body: &Value) -> Result<bool> {
         let f = body.fields(9)?;
-        self.check_scope(c, f)?;
         let (s, _) = self.require(c, true)?;
-        wire::ModeView2::parse(&f[6])?.check_selected(self.selected(&s)?.proof())?;
+        let selected = self.selected(&s)?;
+        Self::check_selected_scope(&selected, f)?;
+        wire::ModeView2::parse(&f[6])?.check_selected(selected.proof())?;
         let source = f[4].fields(2)?;
         let next = source[0].uint()?;
         let last = wire::optional_id(&source[1])?;
@@ -374,7 +382,13 @@ impl Owner2 {
                 "peer source cursor conflict"
             );
         }
-        Ok((next, last, remote_next))
+        // PeerHead only advances the remembered high-water mark. A stale
+        // announcement cannot hide a gap we knew about before this frame.
+        Ok(needs_prefix_repair(
+            own.next[1 - ownrole],
+            s.head.peer_source_next,
+            next,
+        ))
     }
     pub(super) fn grant_repair(&mut self, c: u8) -> Result<()> {
         let (s, _) = self.require(c, true)?;
@@ -523,9 +537,9 @@ impl Owner2 {
     pub(super) fn prefix_response(&mut self, c: u8, request: &Value) -> Result<PreparedBody2> {
         let _timing = timing::span(timing::Metric::PrefixResponse);
         let f = request.fields(9)?;
-        self.check_scope(c, f)?;
         let (s, _) = self.require(c, true)?;
         let selected = self.selected(&s)?;
+        Self::check_selected_scope(&selected, f)?;
         ensure!(
             f[4].uint()? == u64::from(s.head.role),
             "prefix own source lane"
@@ -657,7 +671,7 @@ impl Owner2 {
         let mut progress = None;
         if let Some(query) = query {
             let f = query.fields(6)?;
-            self.check_scope(c, f)?;
+            Self::check_selected_scope(&selected, f)?;
             ensure!(f[4].uint()? == u64::from(lane), "ACK query peer lane");
             let frontier = self.repository.frontiers(c)?.next[usize::from(lane)];
             for slot in f[5].list()? {
@@ -712,8 +726,8 @@ impl Owner2 {
     pub(super) fn ack_items(&mut self, c: u8, body: &Value) -> Result<AuthenticatedItems2> {
         let _timing = timing::span(timing::Metric::AckItems);
         let f = body.fields(8)?;
-        self.check_scope(c, f)?;
         let s = self.snapshot(c)?;
+        Self::check_selected_scope(&self.selected(&s)?, f)?;
         ensure!(f[4].uint()? == u64::from(s.head.role), "ACK lane");
         let items = wire::tagged_items(&f[6], wire::MAX_RECEIPT)?;
         let mut refs = Vec::with_capacity(items.len());
@@ -770,5 +784,20 @@ impl Owner2 {
             body: a(body),
             references,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_prefix_repair;
+
+    #[test]
+    fn head_does_not_hide_a_known_gap() {
+        assert!(!needs_prefix_repair(5, 5, 5));
+        assert!(!needs_prefix_repair(5, 4, 3));
+        assert!(needs_prefix_repair(5, 5, 6));
+        assert!(needs_prefix_repair(5, 6, 5));
+        assert!(needs_prefix_repair(5, 6, 4));
+        assert!(!needs_prefix_repair(u64::MAX, u64::MAX, u64::MAX));
     }
 }
