@@ -145,42 +145,137 @@ enum RecoveryCase {
 
 async fn run(actors: &mut Accounts, slots: &[Vec<u8>], case: RecoveryCase) -> Result<()> {
     let lanes = [[slots[0][0], slots[0][1]], [slots[1][0], slots[1][1]]];
+    // Finish both sides before either migration invalidates the first leases.
     for (node, pair) in lanes.into_iter().enumerate() {
-        for c in pair {
-            actors.wait(node, c, 2).await?;
-            ready("Old pair did not become Ready", async || {
-                actors.handles[node]
-                    .call(move |owner| Ok(owner.snapshot(c)?.head.active))
-                    .await
-            })
-            .await?;
-        }
-        actors.handles[node].call(migrate).await?;
+        let handle = &actors.handles[node];
+        progress::on_commit(handle, 60, async || {
+            handle
+                .call(move |owner| {
+                    for c in pair {
+                        let count = owner.repository.counts(c)?.sources;
+                        ensure!(count <= 2, "Unexpected predecessor source");
+                        if count != 2 || !owner.snapshot(c)?.head.active {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })
+                .await
+        })
+        .await
+        .context("Old pair did not become Ready")?;
     }
+    let reconnect = Instant::now();
+    for handle in actors.handles.iter().take(2) {
+        handle.call(migrate).await?;
+    }
+    // recover() closed both connections. A durable active head survives it.
+    // Wait for this fixture's last primary negotiation on the *new* binding
+    // before starting the deadline for the original. No polling inside a job.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut common = None;
+        for (node, pair) in lanes.into_iter().enumerate() {
+            let handle = &actors.handles[node];
+            let mut changes = handle.stored.subscribe();
+            loop {
+                changes.borrow_and_update();
+                if let Some(binding) = handle
+                    .call(move |owner| {
+                        let c = pair[0];
+                        let index = context_index(c);
+                        let Some(lease) = &owner.leases[index] else {
+                            return Ok(None);
+                        };
+                        let binding = lease.binding;
+                        let wall = now()?;
+                        if !owner.group_file_claims[index].is_some_and(|proof| {
+                            proof.negotiation_binding == binding && proof.valid_at(wall)
+                        }) {
+                            return Ok(None);
+                        }
+                        Ok(owner.require(c, true).is_ok().then_some(binding))
+                    })
+                    .await?
+                {
+                    if let Some(previous) = common {
+                        ensure!(previous == binding, "Different predecessor connections");
+                    }
+                    common = Some(binding);
+                    break;
+                }
+                changes
+                    .changed()
+                    .await
+                    .context("Owner closed before reconnect")?;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("Old pair reconnect after migration")??;
+    eprintln!(
+        "RECOVERY_ORIGINAL migration_reconnect_us={}",
+        reconnect.elapsed().as_micros()
+    );
     let c = lanes[0][0];
     let original = [217; 16];
     let body = "Original kept in the old recovery generation";
-    actors.handles[0]
+    let sender = &actors.handles[0];
+    let receiver = &actors.handles[1];
+    let start = Instant::now();
+    sender
         .call(move |owner| owner.queue(c, original, body.into()))
         .await?;
-    ready("Old original was not acknowledged", async || {
-        actors.handles[0]
-            .call(move |owner| Ok(owner.repository.request_delivery(c, original)? == Some(2)))
+    eprintln!(
+        "RECOVERY_ORIGINAL queued_us={}",
+        start.elapsed().as_micros()
+    );
+    progress::on_commit(sender, 30, async || {
+        sender
+            .call(move |owner| {
+                Ok(owner.repository.request_delivery(c, original)? == Some(2)
+                    && owner.repository.counts(c)?.debt == 0)
+            })
             .await
     })
-    .await?;
-    let event = actors.handles[0]
+    .await
+    .context("Old original was not acknowledged")?;
+    eprintln!(
+        "RECOVERY_ORIGINAL acknowledged_us={}",
+        start.elapsed().as_micros()
+    );
+    let event = sender
         .call(move |owner| {
-            owner
+            let request = owner
                 .repository
                 .request(c, original)?
-                .context("missing request")?
-                .0
-                .event
-                .context("missing original")
+                .context("missing request")?;
+            request.0.event.context("missing original")
         })
         .await?;
-    actors.wait(1, lanes[1][0], 3).await?;
+    // The durable receipt already implies a receiver commit. Check the
+    // exact predecessor event before collecting the recovery frontiers.
+    let target = lanes[1][0];
+    receiver
+        .call(move |owner| {
+            ensure!(owner.repository.counts(target)?.sources == 3);
+            let row = owner
+                .repository
+                .history_point(target, event)?
+                .context("Missing received predecessor")?;
+            ensure!(row.request == original && row.text == body);
+            let receipt = owner
+                .repository
+                .receipt(target, row.role, row.ordinal)?
+                .context("Missing predecessor receipt")?;
+            ensure!(wire::ParsedReceipt2::parse(&receipt)?.fields().event == event);
+            Ok(())
+        })
+        .await?;
+    eprintln!(
+        "RECOVERY_ORIGINAL verified_us={} delivery=2 debt=0",
+        start.elapsed().as_micros()
+    );
     let first = capture(actors, 0, lanes[0]).await?;
     let second = capture(actors, 1, lanes[1]).await?;
     let node_for_role = if first.snapshots[0].head.role == 0 {
@@ -797,12 +892,12 @@ async fn successor_ordinary_messages(actors: &Accounts, nodes: [usize; 2], slots
         let recipient = nodes[1 - role];
         let inbound = contexts[1 - role];
         actors.handles[node].call(move |owner| owner.queue(c, request, body.into())).await?;
-        ready("exact recovered sender acknowledgement", async || {
+        progress::on_commit(&actors.handles[node], 30, async || {
             actors.handles[node].call(move |owner| {
                 Ok(owner.repository.request_delivery(c, request)? == Some(2)
                     && owner.repository.counts(c)?.debt == 0)
             }).await
-        }).await?;
+        }).await.context("exact recovered sender acknowledgement")?;
         let event = actors.handles[node].call(move |owner| {
             owner.repository.request(c, request)?.context("recovered request lost")?.0.event.context("recovered original lost")
         }).await?;

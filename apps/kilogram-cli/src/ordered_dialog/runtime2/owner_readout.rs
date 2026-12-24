@@ -64,11 +64,16 @@ impl Owner2 {
     }
 
     fn recovery_readout_current(&self, scope: db::RecoveryScope) -> Result<(u64, Id, u64)> {
-        let settings = self.repository.recovery_settings()?;
         let wall = now()?;
+        let endpoint = self.recovery_readout_endpoint(wall)?;
+        let generation = self.repository.recovery_settings()?.generation;
+        self.repository.check_direct_recovery_readback(scope, wall)?;
+        Ok((generation, endpoint, wall))
+    }
+
+    fn recovery_readout_endpoint(&self, wall: u64) -> Result<Id> {
         ensure!(
-            settings.allows(scope)
-                && self.local_scope_authorized
+            self.local_scope_authorized
                 && !hooks::load()?.authority_read_failure
                 && self.account_network_requested
                 && !self.needs_reopen
@@ -78,15 +83,13 @@ impl Owner2 {
                 && wall >= self.clock_high_water.load(Ordering::Acquire),
             "Решение о восстановлении больше недоступно"
         );
-        self.repository
-            .check_direct_recovery_readback(scope, wall)?;
         let endpoint = self
             .endpoint
             .as_ref()
             .context("Устройство пока недоступно")?
             .1
             .id;
-        Ok((settings.generation, *endpoint.as_bytes(), wall))
+        Ok(*endpoint.as_bytes())
     }
 
     pub(in crate::ordered_dialog::runtime2) fn admit_recovery_readout(
@@ -94,15 +97,15 @@ impl Owner2 {
         hello: ReadOutcomeHello,
     ) -> Result<ReadoutAuthorization> {
         for slot in 0..db::contacts::MAX_RELATIONSHIPS as u8 {
-            let Some(value) = self.repository.direct_recovery_cutover(slot)? else {
+            let wall = now()?;
+            let Some(stage) = self.repository.direct_recovery_readout(slot, Some(hello.slot), wall)?
+            else {
                 continue;
             };
-            if value.intent().prior.pair != hello.slot {
-                continue;
-            }
-            let (scope, cutover, stage) = self.recovery_readout_records(slot)?;
-            let (generation, endpoint, _) = self.recovery_readout_current(scope)?;
-            let subject = stage.outcome_subject(&cutover, &hello)?;
+            let scope = stage.scope();
+            let generation = stage.generation();
+            let endpoint = self.recovery_readout_endpoint(wall)?;
+            let subject = stage.outcome_subject(&hello)?;
             return Ok(ReadoutAuthorization {
                 scope,
                 slot,
@@ -121,8 +124,12 @@ impl Owner2 {
         local: Session,
         peer_proof: Signed<Session>,
     ) -> Result<LiveReadout> {
-        let (scope, cutover, stage) = self.recovery_readout_records(authorization.slot)?;
-        let (generation, endpoint, _) = self.recovery_readout_current(scope)?;
+        let wall = now()?;
+        let stage = self.repository.direct_recovery_readout(authorization.slot, None, wall)?
+            .context("Решение о восстановлении недоступно")?;
+        let scope = stage.scope();
+        let generation = stage.generation();
+        let endpoint = self.recovery_readout_endpoint(wall)?;
         ensure!(
             scope == authorization.scope
                 && generation == authorization.generation
@@ -131,7 +138,7 @@ impl Owner2 {
                 && local.endpoints[local.subject.role.index()] == endpoint,
             "Связь или согласие изменились"
         );
-        let reply = stage.read_outcome(&cutover, local, &peer_proof)?;
+        let reply = stage.read_outcome(local, &peer_proof)?;
         let permission = self
             .recovery_proposal_permits
             .entry(scope)
@@ -147,20 +154,22 @@ impl Owner2 {
         local: Session,
         peer: Subject,
     ) -> Result<(ReadoutAuthorization, Signed<Session>)> {
-        if self.repository.direct_recovery_cutover(slot)?.is_none() {
+        let wall = now()?;
+        let Some(stage) = self.repository.direct_recovery_readout(slot, None, wall)? else {
             let subject = local.subject;
             let (scope, generation, endpoint, signed) = self.sign_provisional_recovery_readout(slot, record, local, peer)?;
             return Ok((ReadoutAuthorization { scope, slot, subject, provisional: true, generation, endpoint }, signed));
-        }
-        let (scope, cutover, stage) = self.recovery_readout_records(slot)?;
-        let (generation, endpoint, _) = self.recovery_readout_current(scope)?;
+        };
+        let scope = stage.scope();
+        let generation = stage.generation();
+        let endpoint = self.recovery_readout_endpoint(wall)?;
         ensure!(
-            cutover.intent().prior.pair == record
+            stage.cutover().intent().prior.pair == record
                 && local.endpoints[local.subject.role.index()] == endpoint,
             "Маршрут восстановления изменился"
         );
         let subject = local.subject;
-        let signed = stage.sign_outcome_session(&cutover, local, peer)?;
+        let signed = stage.sign_outcome_session(local, peer)?;
         Ok((
             ReadoutAuthorization {
                 scope,
@@ -185,15 +194,20 @@ impl Owner2 {
             return self.accept_provisional_recovery_readout(authorization.scope, authorization.endpoint,
                 authorization.generation, expected, outcome, turn);
         }
-        let (scope, cutover, stage) = self.recovery_readout_records(authorization.slot)?;
-        let (generation, endpoint, wall) = self.recovery_readout_current(scope)?;
+        let wall = now()?;
+        let stage = self.repository.direct_recovery_readout(authorization.slot, None, wall)?
+            .context("Решение о восстановлении недоступно")?;
+        let scope = stage.scope();
+        let cutover = stage.cutover();
+        let generation = stage.generation();
+        let endpoint = self.recovery_readout_endpoint(wall)?;
         ensure!(
             endpoint == authorization.endpoint
                 && scope == authorization.scope
                 && generation == authorization.generation,
             "Связь или согласие изменились"
         );
-        stage.accept_outcome_reply(&cutover, &expected, &outcome)?;
+        stage.accept_outcome_reply(&expected, &outcome)?;
         if let Some(refused) = outcome.refused {
             if matches!(cutover.phase(), db::DirectRecoveryPhase::BothCommitted | db::DirectRecoveryPhase::LocalCommitted)
                 || cutover.abort_proof(expected.subject.role) == Some(&refused)
@@ -205,7 +219,7 @@ impl Owner2 {
             return self.commit_direct_refusal(scope, generation, refused,
                 db::DirectRecoveryRefusalSource::VerifiedPeer, wall, shared_admin::random()?, Some(turn));
         }
-        if stage.stage().is_none() {
+        if !stage.has_stage() {
             // The compact two-sided and pre-Prepared refusal cases have no
             // writable provider. Only an exact peer refusal above can refine
             // an open terminal record.

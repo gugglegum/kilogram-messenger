@@ -30,6 +30,7 @@ mod contacts_runtime;
 mod recovery;
 mod recovery_root;
 pub use recovery::{PreparationPermission as DirectRecoveryPreparationPermission, EditPreparationPermission as EditDirectRecoveryPreparationPermission, PreparationProgress as DirectRecoveryPreparationProgress, SavePreparationProgress as SaveDirectRecoveryPreparationProgress};
+pub use recovery::Readout as DirectRecoveryReadout;
 pub use recovery::{NativeFinalReadout as DirectNativeFinalReadout, NativePeerEvidence as DirectNativePeerEvidence, PromoteNative as PromoteDirectNative};
 pub use recovery::{ObservedProvisionalRefusal, SaveObservedProvisionalRefusal, NativeCheckpoint as DirectNativeCheckpoint, SaveNativeCheckpoint as SaveDirectNativeCheckpoint,
     ReviewBasis as DirectRecoveryReviewBasis};
@@ -162,6 +163,8 @@ struct CryptoKeys {
     integrity: Zeroizing<Id>,
     lookup: Zeroizing<Id>,
     cursor: Zeroizing<Id>,
+    // Shared only by Work snapshots of this open Vault. Contains no stage bytes.
+    checked_direct_stage: std::sync::Mutex<Option<(Id, Id)>>,
 }
 #[derive(Clone)]
 struct Crypto {
@@ -191,6 +194,7 @@ impl Crypto {
                 integrity: Zeroizing::new(blake3::derive_key("kilogram a3 v5 integrity", master)),
                 lookup: Zeroizing::new(blake3::derive_key("kilogram a3 v5 lookup", master)),
                 cursor: Zeroizing::new(blake3::derive_key("kilogram a3 v5 cursor", master)),
+                checked_direct_stage: std::sync::Mutex::new(None),
             }),
             incarnation,
             contexts,

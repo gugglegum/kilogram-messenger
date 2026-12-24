@@ -316,17 +316,30 @@ where
         &mut self,
         cutover: &Cutover,
     ) -> Result<Option<Stage>> {
-        let stage: Option<Stage> = self
-            .get(key(cutover.slot())?)?
-            .map(|raw| runtime2::unpack(&raw, MAX_STAGE_BYTES))
-            .transpose()?;
-        if let Some(stage) = &stage {
+        let Some(raw) = self.get(key(cutover.slot())?)?.map(Zeroizing::new) else {
+            return Ok(None);
+        };
+        let stage: Stage = runtime2::unpack(&raw, MAX_STAGE_BYTES)?;
+        if cutover.prepared(cutover.local_role()) != Some(&stage.proof) {
+            return Err(Error::Integrity("Direct recovery workspace proof"));
+        }
+
+        // Re-read and authenticate the leaf on every call. Only Stage::check
+        // is deterministic on these two full inputs. Never memoize admission,
+        // a peer proof, the clock, the installed lanes or a transaction guard.
+        let selection = Zeroizing::new(runtime2::packed(cutover, SELECTED_DIRECT_BYTES)?);
+        let stamp = (
+            self.crypto.hash(63, b"recovery-stage-check/selection/v1", &selection)?,
+            self.crypto.hash(63, b"recovery-stage-check/workspace/v1", &raw)?,
+        );
+        let last = &self.crypto.checked_direct_stage;
+        if !last.lock().is_ok_and(|entry| *entry == Some(stamp)) {
             stage.check(&cutover.checked(&cutover.intent().prior)?, cutover)?;
-            if cutover.prepared(cutover.local_role()) != Some(&stage.proof) {
-                return Err(Error::Integrity("Direct recovery workspace proof"));
+            if let Ok(mut entry) = last.lock() {
+                *entry = Some(stamp);
             }
         }
-        Ok(stage)
+        Ok(Some(stage))
     }
 
     pub(in crate::vault::indexed_dialog) fn check_direct_recovery_stage(
@@ -634,23 +647,22 @@ where
     }
 }
 
-// Methods for recovery/stage.rs. No network decisions are persisted by
-// verification alone. Each read is confined to the exact retained subject.
+// These private helpers are used only by Readout, which cannot be
+// constructed from a caller-supplied Stage or paired with another Cutover.
 impl Stage {
-    pub fn outcome_subject(
+    fn outcome_subject(
         &self,
         cutover: &Cutover,
         hello: &kilogram_protocol::recovery_direct_v1::ReadOutcomeHello,
     ) -> Result<kilogram_protocol::recovery_direct_v1::Subject> {
         let intent = cutover.checked(&cutover.intent().prior)?;
-        self.check(&intent, cutover)?;
         intent
             .check_readout_hello(hello, cutover.local_role())
             .map_err(|_| invalid())?;
         Ok(intent.subject(cutover.local_role()))
     }
 
-    pub fn sign_outcome_session(
+    fn sign_outcome_session(
         &self,
         cutover: &Cutover,
         expected: kilogram_protocol::recovery_direct_v1::Session,
@@ -664,7 +676,6 @@ impl Stage {
             Role::Coordinator
         };
         let intent = cutover.checked(&cutover.intent().prior)?;
-        self.check(&intent, cutover)?;
         if expected.subject != intent.subject(local)
             || peer != intent.subject(remote)
             || !expected.action.carries_outcome()
@@ -676,7 +687,7 @@ impl Stage {
             .map_err(|_| invalid())
     }
 
-    pub fn accept_outcome_reply(
+    fn accept_outcome_reply(
         &self,
         cutover: &Cutover,
         expected: &kilogram_protocol::recovery_direct_v1::Session,
@@ -684,7 +695,6 @@ impl Stage {
     ) -> Result<()> {
         use kilogram_protocol::recovery_direct_v1::Role;
         let intent = cutover.checked(&cutover.intent().prior)?;
-        self.check(&intent, cutover)?;
         let local = cutover.local_role();
         let remote = if local == Role::Coordinator {
             Role::Partner
@@ -719,7 +729,7 @@ impl Stage {
         Ok(())
     }
 
-    pub fn read_outcome(
+    fn read_outcome(
         &self,
         cutover: &Cutover,
         local: kilogram_protocol::recovery_direct_v1::Session,
@@ -782,7 +792,18 @@ where
     pub(super) fn check_direct_recovery_readback(&mut self, scope: Scope, wall: u64) -> Result<()> {
         let value = self.cutover_exact_scope(scope)?;
         let outcome = self.read_outcome_storage(&value)?.ok_or(Error::OwnerMismatch)?;
-        if !self.read_recovery_settings()?.allows(scope)
+        self.readback_authority(scope, &value, &outcome, wall).map(|_| ())
+    }
+
+    fn readback_authority(
+        &mut self,
+        scope: Scope,
+        value: &Cutover,
+        outcome: &OutcomeStorage,
+        wall: u64,
+    ) -> Result<u64> {
+        let settings = self.read_recovery_settings()?;
+        if !settings.allows(scope)
             || wall < self.account_profile()?.wall_high_water
         {
             return Err(Error::PolicyRejected(
@@ -824,7 +845,7 @@ where
             }
             _ => return Err(Error::Conflict),
         }
-        Ok(())
+        Ok(settings.generation)
     }
 }
 
@@ -989,70 +1010,175 @@ pub enum OutcomeStorage {
     Terminal(TerminalRefusal),
 }
 
-impl OutcomeStorage {
-    pub fn outcome_subject(&self, cutover: &Cutover, hello: &ReadOutcomeHello) -> Result<Subject> {
-        match self {
-            Self::Staged(stage) => stage.outcome_subject(cutover, hello),
-            Self::Terminal(saved) => {
+/// One synchronous read of the selected decision, its authenticated
+/// workspace (or refusal), and the current policy. Never kept across I/O.
+pub struct Readout {
+    cutover: Cutover,
+    storage: OutcomeStorage,
+    scope: Scope,
+    generation: u64,
+}
+
+impl RuntimeRepository {
+    pub fn direct_recovery_readout(
+        &self,
+        slot: u8,
+        pair: Option<Id>,
+        wall: u64,
+    ) -> Result<Option<Readout>> {
+        self.read_groups(|work| {
+            let Some(cutover) = work.read_cutover(slot)? else {
+                return Ok(None);
+            };
+            let prior = &cutover.intent().prior;
+            if pair.is_some_and(|expected| expected != prior.pair) {
+                return Ok(None);
+            }
+            let scope = Scope::Direct {
+                slot,
+                pair: prior.pair,
+                generation: prior.generation,
+            };
+            let storage = work
+                .read_outcome_storage(&cutover)?
+                .ok_or(Error::OwnerMismatch)?;
+            let generation = work.readback_authority(scope, &cutover, &storage, wall)?;
+            Ok(Some(Readout {
+                cutover,
+                storage,
+                scope,
+                generation,
+            }))
+        })
+    }
+}
+
+impl Readout {
+    pub fn cutover(&self) -> &Cutover {
+        &self.cutover
+    }
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn has_stage(&self) -> bool {
+        self.storage.stage().is_some()
+    }
+
+    pub fn outcome_subject(&self, hello: &ReadOutcomeHello) -> Result<Subject> {
+        let cutover = &self.cutover;
+        match &self.storage {
+            OutcomeStorage::Staged(stage) => stage.outcome_subject(cutover, hello),
+            OutcomeStorage::Terminal(saved) => {
                 saved.check(cutover)?;
                 let intent = cutover.checked(&cutover.intent().prior)?;
-                intent.check_readout_hello(hello, cutover.local_role()).map_err(|_| invalid())?;
+                intent
+                    .check_readout_hello(hello, cutover.local_role())
+                    .map_err(|_| invalid())?;
                 Ok(saved.local.data.subject)
             }
         }
     }
 
-    pub fn sign_outcome_session(&self, cutover: &Cutover, session: Session, peer: Subject) -> Result<Signed<Session>> {
-        match self {
-            Self::Staged(stage) => stage.sign_outcome_session(cutover, session, peer),
-            Self::Terminal(saved) => {
+    pub fn sign_outcome_session(&self, session: Session, peer: Subject) -> Result<Signed<Session>> {
+        let cutover = &self.cutover;
+        match &self.storage {
+            OutcomeStorage::Staged(stage) => stage.sign_outcome_session(cutover, session, peer),
+            OutcomeStorage::Terminal(saved) => {
                 saved.check(cutover)?;
                 let intent = cutover.checked(&cutover.intent().prior)?;
-                let role = if cutover.local_role() == Role::Coordinator { Role::Partner } else { Role::Coordinator };
-                if session.subject != saved.local.data.subject || peer != intent.subject(role)
+                let role = if cutover.local_role() == Role::Coordinator {
+                    Role::Partner
+                } else {
+                    Role::Coordinator
+                };
+                if session.subject != saved.local.data.subject
+                    || peer != intent.subject(role)
                     || !session.action.carries_outcome()
                 {
                     return Err(Error::Conflict);
                 }
-                intent.session(&DeviceIdentity::from_secret_bytes(saved.session_key), session).map_err(|_| invalid())
+                intent
+                    .session(
+                        &DeviceIdentity::from_secret_bytes(saved.session_key),
+                        session,
+                    )
+                    .map_err(|_| invalid())
             }
         }
     }
 
-    pub fn read_outcome(&self, cutover: &Cutover, local: Session, remote: &Signed<Session>) -> Result<ReadOutcomeReply> {
-        match self {
-            Self::Staged(stage) => stage.read_outcome(cutover, local, remote),
-            Self::Terminal(saved) => {
+    pub fn read_outcome(
+        &self,
+        local: Session,
+        remote: &Signed<Session>,
+    ) -> Result<ReadOutcomeReply> {
+        let cutover = &self.cutover;
+        match &self.storage {
+            OutcomeStorage::Staged(stage) => stage.read_outcome(cutover, local, remote),
+            OutcomeStorage::Terminal(saved) => {
                 let intent = cutover.checked(&cutover.intent().prior)?;
-                let role = if cutover.local_role() == Role::Coordinator { Role::Partner } else { Role::Coordinator };
+                let role = if cutover.local_role() == Role::Coordinator {
+                    Role::Partner
+                } else {
+                    Role::Coordinator
+                };
                 let peer = intent.subject(role);
-                intent.verify_session(remote, &Session { subject: peer, ..local.clone() }).map_err(|_| invalid())?;
-                let session = self.sign_outcome_session(cutover, local, peer)?;
-                Ok(ReadOutcomeReply { session, receipt: None, prepared: None, consent: None, refused: Some(saved.local.clone()) })
+                intent
+                    .verify_session(
+                        remote,
+                        &Session {
+                            subject: peer,
+                            ..local.clone()
+                        },
+                    )
+                    .map_err(|_| invalid())?;
+                let session = self.sign_outcome_session(local, peer)?;
+                Ok(ReadOutcomeReply {
+                    session,
+                    receipt: None,
+                    prepared: None,
+                    consent: None,
+                    refused: Some(saved.local.clone()),
+                })
             }
         }
     }
 
-    pub fn accept_outcome_reply(&self, cutover: &Cutover, expected: &Session, reply: &ReadOutcomeReply) -> Result<()> {
-        match self {
-            Self::Staged(stage) => stage.accept_outcome_reply(cutover, expected, reply),
-            Self::Terminal(saved) => {
+    pub fn accept_outcome_reply(&self, expected: &Session, reply: &ReadOutcomeReply) -> Result<()> {
+        let cutover = &self.cutover;
+        match &self.storage {
+            OutcomeStorage::Staged(stage) => stage.accept_outcome_reply(cutover, expected, reply),
+            OutcomeStorage::Terminal(saved) => {
                 saved.check(cutover)?;
                 let intent = cutover.checked(&cutover.intent().prior)?;
-                let role = if cutover.local_role() == Role::Coordinator { Role::Partner } else { Role::Coordinator };
+                let role = if cutover.local_role() == Role::Coordinator {
+                    Role::Partner
+                } else {
+                    Role::Coordinator
+                };
                 if expected.subject != intent.subject(role)
-                    || saved.peer.as_ref().is_some_and(|known| reply.refused.as_ref() != Some(known))
+                    || saved
+                        .peer
+                        .as_ref()
+                        .is_some_and(|known| reply.refused.as_ref() != Some(known))
                 {
                     return Err(Error::Conflict);
                 }
                 // Before local Prepared, a genuinely committed proof cannot
                 // exist for this intent. An observed Prepared only informs
                 // the other side that it can read our retained refusal.
-                intent.check_readout_reply(reply, expected, None).map_err(|_| invalid())
+                intent
+                    .check_readout_reply(reply, expected, None)
+                    .map_err(|_| invalid())
             }
         }
     }
+}
 
+impl OutcomeStorage {
     pub fn stage(&self) -> Option<&Stage> {
         match self { Self::Staged(stage) => Some(stage), Self::Terminal(_) => None }
     }

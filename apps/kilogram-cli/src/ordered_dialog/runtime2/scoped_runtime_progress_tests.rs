@@ -40,7 +40,7 @@ async fn active(handle: &Handle2, context: u8) -> Result<()> {
 
 // Subscribe before reading the durable fact. A wake is never a successful
 // delivery by itself. Retain the old overall limit, including Owner reads.
-async fn on_commit(
+pub(super) async fn on_commit(
     handle: &Handle2,
     seconds: u64,
     mut check: impl AsyncFnMut() -> Result<bool>,

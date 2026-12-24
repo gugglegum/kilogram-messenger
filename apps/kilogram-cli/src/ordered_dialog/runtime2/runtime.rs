@@ -945,8 +945,22 @@ async fn take_ack(handle: &Handle2, c: u8, body: Value) -> Result<bool> {
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
         eprintln!("ack_trace_apply c={c} n={ordinal} receipt={}", hex(&receipt_id));
         let records = records.clone();
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        let submitted = Instant::now();
         handle
-            .call(move |owner| owner.acknowledge(c, raw, &records))
+            .call(move |owner| {
+                #[cfg(all(test, feature = "verification-scoped-fixture"))]
+                let entered = Instant::now();
+                let result = owner.acknowledge(c, raw, &records);
+                #[cfg(all(test, feature = "verification-scoped-fixture"))]
+                eprintln!(
+                    "ack_trace_owner c={c} n={ordinal} queued_us={} apply_us={} ok={}",
+                    entered.duration_since(submitted).as_micros(),
+                    entered.elapsed().as_micros(),
+                    result.is_ok()
+                );
+                result
+            })
             .await?;
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
         eprintln!("ack_trace_committed c={c} n={ordinal} receipt={}", hex(&receipt_id));

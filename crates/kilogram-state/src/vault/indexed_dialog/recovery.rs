@@ -34,7 +34,7 @@ mod watermark;
 pub use cutover::{Cutover, Phase as CutoverPhase, Selection};
 pub use routes::ActiveDirectRoute;
 pub(super) use stage::{PROMOTE_OPERATION_LIMIT, STAGE_OPERATION_LIMIT};
-pub use stage::{CancelProvisionalDirectFinal, NativePeerEvidence, OutcomeStorage, PromoteNative, RefusalSource, ResumeRefusedConsent, SaveDirectRecoveryRefusal};
+pub use stage::{CancelProvisionalDirectFinal, NativePeerEvidence, OutcomeStorage, PromoteNative, Readout, RefusalSource, ResumeRefusedConsent, SaveDirectRecoveryRefusal};
 pub use stage::{CommitLocal, PeerCommit, PeerPrepared, Save as SaveStage, Stage};
 pub use watermark::{Reserve as RouteReserve, Watermark as RouteWatermark};
 
