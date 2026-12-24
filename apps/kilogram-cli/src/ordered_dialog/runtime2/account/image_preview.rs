@@ -49,6 +49,29 @@ impl Slot {
         }
     }
 
+    /// Only a live ticket can wake IPC. A cancelled read still holds its slot
+    /// until the worker has released its lease. Do not retry an elapsed timer.
+    pub(super) async fn maintain_when_ready(&mut self) {
+        let Some(active) = self.active.as_mut() else {
+            return std::future::pending().await;
+        };
+        let deadline = tokio::time::Instant::from_std(active.deadline);
+        if let Phase::Loading(receiver) = &mut active.phase {
+            tokio::select! {
+                result = receiver => {
+                    active.phase = match result {
+                        Ok(Ok(bytes)) => Phase::Ready { bytes, next: 0 },
+                        _ => Phase::Failed,
+                    };
+                }
+                _ = tokio::time::sleep_until(deadline), if !active.cancel.load(Ordering::Acquire) => {}
+            }
+        } else {
+            tokio::time::sleep_until(deadline).await;
+        }
+        self.maintain();
+    }
+
     pub(super) fn maintain(&mut self) {
         let Some(active) = &mut self.active else {
             return;
@@ -252,4 +275,37 @@ fn begin_read(
         })
         .map_err(|_| Refusal::Busy)?;
     Ok((identity, reader))
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_waits_for_worker_without_expired_timer_loop() {
+        let mut slot = Slot::new([1; 32]);
+        let (sender, receiver) = oneshot::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        slot.active = Some(Active {
+            ticket: Ticket { instance: slot.instance, nonce: [1; 16] },
+            source: Source {
+                target: Target::Direct { relationship: [2; 32], context: [3; 32] },
+                event: [4; 32], object: [5; 32], attachment: [6; 32], revision: 1,
+            },
+            deadline: Instant::now(),
+            cancel: cancel.clone(),
+            identity: ([7; 32], 1, [8; 32]),
+            phase: Phase::Loading(receiver),
+        });
+        slot.maintain_when_ready().await;
+        assert!(cancel.load(Ordering::Acquire) && slot.active.is_some());
+        // A cancelled read must wait for the worker even with a past deadline.
+        let mut waiting = Box::pin(slot.maintain_when_ready());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        drop(sender);
+        waiting.await;
+        assert!(slot.active.is_none());
+        assert!(Box::pin(slot.maintain_when_ready()).as_mut().poll(&mut cx).is_pending());
+    }
 }

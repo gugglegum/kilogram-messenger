@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "scoped_runtime_idle_tests.rs"]
+mod idle;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Original {
     request: [u8; 16],

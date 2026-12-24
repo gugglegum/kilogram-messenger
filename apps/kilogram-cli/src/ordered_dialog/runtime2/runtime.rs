@@ -22,7 +22,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::Ordering,
     },
     time::{Duration, Instant},
 };
@@ -33,7 +33,10 @@ pub(super) type Job2 = Box<dyn FnOnce(&mut Owner2) + Send>;
 pub(super) struct Handle2 {
     sender: mpsc::Sender<Job2>,
     file_sender: mpsc::Sender<Job2>,
-    pub(super) stop: Arc<AtomicBool>,
+    pub(super) stop: owner_idle::Stop,
+    finished: tokio::sync::watch::Receiver<()>,
+    #[cfg(test)]
+    idle_probe: tokio::sync::broadcast::Sender<Option<Instant>>,
     pub(super) resources: Arc<resources::Resources2>,
     pub(super) catalogue_changes: tokio::sync::watch::Sender<()>,
     transport_changes: [tokio::sync::watch::Sender<()>; MAX_CONTEXTS],
@@ -45,6 +48,11 @@ pub(super) struct Handle2 {
     pub(super) recovery_streams: Arc<Semaphore>,
 }
 impl Handle2 {
+    pub(super) async fn finished(&self) {
+        let mut finished = self.finished.clone();
+        let _ = finished.changed().await;
+    }
+
     pub async fn call<T: Send + 'static, F: FnOnce(&mut Owner2) -> Result<T> + Send + 'static>(
         &self,
         f: F,
@@ -88,11 +96,18 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
     let (sender, mut receiver) = mpsc::channel::<Job2>(OWNER_INBOX - FILE_INBOX);
     let (file_sender, mut file_receiver) = mpsc::channel::<Job2>(FILE_INBOX);
     let stop = owner.stop.clone();
+    let waiter = owner_idle::Waiter::new();
+    let (lifetime, finished) = tokio::sync::watch::channel(());
+    #[cfg(test)]
+    let (idle_probe, _) = tokio::sync::broadcast::channel(16);
     owner.resources.bind_mailbox([&sender, &file_sender]);
     let handle = Handle2 {
         sender,
         file_sender,
-        stop: stop.clone(),
+        stop: owner_idle::Stop::new(stop.clone(), waiter.waker.clone()),
+        finished,
+        #[cfg(test)]
+        idle_probe: idle_probe.clone(),
         resources: owner.resources.clone(),
         transport_changes: owner.transport_changes.clone(),
         direct_text_ready: owner.direct_text_ready.clone(),
@@ -106,30 +121,33 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
     let join = std::thread::Builder::new()
         .name("kilogram-od2-owner".into())
         .spawn(move || {
+            // Drop on return or unwind releases both account and legacy IPC waiters.
+            let _lifetime = lifetime;
+            let mut cx = std::task::Context::from_waker(&waiter.waker);
+            let mut sweep = owner_idle::Sweep::default();
             let mut next = 0;
             let mut used_text_turn = false;
             let mut interactive_turns = 0u8;
             let mut receive_turn = [false; MAX_CONTEXTS];
-            let mut retry_at = [Instant::now(); MAX_CONTEXTS];
+            let mut retry_at = [None; MAX_CONTEXTS];
             let mut last_error: [Option<String>; MAX_CONTEXTS] = std::array::from_fn(|_| None);
             while !stop.load(Ordering::Acquire) {
                 owner.expire_public_import();
-                owner.expire_lan_candidates(Instant::now());
+                let turn_start = Instant::now();
+                owner.expire_lan_candidates(turn_start);
                 owner.search.expire(Instant::now());
                 owner.conversation_files.expire(Instant::now());
                 let mut worked = false;
                 // Text and control need room even when both file directions are
                 // busy. An available file still gets a turn after at most three
                 // interactive jobs, through the same Owner and commit gate.
-                let job = if interactive_turns >= INTERACTIVE_TURNS {
-                    file_receiver.try_recv().map(|job| (job, false))
-                        .or_else(|_| receiver.try_recv().map(|job| (job, true)))
-                } else {
-                    receiver.try_recv().map(|job| (job, true))
-                        .or_else(|_| file_receiver.try_recv().map(|job| (job, false)))
-                };
-                match job {
-                    Ok((job, interactive)) => {
+                match owner_idle::poll_job(
+                    &mut receiver,
+                    &mut file_receiver,
+                    interactive_turns >= INTERACTIVE_TURNS,
+                    &mut cx,
+                ) {
+                    std::task::Poll::Ready(Some((job, interactive))) => {
                         interactive_turns = if interactive {
                             interactive_turns.saturating_add(1).min(INTERACTIVE_TURNS)
                         } else {
@@ -138,8 +156,8 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
                         job(&mut owner);
                         worked = true;
                     }
-                    Err(_) if receiver.is_closed() && file_receiver.is_closed() => break,
-                    Err(_) => {}
+                    std::task::Poll::Ready(None) => break,
+                    std::task::Poll::Pending => {}
                 }
                 if owner.repository.requires_reopen() {
                     owner.needs_reopen = true;
@@ -151,81 +169,94 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
                     stop.store(true, Ordering::Release);
                     break;
                 }
-                if owner.poll_file_io() {
-                    worked = true;
-                }
-                // Each data turn has at most four native packets. All C share this round-robin.
-                if owner.enabled.is_empty()
-                    || (owner.repository.is_contacts() && !owner.account_network_requested)
-                {
-                    if !worked {
-                        timing::idle_sleep(Duration::from_millis(10));
-                    }
-                    continue;
-                }
-                // A just-admitted scoped text can use one send or receive turn
-                // before the next ordinary turn. Every lane still has its turn.
-                let immediate = if used_text_turn {
-                    None
-                } else {
-                    owner.scoped_text_turn.take().filter(|turn| {
-                        let context = turn.context();
-                        owner.enabled.contains(&context)
-                            && Instant::now() >= retry_at[context_index(context)]
-                    })
-                };
-                let c = immediate.map(ScopedTextTurn::context).unwrap_or_else(|| {
-                    let c = owner.enabled[next % owner.enabled.len()];
-                    next = (next + 1) % owner.enabled.len();
-                    c
-                });
-                used_text_turn = immediate.is_some();
-                if Instant::now() < retry_at[context_index(c)] {
-                    if !worked {
-                        timing::idle_sleep(Duration::from_millis(2));
-                    }
-                    continue;
-                }
-                // Empty turns use poison-checked authenticated root/ledger counters.
-                // Nonempty work still loads its installed snapshot and checks phase,
-                // current policy/time/provider/lease before the closed commit gate.
-                let receive = match immediate {
-                    Some(ScopedTextTurn::Receive(_)) => true,
-                    Some(ScopedTextTurn::Send(_)) => false,
-                    None => receive_turn[context_index(c)],
-                };
-                let result = if receive {
-                    owner.drain(c)
-                } else {
-                    owner.materialize(c)
-                };
-                if !used_text_turn {
-                    receive_turn[context_index(c)] = !receive_turn[context_index(c)];
-                }
-                match result {
-                    Ok(v) => {
-                        worked |= v;
-                        last_error[context_index(c)] = None;
-                    }
-                    Err(error) => {
-                        let message = format!("{error:#}").chars().take(512).collect::<String>();
-                        if last_error[context_index(c)].as_ref() != Some(&message) {
-                            eprintln!("od2_context_wait context={c} {message}");
-                            last_error[context_index(c)] = Some(message);
+                worked |= owner.poll_file_io_with(&mut cx);
+                let active = !owner.enabled.is_empty()
+                    && (!owner.repository.is_contacts() || owner.account_network_requested);
+                let contexts = if active { owner.enabled.len() } else { 0 };
+                let mut priority = false;
+                if active {
+                    // A just-admitted scoped text can use one send or receive turn
+                    // before the next ordinary turn. Every lane still has its turn.
+                    let immediate = if used_text_turn {
+                        None
+                    } else {
+                        owner.scoped_text_turn.take().filter(|turn| {
+                            let context = turn.context();
+                            owner.enabled.contains(&context)
+                                && retry_at[context_index(context)].is_none_or(|at| Instant::now() >= at)
+                        })
+                    };
+                    let c = immediate.map(ScopedTextTurn::context).unwrap_or_else(|| {
+                        let c = owner.enabled[next % owner.enabled.len()];
+                        next = (next + 1) % owner.enabled.len();
+                        c
+                    });
+                    used_text_turn = immediate.is_some();
+                    priority = used_text_turn;
+                    let retry = &mut retry_at[context_index(c)];
+                    if retry.is_none_or(|at| Instant::now() >= at) {
+                        // A deferred lane must get both directions after its
+                        // retry, even if its other turn was previously skipped.
+                        worked |= retry.take().is_some();
+                        let generation = owner.repository.generation();
+                        // Empty turns use poison-checked authenticated root/ledger counters.
+                        // Nonempty work still loads its installed snapshot and checks phase,
+                        // current policy/time/provider/lease before the closed commit gate.
+                        let receive = match immediate {
+                            Some(ScopedTextTurn::Receive(_)) => true,
+                            Some(ScopedTextTurn::Send(_)) => false,
+                            None => receive_turn[context_index(c)],
+                        };
+                        let result = if receive {
+                            owner.drain(c)
+                        } else {
+                            owner.materialize(c)
+                        };
+                        if !used_text_turn {
+                            receive_turn[context_index(c)] = !receive_turn[context_index(c)];
                         }
-                        retry_at[context_index(c)] = Instant::now() + Duration::from_millis(100);
+                        match result {
+                            Ok(v) => {
+                                worked |= v;
+                                last_error[context_index(c)] = None;
+                            }
+                            Err(error) => {
+                                let message = format!("{error:#}").chars().take(512).collect::<String>();
+                                if last_error[context_index(c)].as_ref() != Some(&message) {
+                                    eprintln!("od2_context_wait context={c} {message}");
+                                    last_error[context_index(c)] = Some(message);
+                                }
+                                *retry = Some(Instant::now() + Duration::from_millis(100));
+                            }
+                        }
+                        if owner.needs_reopen
+                            && let Err(e) = owner.recover()
+                        {
+                            eprintln!("od2_recovery_failed {e:#}");
+                            stop.store(true, Ordering::Release);
+                            break;
+                        }
+                        // Retiring a superseded request can advance the durable
+                        // queue even when no packet was produced.
+                        worked |= generation != owner.repository.generation();
                     }
                 }
-                if owner.needs_reopen
-                    && let Err(e) = owner.recover()
-                {
-                    eprintln!("od2_recovery_failed {e:#}");
-                    stop.store(true, Ordering::Release);
-                    break;
-                }
-                std::thread::yield_now();
-                if !worked {
-                    timing::idle_sleep(Duration::from_millis(2));
+                if sweep.idle(contexts, worked, priority) {
+                    let retry = owner.enabled.iter().take(contexts)
+                        .filter_map(|&c| retry_at[context_index(c)]).min();
+                    let deadline = [
+                        retry,
+                        owner.public_import.as_ref().map(|p| p.deadline),
+                        owner.search.deadline(),
+                        owner.conversation_files.deadline(),
+                        owner.lan_candidate_deadline(turn_start),
+                    ].into_iter().flatten().min();
+                    let _idle = timing::span(timing::Metric::OwnerIdle);
+                    #[cfg(test)]
+                    let _ = idle_probe.send(deadline);
+                    waiter.wait(deadline);
+                } else if worked {
+                    std::thread::yield_now();
                 }
             }
             owner.withdraw_lan_discovery();
@@ -1572,6 +1603,32 @@ pub(super) fn start_transport(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ManualDial {
+    Connect,
+    WaitForChange,
+    Retry,
+}
+
+fn manual_dial(owner: &mut Owner2, c: u8) -> Result<ManualDial> {
+    if !owner.repository.installed(c)? || !owner.repository.relationship_ready(c)? {
+        return Ok(ManualDial::Retry);
+    }
+    let snapshot = owner.snapshot(c)?;
+    // Scoped imports, recovery and local role replacement invalidate this
+    // context. Only an initiator with a peer locator can use a dial permit.
+    if db::scoped_context_index(c).is_some()
+        && (snapshot.head.role == 1 || snapshot.spec.peer_locator.is_none())
+    {
+        return Ok(ManualDial::WaitForChange);
+    }
+    Ok(if snapshot.head.role == 0 {
+        ManualDial::Connect
+    } else {
+        ManualDial::Retry
+    })
+}
+
 pub(super) fn spawn_manual(
     tasks: &mut tokio::task::JoinSet<()>,
     handle: &Handle2,
@@ -1589,12 +1646,15 @@ pub(super) fn spawn_manual(
         _=async{
             'manual:loop{
                 if handle.stop.load(Ordering::Acquire){break;}
+                // Subscribe before checking the snapshot. A locator arriving
+                // during the Owner call must still wake this task.
                 drop(changed.borrow_and_update());
-                let role=handle.call(move|owner|{
-                    if !owner.repository.installed(c)? || !owner.repository.relationship_ready(c)?{return Ok(None);}
-                    Ok(Some(owner.snapshot(c)?.head.role))
-                }).await;
-                if matches!(role, Ok(Some(0))) {
+                let role = handle.call(move |owner| manual_dial(owner, c)).await;
+                if matches!(role, Ok(ManualDial::WaitForChange)) {
+                    if changed.changed().await.is_err() { break 'manual; }
+                    continue 'manual;
+                }
+                if matches!(role, Ok(ManualDial::Connect)) {
                     let dial = async {
                         // Wait in order without holding a connection or one
                         // of the shared inbound/outbound handshake permits.
@@ -1998,7 +2058,10 @@ pub async fn run(profile: config::Profile2) -> Result<()> {
         );
     }
     loop {
-        let work = tokio::select! {work=work.recv()=>work,_=tokio::time::sleep(Duration::from_millis(100))=>{if handle.stop.load(Ordering::Acquire){break;}continue;}};
+        let work = tokio::select! {
+            work = work.recv() => work,
+            _ = handle.finished() => break,
+        };
         let Some(work) = work else { break };
         let (command, response) = work.into_parts();
         let shutdown = matches!(command, RuntimeIpcCommand::Shutdown);

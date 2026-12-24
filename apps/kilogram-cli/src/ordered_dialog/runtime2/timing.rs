@@ -4,7 +4,7 @@ use std::{
         Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 macro_rules! metrics {
@@ -186,10 +186,6 @@ impl Drop for Span {
     fn drop(&mut self) {
         record(self.metric, self.start);
     }
-}
-pub(super) fn idle_sleep(duration: Duration) {
-    let _timing = span(Metric::OwnerIdle);
-    std::thread::sleep(duration);
 }
 /// Runtime guard emits one bounded summary after graceful shutdown/error unwind.
 pub(super) struct Report;

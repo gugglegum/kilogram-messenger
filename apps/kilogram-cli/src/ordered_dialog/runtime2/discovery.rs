@@ -289,6 +289,11 @@ pub(super) fn same_pair(
 }
 
 impl Owner2 {
+    pub(super) fn lan_candidate_deadline(&self, at: Instant) -> Option<Instant> {
+        let Discovery2::Auto(auto) = &self.discovery else { return None };
+        auto.pair.as_ref()?.candidate_deadline(at).ok()
+    }
+
     /// Candidate timing controls only unverified work, never a healthy lease.
     pub(super) fn expire_lan_candidates(&mut self, at: Instant) {
         let (pair, targets) = match &self.discovery {

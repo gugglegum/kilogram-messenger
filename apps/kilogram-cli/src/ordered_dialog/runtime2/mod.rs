@@ -47,6 +47,7 @@ mod lan_runtime;
 mod native;
 mod network;
 pub mod owner;
+mod owner_idle;
 mod owner_recovery;
 mod recovery_readout;
 mod room_preparation_stream;

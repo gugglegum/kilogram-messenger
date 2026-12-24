@@ -1,6 +1,7 @@
 //! Root artifacts use public test keys. Every Account/Session/packet and lease below
 //! comes from the production owner and actual TLS admission, never from support::fresh.
 use super::*;
+use std::sync::atomic::AtomicBool;
 use kilogram_protocol::ordered_dialog_v2 as wire;
 use zeroize::Zeroizing;
 mod clock_independent_hint_tests;
@@ -80,6 +81,7 @@ async fn multi_contact_empty_owner_serves_local_jobs_without_context_or_transpor
     ensure!(owner.enabled.is_empty());
     ensure!(kilogram_state::StateDirectoryLock::acquire(dir.path()).is_err());
     let (handle, thread) = owner_thread(owner)?;
+    let mut idle = handle.idle_probe.subscribe();
     let ready = handle
         .call(|owner| {
             Ok((
@@ -89,10 +91,29 @@ async fn multi_contact_empty_owner_serves_local_jobs_without_context_or_transpor
             ))
         })
         .await;
+    // A real, freshly opened repository serves both queues in one fixture.
+    // Wait for explicit state transitions instead of measuring latency.
+    let check = tokio::time::timeout(Duration::from_secs(10), async {
+        ensure!(idle.recv().await?.is_none());
+        let expiry = handle.call_file(|owner| {
+            owner.public_import_begin(1, [5; 32])?;
+            let at = Instant::now() + Duration::from_millis(100);
+            owner.public_import.as_mut().unwrap().deadline = at;
+            Ok(at)
+        }).await?;
+        while idle.recv().await? != Some(expiry) {}
+        while idle.recv().await?.is_some() {}
+        ensure!(Instant::now() >= expiry);
+        ensure!(handle.call(|owner| Ok(owner.public_import.is_none())).await?);
+        ensure!(idle.recv().await?.is_none());
+        Ok::<(), anyhow::Error>(())
+    }).await;
     handle.stop.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(5), handle.finished()).await?;
     thread
         .join()
         .map_err(|_| anyhow::anyhow!("empty owner panicked"))?;
+    check??;
     let (account, contexts, pairs) = ready?;
     ensure!(account == credential.certificate().account_id() && contexts.is_empty() && pairs == 0);
     drop(kilogram_state::StateDirectoryLock::acquire(dir.path())?);

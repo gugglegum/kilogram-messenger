@@ -83,7 +83,7 @@ enum Pending {
     Export {
         id: Id,
         cancel: Arc<AtomicBool>,
-        created: oneshot::Receiver<mpsc::SyncSender<bool>>,
+        created: Option<oneshot::Receiver<mpsc::SyncSender<bool>>>,
         result: oneshot::Receiver<Result<()>>,
     },
     CheckExport {
@@ -203,13 +203,28 @@ struct ExportInspection {
     discard_error: Option<LocalSaveError>,
 }
 
-fn take_result<T>(rx: &mut oneshot::Receiver<Result<T>>) -> Option<Result<T>> {
-    match rx.try_recv() {
-        Ok(value) => Some(value),
-        Err(oneshot::error::TryRecvError::Empty) => None,
-        Err(oneshot::error::TryRecvError::Closed) => {
-            Some(Err(anyhow::anyhow!("File worker stopped")))
+fn take_created(
+    created: &mut Option<oneshot::Receiver<mpsc::SyncSender<bool>>>,
+    cx: &mut std::task::Context<'_>,
+) -> Option<mpsc::SyncSender<bool>> {
+    match std::pin::Pin::new(created.as_mut()?).poll(cx) {
+        std::task::Poll::Pending => None,
+        std::task::Poll::Ready(result) => {
+            *created = None;
+            result.ok()
         }
+    }
+}
+
+fn take_result<T>(
+    rx: &mut oneshot::Receiver<Result<T>>,
+    cx: &mut std::task::Context<'_>,
+) -> Option<Result<T>> {
+    match std::pin::Pin::new(rx).poll(cx) {
+        std::task::Poll::Ready(result) => {
+            Some(result.unwrap_or_else(|_| Err(anyhow::anyhow!("File worker stopped"))))
+        }
+        std::task::Poll::Pending => None,
     }
 }
 
@@ -503,12 +518,19 @@ impl Owner2 {
     }
 
     pub(super) fn poll_file_io(&mut self) -> bool {
+        self.poll_file_io_with(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    }
+
+    pub(super) fn poll_file_io_with(&mut self, cx: &mut std::task::Context<'_>) -> bool {
         let Some(files) = self.files.as_mut() else {
             return false;
         };
         if let Some((id, reply)) = files.pending.iter_mut().find_map(|task| {
             if let Pending::Export { id, created, .. } = task {
-                created.try_recv().ok().map(|reply| (*id, reply))
+                // The worker needs this acknowledgement before it can finish.
+                // Register it separately from the terminal result, and never
+                // poll a oneshot again after it has returned Ready.
+                take_created(created, cx).map(|reply| (*id, reply))
             } else {
                 None
             }
@@ -527,36 +549,36 @@ impl Owner2 {
                         context,
                         id,
                         result,
-                    } => take_result(result).map(|result| Completion::Open(*context, *id, result)),
+                    } => take_result(result, cx).map(|result| Completion::Open(*context, *id, result)),
                     Pending::Import {
                         context,
                         id,
                         proof,
                         permission,
                         result,
-                    } => take_result(result)
+                    } => take_result(result, cx)
                         .map(|result| Completion::Import(*context, *id, *proof, *permission, result)),
                     Pending::Export { id, result, .. } => {
-                        take_result(result).map(|result| Completion::Export(*id, result))
+                        take_result(result, cx).map(|result| Completion::Export(*id, result))
                     }
                     Pending::CheckExport { id, result } => {
-                        take_result(result).map(|result| Completion::CheckExport(*id, result))
+                        take_result(result, cx).map(|result| Completion::CheckExport(*id, result))
                     }
                     Pending::Remove {
                         object,
                         revision,
                         result,
-                    } => take_result(result)
+                    } => take_result(result, cx)
                         .map(|result| Completion::Remove(*object, *revision, result)),
-                    Pending::GroupOpen { id, scope, result } => take_result(result)
+                    Pending::GroupOpen { id, scope, result } => take_result(result, cx)
                         .map(|result| Completion::GroupOpen(*id, *scope, result)),
-                    Pending::GroupImport { id, audience, result } => take_result(result)
+                    Pending::GroupImport { id, audience, result } => take_result(result, cx)
                         .map(|result| Completion::GroupImport(*id, audience.clone(), result)),
-                    Pending::GroupRemove { object, revision, result } => take_result(result)
+                    Pending::GroupRemove { object, revision, result } => take_result(result, cx)
                         .map(|result| Completion::GroupRemove(*object, *revision, result)),
-                    Pending::ForwardImport { revision, object, result } => take_result(result)
+                    Pending::ForwardImport { revision, object, result } => take_result(result, cx)
                         .map(|result| Completion::ForwardImport(*revision, *object, result)),
-                    Pending::ForwardRemove { revision, destination, draft, result } => take_result(result)
+                    Pending::ForwardRemove { revision, destination, draft, result } => take_result(result, cx)
                         .map(|result| Completion::ForwardRemove(*revision, *destination, *draft, result)),
                 };
                 result.map(|result| (index, result))
@@ -1143,7 +1165,7 @@ impl Owner2 {
             .as_mut()
             .context("File worker")?
             .pending
-            .push(Pending::Export { id, result, cancel, created });
+            .push(Pending::Export { id, result, cancel, created: Some(created) });
         Ok(id)
     }
 
@@ -1892,4 +1914,37 @@ fn feature_claims(
         expires,
         negotiation_binding,
     })
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[test]
+    fn export_handshake_and_worker_exit_signal_owner() {
+        let waiter = owner_idle::Waiter::new();
+        let mut cx = std::task::Context::from_waker(&waiter.waker);
+        let (created_tx, created_rx) = oneshot::channel();
+        let mut created = Some(created_rx);
+        let (done, mut result) = oneshot::channel::<Result<()>>();
+        assert!(take_created(&mut created, &mut cx).is_none());
+        assert!(take_result(&mut result, &mut cx).is_none());
+        assert!(!waiter.take_signal());
+
+        let (reply, acknowledged) = mpsc::sync_channel(1);
+        created_tx.send(reply).unwrap();
+        assert!(waiter.take_signal());
+        take_created(&mut created, &mut cx).unwrap().send(true).unwrap();
+        assert!(acknowledged.try_recv().unwrap());
+        assert!(take_created(&mut created, &mut cx).is_none());
+        done.send(Ok(())).unwrap();
+        assert!(waiter.take_signal());
+        take_result(&mut result, &mut cx).unwrap().unwrap();
+
+        let (worker, mut pending) = oneshot::channel::<Result<()>>();
+        assert!(take_result(&mut pending, &mut cx).is_none());
+        drop(worker);
+        assert!(waiter.take_signal());
+        assert!(take_result(&mut pending, &mut cx).unwrap().is_err());
+    }
 }

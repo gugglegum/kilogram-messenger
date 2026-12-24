@@ -66,6 +66,10 @@ pub(super) struct SearchState {
 }
 
 impl SearchState {
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.active.as_ref().map(|session| session.deadline)
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.active = None;
     }

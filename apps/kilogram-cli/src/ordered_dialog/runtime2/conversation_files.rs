@@ -224,6 +224,10 @@ pub(super) struct FilesState {
 }
 
 impl FilesState {
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.active.as_ref().map(|session| session.deadline)
+    }
+
     pub(super) fn expire(&mut self, now: Instant) {
         if self
             .active

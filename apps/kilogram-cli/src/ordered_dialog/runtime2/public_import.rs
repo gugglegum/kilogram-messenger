@@ -7,7 +7,7 @@ pub(super) struct PublicImport2 {
     expected: Id,
     length: usize,
     bytes: Vec<u8>,
-    deadline: Instant,
+    pub(super) deadline: Instant,
     account_command: bool,
 }
 impl Owner2 {

@@ -259,8 +259,6 @@ pub async fn run(doc: Profile3Document) -> Result<()> {
     let mut network_done = None;
     let mut primary = None;
     let mut image_preview = image_preview::Slot::new(instance);
-    let mut maintenance = tokio::time::interval(Duration::from_millis(100));
-    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             outcome=&mut network,if network_done.is_none()=>{
@@ -291,9 +289,10 @@ pub async fn run(doc: Profile3Document) -> Result<()> {
                 };
                 let _=response.send(result);if shutdown{break;}
             }
-            _=maintenance.tick()=>{
-                image_preview.maintain();
-                if handle.stop.load(Ordering::Acquire){primary=Some(anyhow::anyhow!("account owner stopped unexpectedly"));break;}
+            _ = image_preview.maintain_when_ready() => {}
+            _ = handle.finished() => {
+                primary = Some(anyhow::anyhow!("account owner stopped unexpectedly"));
+                break;
             }
         }
     }
