@@ -433,11 +433,8 @@ impl Owner2 {
     ) -> Result<db::HistoryRequestOutcome> {
         let _timing = timing::span(timing::Metric::QueueOperation);
         ensure!(text.len() <= wire::MAX_TEXT, "Text cap");
-        ensure!(self.repository.installed(c)?, "NeedHandshake");
-        let s = self.repository.snapshot(c)?;
-        if s.head.phase == 3
-            && let Some((outcome, old)) = self.repository.request(c, request)?
-        {
+        let (s, previous) = self.repository.text_queue_input(c, request)?.context("NeedHandshake")?;
+        if let Some((outcome, old)) = previous {
             ensure!(old == text, "RequestIdConflict");
             return Ok(outcome);
         }
@@ -450,7 +447,7 @@ impl Owner2 {
             );
         }
         self.current(&s, now()?)?;
-        self.commit(
+        let report = self.commit(
             &s,
             db::RuntimeOperation::Queue {
                 context: c,
@@ -464,6 +461,10 @@ impl Owner2 {
         if db::scoped_context_index(c).is_some() {
             self.scoped_text_turn = Some(ScopedTextTurn::Send(c));
         }
+        if let Some(queue_sequence) = report.queued_sequence(c, request) {
+            return Ok(db::HistoryRequestOutcome { queue_sequence, event: None });
+        }
+        // A duplicate commit has no new queue entry. Read its exact outcome.
         Ok(self
             .repository
             .request(c, request)?

@@ -6,7 +6,19 @@ use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 pub(super) type Nodes = Checked<(Node, Summary, bool), 1024, 512>;
-pub(super) type Metadata = Checked<(Zeroizing<Vec<u8>>, Id), 128, 4096>;
+// Include the common 4,216-byte negotiated selection without increasing
+// the aggregate raw/plain ceiling (112 * 4608 < 128 * 4096).
+pub(super) type Metadata = Checked<(Zeroizing<Vec<u8>>, Id), 112, 4608>;
+
+// A proof-only read can use the structure of a previously authenticated
+// text projection, or the size of Native. Neither cache holds either body.
+#[derive(Clone)]
+pub(super) enum Shape {
+    Text(super::history_types::Binding),
+    Native(usize),
+}
+pub(super) const SHAPE_CAP: usize = 8192;
+pub(super) type Shapes = Checked<(Shape, Id, u64), 32, SHAPE_CAP>;
 
 const WAYS: usize = 8;
 

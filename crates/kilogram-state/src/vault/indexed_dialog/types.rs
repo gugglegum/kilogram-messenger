@@ -204,7 +204,8 @@ impl Namespace {
     // the signed wire ciphertext. The plaintext lives in Projection.
     pub(super) fn history_metadata(self) -> bool {
         matches!(self, Self::Control | Self::Current | Self::Auth | Self::Admission
-            | Self::Event | Self::LaneA | Self::LaneB | Self::ReceiptA | Self::ReceiptB)
+            | Self::Event | Self::LaneA | Self::LaneB | Self::ReceiptA | Self::ReceiptB
+            | Self::SeenA | Self::SeenB | Self::Request)
     }
 
     pub(crate) fn mutable(self) -> bool {
@@ -627,6 +628,15 @@ pub struct CommitReport {
     /// Conservative app-owned live-buffer bound, from live overlay sizes plus input/plan budgets.
     pub app_buffer_bound_bytes: u64,
     pub duplicate: bool,
+    /// Exact entry created by this commit. Empty on retries and failed writes.
+    #[serde(skip)]
+    pub(crate) enqueued: Option<(u8, [u8; 16], u64)>,
     #[serde(skip)]
     pub incoming: super::notifications::Effects,
+}
+impl CommitReport {
+    pub fn queued_sequence(&self, context: u8, request: [u8; 16]) -> Option<u64> {
+        let (c, id, sequence) = self.enqueued?;
+        (c == context && id == request).then_some(sequence)
+    }
 }

@@ -248,7 +248,10 @@ fn envelope_memo_requires_fresh_bytes_scope_and_prefix() -> TestResult {
     assert_eq!(cache.lookup(&address, b"scope1", b"raw"), Some(checked));
     assert!(cache.lookup(&address, b"scope2", b"raw").is_none());
     assert!(cache.lookup(&address, b"scope1", b"raX").is_none());
-    cache.remember(&address, b"scope1", &[1; 8193], || panic!("oversized envelope"));
+    let selection = vec![1; 4216];
+    cache.remember(&address, b"scope1", &selection, || (Zeroizing::new(vec![2; 4175]), id(957)));
+    assert_eq!(cache.lookup(&address, b"scope1", &selection).unwrap().1, id(957));
+    cache.remember(&address, b"scope1", &[1; 4609], || panic!("oversized envelope"));
     // Fill one set with identical envelopes at distinct addresses. A hit
     // refreshes only that address and eviction cannot turn a miss into a hit.
     let collisions = super::checked_envelopes::Checked::<u8, 8, 4>::default();
@@ -270,6 +273,70 @@ fn envelope_memo_requires_fresh_bytes_scope_and_prefix() -> TestResult {
             expected[usize::from(at / 8)] &= !(0x80 >> (at % 8));
         }
         assert_eq!(tree::prefix(key, bits), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn structural_read_rechecks_envelope_and_never_substitutes_for_a_body() -> TestResult {
+    use checked_envelopes::Shape;
+    let (_dir, mut store) = fixture()?;
+    let projection = Key::hash(0, Namespace::Projection, id(970))?;
+    let native = Key::hash(0, Namespace::Native, [0; 32])?;
+    let binding = Binding {
+        format: 2, view: id(971), kind: 3, role: 0, ordinal: 1, sequence: 1,
+        request: [1; 16], previous: Some(id(972)), core_offset: 0, core_len: 1,
+        core_hash: id(973), source_hash: id(974), parents: Vec::new(),
+    };
+    let value = ProjectionValue {
+        text: "read the actual body".into(), binding: binding.encode()?, attachment: None,
+    }.encode()?;
+    store.commit(store.generation(), id(975), vec![
+        Mutation::put(projection, value.clone()),
+        Mutation::put(native, vec![7; 3072]),
+    ], vec![])?;
+    assert_eq!(store.get(projection)?, Some(value.clone()));
+    assert_eq!(store.get(native)?, Some(vec![7; 3072]));
+    {
+        let tx = store.vault.database.begin_read()?;
+        let nodes = tx.open_table(NODES)?;
+        let values = tx.open_table(VALUES)?;
+        let mut w = Work::new(&nodes, &values, &store.crypto, store.root.clone());
+        assert!(matches!(
+            w.history_structure(projection)?,
+            Some(VerifiedRead::Structure(Shape::Text(b))) if b.view == binding.view
+        ));
+        assert!(matches!(
+            w.history_structure(native)?,
+            Some(VerifiedRead::Structure(Shape::Native(3072)))
+        ));
+        assert!(w.projection_for(0, id(970), &id(976), true).is_err());
+        assert_eq!(w.get(projection)?, Some(value));
+        assert_eq!(w.get(native)?, Some(vec![7; 3072]));
+        w.put(native, &[8; 128], 0, false)?;
+        assert!(matches!(
+            w.history_structure(native)?,
+            Some(VerifiedRead::Bytes(data)) if data == vec![8; 128]
+        ));
+    }
+    let tx = store.vault.database.begin_write()?;
+    {
+        let mut table = tx.open_table(VALUES)?;
+        for key in [native, projection] {
+            let address = store.crypto.address(key.slot()? as u16, b"value", &key.bytes)?;
+            let mut raw = table.get(address.as_slice())?.ok_or("cipher")?.value().to_vec();
+            raw[30] ^= 1;
+            table.insert(address.as_slice(), raw.as_slice())?;
+        }
+    }
+    tx.commit()?;
+    let tx = store.vault.database.begin_read()?;
+    let nodes = tx.open_table(NODES)?;
+    let values = tx.open_table(VALUES)?;
+    let mut w = Work::new(&nodes, &values, &store.crypto, store.root.clone());
+    for key in [native, projection] {
+        assert!(matches!(w.history_structure(key), Err(Error::Integrity(_))));
+        assert!(matches!(w.get(key), Err(Error::Integrity(_))));
     }
     Ok(())
 }

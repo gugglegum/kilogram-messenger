@@ -3,6 +3,22 @@ use super::history_cursor::{self as cursor, Position};
 use super::history_types::*;
 use super::*;
 
+// A cached link is only an authenticated, structurally valid v5 text binding.
+// Always recheck the caller's view, source, authority, receipt and lane edges.
+// Other payloads need their full typed validation, including file descriptors.
+pub(super) fn text_link(raw: &[u8]) -> Option<Binding> {
+    if raw.first() != Some(&5) {
+        return None;
+    }
+    let projection = ProjectionValue::decode(raw).ok()?;
+    let binding = Binding::decode(&projection.binding).ok()?;
+    match binding.kind {
+        1 | 2 if projection.text.is_empty() => Some(binding),
+        3 => Some(binding),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "history_cache_tests.rs"]
 mod cache_tests;
@@ -457,13 +473,61 @@ impl<
         id: Id,
         view: &Id,
     ) -> Result<Option<(Binding, HistoryBody)>> {
-        let Some(raw) = self.hget(Key::hash(c, Namespace::Projection, id)?)? else {
-            return Ok(None);
+        self.projection_for(c, id, view, false)?
+            .map(|(binding, body)| {
+                Ok((binding, body.ok_or(Error::Integrity("history body required"))?))
+            })
+            .transpose()
+    }
+
+    fn history_structure(&mut self, key: Key) -> Result<Option<VerifiedRead>> {
+        self.history_gets += 1;
+        #[cfg(test)]
+        profile::get(self.profile_work, key.slot()? as u16, key.bytes);
+        let value = profiled!(ValueGet, self.read_verified(key, ReadReuse::Structure))?;
+        if self.changed.is_empty() && self.tree.changed.is_empty() {
+            self.history_buffer_peak = self.history_buffer_peak.max(self.buffer_bound_bytes());
+        }
+        Ok(value)
+    }
+
+    fn projection_for(
+        &mut self,
+        c: u8,
+        id: Id,
+        view: &Id,
+        link_only: bool,
+    ) -> Result<Option<(Binding, Option<HistoryBody>)>> {
+        let key = Key::hash(c, Namespace::Projection, id)?;
+        let value = if link_only {
+            self.history_structure(key)?
+        } else {
+            self.hget(key)?.map(VerifiedRead::Bytes)
         };
+        let (binding, body) = match value {
+            None => return Ok(None),
+            Some(VerifiedRead::Bytes(raw)) => {
+                let (binding, body) = self.decode_projection(&raw)?;
+                (binding, Some(body))
+            }
+            Some(VerifiedRead::Structure(checked_envelopes::Shape::Text(binding))) => (binding, None),
+            Some(VerifiedRead::Structure(_)) => return Err(Error::Integrity("projection shape")),
+        };
+        if binding.view != *view {
+            return Err(Error::Integrity("history projection view/kind"));
+        }
+        if self.history2_bound_view(c)? {
+            let source = self.hrequired(Key::hash(c, Namespace::Event, id)?)?;
+            self.history2_source_check(c, id, &binding, &source)?;
+        }
+        Ok(Some((binding, body)))
+    }
+
+    fn decode_projection(&self, raw: &[u8]) -> Result<(Binding, HistoryBody)> {
         use kilogram_protocol::replies_v1 as replies;
-        let (projection, revision, reply, reaction) = ProjectionValue::decode_fields(&raw)?;
+        let (projection, revision, reply, reaction) = ProjectionValue::decode_fields(raw)?;
         let binding = Binding::decode(&projection.binding)?;
-        if binding.view != *view || !kilogram_protocol::ordered_dialog_v2::is_user_event(binding.kind) && !projection.text.is_empty()
+        if !kilogram_protocol::ordered_dialog_v2::is_user_event(binding.kind) && !projection.text.is_empty()
             || (binding.kind == 4) != projection.attachment.is_some()
             || (binding.kind == 4 && !self.root.layout.supports_attachments())
             || replies::is_revision_kind(binding.kind) != revision.is_some()
@@ -475,10 +539,6 @@ impl<
         {
             return Err(Error::Integrity("history projection view/kind"));
         }
-        if self.history2_bound_view(c)? {
-            let source = self.hrequired(Key::hash(c, Namespace::Event, id)?)?;
-            self.history2_source_check(c, id, &binding, &source)?;
-        }
         let body = match (projection.attachment, revision, reply, reaction) {
             (_, _, _, Some(reaction)) => HistoryBody::Reaction(reaction),
             (Some(attachment), _, _, _) => HistoryBody::File(attachment),
@@ -487,7 +547,7 @@ impl<
             (_, _, Some(reply), _) => HistoryBody::Reply(reply),
             _ => HistoryBody::Text(projection.text),
         };
-        Ok(Some((binding, body)))
+        Ok((binding, body))
     }
 
     pub(super) fn reading_direct_cursor(&mut self, c: u8, point: reading::DirectPoint) -> Result<HistoryCursor> {
@@ -578,6 +638,35 @@ impl<
         view: &Id,
         frontiers: [u64; 2],
     ) -> Result<Candidate> {
+        let (id, binding, body) = self.check_candidate(c, role, n, view, frontiers, false)?;
+        self.render_candidate(c, id, binding, body.ok_or(Error::Integrity("candidate body required"))?)
+    }
+
+    fn history_edge(
+        &mut self,
+        c: u8,
+        role: u8,
+        n: u64,
+        heads: &Heads,
+    ) -> Result<(Id, u8)> {
+        let (id, binding, body) =
+            self.check_candidate(c, role, n, &heads.view, heads.frontiers, true)?;
+        let kind = binding.kind;
+        if let Some(body) = body {
+            self.render_candidate(c, id, binding, body)?;
+        }
+        Ok((id, kind))
+    }
+
+    fn check_candidate(
+        &mut self,
+        c: u8,
+        role: u8,
+        n: u64,
+        view: &Id,
+        frontiers: [u64; 2],
+        link_only: bool,
+    ) -> Result<(Id, Binding, Option<HistoryBody>)> {
         // A page never accumulates proof paths for all candidates in its output.
         self.tree.clear_read_proofs();
         if n >= frontiers[usize::from(role)] && n != 0 {
@@ -585,7 +674,7 @@ impl<
         }
         let id = id_value(&self.hrequired(lane(c, role, n)?)?)?;
         let (binding, body) = self
-            .history_projection(c, id, view)?
+            .projection_for(c, id, view, link_only)?
             .ok_or(Error::Integrity("history projection missing"))?;
         if binding.role != role || binding.ordinal != n {
             return Err(Error::Integrity("history candidate slot"));
@@ -602,7 +691,7 @@ impl<
                 return Err(Error::Integrity("history parent frontier"));
             }
             let (parent, _) = self
-                .history_projection(c, p.event, view)?
+                .projection_for(c, p.event, view, true)?
                 .ok_or(Error::Integrity("history parent missing"))?;
             if !kilogram_protocol::ordered_dialog_v2::is_user_event(parent.kind)
                 || parent.role != p.role
@@ -612,6 +701,18 @@ impl<
                 return Err(Error::Integrity("history parent mapping"));
             }
         }
+        Ok((id, binding, body))
+    }
+
+    fn render_candidate(
+        &self,
+        c: u8,
+        id: Id,
+        binding: Binding,
+        body: HistoryBody,
+    ) -> Result<Candidate> {
+        let role = binding.role;
+        let n = binding.ordinal;
         let (text, attachment, reply) = match body {
             HistoryBody::Text(text) => (text, None, None),
             HistoryBody::File(file) => {

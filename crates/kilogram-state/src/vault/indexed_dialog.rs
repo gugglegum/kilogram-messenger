@@ -173,6 +173,7 @@ struct CryptoKeys {
     checked_history_auth: history::protocol2::CheckedHistoryAuth,
     checked_nodes: checked_envelopes::Nodes,
     checked_metadata: checked_envelopes::Metadata,
+    checked_shapes: checked_envelopes::Shapes,
     checked_pairs: scoped_contacts::CheckedPairs,
 }
 #[derive(Clone)]
@@ -207,6 +208,7 @@ impl Crypto {
                 checked_history_auth: Default::default(),
                 checked_nodes: Default::default(),
                 checked_metadata: Default::default(),
+                checked_shapes: Default::default(),
                 checked_pairs: Default::default(),
             }),
             incarnation,
@@ -684,6 +686,12 @@ enum ReadReuse {
     Transaction,
     Metadata,
     EmptyPreNative,
+    Structure,
+}
+
+enum VerifiedRead {
+    Bytes(Vec<u8>),
+    Structure(checked_envelopes::Shape),
 }
 
 struct PublishedAnchor {
@@ -1245,6 +1253,7 @@ impl IndexedDialogVault {
                 app_buffer_bound_bytes: (w.buffer_bound_bytes().max(w.history_buffer_peak)
                     + input_buffer_bound) as u64,
                 duplicate: true,
+                enqueued: None,
                 incoming: Default::default(),
             });
         }
@@ -1359,11 +1368,13 @@ impl IndexedDialogVault {
                 + MAX_PLAN
                 + runtime_buffers) as u64,
             duplicate,
+            enqueued: None,
             incoming: Default::default(),
         };
         if duplicate {
             return Ok(report);
         }
+        let enqueued = w.enqueued;
         w.root.generation = w
             .root
             .generation
@@ -1555,6 +1566,7 @@ impl IndexedDialogVault {
         report.commit_id = id;
         report.encoded_plan_bytes = plan as u64;
         report.incoming = incoming;
+        report.enqueued = enqueued;
         Ok(report)
     }
 }
@@ -1628,6 +1640,8 @@ struct Work<
     history_gets: u64,
     history_buffer_peak: usize,
     verified_values: verified_values::VerifiedValues,
+    parsed_binding: Option<Box<history::protocol2::ParsedBinding>>,
+    enqueued: Option<(u8, [u8; 16], u64)>,
     #[cfg(test)]
     profile_work: u64,
     settled: [bool; types::OWNERS],
@@ -1656,6 +1670,8 @@ impl<
             history_gets: 0,
             history_buffer_peak: 0,
             verified_values: verified_values::VerifiedValues::default(),
+            parsed_binding: None,
+            enqueued: None,
             #[cfg(test)]
             profile_work: profile::new_work(),
             settled: [false; types::OWNERS],
@@ -1750,6 +1766,14 @@ impl<
         length as u64 + 41 + 32 + 2 * self.tree.node_cap() as u64
     }
     fn get_verified(&mut self, key: Key, reuse: ReadReuse) -> Result<Option<Vec<u8>>> {
+        match self.read_verified(key, reuse)? {
+            Some(VerifiedRead::Bytes(bytes)) => Ok(Some(bytes)),
+            Some(VerifiedRead::Structure(_)) => Err(Error::Integrity("expected full value")),
+            None => Ok(None),
+        }
+    }
+
+    fn read_verified(&mut self, key: Key, reuse: ReadReuse) -> Result<Option<VerifiedRead>> {
         let slot = key.slot()?;
         self.check_key(key)?;
         if self.root.incarnation != self.crypto.incarnation
@@ -1764,7 +1788,7 @@ impl<
         if let Some((proved_root, version)) = stamp
             && proved_root == root
         {
-            return self.copy_verified_value(key, root, version);
+            return Ok(self.copy_verified_value(key, root, version)?.map(VerifiedRead::Bytes));
         }
         let leaf = self.tree.find(scope, root, key.bytes)?;
         let version = leaf
@@ -1774,7 +1798,7 @@ impl<
         if let Some((_, old_version)) = stamp
             && old_version == version
         {
-            return self.copy_verified_value(key, root, version);
+            return Ok(self.copy_verified_value(key, root, version)?.map(VerifiedRead::Bytes));
         }
         self.verified_values.remove(scope, key.bytes);
         let Some(leaf) = leaf else {
@@ -1807,13 +1831,27 @@ impl<
             g.value().to_vec()
         };
         let aad = self.crypto.aad(scope, b"value", address)?;
-        let reusable = !self.changed.contains_key(&address) && match reuse {
-            ReadReuse::Transaction => false,
+        let stored = !self.changed.contains_key(&address);
+        let structural = stored && matches!(key.namespace, Namespace::Projection | Namespace::Native);
+        if structural && matches!(reuse, ReadReuse::Structure)
+            && let Some((shape, digest, size)) = self.crypto.checked_shapes.lookup(&address, &aad, &raw)
+        {
+            if hash != digest || length != size {
+                return Err(Error::Integrity("structure digest/length"));
+            }
+            return Ok(Some(VerifiedRead::Structure(shape)));
+        }
+        let reusable = stored && match reuse {
+            ReadReuse::Transaction | ReadReuse::Structure => false,
             ReadReuse::Metadata => matches!(key.namespace, Namespace::Runtime | Namespace::Account)
                 || (self.root.layout.is_contacts() && key.namespace.history_metadata()),
             ReadReuse::EmptyPreNative => key.namespace == Namespace::Runtime && length == 9,
         };
-        if reusable
+        // Untyped reads may consume a previously authorized metadata entry
+        // but must never promote arbitrary Account or Runtime values into it.
+        let lookup = reusable || (stored && self.root.layout.is_contacts()
+            && key.namespace.history_metadata());
+        if lookup
             && let Some((plain, digest)) = self.crypto.checked_metadata.lookup(&address, &aad, &raw)
         {
             if digest != hash || plain.len() as u64 != length {
@@ -1821,7 +1859,7 @@ impl<
             }
             let result = plain.to_vec();
             self.verified_values.insert(scope, key.bytes, root, version, Some(plain));
-            return Ok(Some(result));
+            return Ok(Some(VerifiedRead::Bytes(result)));
         }
         #[cfg(test)]
         profile::value_open(key.namespace as usize, raw.len());
@@ -1853,10 +1891,21 @@ impl<
         {
             self.crypto.checked_metadata.remember(&address, &aad, &raw, || (plain.clone(), hash));
         }
+        if structural && raw.len() <= checked_envelopes::SHAPE_CAP {
+            use checked_envelopes::Shape;
+            let shape = match key.namespace {
+                Namespace::Native => Some(Shape::Native(plain.len())),
+                Namespace::Projection => history::text_link(&plain).map(Shape::Text),
+                _ => None,
+            };
+            if let Some(shape) = shape {
+                self.crypto.checked_shapes.remember(&address, &aad, &raw, || (shape, hash, length));
+            }
+        }
         let result = plain.to_vec();
         self.verified_values
             .insert(scope, key.bytes, root, version, Some(plain));
-        Ok(Some(result))
+        Ok(Some(VerifiedRead::Bytes(result)))
     }
     fn valid_global_scope(&self, namespace: Namespace, owner: u8, value: &[u8]) -> Result<bool> {
         if namespace == Namespace::GlobalRequest && self.root.layout.supports_attachments() {
@@ -1905,6 +1954,7 @@ impl<
             + 44;
         self.tree.buffer_bound_bytes()
             + self.verified_values.buffer_bound_bytes()
+            + self.parsed_binding.as_ref().map_or(0, |entry| entry.buffer_bound_bytes())
             + maps * 3 * 256
             + self
                 .changed

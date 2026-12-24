@@ -252,18 +252,17 @@ impl<
                 .checked_add(self.root.roots[slot].count)
                 .ok_or(Error::Integrity("history count overflow"))?;
             if let Some(tail) = heads.tails[role] {
-                let genesis =
-                    self.history_candidate(c, role as u8, 0, &heads.view, heads.frontiers)?;
-                if genesis.binding.kind != role as u8 + 1 {
+                let (genesis, kind) = self.history_edge(c, role as u8, 0, heads)?;
+                if kind != role as u8 + 1 {
                     return Err(Error::Integrity("history genesis kind"));
                 }
                 let n = heads.frontiers[role] - 1;
                 let last = if n == 0 {
                     genesis
                 } else {
-                    self.history_candidate(c, role as u8, n, &heads.view, heads.frontiers)?
+                    self.history_edge(c, role as u8, n, heads)?.0
                 };
-                if last.row.id != tail {
+                if last != tail {
                     return Err(Error::Integrity("history tail source"));
                 }
                 let suffix = lane(c, role as u8, heads.frontiers[role])?;
@@ -282,14 +281,19 @@ impl<
             }
         }
         let native_key = Key::hash(c, Namespace::Native, [0; 32])?;
-        let native = self.hget(native_key)?;
+        let native = match self.history_structure(native_key)? {
+            None => None,
+            Some(VerifiedRead::Bytes(raw)) => Some(raw.len()),
+            Some(VerifiedRead::Structure(checked_envelopes::Shape::Native(len))) => Some(len),
+            Some(VerifiedRead::Structure(_)) => return Err(Error::Integrity("Native shape")),
+        };
         let awaiting_genesis = self.scoped_active_boundary(c)?
             .is_some_and(|epoch| heads.frontiers[0] == epoch.base[0]);
         let expected = u64::from(heads.tails[0].is_some() && !awaiting_genesis);
         if self.root.roots[native_key.slot()?].count != expected
             || match native {
                 None => expected != 0,
-                Some(raw) => expected != 1 || raw.is_empty() || raw.len() > 128 * 1024,
+                Some(len) => expected != 1 || len == 0 || len > 128 * 1024,
             }
         {
             return Err(Error::Integrity("history Native shape"));
@@ -599,7 +603,9 @@ impl<
             HistoryBody::Reaction(body) => CreditAction::QueueReaction { context: c, sequence, id, body },
             HistoryBody::Reply(body) => CreditAction::QueueReply { context: c, sequence, id, body },
         });
-        self.history_execute(plan)
+        self.history_execute(plan)?;
+        self.enqueued = Some((c, request, sequence));
+        Ok(())
     }
     fn history_rows(
         &mut self,
@@ -694,7 +700,7 @@ impl<
                     b.clone()
                 } else {
                     let (b, _) = self
-                        .history_projection(c, parent.event, &heads.view)?
+                        .projection_for(c, parent.event, &heads.view, true)?
                         .ok_or(Error::Integrity("history writer parent"))?;
                     if id_value(&self.hrequired(lane(c, parent.role, parent.ordinal)?)?)?
                         != parent.event

@@ -102,6 +102,31 @@ impl RuntimeRepository {
     pub fn installed(&mut self, c: u8) -> Result<bool> {
         read_work!(self, w, { Ok(w.runtime_record(c, b"spec")?.is_some()) })
     }
+    /// One authenticated read snapshot for the text command's preflight.
+    /// Existing requests must still be resolved before enforcing live policy.
+    pub fn text_queue_input(
+        &mut self,
+        c: u8,
+        request: [u8; 16],
+    ) -> Result<Option<(RuntimeSnapshot, Option<(HistoryRequestOutcome, String)>)>> {
+        read_work!(self, w, {
+            if w.runtime_record(c, b"spec")?.is_none() {
+                return Ok(None);
+            }
+            let snapshot = self.snapshot_in(c, &mut w)?;
+            let previous = if snapshot.head.phase == 3 {
+                match w.runtime_request(c, request)? {
+                    Some((outcome, HistoryBody::Text(text))) => Some((outcome, text)),
+                    Some(_) => return Err(Error::Conflict),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            Ok(Some((snapshot, previous)))
+        })
+    }
+
     pub fn native(&mut self, c: u8) -> Result<Option<Vec<u8>>> {
         let snapshot = self.snapshot(c)?;
         if snapshot.head.phase < 3

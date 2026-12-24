@@ -202,7 +202,15 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
                 let n = o.repository.frontiers(c)?.next[usize::from(role)];
                 let mut rows = [Vec::new(), Vec::new(), Vec::new()];
                 for (offset, raw) in rows.iter_mut().enumerate() {
-                    o.queue(c, [180 + offset as u8; 16], format!("atomic {offset}"))?;
+                    let request = [180 + offset as u8; 16];
+                    let text = format!("atomic {offset}");
+                    let queued = o.queue(c, request, text.clone())?;
+                    ensure!(queued.event.is_none());
+                    let generation = o.repository.generation();
+                    ensure!(o.repository.request(c, request)? == Some((queued.clone(), text.clone())));
+                    ensure!(o.queue(c, request, text)? == queued);
+                    ensure!(o.queue(c, request, "conflicting body".into()).is_err());
+                    ensure!(o.repository.generation() == generation);
                     ensure!(o.materialize(c)?);
                     *raw = o
                         .repository

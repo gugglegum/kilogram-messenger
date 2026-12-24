@@ -604,7 +604,7 @@ where
     pub(super) fn scoped_ready(&mut self, c: u8) -> Result<bool> {
         let slot = ScopedSlot::from_tag(c).ok_or(Error::OwnerMismatch)?;
         let first = ScopedSlot::from_ordinal(slot.ordinal() / 2 * 2).ok_or(Error::OwnerMismatch)?;
-        Ok(self.get(ready_key(first)?)?.is_some())
+        Ok(self.get_metadata(ready_key(first)?)?.is_some())
     }
 
     pub(super) fn scoped_pairs(&mut self) -> Result<Vec<ScopedPairSummary>> {

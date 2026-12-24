@@ -136,7 +136,21 @@ pub struct HistoryCheckpointRead {
     pub view: Id,
     pub native: Option<HistoryNativeRecord>,
 }
-#[derive(Serialize, Deserialize)]
+// Only the pure decoder result. The authenticated row is still fetched
+// and compared, and the current root's context and slots checked every time.
+pub(in crate::vault::indexed_dialog) struct ParsedBinding {
+    raw: Vec<u8>,
+    binding: StoredBinding,
+    fields: FreshFields,
+}
+impl ParsedBinding {
+    pub(in crate::vault::indexed_dialog) fn buffer_bound_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.raw.capacity()
+            + self.binding.proof.capacity() + self.binding.sid.capacity()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct StoredBinding {
     version: u8,
     c: Id,
@@ -467,12 +481,25 @@ impl<
         if raw.len() > 18 * 1024 {
             return Err(Error::Integrity("binding cap"));
         }
-        let (binding, tail): (StoredBinding, _) =
-            postcard::take_from_bytes(&raw).map_err(|_| Error::Integrity("binding codec"))?;
-        if !tail.is_empty() || binding.c != self.root.context_id(c)? {
+        let (binding, fields) = if let Some(entry) = &self.parsed_binding
+            && entry.raw == raw
+        {
+            (entry.binding.clone(), entry.fields.clone())
+        } else {
+            let (binding, tail): (StoredBinding, _) =
+                postcard::take_from_bytes(&raw).map_err(|_| Error::Integrity("binding codec"))?;
+            if !tail.is_empty() {
+                return Err(Error::Integrity("binding context/trailing"));
+            }
+            let fields = binding.fields()?;
+            self.parsed_binding = Some(Box::new(ParsedBinding {
+                raw, binding: binding.clone(), fields: fields.clone(),
+            }));
+            (binding, fields)
+        };
+        if binding.c != self.root.context_id(c)? {
             return Err(Error::Integrity("binding context/trailing"));
         }
-        let fields = binding.fields()?;
         self.root
             .check_author_slots(c, binding.role, binding.slots)?;
         Ok(Some((binding, fields)))
@@ -512,8 +539,8 @@ impl<
         let e = read_event2(&self.hrequired(Key::hash(c, Namespace::Event, id)?)?)?;
         let ordinal = self.scoped_history_boundary(c, e.scope.epoch)?
             .map_or(Ok(e.n), |epoch| epoch.position(e.role, e.n))?;
-        let candidate = self.history_candidate(c, e.role, ordinal, &heads.view, heads.frontiers)?;
-        if candidate.row.id != id {
+        let (event, _) = self.history_edge(c, e.role, ordinal, heads)?;
+        if event != id {
             return Err(Error::Integrity("protocol2 source Lane correspondence"));
         }
         Ok(e)
