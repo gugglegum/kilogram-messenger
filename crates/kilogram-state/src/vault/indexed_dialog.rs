@@ -1048,35 +1048,11 @@ impl IndexedDialogVault {
         if !(1..=128).contains(&limit) {
             return Err(Error::Bound("range count"));
         }
-        let slot = first.slot()?;
         let tx = self.vault.database.begin_read().map_err(db)?;
         let nodes = tx.open_table(NODES).map_err(db)?;
         let values = tx.open_table(VALUES).map_err(db)?;
         let mut w = Work::new(&nodes, &values, &self.crypto, self.root.clone());
-        let leaves = w
-            .tree
-            .range(slot as u16, self.root.roots[slot], first.bytes, limit)?;
-        let mut result = Vec::with_capacity(leaves.len());
-        let mut bytes = 0usize;
-        for leaf in leaves {
-            let tree::Body::Leaf { length, .. } = leaf.body else {
-                return Err(Error::Integrity("range body"));
-            };
-            if bytes + length as usize > 1024 * 1024 {
-                break;
-            }
-            let key = Key {
-                bytes: leaf.prefix,
-                ..first
-            };
-            let value = w.get(key)?.ok_or(Error::Integrity("range leaf missing"))?;
-            bytes += value.len();
-            if bytes > 1024 * 1024 {
-                return Err(Error::Bound("range bytes"));
-            }
-            result.push((key, value));
-        }
-        Ok(result)
+        w.range_entries(first, limit)
     }
     pub fn commit(
         &mut self,
@@ -1687,6 +1663,36 @@ impl<
             projection_changed: false,
             incoming: Default::default(),
         }
+    }
+    fn range_entries(&mut self, first: Key, limit: usize) -> Result<Vec<(Key, Vec<u8>)>> {
+        if !(1..=128).contains(&limit) {
+            return Err(Error::Bound("range count"));
+        }
+        let slot = first.slot()?;
+        let leaves = self
+            .tree
+            .range(slot as u16, self.root.roots[slot], first.bytes, limit)?;
+        let mut result = Vec::with_capacity(leaves.len());
+        let mut bytes = 0usize;
+        for leaf in leaves {
+            let tree::Body::Leaf { length, .. } = leaf.body else {
+                return Err(Error::Integrity("range body"));
+            };
+            if bytes + length as usize > 1024 * 1024 {
+                break;
+            }
+            let key = Key {
+                bytes: leaf.prefix,
+                ..first
+            };
+            let value = self.get(key)?.ok_or(Error::Integrity("range leaf missing"))?;
+            bytes += value.len();
+            if bytes > 1024 * 1024 {
+                return Err(Error::Bound("range bytes"));
+            }
+            result.push((key, value));
+        }
+        Ok(result)
     }
     fn get(&mut self, key: Key) -> Result<Option<Vec<u8>>> {
         #[cfg(test)]

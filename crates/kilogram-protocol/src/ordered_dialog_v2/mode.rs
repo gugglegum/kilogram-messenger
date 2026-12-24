@@ -427,6 +427,11 @@ pub struct SelectionEvidence2 {
 #[derive(Clone)]
 pub struct VerifiedModeProof2(pub(super) ParsedModeProof2, pub(super) Option<[Id; 2]>);
 impl VerifiedModeProof2 {
+    /// Exact authority reference pinned by the verified initial Hello pair.
+    /// Existing epochs without that evidence have no such reference.
+    pub fn initial_authority(&self, role: u8) -> Option<Id> {
+        self.1.as_ref()?.get(usize::from(role)).copied()
+    }
     pub fn q(&self) -> Id {
         self.0.q()
     }

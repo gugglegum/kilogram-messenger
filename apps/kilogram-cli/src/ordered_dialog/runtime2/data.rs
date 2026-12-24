@@ -747,10 +747,10 @@ impl Owner2 {
         {
             return Ok(false);
         }
-        let first = self.repository.frontiers(c)?.next[usize::from(1 - s.head.role)];
-        if self.repository.pending(c, first)?.is_none() {
+        let Some((first, pending)) = self.repository.next_pending(c)? else {
             return Ok(false);
-        }
+        };
+        let mut first_pending = Some(pending);
         let mut private = self.native(c, &s)?;
         ensure!(
             private.guard()?.peer().next == first,
@@ -766,7 +766,11 @@ impl Owner2 {
             let mut events = Vec::with_capacity(4);
             for offset in 0..4 {
                 let n = first.checked_add(offset).context("pending ordinal")?;
-                let Some(pending) = self.repository.pending(c, n)? else {
+                let pending = if let Some(row) = first_pending.take() {
+                    row
+                } else if let Some(row) = self.repository.pending(c, n)? {
+                    row
+                } else {
                     break;
                 };
                 let event = wire::ParsedEvent2::parse(&pending.body)?;

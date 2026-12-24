@@ -20,6 +20,9 @@ pub struct ScopedPairBinding {
     scope: ScopedIdentityScope,
     wire: [Id; 2],
     roles: [VerifiedScopedGrant; 2],
+    // This immutable binding fixes both grants. Reuse only a successful
+    // conversion of the exact grant, never a membership or consent decision.
+    credentials: [std::sync::OnceLock<RootVerifiedCredential>; 2],
 }
 
 impl ScopedPairBinding {
@@ -44,7 +47,7 @@ impl ScopedPairBinding {
             "duplicate scoped pair device",
         )?;
         let scope = roles[0].floor().scope;
-        Ok(Self { scope, wire, roles })
+        Ok(Self { scope, wire, roles, credentials: Default::default() })
     }
 
     pub fn scope(&self) -> ScopedIdentityScope {
@@ -117,7 +120,12 @@ impl ScopedPairBinding {
             .roles
             .get(usize::from(role))
             .ok_or(Error::Invalid("scoped pair role"))?;
-        RootVerifiedCredential::from_scoped(grant)
+        let slot = &self.credentials[usize::from(role)];
+        if let Some(credential) = slot.get() {
+            return Ok(credential.clone());
+        }
+        let checked = RootVerifiedCredential::from_scoped(grant)?;
+        Ok(slot.get_or_init(|| checked).clone())
     }
 
     pub fn author_index(&self, wire_slot: u8, role: u8, sequence: u64) -> Result<Id> {

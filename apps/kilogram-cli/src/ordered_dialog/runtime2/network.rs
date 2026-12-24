@@ -83,6 +83,20 @@ fn cursor(next: u64, last: Option<Id>) -> Value {
 pub(super) fn catalog(records: Vec<db::HistoryAuth>) -> Value {
     a(records.into_iter().map(|r| a([b(r.id), b(r.bytes)])))
 }
+/// After both Ready records, each side has committed both Genesis events
+/// and their exact authority records. The wire catalog may omit only that
+/// pinned reference. Historical/renewed credentials and repair stay complete.
+fn live_catalog(
+    mut records: BTreeMap<Id, Vec<u8>>,
+    active: bool,
+    initial: Option<Id>,
+) -> Value {
+    if active && let Some(id) = initial {
+        records.remove(&id);
+    }
+    catalog(records.into_iter().map(|(id, bytes)| db::HistoryAuth { id, bytes }).collect())
+}
+
 pub(super) struct PrefixPlan2 {
     pub request: [u8; 16],
     pub lane: u8,
@@ -146,19 +160,14 @@ impl Owner2 {
             for source in chunk {
                 let e = wire::ParsedEvent2::parse(&source.raw)?;
                 let id = e.core().author_auth;
-                records
-                    .entry(id)
-                    .or_insert(self.repository.authority(c, id)?);
+                if let std::collections::btree_map::Entry::Vacant(slot) = records.entry(id) {
+                    slot.insert(self.repository.authority(c, id)?);
+                }
             }
             let mut body = scope(&selected)?;
             body.extend([
                 u(u64::from(s.head.role)),
-                catalog(
-                    records
-                        .into_iter()
-                        .map(|(id, bytes)| db::HistoryAuth { id, bytes })
-                        .collect(),
-                ),
+                live_catalog(records, s.head.active, selected.proof().initial_authority(s.head.role)),
                 a(chunk.iter().map(|e| a([u(2), b(&e.raw)]))),
             ]);
             wire::encode(&a(body.clone()), wire::MAX_WIRE - 512)?;
@@ -189,6 +198,10 @@ impl Owner2 {
             ensure!(event.core().role == 1 - s.head.role, "Deliver event lane");
             refs.push(event.core().author_auth);
             out.push(item.raw);
+        }
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        if timing::instant().is_some() && !refs.is_empty() {
+            eprintln!("od2_live_catalog kind=delivery references={} supplied={}", refs.len(), f[5].list()?.len());
         }
         let records = wire::auth_records_for(&f[5], &refs)?.into_iter().collect();
         Ok((out, records))
@@ -705,19 +718,14 @@ impl Owner2 {
             #[cfg(all(test, feature = "verification-scoped-fixture"))]
             eprintln!("ack_trace_selected c={c} queried={} n={} event={} receipt={}",
                 query.is_some(), parsed.fields().n, hex(&parsed.fields().event), hex(&parsed.id()));
-            records
-                .entry(id)
-                .or_insert(self.repository.authority(c, id)?);
+            if let std::collections::btree_map::Entry::Vacant(slot) = records.entry(id) {
+                slot.insert(self.repository.authority(c, id)?);
+            }
         }
         let mut body = scope(&selected)?;
         body.extend([
             u(u64::from(lane)),
-            catalog(
-                records
-                    .into_iter()
-                    .map(|(id, bytes)| db::HistoryAuth { id, bytes })
-                    .collect(),
-            ),
+            live_catalog(records, s.head.active, selected.proof().initial_authority(s.head.role)),
             a(receipts.into_iter().map(|r| a([u(2), b(r.raw)]))),
             a(missing),
         ]);
@@ -740,6 +748,10 @@ impl Owner2 {
                     .receiver_auth,
             );
             out.push(item.raw);
+        }
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        if timing::instant().is_some() && !refs.is_empty() {
+            eprintln!("od2_live_catalog kind=receipt references={} supplied={}", refs.len(), f[5].list()?.len());
         }
         let records = wire::auth_records_for(&f[5], &refs)?.into_iter().collect();
         Ok((out, records))
@@ -793,7 +805,24 @@ impl Owner2 {
 
 #[cfg(test)]
 mod tests {
-    use super::needs_prefix_repair;
+    use super::{a, b, live_catalog, needs_prefix_repair};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn only_ready_genesis_authority_may_be_omitted() {
+        let pinned = [1; 32];
+        let renewed = [2; 32];
+        let records = BTreeMap::from([(pinned, vec![7]), (renewed, vec![8])]);
+        let all = a([a([b(pinned), b([7])]), a([b(renewed), b([8])])]);
+        assert_eq!(live_catalog(records.clone(), false, Some(pinned)), all);
+        assert_eq!(live_catalog(records.clone(), true, None), all);
+        assert_eq!(live_catalog(records.clone(), true, Some([3; 32])), all);
+        assert_eq!(
+            live_catalog(records, true, Some(pinned)),
+            a([a([b(renewed), b([8])])])
+        );
+    }
+
 
     #[test]
     fn head_does_not_hide_a_known_gap() {

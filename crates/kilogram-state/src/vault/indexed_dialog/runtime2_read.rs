@@ -204,19 +204,7 @@ impl RuntimeRepository {
         })
     }
     pub fn source(&mut self, c: u8, role: u8, n: u64) -> Result<Option<RuntimeSource>> {
-        read_work!(self, w, {
-            let position = w.runtime_position(c, role, n)?;
-            if w.get(history::lane(c, role, position)?)?.is_none() {
-                return Ok(None);
-            }
-            let (e, raw) = w.runtime_event(c, role, n)?;
-            Ok(Some(RuntimeSource {
-                id: e.id,
-                role,
-                ordinal: n,
-                raw,
-            }))
-        })
+        read_work!(self, w, { w.direct_source(c, role, n) })
     }
     pub fn source_page(
         &mut self,
@@ -248,47 +236,42 @@ impl RuntimeRepository {
         if !(1..=32).contains(&limit) {
             return Err(Error::Bound("debt page"));
         }
-        let role = self.snapshot(c)?.head.role;
-        let position = read_work!(self, w, { w.runtime_position(c, role, first) })?;
-        let base = position.checked_sub(first).ok_or(Error::Integrity("runtime debt position"))?;
-        let entries = self
-            .store
-            .range(Key::ordinal(c, Namespace::Undelivered, position)?, limit)?;
-        let mut out = Vec::with_capacity(entries.len());
-        for (key, raw) in entries {
-            let n = key.ordinal_value()?.checked_sub(base).ok_or(Error::Integrity("runtime debt ordinal"))?;
-            let (id, _) = credits::history_ticket(&raw, 3)?;
-            let source = self
-                .source(c, role, n)?
-                .ok_or(Error::Integrity("debt source missing"))?;
-            if source.id != id {
-                return Err(Error::Integrity("debt source correspondence"));
+        // A debt ticket and its exact original must describe the same view.
+        read_work!(self, w, {
+            let role = self.snapshot_in(c, &mut w)?.head.role;
+            let position = w.runtime_position(c, role, first)?;
+            let base = position.checked_sub(first).ok_or(Error::Integrity("runtime debt position"))?;
+            let entries = w.range_entries(Key::ordinal(c, Namespace::Undelivered, position)?, limit)?;
+            let mut out = Vec::with_capacity(entries.len());
+            for (key, raw) in entries {
+                w.tree.clear_read_proofs();
+                let n = key.ordinal_value()?.checked_sub(base).ok_or(Error::Integrity("runtime debt ordinal"))?;
+                let (id, _) = credits::history_ticket(&raw, 3)?;
+                let source = w.direct_source(c, role, n)?
+                    .ok_or(Error::Integrity("debt source missing"))?;
+                if source.id != id {
+                    return Err(Error::Integrity("debt source correspondence"));
+                }
+                out.push(source);
             }
-            out.push(source);
-        }
-        Ok(out)
+            Ok(out)
+        })
+    }
+
+    /// The first eligible pending record and the peer frontier are proved
+    /// together. A gap does not authorize consuming a later record.
+    pub fn next_pending(&mut self, c: u8) -> Result<Option<(u64, PendingView)>> {
+        read_work!(self, w, {
+            let role = 1 - self.snapshot_in(c, &mut w)?.head.role;
+            let (frontiers, _) = w.runtime_frontiers(c)?;
+            let first = frontiers[usize::from(role)];
+            Ok(w.direct_pending(c, role, first)?.map(|row| (first, row)))
+        })
     }
     pub fn pending(&mut self, c: u8, n: u64) -> Result<Option<PendingView>> {
-        let role = 1 - self.snapshot(c)?.head.role;
         read_work!(self, w, {
-            let position = w.runtime_position(c, role, n)?;
-            let Some(raw) = w.get(Key::ordinal(c, Namespace::Pending, position)?)? else {
-                return Ok(None);
-            };
-            let pending = credits::pending_view(&raw)?;
-            w.history2_check_retry(
-                c,
-                &HistoryProtocol2Operation::AcceptPending {
-                    source: pending.body.clone(),
-                    head: pending.head,
-                    grant: None,
-                    admission_author_ref: pending
-                        .admission_auth
-                        .ok_or(Error::Integrity("pending admission"))?,
-                    auth: vec![],
-                },
-            )?;
-            Ok(Some(pending))
+            let role = 1 - self.snapshot_in(c, &mut w)?.head.role;
+            w.direct_pending(c, role, n)
         })
     }
     pub fn authority(&mut self, c: u8, id: Id) -> Result<Vec<u8>> {
@@ -358,5 +341,46 @@ impl RuntimeRepository {
 
     pub fn history_point(&mut self, c: u8, event: Id) -> Result<Option<HistoryRow>> {
         self.store.history_point(c, event)
+    }
+}
+
+impl<
+    N: ReadableTable<&'static [u8], &'static [u8]>,
+    V: ReadableTable<&'static [u8], &'static [u8]>,
+> Work<'_, N, V>
+{
+    fn direct_source(&mut self, c: u8, role: u8, n: u64) -> Result<Option<RuntimeSource>> {
+        let position = self.runtime_position(c, role, n)?;
+        if self.get(history::lane(c, role, position)?)?.is_none() {
+            return Ok(None);
+        }
+        let (e, raw) = self.runtime_event(c, role, n)?;
+        Ok(Some(RuntimeSource {
+            id: e.id,
+            role,
+            ordinal: n,
+            raw,
+        }))
+    }
+
+    fn direct_pending(&mut self, c: u8, role: u8, n: u64) -> Result<Option<PendingView>> {
+        let position = self.runtime_position(c, role, n)?;
+        let Some(raw) = self.get(Key::ordinal(c, Namespace::Pending, position)?)? else {
+            return Ok(None);
+        };
+        let pending = credits::pending_view(&raw)?;
+        self.history2_check_retry(
+            c,
+            &HistoryProtocol2Operation::AcceptPending {
+                source: pending.body.clone(),
+                head: pending.head,
+                grant: None,
+                admission_author_ref: pending
+                    .admission_auth
+                    .ok_or(Error::Integrity("pending admission"))?,
+                auth: vec![],
+            },
+        )?;
+        Ok(Some(pending))
     }
 }

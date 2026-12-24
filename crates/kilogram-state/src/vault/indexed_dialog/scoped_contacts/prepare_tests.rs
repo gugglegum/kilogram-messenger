@@ -391,6 +391,13 @@ fn initial_author_binding_is_exact_and_slot_local() -> Result<()> {
     let other = ScopedSlot::from_ordinal(2).ok_or(Error::OwnerMismatch)?;
     let raw = runtime2::packed(&pair, PAIR_METADATA_CAP)?;
     let good = checked.original(first, &raw)?;
+    let credential = |role| good.credential(role).map_err(|_| Error::Integrity("initial role"));
+    let first_role = credential(0)?;
+    let second_role = credential(1)?;
+    assert_ne!(first_role.reference(), second_role.reference());
+    assert_eq!(credential(0)?.raw(), first_role.raw());
+    assert_eq!(credential(1)?.raw(), second_role.raw());
+    assert!(good.credential(2).is_err());
     assert!(std::sync::Arc::ptr_eq(&good, &checked.original(first, &raw)?));
     assert!(!std::sync::Arc::ptr_eq(&good, &checked.original(other, &raw)?));
     pair.approvals.swap(0, 1);
