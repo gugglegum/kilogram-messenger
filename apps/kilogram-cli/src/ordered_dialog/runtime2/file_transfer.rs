@@ -250,11 +250,12 @@ pub(super) async fn route(
                         if groups.is_empty() {
                             let handle = handle.clone();
                             let link = link.clone();
-                            let events = kilogram_transport_iroh::ordered2::event_link(connection);
                             groups.spawn(async move {
-                                let deadline = link.deadline.min(Instant::now() + Duration::from_secs(3));
-                                let _ = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),
-                                    super::group_transfer::serve(&handle, &link, send, receive, events)).await;
+                                if let Err(error) = super::group_transfer::serve(&handle, &link, send, receive).await
+                                    && handle.diagnostics.enabled()
+                                {
+                                    eprintln!("group_serve_refused {error}");
+                                }
                             });
                         }
                     }

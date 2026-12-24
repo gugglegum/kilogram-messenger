@@ -2,7 +2,7 @@
 use super::{admission::Link2, owner::Owner2, runtime::Handle2, *};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use kilogram_protocol::groups_v1::{self as group, Packet, Payload};
-use kilogram_transport_iroh::ordered2::{base_alpn, event_link};
+use kilogram_transport_iroh::ordered2::base_alpn;
 use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -165,16 +165,85 @@ async fn receive_packet(
     Ok(None)
 }
 
-async fn pending(handle: &Handle2, link: &Link2) -> Result<Option<Packet>> {
-    let owned = link.clone();
-    handle
-        .call(move |owner| owner.group_outgoing(&owned))
-        .await
-        .inspect_err(|error| {
-            if handle.diagnostics.enabled() {
-                eprintln!("group_egress_refused {error}");
+// One input, one reply and one (possibly empty) final response. A peer can
+// enter the Owner phase only once per frame, never extend the turn by trickling
+// bytes, and never turn a processing marker into delivery evidence.
+const IO_WAIT: Duration = Duration::from_secs(3);
+const OWNER_WAIT: Duration = Duration::from_secs(10);
+const TURN_LIMIT: Duration = Duration::from_secs(15);
+const PROCESSING: u8 = 1;
+const FINISHED: u8 = 2;
+
+struct Turn<'a> {
+    handle: &'a Handle2,
+    link: &'a Link2,
+    end: Instant,
+}
+
+impl<'a> Turn<'a> {
+    fn new(handle: &'a Handle2, link: &'a Link2) -> Self {
+        Self {
+            handle,
+            link,
+            end: link.deadline.min(Instant::now() + TURN_LIMIT),
+        }
+    }
+
+    async fn phase<T>(
+        &self,
+        budget: Duration,
+        stage: &'static str,
+        work: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        live(self.link)?;
+        let limit = self.end.min(Instant::now() + budget);
+        if Instant::now() < limit {
+            if let Ok(result) = tokio::time::timeout_at(limit.into(), work).await {
+                return result;
             }
+        }
+        #[cfg(test)]
+        self.handle
+            .resources
+            .room_timeouts
+            .fetch_add(1, Ordering::Relaxed);
+        anyhow::bail!("Room deadline: {stage}")
+    }
+
+    async fn apply(&self, send: &mut SendStream, packet: Option<Packet>) -> Result<Option<Packet>> {
+        self.phase(IO_WAIT, "processing marker", async {
+            send.write_all(&[PROCESSING]).await?;
+            Ok(())
         })
+        .await?;
+        let result = self
+            .phase(
+                OWNER_WAIT,
+                "local owner",
+                receive_packet(self.handle, self.link, packet),
+            )
+            .await?;
+        self.phase(IO_WAIT, "completion marker", async {
+            send.write_all(&[FINISHED]).await?;
+            Ok(())
+        })
+        .await?;
+        Ok(result)
+    }
+
+    async fn remote(&self, recv: &mut RecvStream) -> Result<()> {
+        self.phase(IO_WAIT, "peer input", marker(recv, PROCESSING))
+            .await?;
+        self.phase(OWNER_WAIT, "peer owner", marker(recv, FINISHED))
+            .await
+    }
+}
+
+async fn marker(recv: &mut RecvStream, expected: u8) -> Result<()> {
+    let mut tag = [0];
+    recv.read_exact(&mut tag).await?;
+    ensure!(tag == [expected], "Unexpected room phase");
+    Ok(())
 }
 
 pub(super) async fn serve(
@@ -182,95 +251,70 @@ pub(super) async fn serve(
     link: &Link2,
     mut send: SendStream,
     mut recv: RecvStream,
-    events: bool,
 ) -> Result<()> {
     let _permit = handle.group_turn.clone().try_acquire_owned()?;
     let _count = handle.resources.group_started();
+    let turn = Turn::new(handle, link);
     send.set_priority(-1)?;
-    let incoming = read(&mut recv).await?;
-    if events {
-        // Either endpoint can initiate a turn. In this version the receiver
-        // sends FIN only after accepting the final response. A timeout or
-        // refusal therefore never counts as a delivered scheduling hint.
-        ensure!(incoming.is_some(), "Empty event turn");
-        let receipt = receive_packet(handle, link, incoming).await?;
-        write(&mut send, link, receipt.as_ref()).await?;
-        write(&mut send, link, None).await?;
-        let response = reply(&mut recv).await?;
-        eof(&mut recv).await?;
-        receive_packet(handle, link, response).await?;
-        send.finish()?;
-        return Ok(());
-    }
-    let receipt = receive_packet(handle, link, incoming)
-        .await
-        .unwrap_or_default();
-    write(&mut send, link, receipt.as_ref()).await?;
-    // Let the sender commit the receipt before a second Owner turn competes for
-    // time on this stream. Both packets still carry their own signed identities.
-    let send_pending = pending(handle, link).await.unwrap_or_default();
-    write(&mut send, link, send_pending.as_ref()).await?;
+    let incoming = turn.phase(IO_WAIT, "incoming", read(&mut recv)).await?;
+    ensure!(incoming.is_some(), "Empty event turn");
+    let receipt = turn.apply(&mut send, incoming).await?;
+    turn.phase(
+        IO_WAIT,
+        "send reply",
+        write(&mut send, link, receipt.as_ref()),
+    )
+    .await?;
+    turn.remote(&mut recv).await?;
+    let response = turn
+        .phase(IO_WAIT, "final response", async {
+            let response = reply(&mut recv).await?;
+            eof(&mut recv).await?;
+            Ok(response)
+        })
+        .await?;
+    turn.apply(&mut send, response).await?;
+    // Only the final FIN releases the initiating link's scheduling hint.
     send.finish()?;
-    let acknowledgement = reply(&mut recv).await?;
-    eof(&mut recv).await?;
-    let _ = receive_packet(handle, link, acknowledgement).await;
     Ok(())
-}
-
-async fn exchange(handle: &Handle2, connection: &Connection, link: &Link2) -> Result<()> {
-    let _permit = handle.group_turn.clone().try_acquire_owned()?;
-    let _count = handle.resources.group_started();
-    // The owner lookup can outlast this turn. Do it before opening a stream
-    // so an interrupted lookup does not leave a lane without its first byte.
-    let queued = pending(handle, link).await?;
-    transfer(handle, connection, link, queued, false).await
 }
 
 async fn transfer(
     handle: &Handle2,
     connection: &Connection,
     link: &Link2,
-    queued: Option<Packet>,
-    events: bool,
+    packet: Packet,
 ) -> Result<()> {
-    live(link)?;
-    let (mut send, mut receive) = connection.open_bi().await?;
-    send.set_priority(-1)?;
-    live(link)?;
-    send.write_all(&[LANE]).await?;
-    write(&mut send, link, queued.as_ref()).await?;
-    let receipt = reply(&mut receive).await?;
-    let response = receive_packet(handle, link, receipt).await;
-    let response = (if events {
-        response?
-    } else {
-        response.unwrap_or_default()
-    })
-    .filter(|packet| {
+    let turn = Turn::new(handle, link);
+    let (mut send, mut receive) = turn
+        .phase(IO_WAIT, "open and send", async {
+            let (mut send, receive) = connection.open_bi().await?;
+            send.set_priority(-1)?;
+            live(link)?;
+            send.write_all(&[LANE]).await?;
+            write(&mut send, link, Some(&packet)).await?;
+            Ok((send, receive))
+        })
+        .await?;
+    turn.remote(&mut receive).await?;
+    let receipt = turn
+        .phase(IO_WAIT, "read reply", reply(&mut receive))
+        .await?;
+    let response = turn.apply(&mut send, receipt).await?.filter(|packet| {
         matches!(
             packet.data.payload,
             Payload::DecisionEvidence(_) | Payload::ScopedControl { .. }
         )
     });
-    let incoming = read(&mut receive).await?;
-    if events {
-        ensure!(incoming.is_none(), "Unsolicited reverse turn");
-        write(&mut send, link, response.as_ref()).await?;
-        send.finish()?;
-        return eof(&mut receive).await;
-    }
-    eof(&mut receive).await?;
-    let acknowledgement = receive_packet(handle, link, incoming)
-        .await
-        .unwrap_or_default();
-    write(
-        &mut send,
-        link,
-        response.as_ref().or(acknowledgement.as_ref()),
+    turn.phase(
+        IO_WAIT,
+        "send response",
+        write(&mut send, link, response.as_ref()),
     )
     .await?;
     send.finish()?;
-    Ok(())
+    turn.remote(&mut receive).await?;
+    turn.phase(IO_WAIT, "peer FIN", eof(&mut receive)).await
 }
 
 // A bounded, connection-local suppression set for advisory state. Never
@@ -307,12 +351,15 @@ impl SentHints {
     }
 }
 
-async fn run_events(
+pub(super) async fn run(
     handle: &Handle2,
     connection: &Connection,
     link: &Link2,
     passive: bool,
 ) -> Result<()> {
+    if !supports_groups(connection) || link.c % 2 != 0 {
+        return Ok(());
+    }
     let mut changes = handle.stored.subscribe();
     let mut hints = SentHints::default();
     let mut failures = 0u32;
@@ -351,12 +398,7 @@ async fn run_events(
                 return Ok((false, Some(Instant::now())));
             };
             let _count = handle.resources.group_started();
-            let limit = link.deadline.min(Instant::now() + Duration::from_secs(3));
-            tokio::time::timeout_at(
-                limit.into(),
-                transfer(handle, connection, link, Some(packet), true),
-            )
-            .await??;
+            transfer(handle, connection, link, packet).await?;
             if let Some(id) = hint {
                 hints.remember(id);
             }
@@ -388,50 +430,6 @@ async fn run_events(
                 failures = failures.saturating_add(1);
                 tokio::time::sleep_until(link.deadline.min(Instant::now() + delay).into()).await;
             }
-        }
-    }
-}
-
-pub(super) async fn run(
-    handle: &Handle2,
-    connection: &Connection,
-    link: &Link2,
-    direct_turns: &tokio::sync::Notify,
-    passive: bool,
-) -> Result<()> {
-    if !supports_groups(connection) || link.c % 2 != 0 {
-        return Ok(());
-    }
-    if event_link(connection) {
-        return run_events(handle, connection, link, passive).await;
-    }
-    if passive {
-        return Ok(());
-    }
-    let mut scoped_turn = 0usize;
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(350)) => (),
-            _ = direct_turns.notified() => (),
-        }
-        live(link)?;
-        if scoped_protocol(connection) {
-            // Stagger turns across active scoped connections. A notification
-            // from Direct can otherwise wake multiple competing turns at once.
-            let delay = 25 + u64::from(link.binding[scoped_turn % link.binding.len()] % 128);
-            scoped_turn = scoped_turn.wrapping_add(1);
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-            live(link)?;
-        }
-        let deadline = link.deadline.min(Instant::now() + Duration::from_secs(3));
-        let _result = tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            exchange(handle, connection, link),
-        )
-        .await;
-        #[cfg(all(test, feature = "verification-scoped-fixture"))]
-        if let Ok(Err(error)) = _result {
-            eprintln!("reaction_room_stream context={} {error:#}", link.c);
         }
     }
 }

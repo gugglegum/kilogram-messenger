@@ -22,6 +22,7 @@ pub(super) fn checked_lan_path(
     own: &wire::ParsedRuntimeLocator2,
     peer: &wire::ParsedRuntimeLocator2,
     endpoint: Option<&Endpoint>,
+    manual: bool,
 ) -> Result<Option<SocketAddr>> {
     #[cfg(test)]
     if let (Some(lan), Some(endpoint)) = (route.lan(), endpoint)
@@ -44,6 +45,12 @@ pub(super) fn checked_lan_path(
             "loopback fixture selected path"
         );
         return Ok(Some(peer_socket));
+    }
+    // Manual LAN waits for OS notifications while idle. Confirm the
+    // physical prefix at use as well, even if a callback is still in flight.
+    // Automatic discovery holds its own short-lived network observation.
+    if manual && let Some(lan) = route.lan() {
+        lan::verify_interface(lan)?;
     }
     route.check_lan_path(connection, own, peer, endpoint)
 }
@@ -94,7 +101,7 @@ impl Lease2 {
             "lease locator binding"
         );
         if route.lan().is_some() {
-            return checked_lan_path(route, &self.connection, &own, &peer, lan_endpoint);
+            return checked_lan_path(route, &self.connection, &own, &peer, lan_endpoint, self.discovery_pair.is_none());
         }
         let paths = self.connection.paths();
         let path = paths

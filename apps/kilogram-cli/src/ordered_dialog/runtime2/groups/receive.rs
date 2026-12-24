@@ -103,23 +103,24 @@ impl Owner2 {
         ))
     }
 
+    #[cfg(all(test, windows))]
     pub(in crate::ordered_dialog::runtime2) fn group_outgoing(
         &mut self,
         link: &Link2,
     ) -> Result<Option<Packet>> {
-        self.select_group_outgoing(link, None, &mut RoomWake::default())
+        Ok(self.next_group_event(link, &SentHints::default())?.0)
     }
 
     pub(in crate::ordered_dialog::runtime2) fn next_group_event(
         &mut self, link: &Link2, sent: &SentHints,
     ) -> Result<(Option<Packet>, Option<Instant>)> {
         let mut wake = RoomWake::default();
-        let packet = self.select_group_outgoing(link, Some(sent), &mut wake)?;
+        let packet = self.select_group_outgoing(link, sent, &mut wake)?;
         Ok((packet, wake.next))
     }
 
     fn select_group_outgoing(
-        &mut self, link: &Link2, sent: Option<&SentHints>, wake: &mut RoomWake,
+        &mut self, link: &Link2, sent: &SentHints, wake: &mut RoomWake,
     ) -> Result<Option<Packet>> {
         let (snapshot, authority) = self.group_link_authority(link)?;
         let target = peer(&authority.peers[usize::from(1 - snapshot.head.role)]);
@@ -128,37 +129,17 @@ impl Owner2 {
         }) {
             self.check_channel_claims(link, &snapshot, &authority)?;
         }
-        let turn = self.group_cursor[context_index(link.c)];
-        if let Some(sent) = sent {
-            // Check both alternating disclosure slots before parking. No turn
-            // counter is advanced by a timer on an event link.
-            for _ in 0..2 {
-                let Some(packet) = self.scoped_disclosure_packet(link.c, target)? else { break; };
-                if !sent.seen(&packet)? {
-                    return Ok(Some(packet));
-                }
-            }
-            if let Some(packet) = self.scoped_control_for(link.c, target, snapshot.context_ref, Some(sent))? {
+        // Inspect both alternating disclosure slots before sleeping.
+        for _ in 0..2 {
+            let Some(packet) = self.scoped_disclosure_packet(link.c, target)? else { break; };
+            if !sent.seen(&packet)? {
                 return Ok(Some(packet));
             }
-        } else if turn % 4 == 0 {
-            let control = if turn / 4 % 2 == 0 {
-                match self.scoped_disclosure_packet(link.c, target)? {
-                    Some(packet) => Some(packet),
-                    None => self.scoped_pending_packet(link.c, target, snapshot.context_ref)?,
-                }
-            } else {
-                match self.scoped_pending_packet(link.c, target, snapshot.context_ref)? {
-                    Some(packet) => Some(packet),
-                    None => self.scoped_disclosure_packet(link.c, target)?,
-                }
-            };
-            if let Some(control) = control {
-                self.group_cursor[context_index(link.c)] = turn.wrapping_add(1);
-                return Ok(Some(control));
-            }
         }
-        self.group_outgoing_with_link(link.c, target, Some(link), sent, wake)
+        if let Some(packet) = self.scoped_control_for(link.c, target, snapshot.context_ref, sent)? {
+            return Ok(Some(packet));
+        }
+        self.group_outgoing_with_link(link.c, target, Some(link), Some(sent), wake)
     }
 
     #[cfg(all(test, windows))]

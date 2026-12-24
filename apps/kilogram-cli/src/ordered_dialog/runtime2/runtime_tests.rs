@@ -465,7 +465,7 @@ async fn cs41_disallowed_actual_path_cannot_pin_new_authority() -> Result<()> {
             async {
                 Ok::<_, anyhow::Error>(
                     pair.endpoints[0]
-                        .connect(pair.endpoints[1].addr(), wire::ALPN)
+                        .connect(pair.endpoints[1].addr(), &kilogram_transport_iroh::ordered2::event_alpn(wire::ALPN))
                         .await?,
                 )
             },
@@ -862,7 +862,7 @@ async fn a3_s4_f08_existing_origin_and_f12_actual_endpoint_mismatch() -> Result<
         async {
             Ok::<_, anyhow::Error>(
                 foreign
-                    .connect(pair.endpoints[1].addr(), wire::ALPN)
+                    .connect(pair.endpoints[1].addr(), &kilogram_transport_iroh::ordered2::event_alpn(wire::ALPN))
                     .await?,
             )
         },

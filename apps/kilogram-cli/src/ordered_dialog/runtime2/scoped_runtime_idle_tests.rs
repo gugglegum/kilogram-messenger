@@ -174,6 +174,21 @@ async fn quiet(actors: &Accounts) -> Result<()> {
     Ok(())
 }
 
+async fn settled(h: &Handle2, room: Id, event: Id) -> Result<()> {
+    use kilogram_protocol::groups_v1::Delivery;
+    on_commit(h, 75, async || {
+        h.call(move |o| {
+            let row = o.repository.group_event(room, event)?.context("Sender original")?;
+            let saved = o.repository.group_record(room)?.context("Sender room")?;
+            Ok(row.deliveries.len() == 1
+                && row.deliveries[0].1 == Delivery::Stored
+                && !saved.debts.iter().any(|debt| debt.event == Some(event)))
+        }).await
+    }).await.context("Missing durable room acknowledgement")?;
+    println!("PAIR_STORED event={} debt=0", hex(&event));
+    Ok(())
+}
+
 async fn exercise(actors: &Accounts) -> Result<()> {
     use kilogram_protocol::channels_v1::Kind;
     let c = db::scoped_context_at(0).context("First lane")?;
@@ -220,6 +235,7 @@ async fn exercise(actors: &Accounts) -> Result<()> {
     })
     .await?;
     println!("PAIR_ROOMS group received event={}", hex(&id));
+    settled(b, room, id).await?;
     let path = actors._dir.path().join("a/root");
     let channel = a
         .call(move |o| o.create_scoped_room(&path, [182; 16], "Updates".into(), Kind::Channel))
@@ -248,11 +264,16 @@ async fn exercise(actors: &Accounts) -> Result<()> {
     })
     .await?;
     println!("PAIR_ROOMS channel received event={}", hex(&id));
+    settled(a, channel, id).await?;
     quiet(actors).await?;
     for (i, h) in actors.handles.iter().enumerate() {
         ensure!(
             h.call(binding).await? == original[i],
             "Unexpected reconnection"
+        );
+        ensure!(
+            h.resources.room_timeouts.load(std::sync::atomic::Ordering::Relaxed) == 0,
+            "Room phase timed out"
         );
     }
     println!("PAIR_EVENTS same_binding=true direct=2 group=1 channel=1 file_bytes=5");

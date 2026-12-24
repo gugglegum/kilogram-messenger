@@ -124,7 +124,7 @@ async fn usable_peer_locator_scope_abandoned_initials_do_not_block_current_peer(
             iroh::EndpointAddr::new(pair.endpoints[1].id()).with_ip_addr(proxy.local_addr()?);
         let dial = tokio::spawn({
             let client = client.clone();
-            async move { client.connect(remote, wire::ALPN).await }
+            async move { client.connect(remote, &kilogram_transport_iroh::ordered2::event_alpn(wire::ALPN)).await }
         });
         let captured = tokio::time::timeout(Duration::from_secs(3), async {
             let mut buffer = vec![0; 65536];
@@ -478,7 +478,7 @@ async fn usable_peer_locator_scope_changed_locator_releases_pending_admission() 
         async {
             Ok::<_, anyhow::Error>(
                 pair.endpoints[0]
-                    .connect(pair.endpoints[1].addr(), wire::ALPN)
+                    .connect(pair.endpoints[1].addr(), &kilogram_transport_iroh::ordered2::event_alpn(wire::ALPN))
                     .await?,
             )
         },

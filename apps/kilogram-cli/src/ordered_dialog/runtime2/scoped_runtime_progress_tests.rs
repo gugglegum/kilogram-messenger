@@ -2,6 +2,9 @@ use super::*;
 
 #[path = "prepared_test_pair.rs"]
 pub(super) mod prepared;
+#[cfg(feature = "verification-idle-probe")]
+#[path = "scoped_idle_resource_tests.rs"]
+mod idle_resource;
 
 #[path = "scoped_runtime_idle_tests.rs"]
 mod idle;

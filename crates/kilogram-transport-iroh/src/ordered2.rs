@@ -348,9 +348,9 @@ pub async fn bind_account_revisions(config: &FreshRoute2, files: bool, group_fil
     }
     Ok(endpoint)
 }
-// A separate negotiated ALPN keeps the added post-admission wake lane
-// out of every old decoder. OD1 and recovery have no such extension.
-const EVENTS: &[u8] = b"kg-events/1/";
+// Current endpoints require the wake lane and the phased room turn.
+// Indexed-dialog migration and recovery have their own protocols.
+const EVENTS: &[u8] = b"kg-events/2/";
 
 pub fn event_alpn(protocol: &[u8]) -> Vec<u8> {
     [EVENTS, protocol].concat()
@@ -364,18 +364,15 @@ pub fn event_link(connection: &Connection) -> bool {
     connection.alpn().starts_with(EVENTS)
 }
 
-fn add_events(protocols: &mut Vec<Vec<u8>>) {
-    let events = protocols.iter()
-        .filter(|p| p.as_slice() != kilogram_protocol::ordered_dialog_v1::ALPN)
-        .map(|p| event_alpn(p))
-        .collect::<Vec<_>>();
-    protocols.extend(events);
+fn event_protocols(protocols: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    protocols.into_iter().map(|p| event_alpn(&p)).collect()
 }
 
 fn alpns(existing: bool, files: bool, group_files: bool, channels: bool, revisions: bool) -> Vec<Vec<u8>> {
-    let mut list = base_protocols(existing, files, group_files, channels, revisions);
-    add_events(&mut list);
-    list
+    let list = base_protocols(existing, files, group_files, channels, revisions);
+    // The separate indexed-dialog migration harness owns its OD1/OD2
+    // decoders. Current account and fresh endpoints accept event links only.
+    if existing { list } else { event_protocols(list) }
 }
 
 fn base_protocols(existing: bool, files: bool, group_files: bool, channels: bool, revisions: bool) -> Vec<Vec<u8>> {
@@ -432,8 +429,7 @@ fn scoped_identity_protocols(files: bool, group_files: bool, channels: bool,
         protocols.insert(0, kilogram_protocol::reactions_v1::ALPN.to_vec());
         protocols.insert(0, kilogram_protocol::reactions_v1::SCOPED_ALPN.to_vec());
     }
-    add_events(&mut protocols);
-    protocols
+    event_protocols(protocols)
 }
 async fn bind_alpns(
     config: &RouteConfig2,

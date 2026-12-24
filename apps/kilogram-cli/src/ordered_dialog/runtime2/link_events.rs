@@ -39,30 +39,24 @@ pub(super) async fn listen(
     connection: &Connection,
     link: &Link2,
     ready: watch::Receiver<()>,
-) -> Result<Option<Listener>> {
-    if !transport::event_link(connection) {
-        return Ok(None);
-    }
+) -> Result<Listener> {
     tokio::time::timeout_at(limit(link), async {
         let (mut tx, mut rx) = connection.open_bi().await?;
         live(link)?;
         tx.write_all(&[OPEN]).await?;
         read(&mut rx, OPEN).await?;
-        Ok(Some(Listener(Stream(tx, rx), ready)))
+        Ok(Listener(Stream(tx, rx), ready))
     })
     .await?
 }
 
-pub(super) async fn connect(connection: &Connection, link: &Link2) -> Result<Option<Stream>> {
-    if !transport::event_link(connection) {
-        return Ok(None);
-    }
+pub(super) async fn connect(connection: &Connection, link: &Link2) -> Result<Stream> {
     tokio::time::timeout_at(limit(link), async {
         let (mut tx, mut rx) = connection.accept_bi().await?;
         read(&mut rx, OPEN).await?;
         live(link)?;
         tx.write_all(&[OPEN]).await?;
-        Ok(Some(Stream(tx, rx)))
+        Ok(Stream(tx, rx))
     })
     .await?
 }
@@ -71,11 +65,9 @@ pub(super) async fn notify(
     handle: &Handle2,
     connection: &Connection,
     link: &Link2,
-    listener: Option<Listener>,
+    listener: Listener,
 ) -> Result<()> {
-    let Some(Listener(Stream(mut tx, mut rx), mut ready)) = listener else {
-        return std::future::pending().await;
-    };
+    let Listener(Stream(mut tx, mut rx), mut ready) = listener;
     tokio::time::timeout_at(link.deadline.into(), async {
         loop {
             tokio::select! {

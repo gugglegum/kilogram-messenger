@@ -360,7 +360,7 @@ async fn connect_probe(pair: &Actors2) -> Result<(Connection, Connection)> {
             async {
                 Ok::<_, anyhow::Error>(
                     pair.endpoints[0]
-                        .connect(pair.endpoints[1].addr(), wire::ALPN)
+                        .connect(pair.endpoints[1].addr(), &kilogram_transport_iroh::ordered2::event_alpn(wire::ALPN))
                         .await?,
                 )
             },

@@ -89,10 +89,10 @@ async fn a3_s4_f12_actual_pre_admission_two_permits_stream_bounds() -> Result<()
         for (c,endpoint) in endpoints.iter().enumerate().take(2){let old=locator(&pair.nodes[0],&pair.contexts[c])?;let mut f=old.fields().clone();f.endpoint = *endpoint.id().as_bytes();f.ips=endpoint.addr().ip_addrs().copied().collect();f.revision+=1;
             let raw=wire::ParsedRuntimeLocator2::sign(f,&signer)?.raw().to_vec();pair.nodes[1].call(a([u(2),u(5),u(c as u64),b(raw)])).await?;}
         let remote=route.remote(&locator(&pair.nodes[1],&pair.contexts[0])?)?;
-        let first=endpoints[0].connect(remote.clone(),wire::ALPN).await?;let second=endpoints[1].connect(remote.clone(),wire::ALPN).await?;
+        let first=endpoints[0].connect(remote.clone(),&kilogram_transport_iroh::ordered2::event_alpn(wire::ALPN)).await?;let second=endpoints[1].connect(remote.clone(),&kilogram_transport_iroh::ordered2::event_alpn(wire::ALPN)).await?;
         let state=pair.state(1,Duration::from_secs(10),|s|s["resources"]["connections"]==2,"two real TLS/pre-Hello permits").await?;
         ensure!(state["resources"]["peak_connections"]==2&&state["resources"]["peak_mailbox"].as_u64().is_some_and(|n|n<=16),"pre-admission resources");
-        let third=tokio::time::timeout(Duration::from_secs(5),endpoints[2].connect(remote.clone(),wire::ALPN)).await;
+        let third=tokio::time::timeout(Duration::from_secs(5),endpoints[2].connect(remote.clone(),&kilogram_transport_iroh::ordered2::event_alpn(wire::ALPN))).await;
         ensure!(matches!(third,Ok(Err(_))),"third TLS connection was not refused before admission");
         pair.state(1,Duration::from_secs(5),|s|s["resources"]["refused_before_spawn"].as_u64().is_some_and(|n|n>0)&&s["resources"]["connections"]==2,"pre-spawn third refusal").await?;
         let mut held=Vec::new();for _ in 0..4{let(mut send,receive)=first.open_bi().await?;send.write_all(&[0]).await?;held.push((send,receive));}
@@ -102,7 +102,7 @@ async fn a3_s4_f12_actual_pre_admission_two_permits_stream_bounds() -> Result<()
         pair.state(1,Duration::from_secs(10),|s|s["resources"]["connections"]==1,"early close releases permit").await?;
         pair.state(1,Duration::from_secs(35),|s|s["resources"]["connections"]==0,"absolute admission deadline releases second permit").await?;
         ensure!(second.close_reason().is_some(),"deadline did not close actual connection");
-        let again=endpoints[0].connect(remote,wire::ALPN).await?;pair.state(1,Duration::from_secs(5),|s|s["resources"]["connections"]==1,"new valid TLS after release").await?;again.close(0u32.into(),b"done");
+        let again=endpoints[0].connect(remote,&kilogram_transport_iroh::ordered2::event_alpn(wire::ALPN)).await?;pair.state(1,Duration::from_secs(5),|s|s["resources"]["connections"]==1,"new valid TLS after release").await?;again.close(0u32.into(),b"done");
         pair.state(1,Duration::from_secs(10),|s|s["resources"]["connections"]==0,"last connection released").await?;
         for endpoint in endpoints{endpoint.close().await;}pair.nodes[0].start().await?;
 let current=std::fs::read(pair.nodes[0].locators.join(format!("{}.locator",pair.contexts[0])))?;let conflict=pair.nodes[1].call(a([u(2),u(5),u(0),b(current)])).await.err().context("parent endpoint locator high-water must reject same revision changed endpoint")?;ensure!(format!("{conflict:#}").contains("rollback/conflict"),"actual endpoint revision gate");

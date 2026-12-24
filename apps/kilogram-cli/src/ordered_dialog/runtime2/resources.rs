@@ -16,6 +16,8 @@ pub(super) struct Resources2 {
     group_turns: AtomicUsize,
     peak_group_turns: AtomicUsize,
     group_failures: AtomicU64,
+    #[cfg(test)]
+    pub(super) room_timeouts: AtomicUsize,
     peers: Mutex<std::collections::BTreeMap<super::Id, usize>>,
 }
 pub(super) struct ConnectionCount2(Arc<Resources2>);

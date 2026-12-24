@@ -318,7 +318,7 @@ async fn tls_pair(fixtures: &Actors2) -> Result<(Connection, Connection)> {
             async {
                 Ok::<_, anyhow::Error>(
                     fixtures.endpoints[0]
-                        .connect(fixtures.endpoints[1].addr(), wire::ALPN)
+                        .connect(fixtures.endpoints[1].addr(), &kilogram_transport_iroh::ordered2::event_alpn(wire::ALPN))
                         .await?,
                 )
             },

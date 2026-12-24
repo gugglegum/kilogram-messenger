@@ -62,6 +62,7 @@ impl Owner2 {
             &own,
             &peer,
             self.lan_endpoint.as_ref(),
+            expected.is_none(),
         )?;
         Ok(())
     }

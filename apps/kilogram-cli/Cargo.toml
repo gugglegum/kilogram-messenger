@@ -9,6 +9,7 @@ publish = false
 
 [features]
 default = []
+verification-idle-probe = ["verification-scoped-fixture"]
 sync-v2-evidence = ["dep:ed25519-dalek"]
 verification-s53-cold = ["kilogram-state/verification-state-lock-adoption"]
 verification-revision-fixture = ["kilogram-state/verification-revision-fixture"]

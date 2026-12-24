@@ -483,13 +483,8 @@ async fn connect_version(
     remote: iroh::EndpointAddr,
     protocol: &[u8],
 ) -> Result<Connection, iroh::endpoint::ConnectError> {
-    // Only the existing no-application-protocol error can fall back.
-    // The outer deadline, routing and stored feature fences still apply.
-    let events = transport::event_alpn(protocol);
-    match endpoint.connect(remote.clone(), &events).await {
-        Err(error) if unsupported_files_alpn(&error) => endpoint.connect(remote, protocol).await,
-        result => result,
-    }
+    // Capability negotiation must never downgrade to a polling peer.
+    endpoint.connect(remote, &transport::event_alpn(protocol)).await
 }
 
 async fn admit_a(
@@ -1221,7 +1216,7 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
         // Waiting for a first stream is idle. Once a stream or a multi-frame
         // transaction exists, retain the original whole-round time limit.
         let limit = Instant::now() + Duration::from_secs(15);
-        let parked = transport::event_link(connection) && pending.is_none()
+        let parked = pending.is_none()
             && pending_delivery.is_none() && pending_reaction_status.is_none();
         let accept_until = if parked { link.deadline } else { limit.min(link.deadline) };
         let routed = data.is_some();
@@ -1308,7 +1303,6 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
                 wire::FrameKind::Head => {
                     let live_slot_free = pending_delivery.is_none();
                     let prefer_live = send_live && live_slot_free;
-                    let use_empty_turn = db::scoped_context_index(c).is_some() || transport::event_link(connection);
                     let first = live_cursor;
                     let (live, prefix, tried_live) = handle
                         .call(move |owner| {
@@ -1319,9 +1313,9 @@ async fn serve_b(handle: &Handle2, connection: &Connection, link: &Link2, mut da
                             }
                             let prefix = owner.prefix_request(c, request)?;
                             // Keep the alternating repair turn when it has
-                            // work. A scoped sender can use an empty turn to
+                            // work. A sender can use an empty turn to
                             // return the same bounded live page immediately.
-                            if use_empty_turn && live_slot_free && !prefer_live && prefix.is_none() {
+                            if live_slot_free && !prefer_live && prefix.is_none() {
                                 return Ok((owner.live_window(c, first)?, None, true));
                             }
                             Ok((None, prefix, prefer_live))
@@ -1602,6 +1596,7 @@ pub(super) fn start_transport(
                             return super::recovery_readout::serve(&handle, &connection, *endpoint.id().as_bytes())
                                 .await.map_err(|_| anyhow::anyhow!("Recovery exchange refused or unavailable"));
                         }
+                        ensure!(transport::event_link(&connection), "Event transport required");
                         timing::event(timing::Event::InboundStage,255,2);
                         let deadline = source_deadline.map_or(deadline, |end| deadline.min(end));
                         let admitted=tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),admit_b(&handle,&endpoint,&connection,deadline,pair)).await;
@@ -1629,8 +1624,7 @@ pub(super) fn start_transport(
                                     serve_b(&handle,&connection,&link,Some(rx)).await
                                         .inspect_err(|error| timing::link_branch_error(&link, 3, error))
                                 };
-                                let legacy = tokio::sync::Notify::new();
-                                let rooms = group_transfer::run(&handle, &connection, &link, &legacy, true);
+                                let rooms = group_transfer::run(&handle, &connection, &link, true);
                                 tokio::try_join!(route, pull, data, rooms).map(|_| ())
                             } else {
                                 serve_b(&handle,&connection,&link,None).await
@@ -1788,44 +1782,15 @@ async fn outbound_with_handshake(
             handle.diagnostics.fresh(c, fresh.is_ok());
             let resumed = fresh?;
             handle.diagnostics.stage(c, DialStage::Serving);
-            let group_turn_ready = tokio::sync::Notify::new();
             let data = async {
-                const ACTIVE_WINDOW: Duration = Duration::from_secs(1);
-                const ACTIVE_POLL: Duration = Duration::from_millis(25);
-                const IDLE_POLL: Duration = Duration::from_millis(150);
                 let mut cursor = 1;
-                let mut direct_turns = 0;
-                let mut last_activity = Instant::now();
                 let mut text_ready = handle.direct_text_ready[context_index(c)].subscribe();
                 loop {
                     // A turn checks current authority and retained debt. This
                     // hint only skips the next sleep after a local commit.
                     text_ready.borrow_and_update();
                     let active = data_round_a(handle, &connection, &link, &mut cursor).await?;
-                    if let Some(stream) = signal.as_mut() {
-                        link_events::next_turn(stream, &mut text_ready, &link, active).await?;
-                        continue;
-                    }
-                    if active {
-                        last_activity = Instant::now();
-                    }
-                    direct_turns += 1;
-                    if direct_turns == 4 {
-                        group_turn_ready.notify_one();
-                        direct_turns = 0;
-                    }
-                    // Compatibility only. Old peers still need a probe for either
-                    // peer's next original. Recent data or repair keeps the
-                    // faster cadence, and rooms retain their own fallback poll.
-                    let delay = if last_activity.elapsed() < ACTIVE_WINDOW {
-                        ACTIVE_POLL
-                    } else {
-                        IDLE_POLL
-                    };
-                    tokio::select! {
-                        _ = tokio::time::sleep(delay) => {},
-                        changed = text_ready.changed() => { changed.context("owner stopped")?; }
-                    }
+                    link_events::next_turn(&mut signal, &mut text_ready, &link, active).await?;
                 }
                 #[allow(unreachable_code)]
                 Ok::<_, anyhow::Error>(())
@@ -1849,7 +1814,7 @@ async fn outbound_with_handshake(
                         .inspect_err(|error| timing::link_branch_error(&link, 5, error))
                 };
                 let rooms = async {
-                    group_transfer::run(handle, &connection, &link, &group_turn_ready, false).await
+                    group_transfer::run(handle, &connection, &link, false).await
                         .inspect_err(|error| timing::link_branch_error(&link, 6, error))
                 };
                 // Ready Direct sessions can exchange ordinary text and
@@ -1986,9 +1951,13 @@ pub async fn run(profile: config::Profile2) -> Result<()> {
     profile.validate()?;
     let lan = profile.route.lan();
     let auto = !profile.lan_discovery.is_manual();
-    if !auto && let Some(lan) = lan {
+    let mut interface = if !auto && let Some(lan) = lan {
+        let subscription = lan::InterfaceUpdates::subscribe()?;
         lan::verify_interface(lan)?;
-    }
+        Some(subscription)
+    } else {
+        None
+    };
     let mut repository = db::RuntimeRepository::open(
         kilogram_state::StateDirectoryLock::acquire(&profile.state_dir)?,
         profile.owner()?,
@@ -2078,13 +2047,20 @@ pub async fn run(profile: config::Profile2) -> Result<()> {
             loop {
                 tokio::select! {
                     _ = owner_idle::wait_until(deadline) => {},
+                    observed = lan::InterfaceUpdates::changed(&mut interface) => if !observed {
+                        let _ = publication_handle.call(|owner| {
+                            owner.observe_lan_interface(None);
+                            Ok(())
+                        }).await;
+                        break;
+                    },
                     event = addresses.updated() => if event.is_err() { break; },
                     event = catalogue.changed() => if event.is_err() { break; },
                 }
                 let address = addresses.get();
-                // This policy verifies the physical interface independently of
-                // Iroh's address set. Keep its fail-closed check on LAN only.
-                deadline = lan.map(|_| Instant::now() + Duration::from_secs(2));
+                // Windows can change the adapter or prefix without changing the
+                // Iroh address set. Both notifications require the same check.
+                deadline = None;
                 if let Some(lan) = lan {
                     let current = lan::verify_interface(lan).is_ok()
                         && publication_route
