@@ -9,7 +9,9 @@ use super::{
     *,
 };
 use kilogram_transport_iroh::ordered2::bind_fresh;
-use kilogram_windows_lan::{Binding, Cancellation, DiscoverySocket, Receive, is_peer_datagram};
+use kilogram_windows_lan::{
+    Binding, Cancellation, DiscoverySocket, PublicationWake, Receive, is_peer_datagram,
+};
 use std::{
     sync::Arc,
     thread,
@@ -24,7 +26,6 @@ use wire::lan_discovery::DATAGRAM_BYTES;
 
 const INSPECT_INTERVAL: Duration = Duration::from_secs(2);
 const CLEANUP: Duration = Duration::from_secs(3);
-const RECEIVER_WAKE: Duration = Duration::from_millis(100);
 const QUEUE: usize = 4;
 #[cfg(test)]
 type Datagram = [u8; DATAGRAM_BYTES];
@@ -119,6 +120,7 @@ async fn monitor(
 struct SocketWorker {
     diagnostics: Arc<Counters>,
     cancel: Cancellation,
+    wake: PublicationWake,
     worker: thread::JoinHandle<()>,
     done: oneshot::Receiver<Result<()>>,
     incoming: mpsc::Receiver<ReceivedHint2>,
@@ -137,6 +139,7 @@ impl SocketWorker {
         );
         let mut socket = DiscoverySocket::open_observed(observation.binding)?;
         let cancel = socket.cancellation();
+        let wake = socket.publication_wake();
         let (inbox, incoming) = mpsc::channel(QUEUE);
         let (outgoing, mut outbox) = mpsc::channel::<Publication2>(1);
         let (complete, done) = oneshot::channel();
@@ -147,7 +150,9 @@ impl SocketWorker {
                 let result = (|| -> Result<()> {
                     let binding = observation.binding;
                     let mut quota = DiscoveryQuota2::default();
-                    while observation.freshness.is_current() {
+                    // Publications wake the same wait as receipt or cancellation.
+                    // Expiry remains a hard stop even if the monitor is delayed.
+                    while let Some(deadline) = observation.freshness.current_deadline() {
                         if let Ok(publication) = outbox.try_recv() {
                             publication.send_if_current(now, |raw| {
                                 measured.event(Event::SendAttempt);
@@ -160,7 +165,7 @@ impl SocketWorker {
                             })?;
                         }
                         let mut bytes = [0; DATAGRAM_BYTES];
-                        let received = socket.receive(&mut bytes, Instant::now() + RECEIVER_WAKE);
+                        let received = socket.receive(&mut bytes, deadline);
                         let received_at = Instant::now();
                         if let Err(error) = &received {
                             measured.error(Event::ReceiveError, error);
@@ -203,6 +208,7 @@ impl SocketWorker {
         Ok(Self {
             diagnostics,
             cancel,
+            wake,
             worker,
             done,
             incoming,
@@ -267,8 +273,15 @@ async fn exchange(socket: &mut SocketWorker, handle: &Handle2, generation: Netwo
                         }
                         observed = Some(current);
                         connected = live;
-                        if socket.outgoing.try_send(publication).is_ok() {handle.diagnostics.event(Event::PublicationQueued);}
-                        else {handle.diagnostics.event(Event::PublicationDrop);}
+                        if socket.outgoing.try_send(publication).is_ok() {
+                            handle.diagnostics.event(Event::PublicationQueued);
+                            if let Err(error) = socket.wake.notify() {
+                                handle.diagnostics.error(Event::SendError, &error);
+                                break;
+                            }
+                        } else {
+                            handle.diagnostics.event(Event::PublicationDrop);
+                        }
                     }
                     Err(error) => {handle.diagnostics.error(Event::AnnounceError,&error);observed = None;},
                 }
@@ -478,10 +491,14 @@ mod tests {
         let start = Instant::now();
         let proof = NetworkFreshness2::new(start + Duration::from_secs(5));
         ensure!(proof.is_current());
+        ensure!(proof.current_deadline() == Some(start + Duration::from_secs(5)));
         ensure!(proof.renew(start + Duration::from_secs(10)));
+        ensure!(proof.current_deadline() == Some(start + Duration::from_secs(10)));
         proof.revoke();
         ensure!(!proof.is_current() && !proof.renew(start + Duration::from_secs(10)));
+        ensure!(proof.current_deadline().is_none());
         let expired = NetworkFreshness2::new(start);
+        ensure!(expired.current_deadline().is_none());
         ensure!(!expired.is_current() && !expired.renew(start + Duration::from_secs(10)));
         let mut quota = DiscoveryQuota2::default();
         for _ in 0..DISCOVERY_VALIDATIONS_PER_SECOND {

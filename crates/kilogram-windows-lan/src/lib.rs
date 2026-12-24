@@ -10,7 +10,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 mod native;
 
 pub use native::{
-    Binding, Cancellation, DiscoverySocket, NetworkScope, Receive, inspect, inspect_on_com_thread,
+    Binding, Cancellation, DiscoverySocket, NetworkScope, PublicationWake, Receive, inspect,
+    inspect_on_com_thread,
 };
 
 const IPV4_UDP_HEADERS: usize = 28;

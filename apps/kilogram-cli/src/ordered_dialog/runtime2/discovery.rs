@@ -146,9 +146,11 @@ impl NetworkFreshness2 {
     }
 
     pub(super) fn is_current(&self) -> bool {
-        self.0
-            .lock()
-            .is_ok_and(|deadline| deadline.is_some_and(|end| Instant::now() < end))
+        self.current_deadline().is_some()
+    }
+
+    pub(super) fn current_deadline(&self) -> Option<Instant> {
+        (*self.0.lock().ok()?).filter(|end| Instant::now() < *end)
     }
 
     #[cfg(windows)]

@@ -21,8 +21,8 @@ use windows::{
             SOCKADDR_IN, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT,
             WSA_WAIT_TIMEOUT, WSABUF, WSACleanup, WSACreateEvent, WSADATA, WSAEMSGSIZE, WSAEVENT,
             WSAEWOULDBLOCK, WSAEnumNetworkEvents, WSAEventSelect, WSAGetLastError,
-            WSAID_WSARECVMSG, WSAIoctl, WSAMSG, WSANETWORKEVENTS, WSASetEvent, WSASocketW,
-            WSAStartup, WSAWaitForMultipleEvents, bind, sendto, setsockopt,
+            WSAID_WSARECVMSG, WSAIoctl, WSAMSG, WSANETWORKEVENTS, WSAResetEvent, WSASetEvent,
+            WSASocketW, WSAStartup, WSAWaitForMultipleEvents, bind, sendto, setsockopt,
         },
     },
     core::{Owned, PSTR},
@@ -78,6 +78,12 @@ impl Event {
         })
     }
 
+    fn signal(&self) -> Result<()> {
+        // SAFETY: Event owns both the handle and the Winsock lifetime.
+        unsafe { WSASetEvent(*self.raw) }?;
+        Ok(())
+    }
+
     fn handle(&self) -> HANDLE {
         HANDLE(self.raw.0 as _)
     }
@@ -89,9 +95,58 @@ pub struct Cancellation(Arc<Event>);
 
 impl Cancellation {
     pub fn cancel(&self) -> Result<()> {
-        // SAFETY: The shared Event keeps the event and Winsock alive.
-        unsafe { WSASetEvent(*self.0.raw) }?;
-        Ok(())
+        self.0.signal()
+    }
+}
+
+/// A coalescing signal for the socket worker's single-slot outgoing queue.
+/// The producer must enqueue before signalling. Only the worker resets it.
+#[derive(Clone)]
+pub struct PublicationWake(Arc<Event>);
+
+impl PublicationWake {
+    pub fn notify(&self) -> Result<()> {
+        self.0.signal()
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Ready {
+    Cancelled,
+    Outgoing,
+    Incoming,
+    TimedOut,
+}
+
+fn wait_ready(
+    cancel: &Cancellation,
+    wake: &PublicationWake,
+    readable: &Event,
+    deadline: Instant,
+) -> Result<Ready> {
+    let events = [cancel.0.handle(), wake.0.handle(), readable.handle()];
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Ok(Ready::TimedOut);
+    }
+    let wait_ms = remaining
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(u128::from(u32::MAX - 1)) as u32;
+    // SAFETY: All three handles live across the call. Cancellation wins
+    // simultaneous signals, then publication, even under sustained input.
+    match unsafe { WSAWaitForMultipleEvents(&events, false, wait_ms, false) }.0 {
+        0 => Ok(Ready::Cancelled),
+        1 => {
+            // SAFETY: Only this consumer resets its own live event, before
+            // inspecting the queue. A concurrent send is either visible in
+            // the queue or leaves the event signalled for the next wait.
+            unsafe { WSAResetEvent(*wake.0.raw) }?;
+            Ok(Ready::Outgoing)
+        }
+        2 => Ok(Ready::Incoming),
+        WSA_WAIT_TIMEOUT => Ok(Ready::TimedOut),
+        _ => Err(socket_error()).context("wait for discovery events"),
     }
 }
 
@@ -101,6 +156,7 @@ pub enum Receive {
     Truncated,
     WrongLength,
     OutsideInterface,
+    Outgoing,
     Cancelled,
     TimedOut,
 }
@@ -111,6 +167,7 @@ pub enum Receive {
 pub struct DiscoverySocket {
     socket: Owned<SOCKET>,
     readable: Event,
+    wake: PublicationWake,
     cancellation: Cancellation,
     recv_msg: LPFN_WSARECVMSG,
     binding: Binding,
@@ -206,6 +263,7 @@ impl DiscoverySocket {
             "missing WSARecvMsg extension"
         );
         let readable = Event::new(winsock.clone())?;
+        let wake = PublicationWake(Arc::new(Event::new(winsock.clone())?));
         let cancellation = Cancellation(Arc::new(Event::new(winsock)?));
         // SAFETY: The socket outlives the registration and closes before the
         // associated event. Event selection also sets non-blocking mode.
@@ -214,10 +272,15 @@ impl DiscoverySocket {
         Ok(Self {
             socket,
             readable,
+            wake,
             cancellation,
             recv_msg,
             binding,
         })
+    }
+
+    pub fn publication_wake(&self) -> PublicationWake {
+        self.wake.clone()
     }
 
     pub fn cancellation(&self) -> Cancellation {
@@ -253,19 +316,12 @@ impl DiscoverySocket {
         frame: &mut [u8; DATAGRAM_BYTES],
         deadline: Instant,
     ) -> Result<Receive> {
-        let events = [self.cancellation.0.handle(), self.readable.handle()];
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(Receive::TimedOut);
-            }
-            let wait_ms = remaining.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
-            // SAFETY: Both handles live across the call. Cancellation is first
-            // so it wins if both events are signaled.
-            let signaled = unsafe { WSAWaitForMultipleEvents(&events, false, wait_ms, false) };
-            match signaled.0 {
-                0 => return Ok(Receive::Cancelled),
-                1 => {
+            match wait_ready(&self.cancellation, &self.wake, &self.readable, deadline)? {
+                Ready::Cancelled => return Ok(Receive::Cancelled),
+                Ready::Outgoing => return Ok(Receive::Outgoing),
+                Ready::TimedOut => return Ok(Receive::TimedOut),
+                Ready::Incoming => {
                     let mut pending = WSANETWORKEVENTS::default();
                     // SAFETY: This is the exact event registered for the live socket.
                     check(unsafe {
@@ -279,12 +335,7 @@ impl DiscoverySocket {
                     if let Some(packet) = self.receive_ready(frame)? {
                         return Ok(packet);
                     }
-                    if Instant::now() >= deadline {
-                        return Ok(Receive::TimedOut);
-                    }
                 }
-                WSA_WAIT_TIMEOUT => return Ok(Receive::TimedOut),
-                _ => return Err(socket_error()).context("wait for discovery events"),
             }
         }
     }
@@ -370,6 +421,37 @@ impl DiscoverySocket {
             if_index,
         })))
     }
+}
+
+#[test]
+fn discovery_wait_coalesces_publications_and_prioritizes_cancel() -> Result<()> {
+    use std::time::Duration;
+
+    let winsock = Arc::new(Winsock::start()?);
+    let cancel = Cancellation(Arc::new(Event::new(winsock.clone())?));
+    let wake = PublicationWake(Arc::new(Event::new(winsock.clone())?));
+    let readable = Event::new(winsock)?;
+    let next = || {
+        wait_ready(
+            &cancel,
+            &wake,
+            &readable,
+            Instant::now() + Duration::from_secs(1),
+        )
+    };
+    wake.notify()?;
+    wake.notify()?;
+    ensure!(next()? == Ready::Outgoing);
+    readable.signal()?;
+    ensure!(next()? == Ready::Incoming);
+    wake.notify()?;
+    ensure!(next()? == Ready::Outgoing);
+    ensure!(next()? == Ready::Incoming);
+    wake.notify()?;
+    cancel.cancel()?;
+    ensure!(next()? == Ready::Cancelled);
+    ensure!(next()? == Ready::Cancelled);
+    Ok(())
 }
 
 #[cfg(all(test, feature = "native-feasibility"))]
