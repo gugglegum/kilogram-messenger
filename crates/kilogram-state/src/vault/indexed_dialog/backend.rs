@@ -30,6 +30,8 @@ pub struct BackendStats {
 struct Control {
     stats: BackendStats,
     write_epoch: u64,
+    #[cfg(feature = "verification-scoped-fixture")]
+    io: super::direct_probe::IoTiming,
     grown_since_sync: bool,
     contacts_reserve: u64,
     retained_external: u64,
@@ -69,12 +71,19 @@ impl BackendControl {
             .stats
             .clone())
     }
+    #[cfg(feature = "verification-scoped-fixture")]
+    pub fn io_timing(&self) -> super::direct_probe::IoTiming {
+        self.0.lock().map(|c| c.io).unwrap_or_default()
+    }
+
     pub fn begin(&self) -> Result<()> {
         let mut c = self
             .0
             .lock()
             .map_err(|_| Error::Integrity("backend lock"))?;
         c.write_epoch = 0;
+        #[cfg(feature = "verification-scoped-fixture")]
+        { c.io = Default::default(); }
         c.stats.last_failure = None;
         Ok(())
     }
@@ -183,9 +192,16 @@ impl StorageBackend for Backend {
     }
     fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         let mut file = self.file()?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        let start = Instant::now();
         file.seek(SeekFrom::Start(offset))?;
         file.read_exact(out)?;
         let mut c = self.control.lock()?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        {
+            c.io.reads += 1;
+            c.io.read_ns += start.elapsed().as_nanos();
+        }
         c.stats.reads = c.stats.reads.saturating_add(1);
         c.stats.read_bytes = c.stats.read_bytes.saturating_add(out.len() as u64);
         Ok(())
@@ -218,6 +234,8 @@ impl StorageBackend for Backend {
         }
         self.file()?.set_len(len)?;
         let mut c = self.control.lock()?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        { c.io.resize_ns += t.elapsed().as_nanos(); }
         c.stats.set_len_calls += 1;
         c.stats.length = len;
         let grow = len.saturating_sub(old);
@@ -235,7 +253,19 @@ impl StorageBackend for Backend {
     fn sync_data(&self) -> io::Result<()> {
         self.control.fault("before_sync")?;
         let t = Instant::now();
-        self.file()?.sync_all()?;
+        {
+            let file = self.file()?;
+            #[cfg(feature = "verification-scoped-fixture")]
+            let sync_start = Instant::now();
+            file.sync_all()?;
+            #[cfg(feature = "verification-scoped-fixture")]
+            {
+                let elapsed = sync_start.elapsed().as_nanos();
+                let mut c = self.control.lock()?;
+                c.io.syncs += 1;
+                c.io.sync_ns += elapsed;
+            }
+        }
         let mut c = self.control.lock()?;
         c.stats.sync_calls += 1;
         let grew = c.grown_since_sync;
@@ -265,6 +295,8 @@ impl StorageBackend for Backend {
             }
         }
         let mut file = self.file()?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        let start = Instant::now();
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| io::Error::other("write address"))?;
@@ -275,6 +307,12 @@ impl StorageBackend for Backend {
         file.write_all(data)?;
         drop(file);
         let mut c = self.control.lock()?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        {
+            c.io.writes += 1;
+            c.io.bytes += data.len();
+            c.io.write_ns += start.elapsed().as_nanos();
+        }
         c.stats.writes += 1;
         c.stats.write_bytes = c.stats.write_bytes.saturating_add(data.len() as u64);
         drop(c);

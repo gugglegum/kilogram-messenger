@@ -460,7 +460,7 @@ impl RootLayout {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 struct Root {
     layout: RootLayout,
     incarnation: Id,
@@ -745,7 +745,10 @@ struct PublishedAnchor {
     // of account cannot carry a decoded runtime view across the boundary.
     snapshot: Option<Box<runtime2::ProvedSnapshot>>,
     raw: Vec<u8>,
-    canonical: Zeroizing<Vec<u8>>,
+    sentinel: Vec<u8>,
+    // Retain a typed copy of the exact root for this generation. Equality
+    // includes all mutable policy, quota, ledger and tree fields.
+    committed: Box<Root>,
 }
 
 pub struct IndexedDialogVault {
@@ -1187,6 +1190,8 @@ impl IndexedDialogVault {
         if self.poisoned {
             return Err(Error::ReopenRequired);
         }
+        #[cfg(feature = "verification-scoped-fixture")]
+        let mut timing = direct_probe::CommitTiming::start();
         if id == [0; 32] {
             return Err(Error::Bound("commit ID"));
         }
@@ -1309,6 +1314,8 @@ impl IndexedDialogVault {
         if expected != self.root.generation {
             return Err(Error::StaleGeneration);
         }
+        #[cfg(feature = "verification-scoped-fixture")]
+        timing.mark("pre");
         match input {
             CommitInput::Contacts(op) => w.account_apply(*op)?,
             CommitInput::Existing7(op) => w.existing_apply7(*op)?,
@@ -1380,9 +1387,15 @@ impl IndexedDialogVault {
                 return Err(Error::Bound("unfunded retention mutation"));
             }
         }
+        #[cfg(feature = "verification-scoped-fixture")]
+        timing.mark("apply");
         let checked = root_parts::CheckedRoot::check(&w.root)?;
         self.backend.contacts_reserve(w.root.contacts_physical_reserve()?)?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        timing.mark("check_root");
         w.tree.seal_changes()?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        timing.mark("tree");
         // Runtime's bounded IPC/QUIC queues, two prefetch windows and crypto caches
         // retain a separate 32 MiB arena while this single writer is in flight.
         let runtime_buffers = if matches!(
@@ -1446,14 +1459,24 @@ impl IndexedDialogVault {
             }
             guard.value().to_vec()
         };
-        let current = self.root.encode();
+        #[cfg(feature = "verification-scoped-fixture")]
+        timing.mark("plan_start");
+        let old_sentinel = meta
+            .get(MANIFEST_KEY)
+            .map_err(db)?
+            .ok_or(Error::Integrity("sentinel missing"))?;
         let stored_directory = root_parts::load(&tx)?;
+        // A hit requires ALL persisted bytes from the same read transaction,
+        // plus the typed state actually published after the previous commit.
         let prior_directory = if let Some(prior) = self.published_anchor.as_ref()
-            && prior.raw == old_anchor && prior.canonical == current
+            && prior.raw == old_anchor
+            && prior.sentinel == old_sentinel.value()
             && root_parts::raw(&prior.directory) == stored_directory.as_deref()
+            && *prior.committed == self.root
         {
             prior.directory.clone()
         } else {
+            let current = self.root.encode();
             let plain = open(
                 &self.crypto.value,
                 &root_aad(self.root.incarnation),
@@ -1474,25 +1497,27 @@ impl IndexedDialogVault {
                     return Err(Error::StaleGeneration);
                 }
             }
+            let sentinel: VaultManifest = postcard::from_bytes(old_sentinel.value())
+                .map_err(|_| Error::Integrity("sentinel codec"))?;
+            if sentinel.schema_version != 5
+                || sentinel.record_count != 0
+                || sentinel.plaintext_bytes != 0
+                || sentinel.snapshot_id != *blake3::hash(&old_anchor).as_bytes()
+                || old_anchor[..32] != self.root.incarnation
+            {
+                return Err(Error::Integrity("sentinel/root binding before commit"));
+            }
             prior
         };
-        let old_sentinel = meta
-            .get(MANIFEST_KEY)
-            .map_err(db)?
-            .ok_or(Error::Integrity("sentinel missing"))?;
-        let sentinel: VaultManifest = postcard::from_bytes(old_sentinel.value())
-            .map_err(|_| Error::Integrity("sentinel codec"))?;
-        if sentinel.schema_version != 5
-            || sentinel.record_count != 0
-            || sentinel.plaintext_bytes != 0
-            || sentinel.snapshot_id != *blake3::hash(&old_anchor).as_bytes()
-            || old_anchor[..32] != self.root.incarnation
-        {
-            return Err(Error::Integrity("sentinel/root binding before commit"));
-        }
+        #[cfg(feature = "verification-scoped-fixture")]
+        timing.mark("old_check");
         let packed =
             root_parts::PackedRoot::new(&w.root, &self.crypto.value, &prior_directory, checked)?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        timing.mark("pack");
         let (new_anchor, new_sentinel) = self.anchor_bytes(&w.root, packed.payload())?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        timing.mark("anchor");
         let directory_written = packed.plan(stored_directory.as_deref(), &mut plan)?;
         #[cfg(not(feature = "verification-scoped-fixture"))]
         let _ = directory_written;
@@ -1510,26 +1535,10 @@ impl IndexedDialogVault {
             Some(old_sentinel.value()),
             Some(&new_sentinel),
         )?;
-        for (key, value) in &w.tree.changed {
-            let old = nodes.get(key.as_slice()).map_err(db)?;
-            plan_entry(
-                &mut plan,
-                0,
-                key,
-                old.as_ref().map(|v| v.value()),
-                value.as_deref(),
-            )?;
-        }
-        for (key, value) in &w.changed {
-            let old = values.get(key.as_slice()).map_err(db)?;
-            plan_entry(
-                &mut plan,
-                1,
-                key,
-                old.as_ref().map(|v| v.value()),
-                value.as_deref(),
-            )?;
-        }
+        // The overlays already captured all old sizes from nodes/values in
+        // this snapshot. Sealing each pending node checks its reserved length.
+        w.tree.plan_bytes.add_to(&mut plan)?;
+        w.plan_bytes.add_to(&mut plan)?;
         #[cfg(feature = "verification-scoped-fixture")]
         let write_sizes = [
             w.changed.values().flatten().map(Vec::len).sum::<usize>(),
@@ -1549,6 +1558,8 @@ impl IndexedDialogVault {
         drop(old_sentinel);
         drop(meta);
         drop(tx);
+        #[cfg(feature = "verification-scoped-fixture")]
+        timing.mark("plan_end");
         self.backend.begin()?;
         let write_result = profiled!(
             CommitWrite,
@@ -1556,7 +1567,11 @@ impl IndexedDialogVault {
                 let mut tx = self.vault.database.begin_write().map_err(db)?;
                 tx.set_durability(Durability::Immediate).map_err(db)?;
                 {
-                    let meta = tx.open_table(META_TABLE).map_err(db)?;
+                    #[cfg(feature = "verification-scoped-fixture")]
+                    timing.mark("begin");
+                    // Hold this same table handle from the stale check through
+                    // publication. All guards are dropped before the final gate.
+                    let mut meta = tx.open_table(META_TABLE).map_err(db)?;
                     if meta
                         .get(ANCHOR)
                         .map_err(db)?
@@ -1564,8 +1579,8 @@ impl IndexedDialogVault {
                     {
                         return Err(Error::StaleGeneration);
                     }
-                }
-                {
+                    #[cfg(feature = "verification-scoped-fixture")]
+                    timing.mark("stale");
                     packed.install(&tx, stored_directory.as_deref())?;
                     let mut table = tx.open_table(NODES).map_err(db)?;
                     for (key, value) in changed_nodes {
@@ -1578,8 +1593,9 @@ impl IndexedDialogVault {
                             }
                         }
                     }
-                }
-                {
+                    drop(table);
+                    #[cfg(feature = "verification-scoped-fixture")]
+                    timing.mark("nodes");
                     let mut table = tx.open_table(VALUES).map_err(db)?;
                     for (key, value) in &changed {
                         match value {
@@ -1591,13 +1607,15 @@ impl IndexedDialogVault {
                             }
                         }
                     }
-                }
-                {
-                    let mut meta = tx.open_table(META_TABLE).map_err(db)?;
+                    drop(table);
+                    #[cfg(feature = "verification-scoped-fixture")]
+                    timing.mark("values");
                     meta.insert(ANCHOR, new_anchor.as_slice()).map_err(db)?;
                     meta.insert(MANIFEST_KEY, new_sentinel.as_slice())
                         .map_err(db)?;
                 }
+                #[cfg(feature = "verification-scoped-fixture")]
+                timing.mark("meta");
                 checkpoint("before_commit");
                 if let Some(check) = gate.as_mut()
                     && let Err(error) = check()
@@ -1605,7 +1623,11 @@ impl IndexedDialogVault {
                     tx.abort().map_err(db)?;
                     return Err(error);
                 }
+                #[cfg(feature = "verification-scoped-fixture")]
+                timing.mark("gate");
                 tx.commit().map_err(db)?;
+                #[cfg(feature = "verification-scoped-fixture")]
+                timing.mark("commit");
                 checkpoint("after_commit");
                 Ok(())
             })()
@@ -1624,10 +1646,13 @@ impl IndexedDialogVault {
             }
             return Err(e);
         }
+        #[cfg(feature = "verification-scoped-fixture")]
+        timing.mark("close");
         verified_values.publish(&self.crypto, &changed);
         self.published_anchor = Some(PublishedAnchor {
             raw: new_anchor,
-            canonical: packed.canonical,
+            sentinel: new_sentinel,
+            committed: Box::new(new_root.clone()),
             directory: packed.directory,
             snapshot: None,
         });
@@ -1641,7 +1666,11 @@ impl IndexedDialogVault {
         report.encoded_plan_bytes = plan as u64;
         report.incoming = incoming;
         #[cfg(feature = "verification-scoped-fixture")]
-        direct_probe::committed(write_sizes);
+        {
+            timing.mark("publish");
+            timing.io = self.backend.io_timing();
+            direct_probe::committed(write_sizes, timing);
+        }
         report.enqueued = enqueued;
         Ok(report)
     }
@@ -1664,6 +1693,51 @@ fn account_external(root: &std::path::Path, mut config: Config) -> Result<Config
     }
     Ok(config)
 }
+// One old entry per distinct key, even if a transaction rewrites or removes
+// the same row several times. Both the provisional payload limit and the final
+// framed limit are unchanged. Only the original read transaction supplies old.
+#[derive(Clone, Copy, Default)]
+struct OverlaySize {
+    payload: usize,
+    framing: usize,
+}
+
+impl OverlaySize {
+    fn replace(
+        &mut self,
+        previous: Option<&Option<Vec<u8>>>,
+        next: Option<&[u8]>,
+        read_old: impl FnOnce() -> Result<Option<usize>>,
+    ) -> Result<()> {
+        if let Some(overlay) = previous {
+            if let Some(bytes) = overlay {
+                self.payload = self.payload.checked_sub(bytes.len()).ok_or(Error::Integrity("overlay size"))?;
+                self.framing = self.framing.checked_sub(8).ok_or(Error::Integrity("overlay framing"))?;
+            }
+        } else {
+            let old = read_old()?;
+            self.payload = self.payload.checked_add(32)
+                .and_then(|n| n.checked_add(old.unwrap_or(0)))
+                .ok_or(Error::Bound("plan"))?;
+            // Table, key length, presence flags and optional old length.
+            self.framing += 5 + if old.is_some() { 8 } else { 0 };
+        }
+        if let Some(bytes) = next {
+            self.payload = self.payload.checked_add(bytes.len()).ok_or(Error::Bound("plan"))?;
+            self.framing += 8;
+        }
+        Ok(())
+    }
+
+    fn add_to(&self, out: &mut usize) -> Result<()> {
+        *out = out.checked_add(self.payload)
+            .and_then(|n| n.checked_add(self.framing))
+            .filter(|n| *n <= MAX_PLAN)
+            .ok_or(Error::Bound("encoded old/new plan"))?;
+        Ok(())
+    }
+}
+
 fn plan_entry(
     out: &mut usize,
     _table: u8,
@@ -1701,7 +1775,7 @@ struct Work<
     baseline_charge: BTreeMap<Key, u64>,
     new_charge: BTreeMap<Key, u64>,
     spent: BTreeSet<Key>,
-    plan_bytes: usize,
+    plan_bytes: OverlaySize,
     values_read: u64,
     history_gets: u64,
     history_buffer_peak: usize,
@@ -1732,7 +1806,7 @@ impl<
             baseline_charge: BTreeMap::new(),
             new_charge: BTreeMap::new(),
             spent: BTreeSet::new(),
-            plan_bytes: 0,
+            plan_bytes: OverlaySize::default(),
             values_read: 0,
             history_gets: 0,
             history_buffer_peak: 0,
@@ -2052,28 +2126,17 @@ impl<
                 .flatten()
                 .map(Vec::capacity)
                 .sum::<usize>()
-            + std::mem::size_of::<Root>()
-            + std::mem::size_of::<Summary>() * ROOTS
+            // Work and the previous committed state retained by this writer.
+            + 2 * (std::mem::size_of::<Root>() + std::mem::size_of::<Summary>() * ROOTS)
+            + std::mem::size_of::<contacts_root::ContactsRoot>() + 16 * 1024
             + 3 * (MAX_VALUE + 41)
     }
     fn change_value(&mut self, address: Id, value: Option<Vec<u8>>) -> Result<()> {
         self.checked_links = None;
-        if let Some(old) = self.changed.get(&address) {
-            self.plan_bytes = self
-                .plan_bytes
-                .saturating_sub(old.as_ref().map_or(0, Vec::len));
-        } else {
-            let old = self.values.get(address.as_slice()).map_err(db)?;
-            self.plan_bytes = self
-                .plan_bytes
-                .checked_add(old.as_ref().map_or(0, |v| v.value().len()) + 32)
-                .ok_or(Error::Bound("value plan"))?;
-        }
-        self.plan_bytes = self
-            .plan_bytes
-            .checked_add(value.as_ref().map_or(0, Vec::len))
-            .ok_or(Error::Bound("value plan"))?;
-        if self.plan_bytes + self.tree.plan_bytes > MAX_PLAN {
+        self.plan_bytes.replace(self.changed.get(&address), value.as_deref(), || {
+            Ok(self.values.get(address.as_slice()).map_err(db)?.map(|v| v.value().len()))
+        })?;
+        if self.plan_bytes.payload.checked_add(self.tree.plan_bytes.payload).is_none_or(|n| n > MAX_PLAN) {
             return Err(Error::Bound("affected plan"));
         }
         self.changed.insert(address, value);

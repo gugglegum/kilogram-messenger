@@ -446,7 +446,8 @@ impl Owner2 {
                 "ScopedCapturedPeerChanged"
             );
         }
-        self.current(&s, now()?)?;
+        // Local commit checks this exact snapshot before staging and checks
+        // current policy/time again at the final write gate.
         let report = self.commit(
             &s,
             db::RuntimeOperation::Queue {

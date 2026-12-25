@@ -155,8 +155,11 @@ impl Node {
         self.encoded_summary(crypto, scope, &self.encode())
     }
     fn encoded_summary(&self, crypto: &Crypto, scope: u16, encoded: &[u8]) -> Result<Summary> {
+        self.with_digest(crypto.hash(scope, b"node", encoded)?)
+    }
+    fn with_digest(&self, digest: Id) -> Result<Summary> {
         let mut s = Summary {
-            digest: crypto.hash(scope, b"node", encoded)?,
+            digest,
             ..Summary::default()
         };
         match self.body {
@@ -189,6 +192,15 @@ impl Node {
     }
 }
 
+// The first digest is computed when the node is linked into its parent.
+// Retain the exact preimage only for this Work, never in the table write set.
+#[derive(Clone)]
+struct PendingNode {
+    scope: u16,
+    encoded: Vec<u8>,
+    digest: Id,
+}
+
 /// A bounded operation overlay, never a cache of the whole persistent tree.
 pub(super) struct Tree<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> {
     pub table: &'a T,
@@ -206,10 +218,10 @@ pub(super) struct Tree<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>>
     reuse_fifo: VecDeque<Id>,
     // Trusted new nodes already live in decoded. The changed map reserves their
     // exact envelope lengths; only final versions are sealed before publication.
-    pending_scopes: BTreeMap<Id, u16>,
+    pending_scopes: BTreeMap<Id, PendingNode>,
     pub snapshot_reads: Option<Box<super::runtime2::SnapshotReads>>,
     pub reads: u64,
-    pub plan_bytes: usize,
+    pub plan_bytes: super::OverlaySize,
 }
 impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
     // Read-only history pages discard proofs between candidates; write overlays remain intact.
@@ -257,7 +269,9 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         let addresses = if self.addresses.is_empty() { 0 } else {
             (self.addresses.len() + 11) * 3 * (std::mem::size_of::<((u16, u16, Id), Id)>() + 64)
         };
-        addresses + decoded + changed + self.reuse_bound_bytes() + (self.pending_scopes.len() + 11) * 3 * 192
+        let pending = self.pending_scopes.values().map(|n| n.encoded.capacity()).sum::<usize>();
+        addresses + decoded + changed + self.reuse_bound_bytes() + pending
+            + (self.pending_scopes.len() + 11) * 3 * 192
     }
     pub fn new(table: &'a T, crypto: &Crypto) -> Self {
         Self {
@@ -272,7 +286,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             pending_scopes: BTreeMap::new(),
             snapshot_reads: None,
             reads: 0,
-            plan_bytes: 0,
+            plan_bytes: super::OverlaySize::default(),
         }
     }
     /// Isolated scratch overlay for Root7's digest excluding its own checkpoints.
@@ -286,6 +300,11 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         result
     }
     pub fn rebind(&mut self, crypto: Crypto) {
+        // Even a pending node with identical bytes may now belong to a
+        // different hash domain. Clearing forces the full proof below.
+        for pending in self.pending_scopes.values_mut() {
+            pending.encoded.clear();
+        }
         self.crypto = crypto;
         self.addresses.clear();
         self.clear_read_proofs();
@@ -408,20 +427,10 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         self.reuse_fifo.clear();
         self.pending_scopes.remove(&address);
         self.decoded.remove(&address);
-        if !self.changed.contains_key(&address) {
-            let old = self.table.get(address.as_slice()).map_err(super::db)?;
-            self.plan_bytes = self
-                .plan_bytes
-                .checked_add(old.as_ref().map_or(0, |v| v.value().len()) + 32)
-                .ok_or(Error::Bound("plan"))?;
-        } else if let Some(Some(old)) = self.changed.get(&address) {
-            self.plan_bytes = self.plan_bytes.saturating_sub(old.len());
-        }
-        self.plan_bytes = self
-            .plan_bytes
-            .checked_add(value.as_ref().map_or(0, Vec::len))
-            .ok_or(Error::Bound("plan"))?;
-        if self.plan_bytes > super::MAX_PLAN {
+        self.plan_bytes.replace(self.changed.get(&address), value.as_deref(), || {
+            Ok(self.table.get(address.as_slice()).map_err(super::db)?.map(|v| v.value().len()))
+        })?;
+        if self.plan_bytes.payload > super::MAX_PLAN {
             return Err(Error::Bound("node plan"));
         }
         self.changed.insert(address, value);
@@ -436,7 +445,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             return Err(Error::Bound("node envelope"));
         }
         self.change(address, Some(vec![0; envelope_len]))?;
-        self.pending_scopes.insert(address, scope);
+        self.pending_scopes.insert(address, PendingNode { scope, encoded, digest: summary.digest });
         self.remember(address, node, summary)?;
         Ok(summary)
     }
@@ -446,7 +455,8 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
     /// associated data and expected proof. This never publishes a pending root.
     pub fn seal_changes(&mut self) -> Result<()> {
         let cap = self.node_cap();
-        for (address, scope) in &self.pending_scopes {
+        for (address, pending) in &self.pending_scopes {
+            let scope = pending.scope;
             let (node, summary) = self
                 .decoded
                 .get(address)
@@ -454,10 +464,15 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             let encoded = node.encode();
             let canonical = Node::decode(&encoded)?;
             let contacts = self.crypto.contacts.is_some();
-            if (!contacts && encoded[34] >= 2) || canonical.encoded_summary(&self.crypto, *scope, &encoded)? != *summary {
+            let proof = if pending.encoded == encoded {
+                canonical.with_digest(pending.digest)?
+            } else {
+                canonical.encoded_summary(&self.crypto, scope, &encoded)?
+            };
+            if (!contacts && encoded[34] >= 2) || proof != *summary {
                 return Err(Error::Integrity("pending node proof"));
             }
-            let aad = self.crypto.aad(*scope, b"node", *address)?;
+            let aad = self.crypto.aad(scope, b"node", *address)?;
             let raw = self.crypto.seal_node(&aad, &encoded)?;
             let slot = self
                 .changed

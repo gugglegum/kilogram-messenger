@@ -20,6 +20,8 @@ fn directory_aad(incarnation: Id) -> Vec<u8> {
 pub(super) struct DirectoryRecord {
     plain: Zeroizing<Vec<u8>>,
     raw: Vec<u8>,
+    // Computed at construction from this immutable ciphertext only.
+    digest: Id,
 }
 
 impl DirectoryRecord {
@@ -83,7 +85,7 @@ fn append(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 pub(super) struct PackedRoot {
-    pub canonical: Zeroizing<Vec<u8>>,
+    canonical: Zeroizing<Vec<u8>>,
     pub directory: Directory,
     hot: Option<Zeroizing<Vec<u8>>>,
 }
@@ -136,15 +138,17 @@ impl PackedRoot {
                 for bytes in fixed {
                     append(&mut plain, bytes);
                 }
+                let raw = seal(key, &directory_aad(root.incarnation), &plain)?;
                 Arc::new(DirectoryRecord {
-                    raw: seal(key, &directory_aad(root.incarnation), &plain)?,
+                    digest: *blake3::hash(&raw).as_bytes(),
+                    raw,
                     plain,
                 })
             }
         };
         let mut hot = Zeroizing::new(Vec::with_capacity(TAG.len() + 32 + 6 + variable_len));
         hot.extend_from_slice(TAG);
-        hot.extend_from_slice(blake3::hash(&directory.raw).as_bytes());
+        hot.extend_from_slice(&directory.digest);
         // Generation + commit identity, tree summaries, scoped lanes.
         for bytes in [&canonical[a..b], &canonical[c..d], &canonical[e..f]] {
             append(&mut hot, bytes);
@@ -204,7 +208,8 @@ pub(super) fn decode(
     };
     let raw = stored.ok_or(Error::Integrity("root directory absent"))?;
     let mut hot = Reader::new(rest);
-    if hot.id()? != *blake3::hash(raw).as_bytes() {
+    let digest = *blake3::hash(raw).as_bytes();
+    if hot.id()? != digest {
         return Err(Error::Integrity("root directory binding"));
     }
     let plain = open(key, &directory_aad(incarnation), raw, PART_CAP)?;
@@ -223,6 +228,7 @@ pub(super) fn decode(
     }
     let directory = Some(Arc::new(DirectoryRecord {
         plain,
+        digest,
         raw: raw.into(),
     }));
     let check = PackedRoot::new(&root, key, &directory, None)?;

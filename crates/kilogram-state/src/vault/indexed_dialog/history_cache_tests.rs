@@ -3,6 +3,28 @@ use super::*;
 
 #[test]
 fn encoded_plan_counts_both_sides_and_rejects_one_excess_byte() -> TestResult {
+    // Check framing against the canonical calculation after every intermediate
+    // change. An empty value has a length field, unlike a deleted row.
+    for original in [None, Some(&b""[..]), Some(&b"old"[..])] {
+        let mut size = OverlaySize::default();
+        let mut previous = None;
+        let mut reads = 0;
+        for value in [Some(&b"abc"[..]), None, None, Some(&b""[..]), Some(&b"longer"[..])] {
+            size.replace(previous.as_ref(), value, || {
+                reads += 1;
+                Ok(original.map(<[u8]>::len))
+            })?;
+            previous = Some(value.map(<[u8]>::to_vec));
+            let mut reference = 0;
+            plan_entry(&mut reference, 1, &[1; 32], original, value)?;
+            let mut exact = MAX_PLAN - reference;
+            size.add_to(&mut exact)?;
+            assert_eq!(exact, MAX_PLAN);
+            let mut excess = MAX_PLAN - reference + 1;
+            assert!(size.add_to(&mut excess).is_err());
+            assert_eq!(reads, 1);
+        }
+    }
     let mut size = 0;
     plan_entry(&mut size, 1, &[1; 32], None, Some(&[1; 3]))?;
     assert_eq!(size, 1 + 2 + 32 + 2 + 8 + 3);
@@ -166,6 +188,14 @@ fn history_deferred_nodes_publish_aead_and_bounded_reuse_checks_proof_versions()
     let nodes = tx.open_table(NODES)?;
     let values = tx.open_table(VALUES)?;
     let mut w = Work::new(&nodes, &values, &store.crypto, store.root.clone());
+    // A pending digest is scoped to the original hash domain. Even matching
+    // node bytes must be rechecked after rebinding.
+    let mut trial = Work::new(&nodes, &values, &store.crypto, store.root.clone());
+    trial.put(Key::hash(0, Namespace::Event, id(710))?, b"trial", 0, false)?;
+    let mut foreign = store.crypto.clone();
+    foreign.incarnation[0] ^= 1;
+    trial.tree.rebind(foreign);
+    assert!(matches!(trial.tree.seal_changes(), Err(Error::Integrity(_))));
     w.tree.enable_read_reuse();
     for n in 0u64..512 {
         w.tree.clear_read_proofs();
@@ -345,6 +375,14 @@ fn structural_read_rechecks_envelope_and_never_substitutes_for_a_body() -> TestR
     ], vec![CreditAction::Queue {
         context: 0, sequence: 1, id: id(977), body: b"original".to_vec(),
     }])?;
+    // A changed in-memory root must miss even with identical disk bytes.
+    let stamp = store.root.request_digest;
+    store.root.request_digest[0] ^= 1;
+    let generation = store.generation();
+    assert!(matches!(store.commit(generation, id(978),
+        vec![Mutation::put(native, vec![8; 128])], vec![]), Err(Error::StaleGeneration)));
+    assert_eq!(store.generation(), generation);
+    store.root.request_digest = stamp;
     let queue = Key::ordinal(0, Namespace::Queue, 1)?;
     let ticket = credits::queued_bytes(id(977), b"original".to_vec());
     let wrong = credits::queued_bytes(id(977), b"modified".to_vec());
