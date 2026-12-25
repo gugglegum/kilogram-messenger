@@ -59,6 +59,8 @@ pub use scoped_contacts::{ScopedAdvanceBasis, ScopedAdvanceLane, ScopedAdvanceSt
 mod credits;
 #[path = "indexed_dialog/history.rs"]
 mod history;
+#[path = "indexed_dialog/history_segments.rs"]
+mod history_segments;
 #[path = "indexed_dialog/history_codec.rs"]
 mod history_codec;
 #[path = "indexed_dialog/history_cursor.rs"]
@@ -2191,26 +2193,36 @@ impl<
             hash,
             length,
             owner,
+            segment,
             ..
         } = leaf.body
         else {
             return Err(Error::Integrity("value leaf"));
         };
         let (address, aad) = self.crypto.value_binding(scope, &key.bytes)?;
-        let raw = if let Some(value) = self.changed.get(&address) {
-            value.clone().ok_or(Error::Integrity("removed value"))?
+        // A segmented value keeps the exact logical value binding and proof.
+        // Cache and open only the requested envelope, even on a cold lookup.
+        let physical = segment.map_or(address, |pos| pos.address);
+        let take = |raw: &[u8]| -> Result<Vec<u8>> {
+            Ok(match segment {
+                Some(pos) => pos.read(key.namespace, raw, length)?,
+                None => raw,
+            }.to_vec())
+        };
+        let raw = if let Some(value) = self.changed.get(&physical) {
+            take(value.as_deref().ok_or(Error::Integrity("removed value"))?)?
         } else {
             self.values_read += 1;
             let stored;
             let raw = if let Some(row) = self.crypto.queue_pack.as_ref()
-                .and_then(|p| p.values.get(&address))
+                .and_then(|p| p.values.get(&physical))
             {
                 row.as_slice()
             } else {
-                stored = self.values.get(address.as_slice()).map_err(db)?
+                stored = self.values.get(physical.as_slice()).map_err(db)?
                     .ok_or(Error::Integrity("missing expected value"))?;
                 if self.tree.pack_nodes {
-                    self.original_values.remember(address, Some(stored.value().len()));
+                    self.original_values.remember(physical, Some(stored.value().len()));
                 }
                 stored.value()
             };
@@ -2218,11 +2230,11 @@ impl<
                 return Err(Error::Integrity("value cap"));
             }
             if let Some(reads) = &mut self.tree.snapshot_reads {
-                reads.value(address, raw);
+                reads.value(physical, raw);
             }
-            raw.to_vec()
+            take(raw)?
         };
-        let stored = !self.changed.contains_key(&address);
+        let stored = !self.changed.contains_key(&physical);
         let structural = stored && matches!(key.namespace, Namespace::Projection | Namespace::Native | Namespace::Queue);
         // The sender just read the FIFO to build this text. Compare its
         // canonical ticket with the proven current leaf and the exact envelope
@@ -2458,6 +2470,16 @@ impl<
     }
 
     fn put(&mut self, key: Key, value: &[u8], reserved: u64, internal: bool) -> Result<()> {
+        self.put_inner(key, value, reserved, internal, None)
+    }
+    fn put_inner(
+        &mut self,
+        key: Key,
+        value: &[u8],
+        reserved: u64,
+        internal: bool,
+        mut append: Option<&mut history_segments::Append>,
+    ) -> Result<()> {
         #[cfg(feature = "verification-scoped-fixture")]
         direct_probe::put(key.namespace, value.len());
         #[cfg(feature = "verification-scoped-fixture")]
@@ -2504,16 +2526,16 @@ impl<
         }
         let slot = key.slot()?;
         let old_charge = if let Some(same) = self.prior_value_matches(key, value)? {
-            let verified_values::Version { charge, reserved: old_reserved, owner, .. } = self
+            let verified_values::Version { charge, reserved: old_reserved, owner, segment, .. } = self
                 .leaf_version(slot as u16, key.bytes)?
                 .ok_or(Error::Integrity("existing leaf"))?;
-            if key.namespace.global() && owner != key.quota_owner() {
+            if append.is_some() || key.namespace.global() && owner != key.quota_owner() {
                 return Err(Error::Conflict);
             }
             if same && old_reserved == reserved {
                 return Ok(());
             }
-            if !internal && !key.namespace.mutable() {
+            if segment.is_some() || !internal && !key.namespace.mutable() {
                 return Err(Error::Conflict);
             }
             charge
@@ -2567,7 +2589,14 @@ impl<
             let encrypted = profiled!(ValueSeal, seal(&self.crypto.value, &aad, value))?;
             #[cfg(feature = "verification-scoped-fixture")]
             { seal_time = before.elapsed().as_nanos() as u64; }
-            self.change_value(address, Some(encrypted))?;
+            if let Some(ref mut builder) = append {
+                let tree::Body::Leaf { segment, .. } = &mut leaf.body else {
+                    return Err(Error::Integrity("history value leaf"));
+                };
+                *segment = Some(builder.push(key.namespace, &encrypted)?);
+            } else {
+                self.change_value(address, Some(encrypted))?;
+            }
         }
         #[cfg(feature = "verification-scoped-fixture")]
         let staged = std::time::Instant::now();
@@ -2589,9 +2618,12 @@ impl<
             Some(version),
             Some(Zeroizing::new(value.to_vec())),
         );
-        if !interim && let Some(Some(raw)) = self.changed.get(&address)
-            && self.reusable_write(key, raw.len())
-        {
+        if !interim && self.reusable_write(key, value.len() + 41) {
+            let raw = match (append, version.segment) {
+                (Some(builder), Some(pos)) => pos.read(key.namespace, &builder.bytes, version.length)?,
+                _ => self.changed.get(&address).and_then(Option::as_deref)
+                    .ok_or(Error::Integrity("staged envelope"))?,
+            };
             self.verified_values.issued(slot as u16, key, address, aad, raw);
         }
         Ok(())
@@ -2601,10 +2633,12 @@ impl<
             return Err(Error::Conflict);
         }
         let slot = key.slot()?;
-        let charge = self
-            .leaf_version(slot as u16, key.bytes)?
-            .ok_or(Error::Integrity("removed leaf"))?
-            .charge;
+        let version = self.leaf_version(slot as u16, key.bytes)?
+            .ok_or(Error::Integrity("removed leaf"))?;
+        if version.segment.is_some() {
+            return Err(Error::Conflict);
+        }
+        let charge = version.charge;
         self.baseline_charge.entry(key).or_insert(charge);
         self.new_charge.insert(key, 0);
         self.root.roots[slot] = self

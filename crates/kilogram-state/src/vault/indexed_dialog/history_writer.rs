@@ -1204,11 +1204,16 @@ impl<
         Ok(())
     }
 
-    fn history_execute(&mut self, p: Plan) -> Result<()> {
+    fn history_execute(&mut self, mut p: Plan) -> Result<()> {
         profiled!(WriterValidation, self.history_validate_plan(&p))?;
         #[cfg(feature = "verification-scoped-fixture")]
         if p.purpose == Purpose::Text {
             crate::vault::indexed_dialog::direct_probe::mark("rows_validated");
+        }
+        if p.purpose == Purpose::Text && p.protocol2 && scoped_context_index(p.context).is_some() {
+            for row in &p.rows {
+                self.append_history_segment(p.context, row.role, row.ordinal, row.event, &mut p.puts)?;
+            }
         }
         for (key, value) in p.puts {
             self.put(key, &value, 0, false)?;

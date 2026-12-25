@@ -823,3 +823,132 @@ fn connected_blocks_bound_paths_and_preserve_every_proof() -> TestResult {
     }
     Ok(())
 }
+
+// Exercise only the three immutable history values and their actual indexes.
+// Identical logical keys, encryption domains, operations and row lengths on
+// both paths. No transport, account protocol, timers or duration thresholds.
+#[test]
+fn segment_rollover_preserves_archives_and_point_reads() -> TestResult {
+    for packed in [false, true] {
+        let (_dir, store) = fixture()?;
+        let db = &store.vault.database;
+        let mut root = store.root.clone();
+        root.incarnation = id(1000);
+        let contexts = root.contexts;
+        let invitation = id(1001);
+        let directory = contacts::Directory {
+            relationships: vec![contacts::Relationship {
+                id: contacts::relationship_id(invitation, contexts)?,
+                invitation,
+                contexts,
+                peer: None,
+                active: false,
+                irreversible: false,
+                retired: false,
+                renewing: false,
+            }],
+        };
+        let crypto = Crypto::new(&id(2000), root.incarnation, contexts, root.account)
+            .with_contacts(directory, true)?;
+        let mut archived = BTreeMap::new();
+        let mut expected = Vec::new();
+        let mut baseline = 0;
+        let mut parts = 0;
+        for n in 0u64..=45 {
+            let tx = db.begin_read()?;
+            let nodes = tx.open_table(NODES)?;
+            let values = tx.open_table(VALUES)?;
+            let mut work = Work::new(&nodes, &values, &crypto, root);
+            work.tree.pack_nodes = true;
+            let event = id(n + 50);
+            // 42 rolls over on bytes. 43 is too large to pack. 44 starts afresh.
+            let len = match n {
+                42 => 7000,
+                43 => 9000,
+                _ => 887,
+            };
+            let display = ProjectionValue {
+                attachment: None,
+                text: "one local message".into(),
+                binding: vec![n as u8; 214],
+            }
+            .encode()?;
+            assert_eq!(display.len(), 236);
+            let mut puts = BTreeMap::from([
+                (Key::hash(0, Namespace::Event, event)?, vec![n as u8; len]),
+                (Key::hash(0, Namespace::Projection, event)?, display),
+                (lane(0, 0, n)?, event.to_vec()),
+            ]);
+            expected.push(puts.clone());
+            if packed && n != 0 {
+                work.append_history_segment(0, 0, n, event, &mut puts)?;
+                assert_eq!(puts.is_empty(), n != 43);
+            }
+            for (key, value) in puts {
+                work.put(key, &value, 0, false)?;
+            }
+            work.tree.seal_changes()?;
+            assert!(archived.keys().all(|key| !work.changed.contains_key(key)));
+            if packed && n != 0 && n != 43 {
+                assert_eq!(work.changed.len(), 1);
+                let (&address, raw) = work.changed.first_key_value().unwrap();
+                let bytes = raw.as_ref().unwrap();
+                let prior = values.get(address.as_slice())?;
+                assert!(bytes.starts_with(prior.as_ref().map_or(&[][..], |v| v.value())));
+                let count = if n <= 40 {
+                    (n - 1) % 4 + 1
+                } else if n == 45 {
+                    2
+                } else {
+                    1
+                };
+                assert_eq!(prior.is_none(), count == 1);
+                if n <= 40 {
+                    assert_eq!(bytes.len(), count as usize * 1278);
+                }
+                if count == 4 || n == 41 || n == 42 {
+                    archived.insert(address, bytes.clone());
+                }
+            }
+            if (3..=40).contains(&n) {
+                parts += work.changed.len();
+            }
+            root = work.root;
+            let mut writer = db.begin_write()?;
+            writer.set_durability(Durability::Immediate)?;
+            for (table, changes) in [(NODES, work.tree.changed), (VALUES, work.changed)] {
+                let mut out = writer.open_table(table)?;
+                for (key, value) in changes {
+                    if let Some(raw) = value {
+                        out.insert(key.as_slice(), raw.as_slice())?;
+                    } else {
+                        out.remove(key.as_slice())?;
+                    }
+                }
+            }
+            writer.commit()?;
+            if n == 2 {
+                baseline = store.backend_stats()?.write_bytes;
+            }
+            if n == 40 {
+                let bytes = store.backend_stats()?.write_bytes - baseline;
+                assert_eq!(parts, if packed { 38 } else { 114 });
+                eprintln!("HISTORY_STORAGE packed={packed} rows=38 values={parts} bytes={bytes}");
+            }
+        }
+        let tx = db.begin_read()?;
+        let nodes = tx.open_table(NODES)?;
+        let values = tx.open_table(VALUES)?;
+        assert_eq!(archived.len(), if packed { 12 } else { 0 });
+        for (address, bytes) in archived {
+            assert_eq!(values.get(address.as_slice())?.unwrap().value(), bytes);
+        }
+        for row in expected.into_iter().rev() {
+            let mut work = Work::new(&nodes, &values, &crypto, root.clone());
+            for (key, plain) in row {
+                assert_eq!(work.get(key)?, Some(plain));
+            }
+        }
+    }
+    Ok(())
+}

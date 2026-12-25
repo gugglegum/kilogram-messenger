@@ -13,6 +13,7 @@ pub(super) struct Version {
     pub charge: u64,
     pub reserved: u64,
     pub owner: u8,
+    pub segment: Option<super::history_segments::Position>,
 }
 impl Version {
     pub fn of(node: &tree::Node) -> Result<Self> {
@@ -23,12 +24,14 @@ impl Version {
                 charge,
                 reserved,
                 owner,
+                segment,
             } => Ok(Self {
                 hash,
                 length,
                 charge,
                 reserved,
                 owner,
+                segment,
             }),
             _ => Err(Error::Integrity("cached value leaf")),
         }
@@ -136,7 +139,14 @@ impl VerifiedValues {
                 (entry.issued, entry.version, entry.plain)
             else { continue };
             let Issued { address, aad, raw, namespace } = issued;
-            if changes.get(&address).and_then(Option::as_deref) != Some(raw.as_ref()) {
+            let physical = version.segment.map_or(address, |pos| pos.address);
+            let actual = changes.get(&physical).and_then(Option::as_deref).and_then(|bytes| {
+                match version.segment {
+                    Some(pos) => pos.read(namespace, bytes, version.length).ok(),
+                    None => Some(bytes),
+                }
+            });
+            if actual != Some(raw.as_ref()) {
                 continue;
             }
             if matches!(namespace, super::Namespace::Native | super::Namespace::Projection) {

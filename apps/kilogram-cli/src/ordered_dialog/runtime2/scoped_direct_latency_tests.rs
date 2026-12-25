@@ -27,6 +27,7 @@ async fn series(actors: &Accounts) -> Result<()> {
     // A separate history-depth probe. Keep the original alternating
     // series and its pauses unchanged. Both end on exact ACK checkpoints.
     let depth = std::env::var_os("KILOGRAM_TEST_DIRECT_DEPTH").is_some();
+    let mut originals = Vec::new();
     let next = if depth { [41u64, 1] } else { [5, 5] };
     for seq in 0..if depth { 40u8 } else { 8 } {
         if seq > 0 {
@@ -115,6 +116,9 @@ async fn series(actors: &Accounts) -> Result<()> {
             );
         }
         ensure!(receipts[0] == receipts[1]);
+        if depth {
+            originals.push((event, request, role, receipts.remove(0)));
+        }
         eprintln!(
             "DIRECT_EXACT seq={seq} request={} event={} debt=0",
             hex(&request),
@@ -138,6 +142,23 @@ async fn series(actors: &Accounts) -> Result<()> {
         ensure!(bound(h, c).await? == links[index]);
     }
     eprintln!("DIRECT_CURSOR durable={},{} retained_bindings=true", next[0], next[1]);
+    if depth {
+        // Cold point lookups on both sides, long after the active segment changed.
+        for (index, h) in handles.iter().enumerate() {
+            let expected = originals.clone();
+            h.call(move |o| {
+                o.recover()?;
+                for (offset, (event, request, role, receipt)) in expected.iter().enumerate().rev() {
+                    let row = o.repository.history_point(c, *event)?.context("missing archived original")?;
+                    ensure!(row.request == *request && row.text == "one local message"
+                        && row.role == *role && row.ordinal == offset as u64 + 1);
+                    ensure!(o.repository.receipt(c, row.role, row.ordinal)?.as_ref() == Some(receipt));
+                }
+                eprintln!("DIRECT_ARCHIVE owner={index} reopened=true exact={}", expected.len());
+                Ok(())
+            }).await?;
+        }
+    }
     // Outside all timed intervals. A reusable static proof is not a
     // grant for another directory entry, changed control, or expired consent.
     for h in handles {

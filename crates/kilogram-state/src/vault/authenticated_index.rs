@@ -13,6 +13,7 @@ pub(super) enum Body {
         charge: u64,
         reserved: u64,
         owner: u8,
+        segment: Option<super::history_segments::Position>,
     },
     Branch {
         left: Summary,
@@ -64,9 +65,12 @@ impl Node {
                 charge,
                 reserved,
                 owner,
+                segment,
             } => {
                 out.push(
-                    if owner < 2 && charge == length + 41 + 32 + 2 * NODE_CAP as u64 {
+                    if segment.is_some() {
+                        4
+                    } else if owner < 2 && charge == length + 41 + 32 + 2 * NODE_CAP as u64 {
                         0
                     } else {
                         2
@@ -77,6 +81,9 @@ impl Node {
                 out.extend_from_slice(&charge.to_be_bytes());
                 out.extend_from_slice(&reserved.to_be_bytes());
                 out.push(owner);
+                if let Some(position) = segment {
+                    position.encode(&mut out);
+                }
             }
             Body::Branch { left, right } => {
                 if left.extended() || right.extended() {
@@ -101,7 +108,7 @@ impl Node {
         }
         let kind = r.byte()?;
         let body = match kind {
-            0 | 2 if bits == 256 => {
+            0 | 2 | 4 if bits == 256 => {
                 let hash = r.id()?;
                 let length = r.u64()?;
                 let charge = r.u64()?;
@@ -124,6 +131,11 @@ impl Node {
                     charge,
                     reserved,
                     owner,
+                    segment: if kind == 4 {
+                        Some(super::history_segments::Position::decode(&mut r, length)?)
+                    } else {
+                        None
+                    },
                 }
             }
             1 | 3 if bits < 256 => {
@@ -856,6 +868,7 @@ pub(super) fn leaf(key: Id, hash: Id, length: u64, owner: u8, reserved: u64) -> 
             charge: length + 41 + 32 + 2 * NODE_CAP as u64,
             reserved,
             owner,
+            segment: None,
         },
     }
 }
