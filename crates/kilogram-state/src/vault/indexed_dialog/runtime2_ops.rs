@@ -583,7 +583,7 @@ impl<
             RuntimeOperation::SendText { context, rows, native, .. } => {
                 self.runtime_retry_native(*context, rows, native)?;
                 self.rt_native_link(*context)?;
-                let e = read_event2(&rows[0].source)?;
+                let e = self.parsed_events.parse(&rows[0].source)?;
                 let (outcome, body) = self.runtime_request(*context, e.request)?
                     .ok_or(Error::Integrity("missing live request"))?;
                 if outcome.event != Some(e.id) || body != HistoryBody::Text(rows[0].text.clone()) {
@@ -598,7 +598,7 @@ impl<
             } => {
                 self.runtime_retry_native(*context, rows, native)?;
                 self.rt_native_link(*context)?;
-                let e = read_event2(&rows[0].source)?;
+                let e = self.parsed_events.parse(&rows[0].source)?;
                 let admission = self
                     .get(Key::hash(*context, Namespace::Admission, e.id)?)?
                     .ok_or(Error::Integrity("missing live admission"))?;
@@ -1266,12 +1266,12 @@ impl<
             | RuntimeOperation::Drain { rows, native, .. }
             | RuntimeOperation::ReceiveText { rows, native, .. } => {
                 Self::rt_active(&h)?;
-                let role = read_event2(&rows[0].source)?.role;
+                let role = self.parsed_events.parse(&rows[0].source)?.role;
                 if role != if sending { h.role } else { 1 - h.role } {
                     return Err(Error::Conflict);
                 }
                 for row in &rows {
-                    let e = read_event2(&row.source)?;
+                    let e = self.parsed_events.parse(&row.source)?;
                     if e.n == 0 || !is_user_event(e.kind) || e.role != role {
                         return Err(Error::Conflict);
                     }

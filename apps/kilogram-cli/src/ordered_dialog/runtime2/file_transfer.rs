@@ -150,6 +150,8 @@ async fn negotiate_feature(
     };
     #[cfg(all(test, feature = "verification-scoped-fixture"))]
     eprintln!("feature_negotiate_begin c={} kind={feature}", link.c);
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    let start = Instant::now();
     let owned = link.clone();
     let offer = handle.call(move |owner| match kind {
         FeatureKind::Channel => owner.offer_channel(&owned),
@@ -158,6 +160,8 @@ async fn negotiate_feature(
         FeatureKind::Reaction => owner.offer_reaction_support(&owned),
         _ => owner.offer_files(&owned, kind == FeatureKind::Group),
     }).await?;
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    let offered = start.elapsed().as_micros();
     let response = tokio::time::timeout_at(deadline(link), async {
         let (mut send, mut receive) = connection.open_bi().await?;
         let raw = offer.encode()?;
@@ -166,6 +170,8 @@ async fn negotiate_feature(
         read_frame(&mut receive, false).await
     })
     .await??;
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    let replied = start.elapsed().as_micros();
     let raw = match response {
         (Header::Feature(raw), _) if kind == FeatureKind::Direct => raw,
         (Header::GroupFeature(raw), _) if kind == FeatureKind::Group => raw,
@@ -177,11 +183,15 @@ async fn negotiate_feature(
     };
     let owned = link.clone();
     handle
-        .call(move |owner| accept_feature(owner, &owned, &raw, kind))
+        .call(move |owner| accept_feature(owner, &owned, &raw, kind, Some(&offer)))
         .await?;
     handle.stored.send_replace(());
     #[cfg(all(test, feature = "verification-scoped-fixture"))]
-    eprintln!("feature_negotiate_end c={} kind={feature}", link.c);
+    {
+        eprintln!("feature_cost c={} kind={feature} offer_us={offered} reply_us={} accept_us={}",
+            link.c, replied-offered, start.elapsed().as_micros()-replied);
+        eprintln!("feature_negotiate_end c={} kind={feature}", link.c);
+    }
     Ok(())
 }
 
@@ -196,8 +206,17 @@ fn feature_header(raw: Vec<u8>, kind: FeatureKind) -> Header {
     }
 }
 
-fn accept_feature(owner: &mut Owner2, link: &Link2, raw: &[u8], kind: FeatureKind) -> Result<FileFeatureProof1> {
+fn accept_feature(
+    owner: &mut Owner2,
+    link: &Link2,
+    raw: &[u8],
+    kind: FeatureKind,
+    offer: Option<&FileFeatureProof1>,
+) -> Result<FileFeatureProof1> {
     let proof = FileFeatureProof1::decode_kind(raw, kind)?;
+    if let Some(sent) = offer {
+        proof.check_response_to(sent)?;
+    }
     match kind {
         FeatureKind::Channel => owner.finish_channel_offer(link, proof),
         FeatureKind::Revision => owner.finish_revision_support(link, proof),
@@ -288,7 +307,7 @@ async fn serve(
             };
             let owned = link.clone();
             let proof = handle
-                .call(move |owner| accept_feature(owner, &owned, &raw, kind))
+                .call(move |owner| accept_feature(owner, &owned, &raw, kind, None))
                 .await?;
             handle.stored.send_replace(());
             let raw = proof.encode()?;

@@ -478,9 +478,26 @@ impl FileFeatureProof1 {
         self.proof_id()
     }
 
-    /// Check the peer before countersigning. Signing changes only the
-    /// local slot. Neither claims, kind nor the peer signature can change
-    /// between the two checks under this exclusive borrow.
+    /// Require a full response to this exact one-sided offer. This only
+    /// checks correspondence. Both signatures must still be verified.
+    pub fn check_response_to(&self, offer: &Self) -> Result<()> {
+        let local = match offer.signatures {
+            [Some(_), None] => 0,
+            [None, Some(_)] => 1,
+            _ => return Err(Error::Invalid("feature offer shape")),
+        };
+        if self.kind != offer.kind || self.claims != offer.claims
+            || self.signatures[local] != offer.signatures[local]
+            || self.signatures[1 - local].is_none()
+        {
+            return Err(Error::Invalid("feature response correspondence"));
+        }
+        Ok(())
+    }
+
+    /// Check the peer before countersigning. A full response already
+    /// includes our signature. Verify it as received, never repair it.
+    /// The current local device must match in either case.
     pub fn countersign(
         &mut self,
         local: usize,
@@ -488,8 +505,13 @@ impl FileFeatureProof1 {
         signers: [DeviceId; 2],
     ) -> Result<Id> {
         let remote = 1usize.checked_sub(local).ok_or(Error::Invalid("feature signer role"))?;
+        if device.device_id() != signers[local] {
+            return Err(Error::Invalid("feature signing device"));
+        }
         self.verify_signer(remote, signers[remote])?;
-        self.sign(local, device)?;
+        if self.signatures[local].is_none() {
+            self.sign(local, device)?;
+        }
         self.verify_signer(local, signers[local])?;
         self.proof_id()
     }

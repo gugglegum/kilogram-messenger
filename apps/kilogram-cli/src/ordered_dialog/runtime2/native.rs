@@ -110,11 +110,15 @@ impl Native2 {
         let _timing = timing::span(timing::Metric::NativeSeal);
         let payload = Zeroizing::new(self.payload(head)?);
         let plain = Zeroizing::new(wire::encode(&payload, guard::MAX_CHECKPOINT)?);
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("snapshot_encoded");
         let sealed = device.public_key().seal(
             &plain,
             b"kg:od2:private-state\0",
             &Self::aad(profile, head)?,
         )?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("snapshot_box");
         let raw = wire::encode(
             &a([
                 u(2),

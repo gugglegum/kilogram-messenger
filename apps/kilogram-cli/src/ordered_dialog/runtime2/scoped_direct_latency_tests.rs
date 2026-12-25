@@ -499,13 +499,33 @@ fn direct_atomic_refusal_gap_and_crossed_delivery() -> Result<()> {
         ensure!(offer.countersign(1, &devices[1], [signers[1]; 2]).is_err());
         ensure!(offer.encode()? == original);
         ensure!(offer.clone().countersign(1, &devices[0], signers).is_err());
+        let sent = offer.clone();
+        ensure!(sent.check_response_to(&sent).is_err());
         let hash = offer.countersign(1, &devices[1], signers)?;
         let bytes = offer.encode()?;
         let mut reply = FileFeatureProof1::decode_kind(&bytes, kind)?;
+        reply.check_response_to(&sent)?;
         ensure!(reply.verify(signers)? == hash);
         ensure!(reply.countersign(0, &devices[0], signers)? == hash);
         ensure!(reply.encode()? == bytes);
+        ensure!(reply.countersign(0, &devices[1], signers).is_err());
+        let mut reverse = FileFeatureProof1::offer_kind(claims, kind);
+        reverse.sign(1, &devices[1])?;
+        reply.check_response_to(&reverse)?;
+        ensure!(reply.countersign(1, &devices[1], signers)? == hash);
+        let mut changed = reply.clone();
+        changed.sign(0, &devices[1])?;
+        let bad = changed.encode()?;
+        ensure!(changed.check_response_to(&sent).is_err());
+        ensure!(changed.countersign(0, &devices[0], signers).is_err());
+        ensure!(changed.encode()? == bad);
+        let mut other = FileFeatureProof1::offer_kind(
+            FeatureClaims { negotiation_binding: [9; 32], ..claims }, kind,
+        );
+        other.sign(0, &devices[0])?;
+        ensure!(reply.check_response_to(&other).is_err());
     }
+    eprintln!("DIRECT_FEATURE_RESPONSE exact_offer=true missing_changed_wrong_link=refused repair=false");
     eprintln!("DIRECT_FEATURES kinds=6 roles=2 wrong_signers=refused exact=true");
     let extend = Owner2::extend_direct_change;
     let first = extend(None, 6, 7);

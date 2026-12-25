@@ -143,7 +143,7 @@ pub struct HistoryCheckpointRead {
 pub(in crate::vault::indexed_dialog) struct ParsedEvents(Vec<(Vec<u8>, EventFields)>);
 
 impl ParsedEvents {
-    fn parse(&mut self, raw: &[u8]) -> Result<EventFields> {
+    pub(in crate::vault::indexed_dialog) fn parse(&mut self, raw: &[u8]) -> Result<EventFields> {
         if raw.len() > 2048 {
             return read_event2(raw);
         }
@@ -879,7 +879,7 @@ impl<
                     auth,
                     ..
                 } => {
-                    let e = read_event2(source)?;
+                    let e = self.parsed_events.parse(source)?;
                     let (binding, proof) = self.proto_active(c)?;
                     self.check_scope(&e, &binding, &proof)?;
                     let map = inputs(auth, &self.crypto.checked_history_auth)?;
@@ -1453,6 +1453,7 @@ impl<
         p: &Plan,
         key: Key,
         value: &[u8],
+        row_view: Option<Id>,
     ) -> Result<bool> {
         if !p.protocol2 {
             return Ok(false);
@@ -1477,7 +1478,10 @@ impl<
                 .get(&identity_key(c)?)
                 .is_some_and(|x| identity.encode().is_ok_and(|bytes| bytes == *x)));
         }
-        let view = self.history_view(c)?.1.view;
+        let view = match row_view {
+            Some(view) => view,
+            None => self.history_view(c)?.1.view,
+        };
         let (b, fresh) = self.proto_active(c)?;
         if matches!(p.purpose, Purpose::Genesis | Purpose::Text) {
             for row in &p.rows {
@@ -1501,7 +1505,7 @@ impl<
                         .puts
                         .get(&Key::hash(c, Namespace::Event, row.event)?)
                         .ok_or(Error::Conflict)?;
-                    let e = read_event2(raw)?;
+                    let e = self.parsed_events.parse(raw)?;
                     let r = read_receipt2(receipt_raw(value)?)?;
                     let auth_key = Key::hash(c, Namespace::Auth, r.auth)?;
                     let auth = p
@@ -1530,7 +1534,8 @@ impl<
             if key != wire_receipt_key(c, view, b.role, position)? || r.role != b.role {
                 return Ok(false);
             }
-            let e = read_event2(&self.hrequired(Key::hash(c, Namespace::Event, r.event)?)?)?;
+            let source = self.hrequired(Key::hash(c, Namespace::Event, r.event)?)?;
+            let e = self.parsed_events.parse(&source)?;
             let mut map = BTreeMap::new();
             if let Some(bytes) = p.puts.get(&Key::hash(c, Namespace::Auth, r.auth)?) {
                 map.insert(r.auth, bytes.clone());
@@ -1608,7 +1613,7 @@ impl<
                 admission_author_ref,
                 auth,
             } => {
-                let e = read_event2(&source)?;
+                let e = self.parsed_events.parse(&source)?;
                 self.check_scope(&e, &b, &fresh)?;
                 if !is_user_event(e.kind) || e.role == b.role {
                     return Err(Error::Conflict);
@@ -1690,7 +1695,7 @@ impl<
                 // Keep all edge checks. Non-text rows still get typed validation.
                 let (event, _) = self.with_checked_links(|w| w.history_edge(c, b.role, position, &heads))?;
                 let source = self.hrequired(Key::hash(c, Namespace::Event, event)?)?;
-                let e = read_event2(&source)?;
+                let e = self.parsed_events.parse(&source)?;
                 let receiver = self.check_receipt(c, &raw, &e, &b, &fresh, &map)?;
                 let wire_key = wire_receipt_key(c, heads.view, r.role, position)?;
                 if let Some(old) = self.hget(wire_key)? {

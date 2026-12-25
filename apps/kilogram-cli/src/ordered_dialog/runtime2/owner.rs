@@ -1102,14 +1102,15 @@ impl Owner2 {
                 self.stats.committed_encrypt += calls.0;
                 self.stats.committed_decrypt += calls.1;
                 if calls.0 + calls.1 > 0 {
-                    eprintln!(
-                        "od2_native_commit pid={} context={c} last_attempt={} calls={} encrypt={} decrypt={}",
+                    let line = format!(
+                        "od2_native_commit pid={} context={c} last_attempt={} calls={} encrypt={} decrypt={}\n",
                         std::process::id(),
                         self.stats.packet_attempts,
                         calls.0 + calls.1,
                         calls.0,
                         calls.1
                     );
+                    eprint!("{line}");
                 }
             }
             Err(_) => {
@@ -1134,6 +1135,8 @@ impl Owner2 {
             self.clock_high_water
                 .fetch_max(committed_wall, Ordering::AcqRel);
         }
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("before_hooks");
         if result.is_ok() {
             hooks::checkpoint(
                 &format!("{name}.committed"),
@@ -1141,6 +1144,8 @@ impl Owner2 {
                 serde_json::json!({"generation":self.repository.generation()}),
             )?;
         }
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("after_hooks");
         if let Ok(report) = &result {
             if direct_only && !report.duplicate {
                 self.direct_only_change = Self::extend_direct_change(

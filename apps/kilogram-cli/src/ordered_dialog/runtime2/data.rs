@@ -228,6 +228,8 @@ impl Owner2 {
             _ => a([b(text.as_bytes())]),
         });
         let plain = Zeroizing::new(wire::inner2(&core, (*payload).clone())?);
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("inner");
         let expected = guard::EventMeta {
             role: core.role,
             n,
@@ -240,26 +242,37 @@ impl Owner2 {
             expected: core.expected.clone(),
         };
         let step = g.preflight_send(&expected, s.root_generation, s.head.native_generation)?;
-        if !g.rotate_due() && n > 0 {
+        // This synchronous trial cannot mutate the repository or the
+        // batch observation until record_trial below. Keep the exact
+        // preflight answer for a continuation, never for a rotated key.
+        let continuation = if !g.rotate_due() && n > 0 {
             let own = g.own();
             let mut meta = expected.clone();
             meta.key = own.key.context("own key")?;
+            let observed = self.seen(c, s, &meta)?;
             ensure!(
-                self.seen(c, s, &meta)?
-                    == SeenObservation::Present(Seen {
+                observed == SeenObservation::Present(Seen {
                         generation: own.g,
                         first: own.first.context("own first")?
                     }),
                 "own continuation Seen"
             );
-        }
+            Some((meta.role, meta.key, observed))
+        } else {
+            None
+        };
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("seen_before");
         self.stats.packet_attempts += 1;
-        eprintln!(
-            "od2_native_attempt pid={} attempt={} context={c} role={} n={n} encrypt=1",
+        let line = format!(
+            "od2_native_attempt pid={} attempt={} context={c} role={} n={n} encrypt=1\n",
             std::process::id(),
             self.stats.packet_attempts,
             s.head.role
         );
+        eprint!("{line}");
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("encrypt_begin");
         let packet = {
             let _timing = timing::span(timing::Metric::NativeEncrypt);
             private
@@ -269,22 +282,39 @@ impl Owner2 {
                 .encrypt(&plain)?
         };
         hooks::after_native_trial(c, self.trial_number())?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("encrypted");
         let event = wire::sign_event(core, &packet, self.context_device(c)?)?;
-        eprintln!(
-            "od2_packet_header context={c} encrypt=1 n={} g={} index={} id={}",
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("signed");
+        let line = format!(
+            "od2_packet_header context={c} encrypt=1 n={} g={} index={} id={}\n",
             n,
             event.core().expected.g,
             event.meta().index,
             hex(&event.id())
         );
-        event
+        eprint!("{line}");
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("verify_begin");
+        let verified = event
             .clone()
-            .verify_using(selected, credential, Some(self.repository.event_signatures()))?
-            .verify_inner(&plain)?;
+            .verify_using(selected, credential, Some(self.repository.event_signatures()))?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("outer_verified");
+        verified.verify_inner(&plain)?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("verified");
         let meta = event.meta();
-        let seen = self.seen(c, s, &meta)?;
+        let seen = match continuation {
+            Some((role, key, answer)) if role == meta.role && key == meta.key
+                && s.context_ordinal == c && s.root_generation == self.repository.generation() => answer,
+            _ => self.seen(c, s, &meta)?,
+        };
         private.guard_mut()?.apply(step, &meta, event.id(), seen)?;
         self.record_trial(&event, seen)?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("guarded");
         Ok((
             event.clone(),
             db::HistoryReadable2 {
@@ -348,13 +378,14 @@ impl Owner2 {
             s.head.native_generation,
         )?;
         self.stats.packet_attempts += 1;
-        eprintln!(
-            "od2_native_attempt pid={} attempt={} context={c} role={} n={} decrypt=1",
+        let line = format!(
+            "od2_native_attempt pid={} attempt={} context={c} role={} n={} decrypt=1\n",
             std::process::id(),
             self.stats.packet_attempts,
             meta.role,
             meta.n
         );
+        eprint!("{line}");
         let plain = Zeroizing::new({
             let _timing = timing::span(timing::Metric::NativeDecrypt);
             if let Some(session) = &mut private.session {
@@ -600,7 +631,11 @@ impl Owner2 {
                 .context("scoped author sequence exhausted")?;
         }
         let selected = self.selected(s)?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("selected");
         let mut trial = self.native(c, s)?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("forked");
         ensure!(self.trial_view.is_none(), "nested native batch");
         self.trial_view = Some(TrialView2::new(c));
         self.stats.ram_refs[context_index(c)] = count;
@@ -637,7 +672,11 @@ impl Owner2 {
                 .native_generation
                 .checked_add(1)
                 .context("native generation")?;
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            db::direct_probe::mark("seal_begin");
             let after = trial.seal(&s.profile, &target, self.context_encryption(c)?)?;
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            db::direct_probe::mark("sealed");
             self.stats.max_native_bytes = self.stats.max_native_bytes.max(after.len());
             let hash = wire::hash(b"", &after);
             let first = ids[0];
@@ -658,6 +697,8 @@ impl Owner2 {
             #[cfg(all(test, feature = "verification-scoped-fixture"))]
             db::direct_probe::mark("sender_saved");
             self.cache_native(c, hash, trial)?;
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            db::direct_probe::mark("recached");
             // All durable originals and control events need a turn on either role.
             // Only materialization advances the outbound counter. Receipt wakes
             // on the same watch must not erase a concurrent outbound hint.
@@ -1081,8 +1122,8 @@ impl Owner2 {
                 self.direct_text_ready[context_index(c)].send_modify(|_| {});
             }
             for (event, guard) in events {
-                eprintln!(
-                    "od2_readable_commit context={c} role={} n={} g={} index={} id={} own_g={} own_index={} own_first={} rotate_due={}",
+                let line = format!(
+                    "od2_readable_commit context={c} role={} n={} g={} index={} id={} own_g={} own_index={} own_first={} rotate_due={}\n",
                     event.core().role,
                     event.core().n,
                     event.meta().expected.g,
@@ -1093,6 +1134,7 @@ impl Owner2 {
                     guard.own().first.map(|id| hex(&id)).unwrap_or_default(),
                     guard.rotate_due()
                 );
+                eprint!("{line}");
             }
             self.stats.readable += count as u64;
             Ok(last_receipt)

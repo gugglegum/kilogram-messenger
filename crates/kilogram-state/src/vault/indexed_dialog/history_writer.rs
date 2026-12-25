@@ -920,6 +920,14 @@ impl<
                 return Err(Error::Conflict);
             }
         }
+        // The entire validation runs on one unchanged Work. All row and
+        // control checks refer to this pre-write view, never to staged heads.
+        let prior = if p.rows.is_empty() {
+            None
+        } else {
+            let (identity, heads) = self.history_view(c)?;
+            Some((identity.init.own_role, heads.view))
+        };
         for (key, value) in &p.puts {
             if key.context != c {
                 return Err(Error::Bound("history cross-context effect"));
@@ -945,21 +953,21 @@ impl<
                     *key == identity_key(c)?
                         || *key == heads_key(c)?
                         || key.namespace == Namespace::Control
-                            && self.history2_allowed_control(p, *key, value)?
+                            && self.history2_allowed_control(p, *key, value, prior.map(|(_, view)| view))?
                 }
                 Purpose::Queue => key.namespace == Namespace::Request,
                 Purpose::Pending | Purpose::Capture => key.namespace == Namespace::Auth,
                 Purpose::Repair => false,
                 Purpose::Ack => {
                     key.namespace == Namespace::Control
-                        && self.history2_allowed_control(p, *key, value)?
+                        && self.history2_allowed_control(p, *key, value, prior.map(|(_, view)| view))?
                         || matches!(
                             key.namespace,
                             Namespace::ReceiptA | Namespace::ReceiptB | Namespace::Auth
                         )
                 }
                 Purpose::Genesis | Purpose::Text => match key.namespace {
-                    Namespace::Control => self.history2_allowed_control(p, *key, value)?,
+                    Namespace::Control => self.history2_allowed_control(p, *key, value, prior.map(|(_, view)| view))?,
                     Namespace::Event | Namespace::Projection => {
                         p.rows.iter().any(|r| r.event == key.bytes)
                     }
@@ -1011,8 +1019,8 @@ impl<
                     .ok_or(Error::Conflict)?,
             )?;
             let binding = Binding::decode(&projection.binding)?;
-            let (identity, heads) = self.history_view(c)?;
-            if binding.view != heads.view
+            let (own_role, view) = prior.ok_or(Error::Integrity("missing pre-write view"))?;
+            if binding.view != view
                 || binding.role != row.role
                 || binding.ordinal != row.ordinal
             {
@@ -1050,7 +1058,7 @@ impl<
                         _ => HistoryBody::Text(projection.text),
                     };
                     if !is_user_event(binding.kind)
-                        || row.role != identity.init.own_role
+                        || row.role != own_role
                         || ticket != handle
                         || handle != expected_handle
                         || body != projected.as_bytes()
@@ -1072,7 +1080,7 @@ impl<
                     )?)?)?;
                     let receipt = receipt(c, row.role, row.ordinal)?;
                     if !is_user_event(binding.kind)
-                        || row.role == identity.init.own_role
+                        || row.role == own_role
                         || pending.event != row.event
                         || pending.body != *source
                         || p.puts.get(&receipt).is_none_or(|v| *v != row.event)
