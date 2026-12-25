@@ -964,6 +964,46 @@ fn corrupt_cipher(store: &mut IndexedDialogVault, key: Key, remove: bool) -> Tes
     Ok(())
 }
 #[test]
+fn history_source_memo_requires_all_wire_bytes_and_evicts() -> TestResult {
+    let f = Fixture::new()?;
+    let memo = SourceDecodings::default();
+    let mut parsed = ParsedEvents::default();
+    let original = f.rows[0].raw();
+    let (e, core, source) = memo.decode(&original, &mut parsed)?;
+    assert_eq!(e.id, f.rows[0].event());
+    assert_eq!(core, hash_parts(b"kg:history2:core\0", &[&[2],
+        core_span(&original, e.core_offset, e.core_len)?]));
+    assert_eq!(source, hash_parts(b"kg:history2:source\0", &[&[2], &original]));
+    assert_eq!(memo.lookup(&original).unwrap().0.id, e.id);
+    let mut other = original.clone();
+    other.pop();
+    assert!(memo.decode(&other, &mut parsed).is_err());
+    // The structural reader does not authenticate signatures. Even a change
+    // outside the core must miss and produce a different source digest.
+    for delta in 1..=8 {
+        if delta == 8 {
+            // The oldest wire is about to be evicted. A tail read
+            // just before a new parent arrives must refresh it.
+            assert_eq!(memo.lookup(&original).unwrap().0.id, e.id);
+        }
+        let mut changed = original.clone();
+        *changed.last_mut().unwrap() ^= delta;
+        assert!(memo.lookup(&changed).is_none());
+        let (different, same_core, digest) = memo.decode(&changed, &mut parsed)?;
+        assert_ne!(different.id, e.id);
+        assert_eq!(same_core, core);
+        assert_ne!(source, digest);
+    }
+    assert!(memo.lookup(&original).is_some());
+    let mut evicted = original.clone();
+    *evicted.last_mut().unwrap() ^= 1;
+    assert!(memo.lookup(&evicted).is_none());
+    assert_eq!(memo.0.lock().unwrap().len(), 8);
+    assert_eq!(memo.decode(&original, &mut parsed)?.2, source);
+    Ok(())
+}
+
+#[test]
 fn a3_s3_s07_genesis_normalization_and_fragment_correspondence() -> TestResult {
     let f = Fixture::new()?;
     let mut f = f.reopen()?;
@@ -1065,9 +1105,13 @@ fn a3_s3_mandatory_evidence_fail_closed_after_reopen() -> TestResult {
             _ => wire_receipt_key(0, view, source.role, source.n)?,
         };
         let cursor = f.store.history_first(0, 1)?.cursor;
+        f.store.history_point(0, source.event())?.ok_or("missing source")?;
+        assert!(f.store.crypto.history_sources.lookup(&source.raw()).is_some(),
+            "case {case}, wire size {}", source.raw().len());
         let root = snapshot(&f.store);
         corrupt_cipher(&mut f.store, key, case % 2 == 0)?;
         f.assert_unchanged(&root);
+        assert!(matches!(f.store.history_point(0, source.event()), Err(Error::Integrity(_))));
         assert!(
             matches!(f.store.history_first(0, 32), Err(Error::Integrity(_))),
             "case{case}"

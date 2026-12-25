@@ -171,6 +171,7 @@ struct CryptoKeys {
     // Shared only by Work snapshots of this open Vault. Contains no stage bytes.
     checked_direct_stage: std::sync::Mutex<Option<(Id, Id)>>,
     checked_history_auth: history::protocol2::CheckedHistoryAuth,
+    history_sources: history::protocol2::SourceDecodings,
     checked_nodes: checked_envelopes::Nodes,
     checked_pages: tree::pages::Cache,
     checked_metadata: checked_envelopes::Metadata,
@@ -215,6 +216,7 @@ impl Crypto {
                 cursor: Zeroizing::new(blake3::derive_key("kilogram a3 v5 cursor", master)),
                 checked_direct_stage: std::sync::Mutex::new(None),
                 checked_history_auth: Default::default(),
+                history_sources: Default::default(),
                 checked_nodes: Default::default(),
                 checked_pages: Default::default(),
                 checked_metadata: Default::default(),
@@ -1664,6 +1666,25 @@ impl IndexedDialogVault {
             queue_pack::fold(&mut plan, &nodes, &p.nodes, &mut w.tree.changed)?;
             queue_pack::fold(&mut plan, &values, &p.values, &mut w.changed)?;
         }
+        #[cfg(feature = "verification-scoped-fixture")]
+        let planned = (w.tree.changed.len(), w.changed.len());
+        // Accounting above includes every logical edit. Only omit physical
+        // removals for addresses actually absent in this same snapshot.
+        // Leave folding of a prior queue pack entirely on its ordinary path.
+        if w.tree.pack_nodes && prior.is_none() && next_pack.is_none() {
+            w.tree.changed.retain(|key, row| row.is_some() || !w.tree.original_nodes.absent(key));
+            w.changed.retain(|key, row| row.is_some() || !w.original_values.absent(key));
+        }
+        #[cfg(feature = "verification-scoped-fixture")]
+        {
+            timing.reads_by_tree = w.tree.row_reads;
+            timing.rows = [
+                w.tree.original_nodes.reused, w.tree.original_nodes.fetched,
+                w.original_values.reused, w.original_values.fetched,
+                (planned.0 - w.tree.changed.len()) as u64, (planned.1 - w.changed.len()) as u64,
+                w.tail_reads[0], w.tail_reads[1],
+            ];
+        }
         let projection_changed = w.projection_changed;
         let incoming = w.incoming;
         let new_root = w.root;
@@ -1816,6 +1837,60 @@ fn account_external(root: &std::path::Path, mut config: Config) -> Result<Config
     }
     Ok(config)
 }
+// Exact physical lengths in one immutable redb read transaction. Only
+// direct table reads populate this map. A row inside a packed page does
+// not establish the presence or absence of its standalone address.
+#[derive(Default)]
+struct OriginalRows {
+    lengths: BTreeMap<Id, Option<usize>>,
+    #[cfg(feature = "verification-scoped-fixture")]
+    reused: u64,
+    #[cfg(feature = "verification-scoped-fixture")]
+    fetched: u64,
+}
+
+impl OriginalRows {
+    fn remember(&mut self, address: Id, size: Option<usize>) {
+        if self.lengths.len() < 256 {
+            self.lengths.insert(address, size);
+        }
+    }
+
+    fn length(
+        &mut self,
+        address: Id,
+        inline: bool,
+        fetch: impl FnOnce() -> Result<Option<usize>>,
+    ) -> Result<Option<usize>> {
+        if !inline {
+            return fetch();
+        }
+        if let Some(size) = self.lengths.get(&address) {
+            #[cfg(feature = "verification-scoped-fixture")]
+            { self.reused += 1; }
+            return Ok(*size);
+        }
+        let size = fetch()?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        { self.fetched += 1; }
+        if size.is_none() {
+            self.remember(address, None);
+        }
+        Ok(size)
+    }
+
+    fn absent(&self, address: &Id) -> bool {
+        self.lengths.get(address) == Some(&None)
+    }
+
+    fn bound(&self) -> usize {
+        if self.lengths.is_empty() {
+            return 0;
+        }
+        (self.lengths.len() + 11) * 3 * (std::mem::size_of::<(Id, Option<usize>)>() + 64)
+    }
+}
+
 // One old entry per distinct key, even if a transaction rewrites or removes
 // the same row several times. Both the provisional payload limit and the final
 // framed limit are unchanged. Only the original read transaction supplies old.
@@ -1899,6 +1974,7 @@ struct Work<
     new_charge: BTreeMap<Key, u64>,
     spent: BTreeSet<Key>,
     plan_bytes: OverlaySize,
+    original_values: OriginalRows,
     // Inline text has two transient sender records or one pending
     // receiver record. A live entry here forbids publication.
     transient: Vec<(Id, Zeroizing<Vec<u8>>)>,
@@ -1906,6 +1982,8 @@ struct Work<
     seals: [usize; 2],
     #[cfg(feature = "verification-scoped-fixture")]
     puts: [u64; 6],
+    #[cfg(feature = "verification-scoped-fixture")]
+    tail_reads: [u64; 2],
     values_read: u64,
     history_gets: u64,
     history_buffer_peak: usize,
@@ -1938,11 +2016,14 @@ impl<
             new_charge: BTreeMap::new(),
             spent: BTreeSet::new(),
             plan_bytes: OverlaySize::default(),
+            original_values: OriginalRows::default(),
             transient: Vec::new(),
             #[cfg(feature = "verification-scoped-fixture")]
             seals: [0; 2],
             #[cfg(feature = "verification-scoped-fixture")]
             puts: [0; 6],
+            #[cfg(feature = "verification-scoped-fixture")]
+            tail_reads: [0; 2],
             values_read: 0,
             history_gets: 0,
             history_buffer_peak: 0,
@@ -2107,6 +2188,9 @@ impl<
             } else {
                 stored = self.values.get(address.as_slice()).map_err(db)?
                     .ok_or(Error::Integrity("missing expected value"))?;
+                if self.tree.pack_nodes {
+                    self.original_values.remember(address, Some(stored.value().len()));
+                }
                 stored.value()
             };
             if raw.len() > MAX_VALUE + 41 {
@@ -2260,6 +2344,7 @@ impl<
             + 44;
         self.tree.buffer_bound_bytes()
             + self.verified_values.buffer_bound_bytes()
+            + self.original_values.bound()
             + self.checked_links.as_ref().map_or(0, |links| {
                 links.capacity() * std::mem::size_of::<(u8, Id, history_types::Binding)>()
                     + links.iter().map(|(_, _, link)| {
@@ -2286,7 +2371,9 @@ impl<
         self.checked_links = None;
         self.transient.retain(|(old, _)| old != &address);
         self.plan_bytes.replace(self.changed.get(&address), value.as_deref(), || {
-            Ok(self.values.get(address.as_slice()).map_err(db)?.map(|v| v.value().len()))
+            self.original_values.length(address, self.tree.pack_nodes, || {
+                Ok(self.values.get(address.as_slice()).map_err(db)?.map(|v| v.value().len()))
+            })
         })?;
         if self.plan_bytes.payload.checked_add(self.tree.plan_bytes.payload).is_none_or(|n| n > MAX_PLAN) {
             return Err(Error::Bound("affected plan"));

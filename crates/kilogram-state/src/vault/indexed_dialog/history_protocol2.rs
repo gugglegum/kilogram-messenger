@@ -167,6 +167,62 @@ impl ParsedEvents {
     }
 }
 
+// The same signed event is often a tail, a predecessor and a parent in
+// consecutive transactions. Share only pure decoding and two byte digests.
+// The caller rereads the authenticated Event (wire ciphertext, no text).
+// No binding, policy, receipt or successful verification is cached here.
+struct SourceDecoding {
+    wire: zeroize::Zeroizing<Vec<u8>>,
+    event: EventFields,
+    core_hash: Id,
+    source_hash: Id,
+}
+
+#[derive(Default)]
+pub(in crate::vault::indexed_dialog) struct SourceDecodings(
+    std::sync::Mutex<std::collections::VecDeque<Box<SourceDecoding>>>,
+);
+
+impl SourceDecodings {
+    fn lookup(&self, raw: &[u8]) -> Option<(EventFields, Id, Id)> {
+        if raw.len() > 2048 {
+            return None;
+        }
+        // Reading a tail can immediately pull both of its parents into
+        // this bounded set. Keep the just-used tail ahead of colder rows.
+        let mut entries = self.0.lock().ok()?;
+        let at = entries.iter().rposition(|entry| entry.wire.as_slice() == raw)?;
+        if at + 1 != entries.len() {
+            let recent = entries.remove(at)?;
+            entries.push_back(recent);
+        }
+        let hit = entries.back()?;
+        Some((hit.event.clone(), hit.core_hash, hit.source_hash))
+    }
+
+    fn decode(&self, raw: &[u8], parsed: &mut ParsedEvents) -> Result<(EventFields, Id, Id)> {
+        if let Some(found) = self.lookup(raw) {
+            return Ok(found);
+        }
+        let event = parsed.parse(raw)?;
+        let core = core_span(raw, event.core_offset, event.core_len)?;
+        let core_hash = hash_parts(b"kg:history2:core\0", &[&[2], core]);
+        let source_hash = hash_parts(b"kg:history2:source\0", &[&[2], raw]);
+        if raw.len() <= 2048 && let Ok(mut entries) = self.0.lock() {
+            if entries.len() == 8 {
+                entries.pop_front();
+            }
+            entries.push_back(Box::new(SourceDecoding {
+                wire: zeroize::Zeroizing::new(raw.to_vec()),
+                event: event.clone(),
+                core_hash,
+                source_hash,
+            }));
+        }
+        Ok((event, core_hash, source_hash))
+    }
+}
+
 // Only the pure decoder result. The authenticated row is still fetched
 // and compared, and the current root's context and slots checked every time.
 pub(in crate::vault::indexed_dialog) struct ParsedBinding {
@@ -571,7 +627,10 @@ impl<
     }
     fn proto_source(&mut self, c: u8, id: Id, heads: &Heads) -> Result<EventFields> {
         let raw = self.hrequired(Key::hash(c, Namespace::Event, id)?)?;
-        let e = self.parsed_events.parse(&raw)?;
+        let e = match self.crypto.history_sources.lookup(&raw) {
+            Some((event, ..)) => event,
+            None => self.parsed_events.parse(&raw)?,
+        };
         let ordinal = self.scoped_history_boundary(c, e.scope.epoch)?
             .map_or(Ok(e.n), |epoch| epoch.position(e.role, e.n))?;
         let (event, _) = self.history_edge(c, e.role, ordinal, heads)?;
@@ -1034,7 +1093,8 @@ impl<
         raw: &[u8],
     ) -> Result<()> {
         // projection_for already established the protocol-2 view.
-        let e = self.parsed_events.parse(raw)?;
+        let (e, core_hash, source_hash) =
+            self.crypto.history_sources.decode(raw, &mut self.parsed_events)?;
         let (mut b, mut p) = self.proto_required(c)?;
         let boundary = self.scoped_history_boundary(c, e.scope.epoch)?;
         if let Some(epoch) = &boundary {
@@ -1053,11 +1113,8 @@ impl<
             expected.ordinal = epoch.position(e.role, e.n)?;
             if e.n == 0 { expected.previous = Some(epoch.previous[usize::from(e.role)]); }
         }
-        expected.core_hash = hash_parts(
-            b"kg:history2:core\0",
-            &[&[2], core_span(raw, e.core_offset, e.core_len)?],
-        );
-        expected.source_hash = hash_parts(b"kg:history2:source\0", &[&[2], raw]);
+        expected.core_hash = core_hash;
+        expected.source_hash = source_hash;
         // Every encoded field participates in Eq. Check the same bounds
         // without serializing both structures on every tail and parent read.
         expected.check()?;
@@ -1149,6 +1206,8 @@ impl<
         let mut staged_events = BTreeMap::<Id, EventFields>::new();
         let mut staged_seen = BTreeMap::<(u8, Id), HistorySeenRecord>::new();
         let epoch = self.scoped_active_boundary(c)?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        let start = (self.tree.reads, self.values_read);
         let mut last: [Option<EventFields>; 2] = [None, None];
         for (role, entry) in last.iter_mut().enumerate() {
             if let Some(id) = heads.tails[role] {
@@ -1166,7 +1225,10 @@ impl<
             }
         }
         #[cfg(feature = "verification-scoped-fixture")]
-        crate::vault::indexed_dialog::direct_probe::mark("tails_checked");
+        {
+            self.tail_reads = [self.tree.reads - start.0, self.values_read - start.1];
+            crate::vault::indexed_dialog::direct_probe::mark("tails_checked");
+        }
         for row in rows {
             let e = self.parsed_events.parse(&row.source)?;
             self.check_scope(&e, b, fresh)?;

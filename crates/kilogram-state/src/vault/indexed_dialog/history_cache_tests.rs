@@ -478,6 +478,30 @@ fn value_binding_matches_independent_coordinates_and_digest() -> TestResult {
 }
 
 #[test]
+fn original_rows_only_prune_proven_absence_in_one_snapshot() -> TestResult {
+    let mut rows = OriginalRows::default();
+    let fail = || -> Result<Option<usize>> { Err(Error::Integrity("unavailable")) };
+    rows.remember(id(1), Some(0));
+    rows.remember(id(2), Some(671));
+    assert!(!rows.absent(&id(1)));
+    assert_eq!(rows.length(id(1), true, fail)?, Some(0));
+    assert_eq!(rows.length(id(2), true, fail)?, Some(671));
+    assert!(rows.length(id(2), false, fail).is_err());
+    assert!(rows.length(id(3), true, fail).is_err());
+    assert!(!rows.absent(&id(3)));
+    assert_eq!(rows.length(id(3), true, || Ok(None))?, None);
+    assert!(rows.absent(&id(3)));
+    for i in 4..=301 {
+        rows.remember(id(i), None);
+    }
+    assert_eq!(rows.lengths.len(), 256);
+    assert!(!rows.absent(&id(301)));
+    assert_eq!(rows.length(id(301), true, || Ok(Some(9)))?, Some(9));
+    assert!(!OriginalRows::default().absent(&id(3)));
+    Ok(())
+}
+
+#[test]
 fn scoped_index_page_split_reopen_shrink_and_corruption() -> TestResult {
     let (_dir, store) = fixture()?;
     let db = &store.vault.database;
@@ -513,6 +537,8 @@ fn scoped_index_page_split_reopen_shrink_and_corruption() -> TestResult {
                 plan_entry(&mut measured, 0, &key, old.as_ref().map(|v| v.value()), value.as_deref())?;
                 if let Some(raw) = value {
                     out.insert(key.as_slice(), raw.as_slice())?;
+                } else if tree.original_nodes.absent(&key) {
+                    assert!(old.is_none());
                 } else {
                     out.remove(key.as_slice())?;
                 }

@@ -56,6 +56,8 @@ pub(super) struct CommitTiming {
     pub seals: [usize; 5],
     pub index: [u64; 8],
     pub puts: [u64; 6],
+    pub reads_by_tree: [u32; 27],
+    pub rows: [u64; 8],
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -79,6 +81,8 @@ impl CommitTiming {
             seals: [0; 5],
             index: [0; 8],
             puts: [0; 6],
+            reads_by_tree: [0; 27],
+            rows: [0; 8],
         }
     }
     pub fn mark(&mut self, phase: &'static str) {
@@ -136,6 +140,9 @@ pub fn finish() -> ([usize; 5], Option<std::time::Instant>) {
         eprintln!("DIRECT_COMMIT_NS {phases} {:?}", timing.io);
         let [reads, values_read, leaves, branches, page_bytes, prepare, single, publish] = timing.index;
         eprintln!("DIRECT_INDEX reads={reads} values_read={values_read} leaves={leaves} branches={branches} page_bytes={page_bytes} prepare_ns={prepare} single_ns={single} publish_ns={publish}");
+        let [node_hit, node_get, value_hit, value_get, node_skip, value_skip, tail_nodes, tail_values] = timing.rows;
+        eprintln!("DIRECT_ROWS node_hit={node_hit} node_get={node_get} value_hit={value_hit} value_get={value_get} node_skip={node_skip} value_skip={value_skip} tail_nodes={tail_nodes} tail_values={tail_values}");
+        eprintln!("DIRECT_TREE_READS {:?}", timing.reads_by_tree);
         let [count, check, prep, seal, stage, insert] = timing.puts;
         eprintln!("DIRECT_PUTS count={count} check_ns={check} prep_ns={prep} seal_ns={seal} stage_ns={stage} insert_ns={insert}");
         let [values_sealed, transient, logical, node_seals, pages] = timing.seals;

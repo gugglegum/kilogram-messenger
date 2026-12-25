@@ -217,6 +217,7 @@ pub(super) struct Tree<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>>
     // digest or proof is trusted because its address is memoized.
     addresses: BTreeMap<(u16, u16, Id), Id>,
     pub changed: BTreeMap<Id, Option<Vec<u8>>>,
+    pub(super) original_nodes: super::OriginalRows,
     // Verified nodes only, scoped to this operation/read transaction. No history cache.
     decoded: BTreeMap<Id, (Node, Summary)>,
     // Only a short history read enables this fixed FIFO. Full candidate proofs
@@ -235,6 +236,8 @@ pub(super) struct Tree<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>>
     pub reads: u64,
     #[cfg(feature = "verification-scoped-fixture")]
     pub index_stats: [u64; 8],
+    #[cfg(feature = "verification-scoped-fixture")]
+    pub row_reads: [u32; 27],
     pub plan_bytes: super::OverlaySize,
 }
 impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
@@ -285,7 +288,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         };
         let pending = self.pending_scopes.values().map(|n| n.encoded.capacity()).sum::<usize>();
         addresses + decoded + changed + self.reuse_bound_bytes() + pending
-            + self.pages.bound() + self.page_peak
+            + self.pages.bound() + self.page_peak + self.original_nodes.bound()
             + (self.pending_scopes.len() + 11) * 3 * 192
     }
     pub fn new(table: &'a T, crypto: &Crypto) -> Self {
@@ -294,6 +297,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             crypto: crypto.clone(),
             addresses: BTreeMap::new(),
             changed: BTreeMap::new(),
+            original_nodes: super::OriginalRows::default(),
             decoded: BTreeMap::new(),
             read_reuse: false,
             reused: BTreeMap::new(),
@@ -307,6 +311,8 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             reads: 0,
             #[cfg(feature = "verification-scoped-fixture")]
             index_stats: [0; 8],
+            #[cfg(feature = "verification-scoped-fixture")]
+            row_reads: [0; 27],
             plan_bytes: super::OverlaySize::default(),
         }
     }
@@ -383,6 +389,17 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             c.clone().ok_or(Error::Integrity("removed expected node"))?
         } else {
             self.reads += 1;
+            #[cfg(feature = "verification-scoped-fixture")]
+            if self.pack_nodes {
+                use super::types::{CONTACT_ROOTS, SCOPED_AUTHOR_BASE};
+                let index = match usize::from(scope) {
+                    CONTACT_ROOTS..SCOPED_AUTHOR_BASE => (usize::from(scope) - CONTACT_ROOTS) % 24,
+                    SCOPED_AUTHOR_BASE.. => 24,
+                    59 => 25, // GlobalRequest
+                    _ => 26,
+                };
+                self.row_reads[index] += 1;
+            }
             let stored;
             let raw = if let Some(row) = self.crypto.queue_pack.as_ref()
                 .and_then(|p| p.nodes.get(&address))
@@ -391,6 +408,9 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             } else {
                 stored = self.table.get(address.as_slice()).map_err(super::db)?
                     .ok_or(Error::Integrity("missing expected node"))?;
+                if self.pack_nodes {
+                    self.original_nodes.remember(address, Some(stored.value().len()));
+                }
                 stored.value()
             };
             let cap = if entrance.1 == 0 && pages::packed(raw) { pages::CAP } else { self.node_cap() };
@@ -471,7 +491,9 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         self.pending_scopes.remove(&address);
         self.decoded.remove(&address);
         self.plan_bytes.replace(self.changed.get(&address), value.as_deref(), || {
-            Ok(self.table.get(address.as_slice()).map_err(super::db)?.map(|v| v.value().len()))
+            self.original_nodes.length(address, self.pack_nodes, || {
+                Ok(self.table.get(address.as_slice()).map_err(super::db)?.map(|v| v.value().len()))
+            })
         })?;
         if self.plan_bytes.payload > super::MAX_PLAN {
             return Err(Error::Bound("node plan"));
