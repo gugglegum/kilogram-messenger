@@ -35,13 +35,15 @@ async fn series(actors: &Accounts) -> Result<()> {
         let body = "one local message";
         eprintln!("DIRECT_BEGIN seq={seq} role={role}");
         db::direct_probe::start();
+        db::direct_probe::mark("start");
         let start = Instant::now();
         let (wait, work, q) = sender
             .call(move |o| {
                 let entered = Instant::now();
                 let before = db::direct_probe::counts();
                 db::direct_probe::phase("queue");
-                o.queue(c, request, body.into())?;
+                let outcome = o.queue(c, request, body.into())?;
+                ensure!(outcome.event.is_some(), "expected immediate materialization");
                 db::direct_probe::phase("end");
                 let work = entered.elapsed().as_micros();
                 let after = db::direct_probe::counts();
@@ -260,14 +262,38 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
                 for (offset, raw) in rows.iter_mut().enumerate() {
                     let request = [180 + offset as u8; 16];
                     let text = format!("atomic {offset}");
+                    let before = o.repository.generation();
+                    if offset == 0 {
+                        let head = o.snapshot(c)?.head;
+                        let last = o.repository.last_commit()?;
+                        let credit = serde_json::to_value(o.repository.credits()?)?;
+                        o.test_reaction_authority_read_failure = Some((c, "SendText"));
+                        let failure = o.queue(c, request, text.clone());
+                        o.test_reaction_authority_read_failure = None;
+                        let error = failure.err().context("staged send committed")?;
+                        ensure!(matches!(error.downcast_ref::<db::Error>(),
+                            Some(db::Error::PolicyRejected("AuthorityReadFailure"))), "{error:#}");
+                        ensure!(o.repository.generation() == before && o.repository.last_commit()? == last);
+                        ensure!(o.repository.request(c, request)?.is_none());
+                        ensure!(o.repository.counts(c)?.queued == 0 && o.repository.counts(c)?.debt == 0);
+                        ensure!(o.snapshot(c)?.head.native_hash == head.native_hash);
+                        ensure!(serde_json::to_value(o.repository.credits()?)? == credit);
+                    }
                     let queued = o.queue(c, request, text.clone())?;
-                    ensure!(queued.event.is_none());
+                    ensure!(queued.event.is_some() == (offset == 0));
+                    ensure!(o.repository.generation() == before + 1);
                     let generation = o.repository.generation();
                     ensure!(o.repository.request(c, request)? == Some((queued.clone(), text.clone())));
                     ensure!(o.queue(c, request, text)? == queued);
                     ensure!(o.queue(c, request, "conflicting body".into()).is_err());
                     ensure!(o.repository.generation() == generation);
-                    ensure!(o.materialize(c)?);
+                    if offset > 0 {
+                        ensure!(o.materialize(c)?);
+                    } else {
+                        ensure!(o.repository.counts(c)?.queued == 0 && o.repository.counts(c)?.debt == 1);
+                        ensure!(o.repository.source(c, role, n)?.context("inline source")?.id
+                            == queued.event.context("inline outcome")?);
+                    }
                     heads.push(o.head_body(c)?);
                     *raw = o
                         .repository
@@ -275,6 +301,7 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
                         .context("missing source")?
                         .raw;
                 }
+                eprintln!("DIRECT_INLINE gate_refused=true unchanged=true retry_generations=1 replay_generations=0 backlog_deferred=2");
                 tx.send((rows, heads))
                     .map_err(|_| anyhow::anyhow!("receiver stopped"))?;
                 Ok(())
@@ -367,7 +394,11 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
             Ok(())
         };
         reject(o, &snapshot)?;
+        // A busy scheduling window must not prevent a durable local enqueue.
+        let held = o.window.reserve(c, 1)?;
         let queued = o.queue(c, request, body.into())?;
+        drop(held);
+        ensure!(queued.event.is_none());
         let generation = o.repository.generation();
         let size = o.repository.verification_queue_pack_bytes();
         ensure!((1..=8192).contains(&size));

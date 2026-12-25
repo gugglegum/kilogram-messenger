@@ -895,7 +895,7 @@ impl Owner2 {
             | db::RuntimeOperation::PeerHead { .. } | db::RuntimeOperation::AckProgress { .. }
             | db::RuntimeOperation::Acknowledge { .. } | db::RuntimeOperation::Repair { .. }
             | db::RuntimeOperation::Materialize { .. } | db::RuntimeOperation::Drain { .. }
-            | db::RuntimeOperation::ReceiveText { .. });
+            | db::RuntimeOperation::ReceiveText { .. } | db::RuntimeOperation::SendText { .. });
         let name = match &op {
             db::RuntimeOperation::InstallContext { .. } => "InstallContext",
             db::RuntimeOperation::PinAuthority { .. } => "PinAuthority",
@@ -920,6 +920,7 @@ impl Owner2 {
             db::RuntimeOperation::AcceptPending { .. } => "AcceptPending",
             db::RuntimeOperation::Drain { .. } => "Drain",
             db::RuntimeOperation::ReceiveText { .. } => "ReceiveText",
+            db::RuntimeOperation::SendText { .. } => "SendText",
             db::RuntimeOperation::Acknowledge { .. } => "Acknowledge",
             db::RuntimeOperation::Repair { .. } => "Repair",
             db::RuntimeOperation::AckProgress { .. } => "AckProgress",

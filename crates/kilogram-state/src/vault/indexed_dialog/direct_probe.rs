@@ -11,6 +11,7 @@ struct Probe {
     by_kind: BTreeMap<super::Namespace, usize>,
     writes: Vec<([usize; 5], CommitTiming)>,
     readable: Option<std::time::Instant>,
+    marks: Vec<(&'static str, std::time::Instant)>,
 }
 
 static ACTIVE: Mutex<Option<Probe>> = Mutex::new(None);
@@ -93,6 +94,15 @@ pub fn counts() -> [usize; 5] {
     ACTIVE.lock().unwrap().as_ref().unwrap().counts
 }
 
+/// One monotonic clock across both loopback owners. Emit only after ACK.
+pub fn mark(label: &'static str) {
+    if let Some(p) = ACTIVE.lock().unwrap().as_mut()
+        && p.marks.len() < 48
+    {
+        p.marks.push((label, std::time::Instant::now()));
+    }
+}
+
 pub fn readable() {
     if let Some(p) = ACTIVE.lock().unwrap().as_mut() {
         p.readable.get_or_insert_with(std::time::Instant::now);
@@ -102,6 +112,12 @@ pub fn readable() {
 pub fn finish() -> ([usize; 5], Option<std::time::Instant>) {
     let p = ACTIVE.lock().unwrap().take().unwrap();
     p.queue.report();
+    if let Some((_, start)) = p.marks.first() {
+        let trace = p.marks.iter().map(|(label, at)| {
+            format!("{label}={}", at.duration_since(*start).as_micros())
+        }).collect::<Vec<_>>().join(" ");
+        eprintln!("DIRECT_PATH_US {trace}");
+    }
     eprintln!("DIRECT_OPEN_TYPES {:?}", p.by_kind);
     eprintln!("DIRECT_REUSED count={}", p.reused);
     for ([values, nodes, anchor, manifest, directory], timing) in p.writes {

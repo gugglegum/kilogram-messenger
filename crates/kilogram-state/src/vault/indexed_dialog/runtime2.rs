@@ -465,6 +465,14 @@ pub enum RuntimeOperation {
         rows: Vec<HistoryReadable2>,
         native: HistoryNativeTransition,
     },
+    /// A fresh ordinary scoped text with no older queue entry. The request,
+    /// original, outstanding delivery and native state share one commit.
+    SendText {
+        context: u8,
+        fence: RuntimeFence,
+        rows: Vec<HistoryReadable2>,
+        native: HistoryNativeTransition,
+    },
 }
 
 /// Owns the exclusive profile lock; never exposes a writable component vault.

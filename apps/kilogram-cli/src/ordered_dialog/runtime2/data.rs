@@ -189,27 +189,33 @@ impl Owner2 {
             author_auth: credential.reference(),
             q: selected.proof().q(),
         };
-        let offer = wire::ParsedControl2::parse(&chosen.offer)?;
-        let grant = wire::ParsedControl2::parse(&chosen.grant)?;
         let payload = Zeroizing::new(match kind {
-            1 => a([
-                b(offer.id()),
-                b(grant.id()),
-                offer.body().fields(8)?[3].clone(),
-                a(private
-                    .session
-                    .as_ref()
-                    .context("session")?
-                    .keys()
-                    .iter()
-                    .map(b)),
-            ]),
-            2 => a([
-                b(offer.id()),
-                b(grant.id()),
-                b(core.sid.as_bytes()),
-                b(g.peer().first.context("A0 first")?),
-            ]),
+            1 => {
+                let offer = wire::ParsedControl2::parse(&chosen.offer)?;
+                let grant = wire::ParsedControl2::parse(&chosen.grant)?;
+                a([
+                    b(offer.id()),
+                    b(grant.id()),
+                    offer.body().fields(8)?[3].clone(),
+                    a(private
+                        .session
+                        .as_ref()
+                        .context("session")?
+                        .keys()
+                        .iter()
+                        .map(b)),
+                ])
+            }
+            2 => {
+                let offer = wire::ParsedControl2::parse(&chosen.offer)?;
+                let grant = wire::ParsedControl2::parse(&chosen.grant)?;
+                a([
+                    b(offer.id()),
+                    b(grant.id()),
+                    b(core.sid.as_bytes()),
+                    b(g.peer().first.context("A0 first")?),
+                ])
+            }
             FILE_KIND => {
                 let file = attachment.as_ref().context("missing file body")?.event(core.c)?;
                 check_file_scope(s, &file, core.role)?;
@@ -319,9 +325,19 @@ impl Owner2 {
         let _timing = timing::span(timing::Metric::TrialReceive);
         let event = verified.event();
         let meta = event.meta();
-        for parent in &event.core().parents {
-            if !self.trial_parent(c, *parent)? {
+        let parents = &event.core().parents;
+        if parents.len() == 2 && self.trial_view.as_ref().is_none_or(|view| {
+            view.context == c && view.parents.is_empty()
+        }) {
+            let _timing = timing::span(timing::Metric::ParentRead);
+            if !self.repository.history_has_parents(c, parents)? {
                 return Ok(None);
+            }
+        } else {
+            for parent in parents {
+                if !self.trial_parent(c, *parent)? {
+                    return Ok(None);
+                }
             }
         }
         let seen = self.seen(c, s, &meta)?;
@@ -448,6 +464,26 @@ impl Owner2 {
                 "ScopedCapturedPeerChanged"
             );
         }
+        // An idle live lane can admit and materialize one fresh text
+        // together. If scheduling is unavailable, retain durable enqueue.
+        // Never fall back after starting a trial or an ambiguous write.
+        if db::scoped_context_index(c).is_some()
+            && s.head.active && s.head.blocked.is_none()
+            && !s.scoped_advance_pending
+            && self.leases[context_index(c)].is_some()
+            && self.repository.counts(c)?.queued == 0
+            && self.repository.counts(c)?.debt == 0
+            && let Ok(_permit) = self.window.reserve(c, 1)
+            && self.live_lease(c, &s).is_ok()
+        {
+            let current = self.current(&s, now()?)?;
+            let (report, event) = self.send_batch(c, &s, &current,
+                std::iter::once((request, db::HistoryBody::Text(text))), true)?;
+            let sequence = report.queued_sequence(c, request).context("committed live request")?;
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            db::direct_probe::phase("returned");
+            return Ok(db::HistoryRequestOutcome { queue_sequence: sequence, event: Some(event) });
+        }
         // Local commit checks this exact snapshot before staging and checks
         // current policy/time again at the final write gate.
         let report = self.commit(
@@ -542,29 +578,43 @@ impl Owner2 {
                 items.truncate(position);
             }
         }
-        let count = items.len();
-        let scoped = db::scoped_context_index(c).is_some();
-        if scoped {
-            s.profile.next_author_sequence.checked_add(count as u64)
-                .context("Scoped author sequence exhausted")?;
-        }
-        let Ok(_permit) = self.window.reserve_or_wake(c, count) else {
+        let Ok(_permit) = self.window.reserve_or_wake(c, items.len()) else {
             return Ok(false);
         };
-        let selected = self.selected(&s)?;
-        let mut trial = self.native(c, &s)?;
+        self.send_batch(c, &s, &current, items.into_iter().map(|item| (item.request, item.body)), false)?;
+        Ok(true)
+    }
+
+    fn send_batch(
+        &mut self,
+        c: u8,
+        s: &db::RuntimeSnapshot,
+        current: &policy::Current2,
+        items: impl ExactSizeIterator<Item = ([u8; 16], db::HistoryBody)>,
+        inline: bool,
+    ) -> Result<(db::CommitReport, Id)> {
+        let count = items.len();
+        ensure!((1..=4).contains(&count) && (!inline || count == 1), "send batch size");
+        if db::scoped_context_index(c).is_some() {
+            s.profile.next_author_sequence.checked_add(count as u64)
+                .context("scoped author sequence exhausted")?;
+        }
+        let selected = self.selected(s)?;
+        let mut trial = self.native(c, s)?;
         ensure!(self.trial_view.is_none(), "nested native batch");
         self.trial_view = Some(TrialView2::new(c));
         self.stats.ram_refs[context_index(c)] = count;
         self.stats.max_ram_refs[context_index(c)] =
             self.stats.max_ram_refs[context_index(c)].max(count);
-        let result = (|| -> Result<bool> {
+        let result = (|| -> Result<(db::CommitReport, Id)> {
             let mut rows = Vec::with_capacity(count);
             let mut ids = Vec::with_capacity(count);
-            for (offset, item) in items.into_iter().enumerate() {
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            db::direct_probe::mark("sender_trial");
+            for (offset, (request, body)) in items.enumerate() {
                 let (event, row) = self.trial_send(
                     c,
-                    &s,
+                    s,
                     &mut trial,
                     &selected,
                     &s.selection,
@@ -575,8 +625,8 @@ impl Owner2 {
                             .next_author_sequence
                             .checked_add(offset as u64)
                             .context("author sequence")?,
-                        request: item.request,
-                        body: item.body,
+                        request,
+                        body,
                     },
                 )?;
                 ids.push(event.id());
@@ -590,28 +640,30 @@ impl Owner2 {
             let after = trial.seal(&s.profile, &target, self.context_encryption(c)?)?;
             self.stats.max_native_bytes = self.stats.max_native_bytes.max(after.len());
             let hash = wire::hash(b"", &after);
-            self.commit(
-                &s,
-                db::RuntimeOperation::Materialize {
-                    context: c,
-                    fence: s.fence(now()?),
-                    rows,
-                    native: db::HistoryNativeTransition {
-                        before_hash: s.head.native_hash,
-                        after_blob: after,
-                        frame_ids: ids,
-                    },
-                },
-                Purpose2::Local,
-                (count as u64, 0),
-            )?;
+            let first = ids[0];
+            let native = db::HistoryNativeTransition {
+                before_hash: s.head.native_hash,
+                after_blob: after,
+                frame_ids: ids,
+            };
+            let fence = s.fence(now()?);
+            let operation = if inline {
+                db::RuntimeOperation::SendText { context: c, fence, rows, native }
+            } else {
+                db::RuntimeOperation::Materialize { context: c, fence, rows, native }
+            };
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            db::direct_probe::mark("sender_commit");
+            let report = self.commit(s, operation, Purpose2::Local, (count as u64, 0))?;
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            db::direct_probe::mark("sender_saved");
             self.cache_native(c, hash, trial)?;
             // All durable originals and control events need a turn on either role.
             // Only materialization advances the outbound counter. Receipt wakes
             // on the same watch must not erase a concurrent outbound hint.
             self.direct_text_ready[context_index(c)].send_modify(|n| *n = n.wrapping_add(1));
             self.stats.materialized += count as u64;
-            Ok(true)
+            Ok((report, first))
         })();
         self.trial_view = None;
         self.stats.ram_refs[context_index(c)] = 0;
@@ -685,6 +737,8 @@ impl Owner2 {
         grant: Option<Id>,
         single_live: bool,
     ) -> Result<Id> {
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("take");
         let _timing = timing::span(timing::Metric::IngestOperation);
         let (s, current) = self.require(c, true)?;
         ensure!(
@@ -836,6 +890,10 @@ impl Owner2 {
             Incoming2::Pending(n, _) => (*n, false),
             Incoming2::Live(event, _) => (event.event().core().n, true),
         };
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        if live {
+            db::direct_probe::mark("receiver_trial");
+        }
         let mut first_item = Some(incoming);
         let mut private = self.native(c, s)?;
         if live && private.guard()?.peer().next != first {
@@ -976,10 +1034,21 @@ impl Owner2 {
                     native,
                 }
             };
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            if live {
+                db::direct_probe::mark("receiver_commit");
+            }
             self.commit(s, operation, Purpose2::Peer, (0, count as u64))?;
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            if live {
+                db::direct_probe::mark("receiver_saved");
+            }
             self.cache_native(c, hash, private)?;
             #[cfg(all(test, feature = "verification-scoped-fixture"))]
-            db::direct_probe::readable();
+            {
+                db::direct_probe::mark("readable");
+                db::direct_probe::readable();
+            }
             // The matching durable receipts can become ready after the peer's
             // last data round. Publish only to this context.
             self.direct_text_ready[context_index(c)].send_modify(|_| {});

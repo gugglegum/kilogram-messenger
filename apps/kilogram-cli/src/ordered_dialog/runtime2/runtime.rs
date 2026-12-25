@@ -358,6 +358,10 @@ async fn rpc(connection: &Connection, dispatch: Dispatch2) -> Result<wire::Parse
         let (mut send, mut receive) = connection.open_bi().await?;
         dispatch.check(connection)?;
         write_data_prefix(connection, &mut send).await?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        if dispatch.frame.body().kind() == wire::FrameKind::Deliver {
+            db::direct_probe::mark("write");
+        }
         transport::write(&mut send, &dispatch.frame).await?;
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
         if !evidence.is_empty() {
@@ -742,6 +746,10 @@ async fn admit_b(
     Ok(link)
 }
 async fn verify(handle: &Handle2, link: &Link2, frame: &wire::ParsedFrame2) -> Result<()> {
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    if frame.body().kind() == wire::FrameKind::Deliver {
+        db::direct_probe::mark("frame_read");
+    }
     let link = link.clone();
     let frame = frame.clone();
     handle
@@ -985,26 +993,27 @@ async fn take_ack(handle: &Handle2, c: u8, body: Value) -> Result<bool> {
     Ok(active)
 }
 async fn take_delivery(handle: &Handle2, c: u8, body: Value) -> Result<Vec<Id>> {
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    db::direct_probe::mark("frame_verified");
     let _timing = timing::span(timing::Metric::TakeDelivery);
+    if body.fields(7)?[6].list()?.len() == 1 {
+        return handle.call(move |owner| {
+            let (mut items, records) = owner.delivery_items(c, &body)?;
+            let raw = items.pop().context("missing live item")?;
+            ensure!(items.is_empty(), "expected one live item");
+            Ok(vec![owner.ingest_live_text(c, raw, &records)?])
+        }).await;
+    }
     let (items, records) = handle
         .call(move |owner| owner.delivery_items(c, &body))
         .await?;
     let records = Arc::new(records);
     let mut ids = Vec::with_capacity(items.len());
-    let single = items.len() == 1;
     for raw in items {
         let records = records.clone();
-        ids.push(
-            handle
-                .call(move |owner| {
-                    if single {
-                        owner.ingest_live_text(c, raw, &records)
-                    } else {
-                        owner.ingest(c, raw, &records, false, None)
-                    }
-                })
-                .await?,
-        );
+        ids.push(handle.call(move |owner| {
+            owner.ingest(c, raw, &records, false, None)
+        }).await?);
     }
     Ok(ids)
 }
@@ -1042,26 +1051,15 @@ async fn push_live(
         *cursor = 1;
         return Ok(retained);
     };
-    let body = window.bodies.first().context("live window page")?;
-    let last = wire::tagged_items(&body.fields(7)?[6], wire::MAX_EVENT)?
-        .pop()
-        .context("live page tail")?;
-    let next = wire::ParsedEvent2::parse(&last.raw)?
-        .core()
-        .n
-        .checked_add(1)
-        .context("live cursor")?;
+    let next = window.page_next;
     tokio::time::timeout(Duration::from_secs(15), async {
         hooks::transport_barrier(c, wire::FrameKind::Deliver, &window.ids).await?;
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
         if timing::instant().is_some() {
             eprintln!("od2_direct_push c={c} first={first} next={next}");
         }
-        for body in window.bodies.iter().take(1) {
-            let expected = wire::tagged_items(&body.fields(7)?[6], wire::MAX_EVENT)?
-                .into_iter()
-                .map(|i| wire::ParsedEvent2::parse(&i.raw).map(|e| e.id()))
-                .collect::<wire::Result<Vec<_>>>()?;
+        {
+            let expected = &window.page_ids;
             let request = shared_admin::random()?;
             let reply = rpc(
                 connection,
@@ -1069,7 +1067,7 @@ async fn push_live(
                     handle,
                     link,
                     wire::FrameKind::Deliver,
-                    body.clone(),
+                    window.body,
                     request,
                 )
                 .await?,
@@ -1506,23 +1504,10 @@ async fn serve_b(
                         })
                         .await?;
                     send_live = !send_live;
-                    if let Some(mut live) = live {
+                    if let Some(live) = live {
                         live_cursor = live.next;
-                        // B sends one bounded page as a response; remaining suffix is sought next turn.
-                        let body = live.bodies.remove(0);
-                        let items = wire::tagged_items(&body.fields(7)?[6], wire::MAX_EVENT)?;
-                        if !live.bodies.is_empty() {
-                            live_cursor =
-                                wire::ParsedEvent2::parse(&items.last().context("live tail")?.raw)?
-                                    .core()
-                                    .n
-                                    .checked_add(1)
-                                    .context("live cursor")?;
-                        }
-                        let expected = items
-                            .iter()
-                            .map(|i| wire::ParsedEvent2::parse(&i.raw).map(|e| e.id()))
-                            .collect::<wire::Result<Vec<_>>>()?;
+                        let body = live.body;
+                        let expected = live.page_ids;
                         hooks::transport_barrier(c, wire::FrameKind::Deliver, &live.ids).await?;
                         pending_delivery = Some((
                             request,
@@ -1634,6 +1619,10 @@ async fn serve_b(
             hooks::transport_barrier(c, kind, &evidence).await?;
             dispatch.check(connection)?;
             write_data_prefix(connection, &mut send).await?;
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            if kind == wire::FrameKind::Deliver {
+                db::direct_probe::mark("reply_write");
+            }
             transport::write(&mut send, &dispatch.frame).await?;
             #[cfg(all(test, feature = "verification-scoped-fixture"))]
             if !evidence.is_empty() {

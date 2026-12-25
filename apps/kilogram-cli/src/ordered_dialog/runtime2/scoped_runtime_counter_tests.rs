@@ -29,6 +29,8 @@ async fn check(actors: &Accounts, slots: &[Vec<u8>]) -> Result<()> {
     actors.wait(0, quota_lane, 2).await?;
     let (conflict, legacy_before) = actors.handles[0].call(move |owner| {
         let legacy_before = owner.repository.account_profile()?.next_author_sequence;
+        // This scenario specifically needs a pending ticket before exhaustion.
+        let busy = owner.window.reserve(c, 1)?;
         let before_write = owner.repository.generation();
         owner.repository.verification_io_fault("before_write", 0)?;
         assert!(owner.queue(c, ORIGINAL, BODY.into()).is_err());
@@ -36,6 +38,7 @@ async fn check(actors: &Accounts, slots: &[Vec<u8>]) -> Result<()> {
         assert_eq!(owner.repository.generation(), before_write);
         assert!(owner.repository.request(c, ORIGINAL)?.is_none());
         let accepted = owner.queue(c, ORIGINAL, BODY.into())?;
+        drop(busy);
         assert!(accepted.event.is_none());
         let before = owner.snapshot(c)?;
         assert_eq!(owner.repository.counts(c)?.queued, 1);

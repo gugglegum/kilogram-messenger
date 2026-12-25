@@ -369,6 +369,21 @@ impl RuntimeRepository {
         read_work!(self, w, { w.history_has_parent(c, event) })
     }
 
+    /// Check both causal parents against one authenticated view.
+    pub fn history_has_parents(&mut self, c: u8, events: &[Id]) -> Result<bool> {
+        if events.len() > 2 {
+            return Err(Error::Bound("direct parents"));
+        }
+        read_work!(self, w, {
+            for id in events {
+                if !w.history_has_parent(c, *id)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+    }
+
     pub fn history_point(&mut self, c: u8, event: Id) -> Result<Option<HistoryRow>> {
         self.store.history_point(c, event)
     }

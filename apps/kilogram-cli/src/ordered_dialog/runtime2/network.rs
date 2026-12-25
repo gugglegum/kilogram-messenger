@@ -27,7 +27,9 @@ pub(super) struct PreparedBody2 {
     pub references: window::RefPermit2,
 }
 pub(super) struct LiveWindow2 {
-    pub bodies: Vec<Value>,
+    pub body: Value,
+    pub page_ids: Vec<Id>,
+    pub page_next: u64,
     pub ids: Vec<Id>,
     pub next: u64,
     pub _references: window::RefPermit2,
@@ -160,29 +162,38 @@ impl Owner2 {
             return Ok(None);
         }
         let selected = self.selected(&s)?;
-        let mut bodies = Vec::new();
-        for chunk in sources.chunks(16) {
-            let mut records = BTreeMap::new();
-            for source in chunk {
-                let e = wire::ParsedEvent2::parse(&source.raw)?;
-                let id = e.core().author_auth;
-                if let std::collections::btree_map::Entry::Vacant(slot) = records.entry(id) {
-                    slot.insert(self.repository.authority(c, id)?);
-                }
+        // Each live exchange consumes only the first unheld page. Keep
+        // barrier IDs for the whole window and completion IDs for that page.
+        let chunk = &sources[..sources.len().min(16)];
+        let mut records = BTreeMap::new();
+        let mut page_ids = Vec::with_capacity(chunk.len());
+        let mut page_next = first;
+        for source in chunk {
+            let e = wire::ParsedEvent2::parse(&source.raw)?;
+            ensure!(e.id() == source.id && e.core().n == source.ordinal, "live page source");
+            page_next = e.core().n.checked_add(1).context("live cursor")?;
+            page_ids.push(e.id());
+            let id = e.core().author_auth;
+            if let std::collections::btree_map::Entry::Vacant(slot) = records.entry(id) {
+                slot.insert(self.repository.authority(c, id)?);
             }
-            let mut body = scope(&selected)?;
-            body.extend([
-                u(u64::from(s.head.role)),
-                live_catalog(records, s.head.active, selected.proof().initial_authority(s.head.role)),
-                a(chunk.iter().map(|e| a([u(2), b(&e.raw)]))),
-            ]);
-            wire::encode(&a(body.clone()), wire::MAX_WIRE - 512)?;
-            bodies.push(a(body));
         }
+        let mut body = scope(&selected)?;
+        body.extend([
+            u(u64::from(s.head.role)),
+            live_catalog(records, s.head.active, selected.proof().initial_authority(s.head.role)),
+            a(chunk.iter().map(|e| a([u(2), b(&e.raw)]))),
+        ]);
+        let body = a(body);
+        wire::encode(&body, wire::MAX_WIRE - 512)?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("page_ready");
         Ok(Some(LiveWindow2 {
-            bodies,
+            body,
+            page_ids,
+            page_next,
             ids,
-            next,
+            next: if sources.len() > chunk.len() { page_next } else { next },
             _references: references,
         }))
     }

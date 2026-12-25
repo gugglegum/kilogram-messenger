@@ -141,7 +141,8 @@ impl RuntimeOperation {
             }
             Self::Ready { raw, .. } if raw.len() > 1024 => return Err(Error::Bound("Ready")),
             Self::Queue { text, .. } if text.len() > 4096 => return Err(Error::Bound("Text")),
-            Self::ReceiveText {
+            Self::SendText { rows, native, context, .. }
+            | Self::ReceiveText {
                 rows,
                 native,
                 context,
@@ -157,7 +158,7 @@ impl RuntimeOperation {
                     || e.kind != 3
                     || e.n == 0
                     || e.author != r.readable_author_ref
-                    || r.receiver_receipt.is_none()
+                    || r.receiver_receipt.is_some() != matches!(self, Self::ReceiveText { .. })
                     || r.attachment.is_some()
                     || r.revision.is_some()
                     || r.reply.is_some()
@@ -230,6 +231,7 @@ impl RuntimeOperation {
             | Self::AcceptPending { context, fence, .. }
             | Self::Drain { context, fence, .. }
             | Self::ReceiveText { context, fence, .. }
+            | Self::SendText { context, fence, .. }
             | Self::Acknowledge { context, fence, .. }
             | Self::Repair { context, fence, .. }
             | Self::AckProgress { context, fence, .. }
@@ -369,6 +371,43 @@ impl<
         };
         self.history_apply(c, operation)
     }
+    /// Reuse QueueAccept's global binding, FIFO, counter and credit rules.
+    /// No intermediate root is published. TextBatch must consume the exact
+    /// newly admitted ticket, just as on the two-commit path.
+    fn stage_live_queue(
+        &mut self,
+        c: u8,
+        profile: &RuntimeProfile,
+        role: u8,
+        request: [u8; 16],
+        text: &str,
+    ) -> Result<()> {
+        let queue = Key::ordinal(c, Namespace::Queue, 0)?.slot()?;
+        if self.root.roots[queue].count != 0 || !self.scoped_ready(c)? {
+            return Err(Error::Conflict);
+        }
+        self.runtime_queue_body(c, profile, role, request, HistoryBody::Text(text.to_owned()))?;
+        if self.enqueued != Some((c, request, self.root.generation))
+            || self.root.roots[queue].count != 1
+        {
+            return Err(Error::Conflict);
+        }
+
+        // Charge the two request records at admission, outside FRAME_CREDIT.
+        // Check the full intermediate quota including the ticket first. Only
+        // subsequent growth of these exact records belongs to materialization.
+        self.root.check()?;
+        let local = Key::request(c, request)?;
+        let global = Key { namespace: Namespace::GlobalRequest, ..local };
+        for key in [local, global] {
+            let leaf = self.leaf_version(key.slot()? as u16, key.bytes)?
+                .ok_or(Error::Integrity("live request leaf"))?;
+            self.baseline_charge.insert(key, leaf.charge);
+            self.new_charge.insert(key, 0);
+        }
+        Ok(())
+    }
+
     fn rt_save_head(&mut self, c: u8, mut h: RuntimeHead) -> Result<()> {
         h.generation = h
             .generation
@@ -471,7 +510,7 @@ impl<
                 | RuntimeOperation::RetireReply { .. } | RuntimeOperation::QueueReaction { .. } | RuntimeOperation::RetireReaction { .. }
                 | RuntimeOperation::RetireRevision { .. } | RuntimeOperation::Materialize { .. }
                 | RuntimeOperation::AcceptPending { .. } | RuntimeOperation::Drain { .. }
-                | RuntimeOperation::ReceiveText { .. }
+                | RuntimeOperation::ReceiveText { .. } | RuntimeOperation::SendText { .. }
                 | RuntimeOperation::RenewConsent { .. })
                 && (self.scoped_advance_pending(c)? || self.root.direct_recovery_frozen(c))
             {
@@ -540,6 +579,16 @@ impl<
             } => {
                 self.runtime_retry_native(*c, rows, native)?;
                 self.rt_native_link(*c)?;
+            }
+            RuntimeOperation::SendText { context, rows, native, .. } => {
+                self.runtime_retry_native(*context, rows, native)?;
+                self.rt_native_link(*context)?;
+                let e = read_event2(&rows[0].source)?;
+                let (outcome, body) = self.runtime_request(*context, e.request)?
+                    .ok_or(Error::Integrity("missing live request"))?;
+                if outcome.event != Some(e.id) || body != HistoryBody::Text(rows[0].text.clone()) {
+                    return Err(Error::Integrity("live request correspondence"));
+                }
             }
             RuntimeOperation::ReceiveText {
                 context,
@@ -883,7 +932,8 @@ impl<
             RuntimeOperation::AutoLanPeerHint { .. } => Some(LocatorPurpose::AutoLanPeerHint),
             _ => None,
         };
-        let sending = matches!(&op, RuntimeOperation::Materialize { .. });
+        let inline = matches!(&op, RuntimeOperation::SendText { .. });
+        let sending = inline || matches!(&op, RuntimeOperation::Materialize { .. });
         let live_text = matches!(&op, RuntimeOperation::ReceiveText { .. });
         match op {
             RuntimeOperation::RenewConsent {
@@ -1212,6 +1262,7 @@ impl<
                 self.runtime_queue_body(c, &p, h.role, intent.request, HistoryBody::ReplyRevision(revision))?;
             }
             RuntimeOperation::Materialize { rows, native, .. }
+            | RuntimeOperation::SendText { rows, native, .. }
             | RuntimeOperation::Drain { rows, native, .. }
             | RuntimeOperation::ReceiveText { rows, native, .. } => {
                 Self::rt_active(&h)?;
@@ -1223,6 +1274,9 @@ impl<
                     let e = read_event2(&row.source)?;
                     if e.n == 0 || !is_user_event(e.kind) || e.role != role {
                         return Err(Error::Conflict);
+                    }
+                    if inline {
+                        self.stage_live_queue(c, &p, role, e.request, &row.text)?;
                     }
                     if !sending {
                         self.check_retained_legacy_event(c, h.role, &e)?;
