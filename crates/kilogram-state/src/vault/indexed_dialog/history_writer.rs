@@ -898,7 +898,7 @@ impl<
     fn history_validate_plan(&mut self, p: &Plan) -> Result<()> {
         self.history2_extra_check(p)?;
         let c = p.context;
-        if p.puts.keys().copied().collect::<BTreeSet<_>>() != p.allowed {
+        if !p.puts.keys().eq(p.allowed.iter()) {
             return Err(Error::Bound("history extra effect"));
         }
         let expected_actions = match p.purpose {

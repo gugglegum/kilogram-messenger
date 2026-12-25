@@ -155,7 +155,11 @@ impl Node {
         self.encoded_summary(crypto, scope, &self.encode())
     }
     fn encoded_summary(&self, crypto: &Crypto, scope: u16, encoded: &[u8]) -> Result<Summary> {
-        self.with_digest(crypto.hash(scope, b"node", encoded)?)
+        // One bounded, contiguous input avoids reinitializing a streaming
+        // hasher per branch. Preserve exactly the same domain and bytes.
+        let mut input = crypto.aad(scope, b"node", [0; 32])?;
+        input.extend_from_slice(encoded);
+        self.with_digest(*blake3::keyed_hash(&crypto.integrity, &input).as_bytes())
     }
     fn with_digest(&self, digest: Id) -> Result<Summary> {
         let mut s = Summary {
@@ -348,7 +352,6 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             if proved_scope != scope || summary != expected {
                 return Err(Error::Integrity("reused node proof/scope"));
             }
-            self.remember(address, node.clone(), summary)?;
             return Ok(node);
         }
         let raw = if let Some(c) = self.changed.get(&address) {
@@ -383,8 +386,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             if summary != expected || node.bits < entrance.1 || prefix(node.prefix, entrance.1) != entrance.0 {
                 return Err(Error::Integrity("node proof"));
             }
-            self.remember(address, node.clone(), expected)?;
-            self.reuse(address, scope, node.clone(), expected);
+            self.remember_load(address, scope, node.clone(), expected)?;
             return Ok(node);
         }
         let plain = self.crypto.open_node(&aad, &raw)?;
@@ -407,9 +409,19 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         if reusable {
             self.crypto.checked_nodes.remember(&address, &aad, &raw, || (n.clone(), expected, contacts));
         }
-        self.remember(address, n.clone(), expected)?;
-        self.reuse(address, scope, n.clone(), expected);
+        self.remember_load(address, scope, n.clone(), expected)?;
         Ok(n)
+    }
+    fn remember_load(&mut self, address: Id, scope: u16, node: Node, summary: Summary) -> Result<()> {
+        // A read-only traversal already has a bounded per-snapshot cache. Do
+        // not create a second copy in the write overlay on every lookup.
+        // On eviction the same transaction must prove the node again.
+        if self.read_reuse {
+            self.reuse(address, scope, node, summary);
+            Ok(())
+        } else {
+            self.remember(address, node, summary)
+        }
     }
     fn remember(&mut self, address: Id, node: Node, summary: Summary) -> Result<()> {
         let per_entry = std::mem::size_of::<(Id, Node, Summary)>() + 64;
@@ -725,6 +737,11 @@ mod contacts_codec_tests {
         }
         golden.push(1);
         assert_eq!(original.encode(), golden);
+        let crypto = Crypto::new(&[1; 32], [2; 32], [[3; 32], [4; 32]], [5; 32]);
+        for scope in [0, 23, 24, 47, 48] {
+            let encoded = original.encode();
+            assert_eq!(original.summary(&crypto, scope)?.digest, crypto.hash(scope, b"node", &encoded)?);
+        }
         assert_eq!(Node::decode(&golden)?.encode(), golden);
         let mut summary = Summary {
             digest: [3; 32],
@@ -751,6 +768,11 @@ mod contacts_codec_tests {
             }
         }
         assert_eq!(original.encode(), golden);
+        let crypto = Crypto::new(&[1; 32], [2; 32], [[3; 32], [4; 32]], [5; 32]);
+        for scope in [0, 23, 24, 47, 48] {
+            let encoded = original.encode();
+            assert_eq!(original.summary(&crypto, scope)?.digest, crypto.hash(scope, b"node", &encoded)?);
+        }
         assert_eq!(Node::decode(&golden)?.encode(), golden);
         Ok(())
     }

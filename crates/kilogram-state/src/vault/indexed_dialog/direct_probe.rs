@@ -97,7 +97,7 @@ pub fn counts() -> [usize; 5] {
 /// One monotonic clock across both loopback owners. Emit only after ACK.
 pub fn mark(label: &'static str) {
     if let Some(p) = ACTIVE.lock().unwrap().as_mut()
-        && p.marks.len() < 48
+        && p.marks.len() < 96
     {
         p.marks.push((label, std::time::Instant::now()));
     }

@@ -171,24 +171,26 @@ impl RuntimeRepository {
         // Prove the request, exact original and receipt/debt against a
         // single read snapshot. Plaintext reuse ends with this transaction.
         read_work!(self, w, {
-            let Some((outcome, _)) = w.runtime_request(c, request)? else {
-                return Ok(None);
-            };
-            let Some(id) = outcome.event else {
-                return Ok(Some(0));
-            };
-            let role = self.snapshot_in(c, &mut w)?.head.role;
-            let row = w.exact_history_point(c, id)?
-                .ok_or(Error::Integrity("request source/projection"))?;
-            if row.role != role || row.request != request {
-                return Err(Error::Integrity("request owner binding"));
-            }
-            let receipt = w.runtime_receipt_at_position(c, role, row.ordinal)?;
-            let debt = w.get(Key::ordinal(c, Namespace::Undelivered, row.ordinal)?)?;
-            if receipt.is_some() == debt.is_some() {
-                return Err(Error::Integrity("request receipt/debt correspondence"));
-            }
-            Ok(Some(if receipt.is_some() { 2 } else { 1 }))
+            w.with_checked_links(|w| {
+                let Some((outcome, _)) = w.runtime_request(c, request)? else {
+                    return Ok(None);
+                };
+                let Some(id) = outcome.event else {
+                    return Ok(Some(0));
+                };
+                let role = self.snapshot_in(c, w)?.head.role;
+                let row = w.exact_history_point(c, id)?
+                    .ok_or(Error::Integrity("request source/projection"))?;
+                if row.role != role || row.request != request {
+                    return Err(Error::Integrity("request owner binding"));
+                }
+                let receipt = w.runtime_receipt_at_position(c, role, row.ordinal)?;
+                let debt = w.get(Key::ordinal(c, Namespace::Undelivered, row.ordinal)?)?;
+                if receipt.is_some() == debt.is_some() {
+                    return Err(Error::Integrity("request receipt/debt correspondence"));
+                }
+                Ok(Some(if receipt.is_some() { 2 } else { 1 }))
+            })
         })
     }
     pub fn queue(&mut self, c: u8, first: u64, limit: usize) -> Result<Vec<RuntimeQueueItem>> {
@@ -336,6 +338,12 @@ impl RuntimeRepository {
             Ok(out)
         })
     }
+    /// Read the exact wire source and prior receipt against one proof of the
+    /// active epoch, history tails, ordinal, parent edges and author evidence.
+    pub fn acknowledge_input(&mut self, c: u8, role: u8, n: u64) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        read_work!(self, w, { w.acknowledge_input(c, role, n) })
+    }
+
     pub fn receipt(&mut self, c: u8, role: u8, n: u64) -> Result<Option<Vec<u8>>> {
         read_work!(self, w, { w.runtime_receipt(c, role, n) })
     }
@@ -375,12 +383,14 @@ impl RuntimeRepository {
             return Err(Error::Bound("direct parents"));
         }
         read_work!(self, w, {
-            for id in events {
-                if !w.history_has_parent(c, *id)? {
-                    return Ok(false);
+            w.with_checked_links(|w| {
+                for id in events {
+                    if !w.history_has_parent(c, *id)? {
+                        return Ok(false);
+                    }
                 }
-            }
-            Ok(true)
+                Ok(true)
+            })
         })
     }
 

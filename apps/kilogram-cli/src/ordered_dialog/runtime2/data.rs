@@ -716,7 +716,7 @@ impl Owner2 {
         head: bool,
         grant: Option<Id>,
     ) -> Result<Id> {
-        self.accept_event(c, raw, supplied, head, grant, false)
+        self.accept_event(c, raw, supplied, head, grant, false).map(|(id, _)| id)
     }
 
     pub(super) fn ingest_live_text(
@@ -725,7 +725,32 @@ impl Owner2 {
         raw: Vec<u8>,
         supplied: &BTreeMap<Id, Vec<u8>>,
     ) -> Result<Id> {
-        self.accept_event(c, raw, supplied, false, None, true)
+        let (id, committed) = self.accept_event(c, raw, supplied, false, None, true)?;
+        if committed.is_some() {
+            self.direct_text_ready[context_index(c)].send_modify(|_| {});
+        }
+        Ok(id)
+    }
+
+    /// Only a new readable commit in this turn can answer Deliver directly.
+    /// Pending rows and retransmissions still use Complete and normal repair.
+    pub(super) fn ingest_push(
+        &mut self,
+        c: u8,
+        raw: Vec<u8>,
+        supplied: &BTreeMap<Id, Vec<u8>>,
+    ) -> Result<(Id, Option<(Value, network::AckProgress2)>)> {
+        let (id, committed) = self.accept_event(c, raw, supplied, false, None, true)?;
+        if let Some(receipt) = committed {
+            ensure!(receipt.fields().event == id, "push receipt event");
+            if let Some(reply) = self.pushed_receipt(c, receipt)? {
+                return Ok((id, Some(reply)));
+            }
+            // Older receipts precede this one. Let the usual ACK page cover
+            // the prefix without racing the reply on a second stream.
+            self.direct_text_ready[context_index(c)].send_modify(|_| {});
+        }
+        Ok((id, None))
     }
 
     fn accept_event(
@@ -736,7 +761,7 @@ impl Owner2 {
         head: bool,
         grant: Option<Id>,
         single_live: bool,
-    ) -> Result<Id> {
+    ) -> Result<(Id, Option<wire::ParsedReceipt2>)> {
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
         db::direct_probe::mark("take");
         let _timing = timing::span(timing::Metric::IngestOperation);
@@ -779,7 +804,7 @@ impl Owner2 {
             self.repository.pending(c, event.core().n)?.map(|p| p.body)
         };
         if old.as_ref() == Some(&raw) {
-            return Ok(event.id());
+            return Ok((event.id(), None));
         }
         let original = self.credential(c, event.core().author_auth, supplied, &current)?;
         let verified = event.clone().verify_using(&selected, &original, Some(self.repository.event_signatures()))?;
@@ -811,7 +836,7 @@ impl Owner2 {
         {
             let schedule = hooks::load()?;
             if !(schedule.applies(c) && schedule.suspend_drain)
-                && self.receive_rows(
+                && let Some(receipt) = self.receive_rows(
                     c,
                     &s,
                     &current,
@@ -819,7 +844,7 @@ impl Owner2 {
                     Incoming2::Live(verified, original.clone()),
                 )?
             {
-                return Ok(event.id());
+                return Ok((event.id(), Some(receipt)));
             }
         }
         self.commit(
@@ -853,7 +878,7 @@ impl Owner2 {
                 hex(&event.id())
             );
         }
-        Ok(event.id())
+        Ok((event.id(), None))
     }
     pub(super) fn drain(&mut self, c: u8) -> Result<bool> {
         let _timing = timing::span(timing::Metric::DrainTurn);
@@ -875,7 +900,7 @@ impl Owner2 {
             return Ok(false);
         };
         let selected = self.selected(&s)?;
-        self.receive_rows(c, &s, &current, &selected, Incoming2::Pending(first, pending))
+        Ok(self.receive_rows(c, &s, &current, &selected, Incoming2::Pending(first, pending))?.is_some())
     }
 
     fn receive_rows(
@@ -885,7 +910,7 @@ impl Owner2 {
         current: &policy::Current2,
         selected: &wire::StaticSelection2,
         incoming: Incoming2,
-    ) -> Result<bool> {
+    ) -> Result<Option<wire::ParsedReceipt2>> {
         let (first, live) = match &incoming {
             Incoming2::Pending(n, _) => (*n, false),
             Incoming2::Live(event, _) => (event.event().core().n, true),
@@ -897,7 +922,7 @@ impl Owner2 {
         let mut first_item = Some(incoming);
         let mut private = self.native(c, s)?;
         if live && private.guard()?.peer().next != first {
-            return Ok(false);
+            return Ok(None);
         }
         ensure!(
             private.guard()?.peer().next == first,
@@ -905,11 +930,12 @@ impl Owner2 {
         );
         ensure!(self.trial_view.is_none(), "nested native batch");
         self.trial_view = Some(TrialView2::new(c));
-        let result = (|| -> Result<bool> {
+        let result = (|| -> Result<Option<wire::ParsedReceipt2>> {
             let own = &current.peers[usize::from(s.head.role)];
             let peer = &current.peers[usize::from(1 - s.head.role)];
             let mut rows = Vec::with_capacity(4);
             let mut events = Vec::with_capacity(4);
+            let mut last_receipt = None;
             let limit = if live { 1 } else { 4 };
             for offset in 0..limit {
                 let n = first.checked_add(offset).context("pending ordinal")?;
@@ -1000,9 +1026,10 @@ impl Owner2 {
                     reaction,
                 });
                 events.push((event.clone(), private.guard()?.clone()));
+                last_receipt = Some(receipt);
             }
             if rows.is_empty() {
-                return Ok(false);
+                return Ok(None);
             }
             let count = rows.len();
             let mut target = s.head.clone();
@@ -1049,9 +1076,10 @@ impl Owner2 {
                 db::direct_probe::mark("readable");
                 db::direct_probe::readable();
             }
-            // The matching durable receipts can become ready after the peer's
-            // last data round. Publish only to this context.
-            self.direct_text_ready[context_index(c)].send_modify(|_| {});
+            // The live caller chooses a correlated reply or the normal wake.
+            if !live {
+                self.direct_text_ready[context_index(c)].send_modify(|_| {});
+            }
             for (event, guard) in events {
                 eprintln!(
                     "od2_readable_commit context={c} role={} n={} g={} index={} id={} own_g={} own_index={} own_first={} rotate_due={}",
@@ -1067,7 +1095,7 @@ impl Owner2 {
                 );
             }
             self.stats.readable += count as u64;
-            Ok(true)
+            Ok(last_receipt)
         })();
         self.trial_view = None;
         result
@@ -1101,24 +1129,27 @@ impl Owner2 {
         raw: Vec<u8>,
         supplied: &BTreeMap<Id, Vec<u8>>,
     ) -> Result<()> {
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("ack_owner");
         let _timing = timing::span(timing::Metric::AcknowledgeOperation);
         let (s, current) = self.require(c, true)?;
         let selected = self.selected(&s)?;
         let receipt = wire::ParsedReceipt2::parse(&raw)?;
         let r = receipt.fields();
         ensure!(r.lane == s.head.role, "receipt own lane");
-        if self.repository.receipt(c, r.lane, r.n)?.as_ref() == Some(&raw) {
+        let (source, previous) = self.repository.acknowledge_input(c, r.lane, r.n)?;
+        if previous.as_ref() == Some(&raw) {
             return Ok(());
         }
-        let source = self
-            .repository
-            .source(c, r.lane, r.n)?
-            .context("receipt source")?;
-        let event = wire::ParsedEvent2::parse(&source.raw)?;
+        let event = wire::ParsedEvent2::parse(&source)?;
         let author = self.credential(c, event.core().author_auth, &BTreeMap::new(), &current)?;
         let verified = event.verify_using(&selected, &author, Some(self.repository.event_signatures()))?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("ack_source");
         let receiver = self.credential(c, r.receiver_auth, supplied, &current)?;
         receipt.verify(&verified, &selected, &receiver)?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("ack_receipt");
         self.commit(
             &s,
             db::RuntimeOperation::Acknowledge {
@@ -1130,6 +1161,8 @@ impl Owner2 {
             Purpose2::Peer,
             (0, 0),
         )?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("ack_saved");
         Ok(())
     }
 }

@@ -638,7 +638,32 @@ impl<
         position: u64,
     ) -> Result<Option<Vec<u8>>> {
         let (e, _) = self.runtime_event_at_position(c, role, position)?;
-        if !is_user_event(e.kind) {
+        self.receipt_for_checked_event(c, role, position, &e)
+    }
+
+    pub(in crate::vault::indexed_dialog) fn acknowledge_input(
+        &mut self,
+        c: u8,
+        role: u8,
+        n: u64,
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        let position = self.runtime_position(c, role, n)?;
+        let (event, raw) = self.runtime_event_at_position(c, role, position)?;
+        if event.n != n {
+            return Err(Error::Integrity("runtime source wire ordinal"));
+        }
+        let receipt = self.receipt_for_checked_event(c, role, position, &event)?;
+        Ok((raw, receipt))
+    }
+
+    fn receipt_for_checked_event(
+        &mut self,
+        c: u8,
+        role: u8,
+        position: u64,
+        event: &EventFields,
+    ) -> Result<Option<Vec<u8>>> {
+        if !is_user_event(event.kind) {
             return Err(Error::Conflict);
         }
         let (_, heads) = self.history_view(c)?;
@@ -941,7 +966,9 @@ impl<
         let empty = BTreeMap::new();
         self.resolve_auth(c, e.author, p.certs[usize::from(e.role)], &empty, &empty)?;
         let f = f_id(&self.hrequired(final_key(c, binding.view, id)?)?)?;
-        self.resolve_auth(c, f, p.certs[usize::from(e.role)], &empty, &empty)?;
+        if f != e.author {
+            self.resolve_auth(c, f, p.certs[usize::from(e.role)], &empty, &empty)?;
+        }
         let marker = self.hget(receipt(c, e.role, expected.ordinal)?)?;
         let wire = self.hget(wire_receipt_key(c, binding.view, e.role, expected.ordinal)?)?;
         if is_user_event(e.kind) && e.role != b.role {
@@ -952,7 +979,9 @@ impl<
             let admission: Id = captured[33..]
                 .try_into()
                 .map_err(|_| Error::Integrity("admission ref"))?;
-            self.resolve_auth(c, admission, p.certs[usize::from(e.role)], &empty, &empty)?;
+            if admission != e.author && admission != f {
+                self.resolve_auth(c, admission, p.certs[usize::from(e.role)], &empty, &empty)?;
+            }
             if marker.is_none() || wire.is_none() {
                 return Err(Error::Integrity("peer receipt evidence"));
             }
@@ -1069,7 +1098,7 @@ impl<
                 if captures[0] != e.author {
                     return Err(Error::Conflict);
                 }
-                for auth in captures {
+                for auth in captures.into_iter().take(if captures[0] == captures[1] { 1 } else { 2 }) {
                     self.resolve_auth(
                         c,
                         auth,
@@ -1078,7 +1107,7 @@ impl<
                         &BTreeMap::new(),
                     )?;
                 }
-            } else {
+            } else if e.author != row.readable_author_ref {
                 authority.push(self.resolve_auth(
                     c,
                     e.author,
@@ -1507,13 +1536,11 @@ impl<
                 let empty = BTreeMap::new();
                 let original =
                     self.resolve_auth(c, e.author, fresh.certs[usize::from(e.role)], &map, &empty)?;
-                let admission = self.resolve_auth(
-                    c,
-                    admission_author_ref,
-                    fresh.certs[usize::from(e.role)],
-                    &map,
-                    &empty,
-                )?;
+                let admission = if admission_author_ref == e.author {
+                    original.clone()
+                } else {
+                    self.resolve_auth(c, admission_author_ref, fresh.certs[usize::from(e.role)], &map, &empty)?
+                };
                 let position = self.runtime_position(c, e.role, e.n)?;
                 if let Some(old) = self.hget(Key::ordinal(c, Namespace::Pending, position)?)? {
                     let pending = credits::pending_view(&old)?;
@@ -1579,7 +1606,7 @@ impl<
                 let position = self.runtime_position(c, r.role, r.n)?;
                 // An ACK binds the exact event, never its displayed text.
                 // Keep all edge checks. Non-text rows still get typed validation.
-                let (event, _) = self.history_edge(c, b.role, position, &heads)?;
+                let (event, _) = self.with_checked_links(|w| w.history_edge(c, b.role, position, &heads))?;
                 let source = self.hrequired(Key::hash(c, Namespace::Event, event)?)?;
                 let e = read_event2(&source)?;
                 let receiver = self.check_receipt(c, &raw, &e, &b, &fresh, &map)?;

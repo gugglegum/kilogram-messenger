@@ -501,7 +501,12 @@ impl<
     // A single read-only traversal often encounters the same event as tail,
     // predecessor and parent. Share its source check only inside that traversal.
     // The caller still checks each edge against its own lane and frontier.
-    fn with_checked_links<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    pub(super) fn with_checked_links<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        // A nested point/parent read belongs to the same Work. A write
+        // invalidates all links in change_value, including the outer ones.
+        if self.checked_links.is_some() {
+            return read(self);
+        }
         self.checked_links = Some(Vec::new());
         let result = read(self);
         self.checked_links = None;
@@ -535,7 +540,9 @@ impl<
         }
         if self.history2_bound_view(c)? {
             let source = self.hrequired(Key::hash(c, Namespace::Event, id)?)?;
-            let text_link = link_only && matches!(binding.kind, 1..=3);
+            // Only reuse source correspondence. A full projection above
+            // always decodes and validates its body, also after a link hit.
+            let text_link = matches!(binding.kind, 1..=3);
             if text_link && self.checked_links.as_ref().is_some_and(|links| {
                 links.iter().any(|(context, event, link)| {
                     *context == c && *event == id && link == &binding

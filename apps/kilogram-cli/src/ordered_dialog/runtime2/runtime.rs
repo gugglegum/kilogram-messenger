@@ -342,6 +342,21 @@ async fn write_data_prefix(connection: &Connection, send: &mut iroh::endpoint::S
     if group_transfer::supports_files(connection) { send.write_all(&[0]).await?; }
     Ok(())
 }
+#[cfg(all(test, feature = "verification-scoped-fixture"))]
+fn mark_response(frame: &wire::ParsedFrame2, stage: usize) {
+    let labels = match frame.body().kind() {
+        wire::FrameKind::Complete => ["complete_out", "complete_in", "complete_verified"],
+        wire::FrameKind::AckBatch => {
+            if frame.body().value().fields(8).is_ok_and(|f| f[6].list().is_ok_and(|v| !v.is_empty())) {
+                ["receipt_out", "receipt_in", "receipt_verified"]
+            } else {
+                ["empty_out", "empty_in", "empty_verified"]
+            }
+        }
+        _ => return,
+    };
+    db::direct_probe::mark(labels[stage]);
+}
 async fn rpc(connection: &Connection, dispatch: Dispatch2) -> Result<wire::ParsedFrame2> {
     let _timing = timing::span(timing::Metric::Rpc);
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -361,6 +376,8 @@ async fn rpc(connection: &Connection, dispatch: Dispatch2) -> Result<wire::Parse
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
         if dispatch.frame.body().kind() == wire::FrameKind::Deliver {
             db::direct_probe::mark("write");
+        } else {
+            mark_response(&dispatch.frame, 0);
         }
         transport::write(&mut send, &dispatch.frame).await?;
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
@@ -749,12 +766,17 @@ async fn verify(handle: &Handle2, link: &Link2, frame: &wire::ParsedFrame2) -> R
     #[cfg(all(test, feature = "verification-scoped-fixture"))]
     if frame.body().kind() == wire::FrameKind::Deliver {
         db::direct_probe::mark("frame_read");
+    } else {
+        mark_response(frame, 1);
     }
     let link = link.clone();
-    let frame = frame.clone();
+    let owned = frame.clone();
     handle
-        .call(move |owner| owner.verify_frame(&link, &frame))
-        .await
+        .call(move |owner| owner.verify_frame(&link, &owned))
+        .await?;
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    mark_response(frame, 2);
+    Ok(())
 }
 async fn sign(
     handle: &Handle2,
@@ -989,10 +1011,17 @@ async fn take_ack(handle: &Handle2, c: u8, body: Value) -> Result<bool> {
             .await?;
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
         eprintln!("ack_trace_committed c={c} n={ordinal} receipt={}", hex(&receipt_id));
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("ack_done");
     }
     Ok(active)
 }
-async fn take_delivery(handle: &Handle2, c: u8, body: Value) -> Result<Vec<Id>> {
+async fn take_delivery(
+    handle: &Handle2,
+    c: u8,
+    body: Value,
+    push: bool,
+) -> Result<(Vec<Id>, Option<(Value, AckProgress2)>)> {
     #[cfg(all(test, feature = "verification-scoped-fixture"))]
     db::direct_probe::mark("frame_verified");
     let _timing = timing::span(timing::Metric::TakeDelivery);
@@ -1001,7 +1030,11 @@ async fn take_delivery(handle: &Handle2, c: u8, body: Value) -> Result<Vec<Id>> 
             let (mut items, records) = owner.delivery_items(c, &body)?;
             let raw = items.pop().context("missing live item")?;
             ensure!(items.is_empty(), "expected one live item");
-            Ok(vec![owner.ingest_live_text(c, raw, &records)?])
+            if push {
+                let (id, reply) = owner.ingest_push(c, raw, &records)?;
+                return Ok((vec![id], reply));
+            }
+            Ok((vec![owner.ingest_live_text(c, raw, &records)?], None))
         }).await;
     }
     let (items, records) = handle
@@ -1015,14 +1048,46 @@ async fn take_delivery(handle: &Handle2, c: u8, body: Value) -> Result<Vec<Id>> 
             owner.ingest(c, raw, &records, false, None)
         }).await?);
     }
-    Ok(ids)
+    Ok((ids, None))
 }
+
+async fn delivery_response(
+    handle: &Handle2,
+    c: u8,
+    request: [u8; 16],
+    body: Value,
+) -> Result<(wire::FrameKind, Value, Option<AckProgress2>)> {
+    let (ids, reply) = take_delivery(handle, c, body, true).await?;
+    if let Some((ack, progress)) = reply {
+        return Ok((wire::FrameKind::AckBatch, ack, Some(progress)));
+    }
+    let complete = handle.call(move |owner| owner.complete_body(c, request, &ids)).await?;
+    Ok((wire::FrameKind::Complete, complete, None))
+}
+
+// Validate the entire correlated response before applying even one receipt.
+// Scope, lane, author, receipt signature and current policy are still checked
+// by the ordinary ACK path. Complete alone is never evidence of readability.
+pub(super) fn check_push_ack(body: &Value, expected: &[Id], next: u64) -> Result<()> {
+    let [id] = expected else { anyhow::bail!("single delivery required") };
+    let f = body.fields(8)?;
+    ensure!(f[7].list()?.is_empty(), "unexpected missing ACK entries");
+    let items = wire::tagged_items(&f[6], wire::MAX_RECEIPT)?;
+    let [item] = items.as_slice() else { anyhow::bail!("single receipt required") };
+    ensure!(item.format == 2, "receipt format");
+    let receipt = wire::ParsedReceipt2::parse(&item.raw)?;
+    let r = receipt.fields();
+    ensure!(r.event == *id && r.n.checked_add(1) == Some(next), "Deliver receipt mismatch");
+    Ok(())
+}
+
 // Only query receipts for the prefix visible to the live selection. Empty
 // is different from a retained suffix (e.g. lost ACK or held delivery).
 enum LiveRound {
     Empty,
     Retained(u64),
     Sent(u64),
+    Receipted,
 }
 
 async fn push_live(
@@ -1052,7 +1117,7 @@ async fn push_live(
         return Ok(retained);
     };
     let next = window.page_next;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
         hooks::transport_barrier(c, wire::FrameKind::Deliver, &window.ids).await?;
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
         if timing::instant().is_some() {
@@ -1074,22 +1139,25 @@ async fn push_live(
             )
             .await?;
             verify(handle, link, &reply).await?;
-            ensure!(
-                reply.body().kind() == wire::FrameKind::Complete,
-                "Deliver Complete"
-            );
+            if reply.body().kind() == wire::FrameKind::AckBatch {
+                ensure!(window.direct_ack, "unexpected Deliver ACK");
+                check_push_ack(reply.body().value(), expected, next)?;
+                take_ack(handle, c, reply.body().value().clone()).await?;
+                return Ok(LiveRound::Receipted);
+            }
+            ensure!(reply.body().kind() == wire::FrameKind::Complete, "Deliver Complete");
             let f = reply.body().value().fields(6)?;
             ensure!(
                 f[4].fixed::<16>()? == request && f[5] == a(expected.iter().map(b)),
                 "Deliver Complete exact all IDs"
             );
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(LiveRound::Sent(next))
     })
     .await
     .context("live window deadline")??;
     *cursor = next;
-    Ok(LiveRound::Sent(next))
+    Ok(outcome)
 }
 async fn exchange_heads(
     handle: &Handle2,
@@ -1170,7 +1238,7 @@ async fn exchange_heads(
         wire::FrameKind::Deliver => {
             active = true;
             let request = reply.request();
-            let ids = take_delivery(handle, c, reply.body().value().clone()).await?;
+            let (ids, _) = take_delivery(handle, c, reply.body().value().clone(), false).await?;
             let body = handle
                 .call(move |owner| owner.complete_body(c, request, &ids))
                 .await?;
@@ -1220,7 +1288,12 @@ async fn data_round_a(
 ) -> Result<bool> {
     let _timing = timing::span(timing::Metric::DataRound);
     let mut live = push_live(handle, connection, link, live_cursor).await?;
-    let mut active = matches!(live, LiveRound::Sent(_));
+    if !full_round && matches!(live, LiveRound::Receipted) {
+        // The pushed item is already acknowledged. Keep the mandatory full
+        // reconciliation turn for crossed traffic, repair and other debts.
+        return Ok(true);
+    }
+    let mut active = matches!(live, LiveRound::Sent(_) | LiveRound::Receipted);
     let c = link.c;
     // A parked link has already reconciled its cursors. A new hint first
     // gets one opportunity to push and exchange signed receipts. Always
@@ -1234,7 +1307,7 @@ async fn data_round_a(
     // AckBatch, never a second page, without consuming a concurrent wake.
     if matches!(live, LiveRound::Empty) && ready.has_changed().context("Owner stopped")? {
         live = push_live(handle, connection, link, live_cursor).await?;
-        active |= matches!(live, LiveRound::Sent(_));
+        active |= matches!(live, LiveRound::Sent(_) | LiveRound::Receipted);
     }
     let request = shared_admin::random()?;
     let owned = link.clone();
@@ -1310,7 +1383,7 @@ async fn next_data(
 }
 
 // One outstanding reverse RPC. Only Deliver is permitted on this side.
-// A signed Complete proves acceptance of the exact batch, never readability.
+// Complete only confirms acceptance. A direct ACK proves the single readable row.
 async fn serve_reverse(
     handle: &Handle2,
     connection: &Connection,
@@ -1332,15 +1405,22 @@ async fn serve_reverse(
             );
             verify(handle, link, &frame).await?;
             let request = frame.request();
-            let ids = take_delivery(handle, c, frame.body().value().clone()).await?;
-            let body = handle
-                .call(move |owner| owner.complete_body(c, request, &ids))
-                .await?;
-            let reply = sign(handle, link, wire::FrameKind::Complete, body, request).await?;
-            hooks::transport_barrier(c, wire::FrameKind::Complete, &[]).await?;
+            let (kind, body, progress) =
+                delivery_response(handle, c, request, frame.body().value().clone()).await?;
+            let reply = sign(handle, link, kind, body, request).await?;
+            let evidence = ack_evidence(&reply.frame)?;
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            hooks::scoped_receipts::before_write(&reply.frame, &evidence).await?;
+            hooks::transport_barrier(c, kind, &evidence).await?;
             reply.check(connection)?;
             write_data_prefix(connection, &mut send).await?;
-            transport::write(&mut send, &reply.frame).await
+            #[cfg(all(test, feature = "verification-scoped-fixture"))]
+            mark_response(&reply.frame, 0);
+            transport::write(&mut send, &reply.frame).await?;
+            if let Some(progress) = progress {
+                handle.call(move |owner| owner.ack_progress(c, progress)).await?;
+            }
+            Ok::<_, anyhow::Error>(())
         })
         .await
         .context("reverse delivery deadline")??;
@@ -1554,13 +1634,9 @@ async fn serve_b(
                     )
                 }
                 wire::FrameKind::Deliver => {
-                    let ids = take_delivery(handle, c, body).await?;
-                    (
-                        wire::FrameKind::Complete,
-                        handle
-                            .call(move |owner| owner.complete_body(c, request, &ids))
-                            .await?,
-                    )
+                    let (kind, response, progress) = delivery_response(handle, c, request, body).await?;
+                    ack_progress = progress;
+                    (kind, response)
                 }
                 wire::FrameKind::Complete => {
                     let f = body.fields(6)?;
@@ -1622,6 +1698,8 @@ async fn serve_b(
             #[cfg(all(test, feature = "verification-scoped-fixture"))]
             if kind == wire::FrameKind::Deliver {
                 db::direct_probe::mark("reply_write");
+            } else {
+                mark_response(&dispatch.frame, 0);
             }
             transport::write(&mut send, &dispatch.frame).await?;
             #[cfg(all(test, feature = "verification-scoped-fixture"))]

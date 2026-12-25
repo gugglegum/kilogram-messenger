@@ -30,6 +30,7 @@ pub(super) struct LiveWindow2 {
     pub body: Value,
     pub page_ids: Vec<Id>,
     pub page_next: u64,
+    pub direct_ack: bool,
     pub ids: Vec<Id>,
     pub next: u64,
     pub _references: window::RefPermit2,
@@ -168,10 +169,12 @@ impl Owner2 {
         let mut records = BTreeMap::new();
         let mut page_ids = Vec::with_capacity(chunk.len());
         let mut page_next = first;
+        let mut direct_ack = false;
         for source in chunk {
             let e = wire::ParsedEvent2::parse(&source.raw)?;
             ensure!(e.id() == source.id && e.core().n == source.ordinal, "live page source");
             page_next = e.core().n.checked_add(1).context("live cursor")?;
+            direct_ack = chunk.len() == 1 && e.core().kind == 3 && db::scoped_context_index(c).is_some();
             page_ids.push(e.id());
             let id = e.core().author_auth;
             if let std::collections::btree_map::Entry::Vacant(slot) = records.entry(id) {
@@ -192,6 +195,7 @@ impl Owner2 {
             body,
             page_ids,
             page_next,
+            direct_ack,
             ids,
             next: if sources.len() > chunk.len() { page_next } else { next },
             _references: references,
@@ -687,11 +691,67 @@ impl Owner2 {
         body.extend([b(request), a(ids.iter().map(b))]);
         Ok(a(body))
     }
+    fn advertised_prefix(&self, c: u8, first: u64) -> Result<AckProgress2> {
+        let slot = context_index(c);
+        let lease = self.leases[slot].as_ref().context("NeedAdmission")?;
+        let ids = self.advertised[slot].as_ref()
+            .filter(|last| last.binding == lease.binding && last.generation == lease.generation
+                && last.first == first)
+            .map_or_else(Vec::new, |last| last.ids.clone());
+        Ok(AckProgress2 {
+            binding: lease.binding,
+            generation: lease.generation,
+            first,
+            ids,
+        })
+    }
+
+    /// The caller retained the exact signed bytes until ReceiveText committed.
+    /// No cursor update here: only a successful write can advertise this ID.
+    pub(super) fn pushed_receipt(
+        &mut self,
+        c: u8,
+        receipt: wire::ParsedReceipt2,
+    ) -> Result<Option<(Value, AckProgress2)>> {
+        let (s, _) = self.require(c, true)?;
+        let mut progress = self.advertised_prefix(c, s.head.ack_next)?;
+        let fields = receipt.fields();
+        ensure!(fields.lane == 1 - s.head.role, "live receipt lane");
+        if progress.first.checked_add(progress.ids.len() as u64) != Some(fields.n) {
+            return Ok(None);
+        }
+        let selected = self.selected(&s)?;
+        let auth = fields.receiver_auth;
+        let initial = selected.proof().initial_authority(s.head.role);
+        let mut records = BTreeMap::new();
+        if !s.head.active || Some(auth) != initial {
+            records.insert(auth, self.repository.authority(c, auth)?);
+        }
+        let mut body = scope(&selected)?;
+        body.extend([
+            u(u64::from(fields.lane)),
+            live_catalog(records, s.head.active, initial),
+            a([a([u(2), b(receipt.raw())])]),
+            a([]),
+        ]);
+        let id = receipt.id();
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        {
+            db::direct_probe::mark("direct_body");
+            eprintln!("ack_trace_selected c={c} queried=false n={} event={} receipt={} direct=true",
+                fields.n, hex(&fields.event), hex(&id));
+        }
+        progress.ids.push(id);
+        Ok(Some((a(body), progress)))
+    }
+
     pub(super) fn ack_body(
         &mut self,
         c: u8,
         query: Option<&Value>,
     ) -> Result<(Value, Option<AckProgress2>)> {
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("ack_select");
         let _timing = timing::span(timing::Metric::AckBody);
         let (s, _) = self.require(c, true)?;
         let selected = self.selected(&s)?;
@@ -720,23 +780,12 @@ impl Owner2 {
                 }
             }
         } else {
-            let lease = self.leases[context_index(c)].as_ref().context("NeedAdmission")?;
-            let first = s.head.ack_next;
-            let prior = self.advertised[context_index(c)].as_ref()
-                .filter(|last| last.binding == lease.binding && last.generation == lease.generation
-                    && last.first == first)
-                .map_or(&[][..], |last| last.ids.as_slice());
-            let start = first.checked_add(prior.len() as u64).context("ACK cursor")?;
+            let mut page = self.advertised_prefix(c, s.head.ack_next)?;
+            let start = page.first.checked_add(page.ids.len() as u64).context("ACK cursor")?;
             receipts = self.repository.receipts(c, start, 16)?;
             if !receipts.is_empty() {
-                let mut ids = prior.to_vec();
-                ids.extend(receipts.iter().map(|r| r.id));
-                progress = Some(AckProgress2 {
-                    binding: lease.binding,
-                    generation: lease.generation,
-                    first,
-                    ids,
-                });
+                page.ids.extend(receipts.iter().map(|r| r.id));
+                progress = Some(page);
             }
         }
         let mut records = BTreeMap::new();
@@ -757,6 +806,8 @@ impl Owner2 {
             a(receipts.into_iter().map(|r| a([u(2), b(r.raw)]))),
             a(missing),
         ]);
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("ack_body");
         Ok((a(body), progress))
     }
     pub(super) fn ack_items(&mut self, c: u8, body: &Value) -> Result<AuthenticatedItems2> {
@@ -785,6 +836,8 @@ impl Owner2 {
         Ok((out, records))
     }
     pub(super) fn ack_progress(&mut self, c: u8, progress: AckProgress2) -> Result<()> {
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("progress");
         let _timing = timing::span(timing::Metric::AckProgress);
         let (s, _) = self.require(c, true)?;
         let slot = context_index(c);

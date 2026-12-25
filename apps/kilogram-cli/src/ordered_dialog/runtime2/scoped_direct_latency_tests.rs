@@ -67,6 +67,8 @@ async fn series(actors: &Accounts) -> Result<()> {
         })
         .await;
         let ack = start.elapsed().as_micros();
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("observed");
         let ([nodes, distinct_nodes, values, distinct_values, snapshots], readable) =
             db::direct_probe::finish();
         delivered?;
@@ -216,10 +218,30 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
         let refused = o.snapshot(c)?.head;
         ensure!((refused.peer_source_next, refused.peer_source_last)
             == (initial.peer_source_next, initial.peer_source_last));
-        let id = o.ingest_live_text(c, first.clone(), &Default::default())?;
+        let (id, reply) = o.ingest_push(c, first.clone(), &Default::default())?;
+        let (ack, unsent) = reply.context("missing correlated receipt")?;
+        let check = crate::ordered_dialog::runtime2::runtime::check_push_ack;
+        check(&ack, &[id], n + 1)?;
+        ensure!(check(&ack, &[[0; 32]], n + 1).is_err());
+        ensure!(check(&ack, &[id], n + 2).is_err());
+        ensure!(check(&ack, &[id, id], n + 1).is_err());
+        let mut malformed = ack.fields(8)?.to_vec();
+        let entry = malformed[6].list()?[0].clone();
+        malformed[6] = a([entry.clone(), entry]);
+        ensure!(check(&a(malformed), &[id], n + 1).is_err());
+        let mut missing = ack.fields(8)?.to_vec();
+        missing[7] = a([a([u(n), b(id)])]);
+        ensure!(check(&a(missing), &[id], n + 1).is_err());
+        // Lose the response before the write. A retry must be able to
+        // retrieve exactly the same signed bytes through normal repair.
+        drop(unsent);
+        let (fallback, progress) = o.ack_body(c, None)?;
+        ensure!(fallback == ack && progress.is_some() && o.snapshot(c)?.head.ack_next == initial.ack_next);
+        eprintln!("DIRECT_REPLY exact=true dropped_before_write=true repair_exact=true wrong_event_ordinal_extra_missing=refused");
         ensure!(id == event.id() && o.repository.generation() == generation + 1);
         ensure!(o.repository.pending_status(c)? == (0, false));
-        ensure!(o.ingest_live_text(c, first, &Default::default())? == id);
+        let (replay, reply) = o.ingest_push(c, first, &Default::default())?;
+        ensure!(replay == id && reply.is_none());
         ensure!(o.repository.generation() == generation + 1);
         let head = o.snapshot(c)?.head;
         ensure!((head.peer_source_next, head.peer_source_last) == (n + 1, Some(id)));
@@ -228,7 +250,8 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
         wrong[4] = a([u(n + 1), opt(Some(b([0xee; 32])))]);
         ensure!(o.accept_head(c, &a(wrong)).is_err());
         ensure!(o.repository.generation() == generation + 1);
-        let late = o.ingest_live_text(c, third, &Default::default())?;
+        let (late, reply) = o.ingest_push(c, third, &Default::default())?;
+        ensure!(reply.is_none());
         ensure!(o.repository.pending(c, n + 2)?.is_some() && !o.drain(c)?);
         ensure!(o.repository.history_point(c, late)?.is_none());
         ensure!(o.snapshot(c)?.head.peer_source_next == n + 1);
