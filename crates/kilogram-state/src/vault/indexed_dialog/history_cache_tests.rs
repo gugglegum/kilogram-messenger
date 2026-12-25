@@ -457,6 +457,27 @@ fn structural_read_rechecks_envelope_and_never_substitutes_for_a_body() -> TestR
 }
 
 #[test]
+fn value_binding_matches_independent_coordinates_and_digest() -> TestResult {
+    let (_dir, store) = fixture()?;
+    let crypto = &store.crypto;
+    for scope in [0, 1, 24] {
+        for key in [id(1), id(2)] {
+            let (address, aad) = crypto.value_binding(scope, &key)?;
+            let mut input = crypto.aad(scope, b"value", [0; 32])?;
+            input.extend_from_slice(&key);
+            assert_eq!(address, *blake3::keyed_hash(&crypto.lookup, &input).as_bytes());
+            assert_eq!(aad, crypto.aad(scope, b"value", address)?);
+            assert_eq!(crypto.value_binding(scope, &key)?, (address, aad.clone()));
+            for len in [0, 1, 63, 64, 1024, 4097] {
+                let bytes = vec![71; len];
+                assert_eq!(crypto.value_hash(&aad, &bytes), crypto.hash(scope, b"value", &bytes)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn scoped_index_page_split_reopen_shrink_and_corruption() -> TestResult {
     let (_dir, store) = fixture()?;
     let db = &store.vault.database;

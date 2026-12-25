@@ -305,22 +305,43 @@ impl Crypto {
         // domain, context and incarnation, even when a physical slot is reused.
         let mut input = self.aad(scope, kind, [0; 32])?;
         input.extend_from_slice(key);
+        Ok(self.lookup_address(&input))
+    }
+    fn lookup_address(&self, input: &[u8]) -> Id {
         let mut memo = if input.len() <= 320 {
             self.addresses.try_lock().ok()
         } else {
             None
         };
-        if let Some(address) = memo.as_ref().and_then(|m| m.get(&input)) {
-            return Ok(*address);
+        if let Some(address) = memo.as_ref().and_then(|m| m.get(input)) {
+            return *address;
         }
-        let address = *blake3::keyed_hash(&self.lookup, &input).as_bytes();
+        let address = *blake3::keyed_hash(&self.lookup, input).as_bytes();
         if let Some(ref mut entries) = memo {
             if entries.len() >= 512 {
                 entries.clear();
             }
-            entries.insert(input, address);
+            entries.insert(input.to_vec(), address);
         }
-        Ok(address)
+        address
+    }
+    // Build the exact domain once per read/write. Only the lookup includes
+    // the key. Sealing binds the physical address, hashing uses a zero slot.
+    fn value_binding(&self, scope: u16, key: &Id) -> Result<(Id, Vec<u8>)> {
+        let mut aad = self.aad(scope, b"value", [0; 32])?;
+        let prefix = aad.len() - 32;
+        aad.extend_from_slice(key);
+        let address = self.lookup_address(&aad);
+        aad.truncate(prefix);
+        aad.extend_from_slice(&address);
+        Ok((address, aad))
+    }
+    fn value_hash(&self, aad: &[u8], bytes: &[u8]) -> Id {
+        let mut h = blake3::Hasher::new_keyed(&self.integrity);
+        h.update(&aad[..aad.len() - 32]);
+        h.update(&[0; 32]);
+        h.update(bytes);
+        *h.finalize().as_bytes()
     }
     fn hash(&self, scope: u16, kind: &[u8], bytes: &[u8]) -> Result<Id> {
         let mut h = blake3::Hasher::new_keyed(&self.integrity);
@@ -1453,6 +1474,7 @@ impl IndexedDialogVault {
         {
             timing.mark("tree");
             timing.index = w.tree.index_stats;
+            timing.puts = w.puts;
             timing.index[0] = w.tree.reads;
             timing.index[1] = w.values_read;
             timing.seals = [w.seals[0], w.seals[1], w.tree.logical_nodes(),
@@ -1882,6 +1904,8 @@ struct Work<
     transient: Vec<(Id, Zeroizing<Vec<u8>>)>,
     #[cfg(feature = "verification-scoped-fixture")]
     seals: [usize; 2],
+    #[cfg(feature = "verification-scoped-fixture")]
+    puts: [u64; 6],
     values_read: u64,
     history_gets: u64,
     history_buffer_peak: usize,
@@ -1917,6 +1941,8 @@ impl<
             transient: Vec::new(),
             #[cfg(feature = "verification-scoped-fixture")]
             seals: [0; 2],
+            #[cfg(feature = "verification-scoped-fixture")]
+            puts: [0; 6],
             values_read: 0,
             history_gets: 0,
             history_buffer_peak: 0,
@@ -2068,7 +2094,7 @@ impl<
         else {
             return Err(Error::Integrity("value leaf"));
         };
-        let address = self.crypto.address(slot as u16, b"value", &key.bytes)?;
+        let (address, aad) = self.crypto.value_binding(scope, &key.bytes)?;
         let raw = if let Some(value) = self.changed.get(&address) {
             value.clone().ok_or(Error::Integrity("removed value"))?
         } else {
@@ -2091,7 +2117,6 @@ impl<
             }
             raw.to_vec()
         };
-        let aad = self.crypto.aad(scope, b"value", address)?;
         let stored = !self.changed.contains_key(&address);
         let structural = stored && matches!(key.namespace, Namespace::Projection | Namespace::Native | Namespace::Queue);
         // The sender just read the FIFO to build this text. Compare its
@@ -2103,7 +2128,7 @@ impl<
             && let Some((checked_envelopes::Shape::Queue, digest, size)) =
                 self.crypto.checked_shapes.lookup(&address, &aad, &raw)
             && hash == digest && size == length
-            && self.crypto.hash(scope, b"value", candidate)? == hash
+            && self.crypto.value_hash(&aad, candidate) == hash
         {
             self.verified_values.insert(scope, key.bytes, root, version,
                 Some(Zeroizing::new(candidate.to_vec())));
@@ -2145,7 +2170,7 @@ impl<
         }
         if !stored && let Some((_, plain)) = self.transient.iter().find(|(k, _)| *k == address) {
             // Eviction from VerifiedValues cannot turn a provisional row into a miss.
-            if plain.len() as u64 != length || self.crypto.hash(scope, b"value", plain)? != hash {
+            if plain.len() as u64 != length || self.crypto.value_hash(&aad, plain) != hash {
                 return Err(Error::Integrity("inline value correspondence"));
             }
             return Ok(Some(VerifiedRead::Bytes(plain.to_vec())));
@@ -2164,7 +2189,7 @@ impl<
             )
         )?;
         if plain.len() as u64 != length
-            || profiled!(ValueCheck, self.crypto.hash(slot as u16, b"value", &plain))? != hash
+            || profiled!(ValueCheck, self.crypto.value_hash(&aad, &plain)) != hash
         {
             return Err(Error::Integrity("value digest/length"));
         }
@@ -2327,6 +2352,8 @@ impl<
     fn put(&mut self, key: Key, value: &[u8], reserved: u64, internal: bool) -> Result<()> {
         #[cfg(feature = "verification-scoped-fixture")]
         direct_probe::put(key.namespace, value.len());
+        #[cfg(feature = "verification-scoped-fixture")]
+        let start = std::time::Instant::now();
         if key.namespace == Namespace::Recovery && !internal {
             return Err(Error::RuntimeWriterRequired);
         }
@@ -2390,10 +2417,13 @@ impl<
         {
             return Err(Error::Bound("author context/EventId value"));
         }
+        #[cfg(feature = "verification-scoped-fixture")]
+        let checked = std::time::Instant::now();
         let charge = self.value_charge(value.len());
+        let (address, aad) = self.crypto.value_binding(slot as u16, &key.bytes)?;
         let mut leaf = tree::leaf(
             key.bytes,
-            self.crypto.hash(slot as u16, b"value", value)?,
+            self.crypto.value_hash(&aad, value),
             value.len() as u64,
             key.quota_owner(),
             reserved,
@@ -2407,8 +2437,6 @@ impl<
         }
         let baseline = *self.baseline_charge.entry(key).or_insert(old_charge);
         self.new_charge.insert(key, charge.saturating_sub(baseline));
-        let address = self.crypto.address(slot as u16, b"value", &key.bytes)?;
-        let aad = self.crypto.aad(slot as u16, b"value", address)?;
         // Preserve the exact intermediate leaf, charge and plan reservation.
         // The text batch must replace Request and consume Queue or Pending.
         // Standalone queueing (including offline work) always seals the row.
@@ -2417,6 +2445,10 @@ impl<
             && !self.changed.contains_key(&address);
         #[cfg(feature = "verification-scoped-fixture")]
         { self.seals[usize::from(interim)] += 1; }
+        #[cfg(feature = "verification-scoped-fixture")]
+        let before = std::time::Instant::now();
+        #[cfg(feature = "verification-scoped-fixture")]
+        let mut seal_time = 0;
         if interim {
             if self.transient.len() >= 2 {
                 return Err(Error::Bound("inline text staging"));
@@ -2425,10 +2457,23 @@ impl<
             self.transient.push((address, Zeroizing::new(value.to_vec())));
         } else {
             let encrypted = profiled!(ValueSeal, seal(&self.crypto.value, &aad, value))?;
+            #[cfg(feature = "verification-scoped-fixture")]
+            { seal_time = before.elapsed().as_nanos() as u64; }
             self.change_value(address, Some(encrypted))?;
         }
+        #[cfg(feature = "verification-scoped-fixture")]
+        let staged = std::time::Instant::now();
         let version = verified_values::Version::of(&leaf)?;
         self.root.roots[slot] = self.tree.put(slot as u16, self.root.roots[slot], leaf)?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        {
+            self.puts[0] += 1;
+            self.puts[1] += (checked - start).as_nanos() as u64;
+            self.puts[2] += (before - checked).as_nanos() as u64;
+            self.puts[3] += seal_time;
+            self.puts[4] += (staged - before).as_nanos() as u64 - seal_time;
+            self.puts[5] += staged.elapsed().as_nanos() as u64;
+        }
         self.verified_values.insert(
             slot as u16,
             key.bytes,

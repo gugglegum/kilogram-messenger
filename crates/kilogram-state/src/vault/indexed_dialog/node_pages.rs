@@ -299,7 +299,8 @@ impl<T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'_, T> {
 
     // Only insert freshly changed nodes. No scan of the rest of the tree.
     // Keep every untouched member, even if the scope has grown past the cap.
-    // Changed/deleted members are first removed; overflow uses ordinary rows.
+    // Give changed branches already on this page their slot before admitting
+    // new ones. Never copy their prior version, or retain a deleted child.
     pub(super) fn page_plan(&self) -> Result<BTreeMap<u16, Page>> {
         let mut plans = BTreeMap::new();
         for (&address, pending) in &self.pending_scopes {
@@ -330,6 +331,15 @@ impl<T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'_, T> {
                 for (&k, entry) in &prior.entries {
                     if !self.changed.contains_key(&k) {
                         page.insert(k, entry.clone())?;
+                    } else if self.pack_nodes
+                        && k != address
+                        && self.pending_scopes.get(&k).is_some_and(|p| p.scope == scope && !p.root)
+                        && let Some(updated) = self.decoded.get(&k)
+                        && matches!(updated.0.body, Body::Branch { .. })
+                    {
+                        // seal_changes still verifies every pending preimage
+                        // and its summary before publishing any page.
+                        page.insert(k, updated.clone())?;
                     }
                 }
             }
@@ -399,10 +409,13 @@ pub(super) fn stage_member(
     let Some(page) = plans.get_mut(&scope) else {
         return Ok(false);
     };
-    if page.root == address {
+    if page.entries.contains_key(&address) {
         return Ok(true);
     }
-    if page.entries.len() >= MEMBERS {
+    // A branch over just two leaves is often created by the latest
+    // split. Allow it to form the first pair with a lone root, but save
+    // the other slots for branches spanning more than two leaves.
+    if page.entries.len() >= MEMBERS || (page.entries.len() > 1 && summary.count == 2) {
         return Ok(false);
     }
     page.insert(address, (node.clone(), summary))?;
