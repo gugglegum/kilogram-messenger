@@ -445,3 +445,84 @@ fn structural_read_rechecks_envelope_and_never_substitutes_for_a_body() -> TestR
     }
     Ok(())
 }
+
+#[test]
+fn scoped_index_page_split_reopen_shrink_and_corruption() -> TestResult {
+    let (_dir, store) = fixture()?;
+    let db = &store.vault.database;
+    let scope = 0;
+    let address = store.crypto.address(scope, b"node", &[0; 34])?;
+    let mut root = Summary::default();
+    let mut prior = Vec::new();
+    for count in (1u64..=13).chain((0..13).rev()) {
+        let tx = db.begin_read()?;
+        let table = tx.open_table(NODES)?;
+        let mut tree = tree::Tree::new(&table, &store.crypto);
+        // Existing separate nodes → packed → overflow → promoted root
+        // → empty. Subsequent writes must also work outside SendText.
+        let ordinary_insert = count == 4 && root.count == 3;
+        tree.pack_nodes = count >= 3 && !ordinary_insert;
+        root = if count > root.count {
+            tree.put(scope, root, tree::leaf(id(count), id(count + 50), 23, 0, 0))?
+        } else {
+            tree.remove(scope, root, id(count + 1))?
+        };
+        tree.seal_changes()?;
+        if ordinary_insert {
+            assert!(tree.changed.values().all(Option::is_some));
+        }
+        let mut reported = 0;
+        tree.plan_bytes.add_to(&mut reported)?;
+        let mut measured = 0;
+        let writer = db.begin_write()?;
+        {
+            let mut out = writer.open_table(NODES)?;
+            for (key, value) in tree.changed {
+                let old = table.get(key.as_slice())?;
+                plan_entry(&mut measured, 0, &key, old.as_ref().map(|v| v.value()), value.as_deref())?;
+                if let Some(raw) = value {
+                    out.insert(key.as_slice(), raw.as_slice())?;
+                } else {
+                    out.remove(key.as_slice())?;
+                }
+            }
+        }
+        assert_eq!(measured, reported);
+        writer.commit()?;
+        let fresh = db.begin_read()?;
+        let nodes = fresh.open_table(NODES)?;
+        let mut loaded = tree::Tree::new(&nodes, &store.crypto);
+        for n in 1..=count {
+            assert!(loaded.find(scope, root, id(n))?.is_some());
+        }
+        assert!(loaded.find(scope, root, id(count + 1))?.is_none());
+        let row = nodes.get(address.as_slice())?;
+        if count == 0 {
+            assert!(nodes.iter()?.next().is_none());
+        } else {
+            let raw = row.ok_or("missing tree root")?.value().to_vec();
+            if count == 3 && prior.is_empty() {
+                // Three independent leaves and one page for the two branches.
+                assert_eq!(nodes.iter()?.count(), 4);
+                assert_eq!(raw[0], 6);
+                prior = raw;
+            } else if count == 13 {
+                assert_eq!(raw[0], 6);
+                let mut damaged = raw.clone();
+                *damaged.last_mut().unwrap() ^= 1;
+                for bad in [&damaged, &prior] {
+                    let write = db.begin_write()?;
+                    write.open_table(NODES)?.insert(address.as_slice(), bad.as_slice())?;
+                    write.commit()?;
+                    let check = db.begin_read()?;
+                    let rows = check.open_table(NODES)?;
+                    assert!(tree::Tree::new(&rows, &store.crypto).find(scope, root, id(1)).is_err());
+                }
+                let write = db.begin_write()?;
+                write.open_table(NODES)?.insert(address.as_slice(), raw.as_slice())?;
+                write.commit()?;
+            }
+        }
+    }
+    Ok(())
+}

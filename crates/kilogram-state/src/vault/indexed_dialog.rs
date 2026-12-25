@@ -172,6 +172,7 @@ struct CryptoKeys {
     checked_direct_stage: std::sync::Mutex<Option<(Id, Id)>>,
     checked_history_auth: history::protocol2::CheckedHistoryAuth,
     checked_nodes: checked_envelopes::Nodes,
+    checked_pages: tree::pages::Cache,
     checked_metadata: checked_envelopes::Metadata,
     checked_shapes: checked_envelopes::Shapes,
     // Only lookup coordinates. Never cache node contents or proof of presence here.
@@ -215,6 +216,7 @@ impl Crypto {
                 checked_direct_stage: std::sync::Mutex::new(None),
                 checked_history_auth: Default::default(),
                 checked_nodes: Default::default(),
+                checked_pages: Default::default(),
                 checked_metadata: Default::default(),
                 checked_shapes: Default::default(),
                 addresses: Default::default(),
@@ -1286,6 +1288,11 @@ impl IndexedDialogVault {
         let nodes = tx.open_table(NODES).map_err(db)?;
         let values = tx.open_table(VALUES).map_err(db)?;
         let mut w = Work::new(&nodes, &values, &self.crypto, self.root.clone());
+        w.tree.pack_nodes = self.root.layout.scoped()
+            && matches!(&input, CommitInput::Runtime2(op)
+                if matches!(op.as_ref(), RuntimeOperation::SendText { context, .. }
+                    | RuntimeOperation::ReceiveText { context, .. }
+                    if scoped_context_index(*context).is_some()));
         let mut checked_context = None;
         match &input {
             CommitInput::Contacts(op) => {
@@ -1434,13 +1441,21 @@ impl IndexedDialogVault {
         }
         #[cfg(feature = "verification-scoped-fixture")]
         timing.mark("apply");
+        if !w.transient.is_empty() {
+            return Err(Error::Integrity("unconsumed inline text staging"));
+        }
         let checked = root_parts::CheckedRoot::check(&w.root)?;
         self.backend.contacts_reserve(w.root.contacts_physical_reserve()?)?;
         #[cfg(feature = "verification-scoped-fixture")]
         timing.mark("check_root");
         w.tree.seal_changes()?;
         #[cfg(feature = "verification-scoped-fixture")]
-        timing.mark("tree");
+        {
+            timing.mark("tree");
+            timing.seals = [w.seals[0], w.seals[1], w.tree.logical_nodes(),
+                w.tree.changed.values().flatten().count(),
+                w.tree.changed.values().flatten().filter(|v| v.first() == Some(&6)).count()];
+        }
         // Runtime's bounded IPC/QUIC queues, two prefetch windows and crypto caches
         // retain a separate 32 MiB arena while this single writer is in flight.
         let runtime_buffers = if matches!(
@@ -1597,10 +1612,13 @@ impl IndexedDialogVault {
         // Preserve the logical bound even for a packed commit. Its physical
         // plan then replaces these entries with just one metadata change.
         let mut logical = plan;
-        w.tree.plan_bytes.add_to(&mut logical)?;
+        w.tree.logical_plan.add_to(&mut logical)?;
         w.plan_bytes.add_to(&mut logical)?;
+        let mut physical = plan;
+        w.tree.plan_bytes.add_to(&mut physical)?;
+        w.plan_bytes.add_to(&mut physical)?;
         if next_pack.is_none() {
-            plan = logical;
+            plan = physical;
         }
         let prior = &self.crypto.queue_pack;
         if prior.is_some() || next_pack.is_some() {
@@ -1856,6 +1874,11 @@ struct Work<
     new_charge: BTreeMap<Key, u64>,
     spent: BTreeSet<Key>,
     plan_bytes: OverlaySize,
+    // Inline text has two transient sender records or one pending
+    // receiver record. A live entry here forbids publication.
+    transient: Vec<(Id, Zeroizing<Vec<u8>>)>,
+    #[cfg(feature = "verification-scoped-fixture")]
+    seals: [usize; 2],
     values_read: u64,
     history_gets: u64,
     history_buffer_peak: usize,
@@ -1888,6 +1911,9 @@ impl<
             new_charge: BTreeMap::new(),
             spent: BTreeSet::new(),
             plan_bytes: OverlaySize::default(),
+            transient: Vec::new(),
+            #[cfg(feature = "verification-scoped-fixture")]
+            seals: [0; 2],
             values_read: 0,
             history_gets: 0,
             history_buffer_peak: 0,
@@ -2114,6 +2140,13 @@ impl<
             self.verified_values.insert(scope, key.bytes, root, version, Some(plain));
             return Ok(Some(VerifiedRead::Bytes(result)));
         }
+        if !stored && let Some((_, plain)) = self.transient.iter().find(|(k, _)| *k == address) {
+            // Eviction from VerifiedValues cannot turn a provisional row into a miss.
+            if plain.len() as u64 != length || self.crypto.hash(scope, b"value", plain)? != hash {
+                return Err(Error::Integrity("inline value correspondence"));
+            }
+            return Ok(Some(VerifiedRead::Bytes(plain.to_vec())));
+        }
         #[cfg(test)]
         profile::value_open(key.namespace as usize, raw.len());
         #[cfg(feature = "verification-scoped-fixture")]
@@ -2207,6 +2240,8 @@ impl<
             })
             + self.parsed_binding.as_ref().map_or(0, |entry| entry.buffer_bound_bytes())
             + self.parsed_events.buffer_bound_bytes()
+            + self.transient.capacity() * 128
+            + self.transient.iter().map(|(_, v)| v.capacity()).sum::<usize>()
             + maps * 3 * 256
             + self
                 .changed
@@ -2221,6 +2256,7 @@ impl<
     }
     fn change_value(&mut self, address: Id, value: Option<Vec<u8>>) -> Result<()> {
         self.checked_links = None;
+        self.transient.retain(|(old, _)| old != &address);
         self.plan_bytes.replace(self.changed.get(&address), value.as_deref(), || {
             Ok(self.values.get(address.as_slice()).map_err(db)?.map(|v| v.value().len()))
         })?;
@@ -2350,8 +2386,24 @@ impl<
         self.new_charge.insert(key, charge.saturating_sub(baseline));
         let address = self.crypto.address(slot as u16, b"value", &key.bytes)?;
         let aad = self.crypto.aad(slot as u16, b"value", address)?;
-        let encrypted = profiled!(ValueSeal, seal(&self.crypto.value, &aad, value))?;
-        self.change_value(address, Some(encrypted))?;
+        // Preserve the exact intermediate leaf, charge and plan reservation.
+        // The text batch must replace Request and consume Queue or Pending.
+        // Standalone queueing (including offline work) always seals the row.
+        let interim = self.tree.pack_nodes && old_charge == 0
+            && matches!(key.namespace, Namespace::Queue | Namespace::Request | Namespace::Pending)
+            && !self.changed.contains_key(&address);
+        #[cfg(feature = "verification-scoped-fixture")]
+        { self.seals[usize::from(interim)] += 1; }
+        if interim {
+            if self.transient.len() >= 2 {
+                return Err(Error::Bound("inline text staging"));
+            }
+            self.change_value(address, Some(vec![0; value.len() + 41]))?;
+            self.transient.push((address, Zeroizing::new(value.to_vec())));
+        } else {
+            let encrypted = profiled!(ValueSeal, seal(&self.crypto.value, &aad, value))?;
+            self.change_value(address, Some(encrypted))?;
+        }
         let version = verified_values::Version::of(&leaf)?;
         self.root.roots[slot] = self.tree.put(slot as u16, self.root.roots[slot], leaf)?;
         self.verified_values.insert(
@@ -2361,7 +2413,7 @@ impl<
             Some(version),
             Some(Zeroizing::new(value.to_vec())),
         );
-        if let Some(Some(raw)) = self.changed.get(&address)
+        if !interim && let Some(Some(raw)) = self.changed.get(&address)
             && self.reusable_write(key, raw.len())
         {
             self.verified_values.issued(slot as u16, key, address, aad, raw);

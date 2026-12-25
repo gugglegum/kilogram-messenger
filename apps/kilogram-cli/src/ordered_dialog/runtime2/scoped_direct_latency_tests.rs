@@ -483,6 +483,30 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
 
 #[test]
 fn direct_atomic_refusal_gap_and_crossed_delivery() -> Result<()> {
+    use kilogram_protocol::attachments_v1::{FeatureClaims, FeatureKind, FileFeatureProof1};
+    let devices = [DeviceIdentity::generate()?, DeviceIdentity::generate()?];
+    let signers = devices.each_ref().map(|d| d.device_id());
+    let claims = FeatureClaims {
+        context: [1; 32], dialog: [2; 32], epoch: [3; 32], mode: [4; 32],
+        consent: [5; 32], certificates: [[6; 32], [7; 32]],
+        not_before: 1, expires: 101, negotiation_binding: [8; 32],
+    };
+    for kind in [FeatureKind::Direct, FeatureKind::Group, FeatureKind::Channel,
+        FeatureKind::Revision, FeatureKind::Reply, FeatureKind::Reaction] {
+        let mut offer = FileFeatureProof1::offer_kind(claims, kind);
+        offer.sign(0, &devices[0])?;
+        let original = offer.encode()?;
+        ensure!(offer.countersign(1, &devices[1], [signers[1]; 2]).is_err());
+        ensure!(offer.encode()? == original);
+        ensure!(offer.clone().countersign(1, &devices[0], signers).is_err());
+        let hash = offer.countersign(1, &devices[1], signers)?;
+        let bytes = offer.encode()?;
+        let mut reply = FileFeatureProof1::decode_kind(&bytes, kind)?;
+        ensure!(reply.verify(signers)? == hash);
+        ensure!(reply.countersign(0, &devices[0], signers)? == hash);
+        ensure!(reply.encode()? == bytes);
+    }
+    eprintln!("DIRECT_FEATURES kinds=6 roles=2 wrong_signers=refused exact=true");
     let extend = Owner2::extend_direct_change;
     let first = extend(None, 6, 7);
     assert_eq!(extend(first, 7, 8), Some((6, 8)));

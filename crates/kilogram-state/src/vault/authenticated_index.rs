@@ -2,6 +2,9 @@
 use super::{Crypto, Error, Id, NODE_CAP, Reader, Result, Summary};
 use std::collections::{BTreeMap, VecDeque};
 
+#[path = "indexed_dialog/node_pages.rs"]
+pub(super) mod pages;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Body {
     Leaf {
@@ -201,6 +204,7 @@ impl Node {
 #[derive(Clone)]
 struct PendingNode {
     scope: u16,
+    root: bool,
     encoded: Vec<u8>,
     digest: Id,
 }
@@ -223,6 +227,10 @@ pub(super) struct Tree<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>>
     // Trusted new nodes already live in decoded. The changed map reserves their
     // exact envelope lengths; only final versions are sealed before publication.
     pending_scopes: BTreeMap<Id, PendingNode>,
+    pages: pages::Pages,
+    pub(super) pack_nodes: bool,
+    page_peak: usize,
+    pub(super) logical_plan: super::OverlaySize,
     pub snapshot_reads: Option<Box<super::runtime2::SnapshotReads>>,
     pub reads: u64,
     pub plan_bytes: super::OverlaySize,
@@ -275,6 +283,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         };
         let pending = self.pending_scopes.values().map(|n| n.encoded.capacity()).sum::<usize>();
         addresses + decoded + changed + self.reuse_bound_bytes() + pending
+            + self.pages.bound() + self.page_peak
             + (self.pending_scopes.len() + 11) * 3 * 192
     }
     pub fn new(table: &'a T, crypto: &Crypto) -> Self {
@@ -288,6 +297,10 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             reused: BTreeMap::new(),
             reuse_fifo: VecDeque::new(),
             pending_scopes: BTreeMap::new(),
+            pages: Default::default(),
+            pack_nodes: false,
+            page_peak: 0,
+            logical_plan: Default::default(),
             snapshot_reads: None,
             reads: 0,
             plan_bytes: super::OverlaySize::default(),
@@ -300,6 +313,8 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         result.changed = self.changed.clone();
         result.decoded = self.decoded.clone();
         result.pending_scopes = self.pending_scopes.clone();
+        result.pages = self.pages.clone();
+        result.pack_nodes = self.pack_nodes;
         result.plan_bytes = self.plan_bytes;
         result
     }
@@ -309,6 +324,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         for pending in self.pending_scopes.values_mut() {
             pending.encoded.clear();
         }
+        self.pages.rebind(&crypto);
         self.crypto = crypto;
         self.addresses.clear();
         self.clear_read_proofs();
@@ -354,6 +370,11 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             }
             return Ok(node);
         }
+        if !self.changed.contains_key(&address)
+            && let Some(n) = self.pages.get(scope, address, entrance, expected)?
+        {
+            return Ok(n);
+        }
         let raw = if let Some(c) = self.changed.get(&address) {
             c.clone().ok_or(Error::Integrity("removed expected node"))?
         } else {
@@ -368,7 +389,8 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
                     .ok_or(Error::Integrity("missing expected node"))?;
                 stored.value()
             };
-            if raw.len() > self.node_cap() {
+            let cap = if entrance.1 == 0 && pages::packed(raw) { pages::CAP } else { self.node_cap() };
+            if raw.len() > cap {
                 return Err(Error::Integrity("node envelope cap"));
             }
             if let Some(reads) = &mut self.snapshot_reads {
@@ -376,6 +398,9 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             }
             raw.to_vec()
         };
+        if entrance.1 == 0 && pages::packed(&raw) {
+            return self.read_page(scope, address, &raw, expected);
+        }
         let aad = self.crypto.aad(scope, b"node", address)?;
         let contacts = self.crypto.contacts.is_some();
         let reusable = !self.changed.contains_key(&address);
@@ -473,7 +498,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             return Err(Error::Bound("node envelope"));
         }
         self.change(address, Some(vec![0; envelope_len]))?;
-        self.pending_scopes.insert(address, PendingNode { scope, encoded, digest: summary.digest });
+        self.pending_scopes.insert(address, PendingNode { scope, root: entrance.1 == 0, encoded, digest: summary.digest });
         self.remember(address, node, summary)?;
         Ok(summary)
     }
@@ -483,6 +508,9 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
     /// associated data and expected proof. This never publishes a pending root.
     pub fn seal_changes(&mut self) -> Result<()> {
         let cap = self.node_cap();
+        self.logical_plan = self.plan_bytes;
+        let mut plans = self.page_plan()?;
+        self.page_peak = pages::scratch_bound(plans.len());
         for (address, pending) in &self.pending_scopes {
             let scope = pending.scope;
             let (node, summary) = self
@@ -508,7 +536,6 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             if canonical != *node || (!contacts && encoded[34] >= 2) || proof != *summary {
                 return Err(Error::Integrity("pending node proof"));
             }
-            let aad = self.crypto.aad(scope, b"node", *address)?;
             let raw = self
                 .changed
                 .get_mut(address)
@@ -517,10 +544,25 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             if raw.len() != encoded.len() + 41 || raw.len() > cap {
                 return Err(Error::Integrity("pending node envelope bound"));
             }
+            // An ordinary queue pack only supports replacements. Keep old
+            // untouched page members, but write changed children separately
+            // outside inline text so inserts never synthesize deletions.
+            // Leaves are terminal records. Rewriting them on a sibling's
+            // update costs more bytes than sharing their envelopes saves.
+            if (pending.root || (self.pack_nodes && matches!(node.body, Body::Branch { .. })))
+                && pages::stage_member(&mut plans, scope, *address, node, *summary)?
+            {
+                continue;
+            }
+            let aad = self.crypto.aad(scope, b"node", *address)?;
             self.crypto.seal_node(&aad, encoded, raw)?;
             self.crypto.checked_nodes.remember(address, &aad, raw, || (canonical, *summary, contacts));
         }
-        Ok(())
+        self.publish_pages(plans)
+    }
+    #[cfg(feature = "verification-scoped-fixture")]
+    pub(super) fn logical_nodes(&self) -> usize {
+        self.pending_scopes.len()
     }
     pub fn find(&mut self, scope: u16, root: Summary, key: Id) -> Result<Option<Node>> {
         profiled!(TreeFind, self.find_inner(scope, root, key))

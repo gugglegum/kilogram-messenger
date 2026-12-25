@@ -1673,10 +1673,11 @@ impl Owner2 {
         let expected = group_feature_claims(&snapshot, &current, link.binding)?;
         ensure!(proof.claims() == expected && expected.valid_at(now()?), "Channel proof claims changed");
         let signers = current.peers.each_ref().map(|peer| peer.certificate().device_id());
-        let remote = usize::from(1 - snapshot.head.role);
-        proof.verify_signer(remote, signers[remote])?;
-        proof.sign(usize::from(snapshot.head.role), self.context_device(snapshot.context_ordinal)?)?;
-        proof.verify(signers)?;
+        proof.countersign(
+            usize::from(snapshot.head.role),
+            self.context_device(snapshot.context_ordinal)?,
+            signers,
+        )?;
         let bytes = proof.encode()?;
         if self.repository.channel_feature(link.c)?.as_deref() != Some(bytes.as_slice()) {
             self.change_file(Change::SaveChannelFeature { context: link.c, proof: bytes })?;
@@ -1737,10 +1738,11 @@ impl Owner2 {
         let (snapshot, current, expected) = self.reply_link_claims(link)?;
         ensure!(proof.claims() == expected, "Reply proof claims changed");
         let signers = current.peers.each_ref().map(|peer| peer.certificate().device_id());
-        let remote = usize::from(1 - snapshot.head.role);
-        proof.verify_signer(remote, signers[remote])?;
-        proof.sign(usize::from(snapshot.head.role), self.context_device(snapshot.context_ordinal)?)?;
-        proof.verify(signers)?;
+        proof.countersign(
+            usize::from(snapshot.head.role),
+            self.context_device(snapshot.context_ordinal)?,
+            signers,
+        )?;
         let bytes = proof.encode()?;
         if self.repository.reply_feature(link.c)?.as_deref() != Some(bytes.as_slice()) {
             self.change_file(Change::SaveReplyFeature { context: link.c, proof: bytes })?;
@@ -1781,10 +1783,11 @@ impl Owner2 {
         let (snapshot, current, expected) = self.reaction_link_claims(link)?;
         ensure!(proof.claims() == expected, "Reaction proof claims changed");
         let signers = current.peers.each_ref().map(|peer| peer.certificate().device_id());
-        let remote = usize::from(1 - snapshot.head.role);
-        proof.verify_signer(remote, signers[remote])?;
-        proof.sign(usize::from(snapshot.head.role), self.context_device(snapshot.context_ordinal)?)?;
-        proof.verify(signers)?;
+        proof.countersign(
+            usize::from(snapshot.head.role),
+            self.context_device(snapshot.context_ordinal)?,
+            signers,
+        )?;
         let bytes = proof.encode()?;
         if self.repository.reaction_feature(link.c)?.as_deref() != Some(bytes.as_slice()) {
             self.change_file(Change::SaveReactionFeature { context: link.c, proof: bytes })?;
@@ -1814,10 +1817,11 @@ impl Owner2 {
         let (snapshot, current, expected) = self.revision_link_claims(link)?;
         ensure!(proof.claims() == expected, "Message revisions proof claims changed");
         let signers = current.peers.each_ref().map(|peer| peer.certificate().device_id());
-        let remote = usize::from(1 - snapshot.head.role);
-        proof.verify_signer(remote, signers[remote])?;
-        proof.sign(usize::from(snapshot.head.role), self.context_device(snapshot.context_ordinal)?)?;
-        proof.verify(signers)?;
+        proof.countersign(
+            usize::from(snapshot.head.role),
+            self.context_device(snapshot.context_ordinal)?,
+            signers,
+        )?;
         let bytes = proof.encode()?;
         if self.repository.revision_feature(link.c)?.as_deref() != Some(bytes.as_slice()) {
             self.change_file(Change::SaveRevisionFeature { context: link.c, proof: bytes })?;
@@ -1861,12 +1865,11 @@ impl Owner2 {
             .peers
             .each_ref()
             .map(|peer| peer.certificate().device_id());
-        proof.verify_signer(
-            usize::from(1 - snapshot.head.role),
-            signers[usize::from(1 - snapshot.head.role)],
+        let id = proof.countersign(
+            usize::from(snapshot.head.role),
+            self.context_device(snapshot.context_ordinal)?,
+            signers,
         )?;
-        proof.sign(usize::from(snapshot.head.role), self.context_device(snapshot.context_ordinal)?)?;
-        let id = proof.verify(signers)?;
         let proof_bytes = proof.encode()?;
         if group {
             if self.repository.group_file_feature(link.c)?.as_deref() != Some(proof_bytes.as_slice()) {

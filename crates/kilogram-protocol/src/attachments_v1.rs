@@ -475,6 +475,26 @@ impl FileFeatureProof1 {
         for (role, signer) in signers.into_iter().enumerate() {
             self.verify_signer(role, signer)?;
         }
+        self.proof_id()
+    }
+
+    /// Check the peer before countersigning. Signing changes only the
+    /// local slot. Neither claims, kind nor the peer signature can change
+    /// between the two checks under this exclusive borrow.
+    pub fn countersign(
+        &mut self,
+        local: usize,
+        device: &DeviceIdentity,
+        signers: [DeviceId; 2],
+    ) -> Result<Id> {
+        let remote = 1usize.checked_sub(local).ok_or(Error::Invalid("feature signer role"))?;
+        self.verify_signer(remote, signers[remote])?;
+        self.sign(local, device)?;
+        self.verify_signer(local, signers[local])?;
+        self.proof_id()
+    }
+
+    fn proof_id(&self) -> Result<Id> {
         let label: &[u8] = match self.kind {
             FeatureKind::Direct => PROOF_ID,
             FeatureKind::Group => b"kg:group:file-support-id/v1\0",
