@@ -25,7 +25,7 @@ pub(super) fn open_core_borrowed(
             let database = builder.create_with_backend(backend).map_err(db)?;
             let tx = database.begin_read().map_err(db)?;
             let meta = tx.open_table(META_TABLE).map_err(db)?;
-            let root = read_root(&meta, &key.master_key.0, RootLayout::Migrated7)?;
+            let root = read_root(&tx, &meta, &key.master_key.0, RootLayout::Migrated7)?;
             if root.layout != RootLayout::Migrated7 || root.account != account {
                 return Err(Error::OwnerMismatch);
             }
@@ -39,7 +39,7 @@ pub(super) fn open_core_borrowed(
     let (owner, config, profile) = {
         let tx = reader.begin_read().map_err(db)?;
         let meta = tx.open_table(META_TABLE).map_err(db)?;
-        let root = read_root(&meta, &key.master_key.0, RootLayout::Migrated7)?;
+        let root = read_root(&tx, &meta, &key.master_key.0, RootLayout::Migrated7)?;
         if root.layout != RootLayout::Migrated7 || root.account != account {
             return Err(Error::OwnerMismatch);
         }

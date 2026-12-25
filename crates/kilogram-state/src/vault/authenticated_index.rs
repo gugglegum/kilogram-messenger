@@ -53,8 +53,8 @@ pub(super) fn child(parent: &Node, right: bool) -> (Id, u16) {
 impl Node {
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(200);
-        out.extend(self.bits.to_be_bytes());
-        out.extend(self.prefix);
+        out.extend_from_slice(&self.bits.to_be_bytes());
+        out.extend_from_slice(&self.prefix);
         match self.body {
             Body::Leaf {
                 hash,
@@ -70,10 +70,10 @@ impl Node {
                         2
                     },
                 );
-                out.extend(hash);
-                out.extend(length.to_be_bytes());
-                out.extend(charge.to_be_bytes());
-                out.extend(reserved.to_be_bytes());
+                out.extend_from_slice(&hash);
+                out.extend_from_slice(&length.to_be_bytes());
+                out.extend_from_slice(&charge.to_be_bytes());
+                out.extend_from_slice(&reserved.to_be_bytes());
                 out.push(owner);
             }
             Body::Branch { left, right } => {
@@ -153,8 +153,11 @@ impl Node {
         })
     }
     fn summary(&self, crypto: &Crypto, scope: u16) -> Result<Summary> {
+        self.encoded_summary(crypto, scope, &self.encode())
+    }
+    fn encoded_summary(&self, crypto: &Crypto, scope: u16, encoded: &[u8]) -> Result<Summary> {
         let mut s = Summary {
-            digest: crypto.hash(scope, b"node", &self.encode())?,
+            digest: crypto.hash(scope, b"node", encoded)?,
             ..Summary::default()
         };
         match self.body {
@@ -190,7 +193,10 @@ impl Node {
 /// A bounded operation overlay, never a cache of the whole persistent tree.
 pub(super) struct Tree<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> {
     pub table: &'a T,
-    pub crypto: Crypto,
+    crypto: Crypto,
+    // Address derivation is invariant only for this binding. No node,
+    // digest or proof is trusted because its address is memoized.
+    addresses: BTreeMap<(u16, u16, Id), Id>,
     pub changed: BTreeMap<Id, Option<Vec<u8>>>,
     // Verified nodes only, scoped to this operation/read transaction. No history cache.
     decoded: BTreeMap<Id, (Node, Summary)>,
@@ -249,12 +255,16 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
                     .flatten()
                     .map(Vec::capacity)
                     .sum::<usize>();
-        decoded + changed + self.reuse_bound_bytes() + (self.pending_scopes.len() + 11) * 3 * 192
+        let addresses = if self.addresses.is_empty() { 0 } else {
+            (self.addresses.len() + 11) * 3 * (std::mem::size_of::<((u16, u16, Id), Id)>() + 64)
+        };
+        addresses + decoded + changed + self.reuse_bound_bytes() + (self.pending_scopes.len() + 11) * 3 * 192
     }
     pub fn new(table: &'a T, crypto: &Crypto) -> Self {
         Self {
             table,
             crypto: crypto.clone(),
+            addresses: BTreeMap::new(),
             changed: BTreeMap::new(),
             decoded: BTreeMap::new(),
             read_reuse: false,
@@ -276,11 +286,27 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         result.plan_bytes = self.plan_bytes;
         result
     }
-    fn address(&self, scope: u16, p: Id, bits: u16) -> Result<Id> {
-        let mut bytes = Vec::with_capacity(34);
-        bytes.extend(bits.to_be_bytes());
-        bytes.extend(p);
-        self.crypto.address(scope, b"node", &bytes)
+    pub fn rebind(&mut self, crypto: Crypto) {
+        self.crypto = crypto;
+        self.addresses.clear();
+        self.clear_read_proofs();
+        self.reused.clear();
+        self.reuse_fifo.clear();
+    }
+
+    fn address(&mut self, scope: u16, p: Id, bits: u16) -> Result<Id> {
+        let key = (scope, bits, p);
+        if let Some(address) = self.addresses.get(&key) {
+            return Ok(*address);
+        }
+        let mut bytes = [0; 34];
+        bytes[..2].copy_from_slice(&bits.to_be_bytes());
+        bytes[2..].copy_from_slice(&p);
+        let address = self.crypto.address(scope, b"node", &bytes)?;
+        if self.addresses.len() < 256 {
+            self.addresses.insert(key, address);
+        }
+        Ok(address)
     }
     pub(super) fn node_cap(&self) -> usize {
         if self.crypto.contacts.is_some() {
@@ -403,9 +429,10 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         Ok(())
     }
     fn store(&mut self, scope: u16, entrance: (Id, u16), node: Node) -> Result<Summary> {
-        let summary = node.summary(&self.crypto, scope)?;
+        let encoded = node.encode();
+        let summary = node.encoded_summary(&self.crypto, scope, &encoded)?;
         let address = self.address(scope, entrance.0, entrance.1)?;
-        let envelope_len = node.encode().len() + 41;
+        let envelope_len = encoded.len() + 41;
         if envelope_len > self.node_cap() {
             return Err(Error::Bound("node envelope"));
         }
@@ -428,7 +455,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             let encoded = node.encode();
             let canonical = Node::decode(&encoded)?;
             let contacts = self.crypto.contacts.is_some();
-            if (!contacts && encoded[34] >= 2) || canonical.summary(&self.crypto, *scope)? != *summary {
+            if (!contacts && encoded[34] >= 2) || canonical.encoded_summary(&self.crypto, *scope, &encoded)? != *summary {
                 return Err(Error::Integrity("pending node proof"));
             }
             let aad = self.crypto.aad(*scope, b"node", *address)?;
@@ -556,7 +583,8 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             return Err(Error::Integrity("retire missing leaf"));
         }
         if n.bits == 256 {
-            self.change(self.address(scope, ent.0, ent.1)?, None)?;
+            let address = self.address(scope, ent.0, ent.1)?;
+            self.change(address, None)?;
             return Ok(Summary::default());
         }
         let Body::Branch {
@@ -578,7 +606,8 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             let survivor_ent = child(&n, !b);
             let survivor = if b { left } else { right };
             let promoted = self.load(scope, survivor_ent, survivor)?;
-            self.change(self.address(scope, survivor_ent.0, survivor_ent.1)?, None)?;
+            let address = self.address(scope, survivor_ent.0, survivor_ent.1)?;
+            self.change(address, None)?;
             return self.store(scope, ent, promoted);
         }
         if b {

@@ -445,7 +445,7 @@ impl ScopedDirectory {
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.extend(self.revision.to_be_bytes());
+        out.extend_from_slice(&self.revision.to_be_bytes());
         for (index, pair) in self.pairs.iter().enumerate() {
             out.push(u8::from(pair.is_some()));
             if let Some(pair) = pair {
@@ -456,7 +456,7 @@ impl ScopedDirectory {
                     pair.wire[0],
                     pair.wire[1],
                 ] {
-                    out.extend(id);
+                    out.extend_from_slice(&id);
                 }
                 for ledger in self.ledgers[index * 2..index * 2 + 2].iter().flatten() {
                     ledger.encode(out);

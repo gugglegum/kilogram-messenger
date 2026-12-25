@@ -1848,9 +1848,8 @@ impl<
     }
     pub(super) fn refresh_crypto(&mut self) -> Result<()> {
         self.crypto = self.crypto.rebind(&self.root)?;
-        self.tree.crypto = self.crypto.clone();
+        self.tree.rebind(self.crypto.clone());
         self.verified_values = verified_values::VerifiedValues::default();
-        self.tree.clear_read_proofs();
         Ok(())
     }
 }

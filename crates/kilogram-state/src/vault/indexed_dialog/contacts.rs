@@ -181,36 +181,38 @@ pub(crate) enum Scope {
 }
 impl Scope {
     pub(crate) fn prefix(self, incarnation: Id, account: Id, legacy: [Id; 2]) -> Result<Vec<u8>> {
-        let mut out = match self {
-            Self::Legacy(_) => b"kilogram:a3:v5\0".to_vec(),
-            Self::Account(_) => b"kilogram:a3:contacts:account/v1\0".to_vec(),
-            Self::Contact { .. } => b"kilogram:a3:contacts:context/v1\0".to_vec(),
-            Self::ScopedContact { recovered_epoch: None, .. } => b"kilogram:a3:scoped-context/v1\0".to_vec(),
-            Self::ScopedContact { recovered_epoch: Some(_), .. } => b"kilogram:a3:recovered-context/v1\0".to_vec(),
+        let label: &[u8] = match self {
+            Self::Legacy(_) => b"kilogram:a3:v5\0",
+            Self::Account(_) => b"kilogram:a3:contacts:account/v1\0",
+            Self::Contact { .. } => b"kilogram:a3:contacts:context/v1\0",
+            Self::ScopedContact { recovered_epoch: None, .. } => b"kilogram:a3:scoped-context/v1\0",
+            Self::ScopedContact { recovered_epoch: Some(_), .. } => b"kilogram:a3:recovered-context/v1\0",
         };
-        out.extend(incarnation);
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(label);
+        out.extend_from_slice(&incarnation);
         match self {
             Self::Legacy(slot) if slot < 64 => {
                 out.push(slot);
-                out.extend(if slot < 48 {
+                out.extend_from_slice(&if slot < 48 {
                     legacy[usize::from(slot) / 24]
                 } else {
                     account
                 });
             }
             Self::Account(namespace) => {
-                out.extend(account);
+                out.extend_from_slice(&account);
                 out.push(namespace);
             }
             Self::ScopedContact { pair, pair_incarnation, wire, namespace, recovered_epoch } => {
                 if [pair, pair_incarnation, wire].contains(&[0; 32]) || recovered_epoch == Some([0; 32]) {
                     return Err(Error::Bound("scoped contact crypto scope"));
                 }
-                out.extend(pair);
-                out.extend(pair_incarnation);
-                out.extend(wire);
+                out.extend_from_slice(&pair);
+                out.extend_from_slice(&pair_incarnation);
+                out.extend_from_slice(&wire);
                 out.push(namespace);
-                if let Some(epoch) = recovered_epoch { out.extend(epoch); }
+                if let Some(epoch) = recovered_epoch { out.extend_from_slice(&epoch); }
             }
             Self::Contact {
                 reference,
@@ -219,9 +221,9 @@ impl Scope {
                 if reference.relationship == [0; 32] || reference.context == [0; 32] {
                     return Err(Error::Bound("contact crypto scope"));
                 }
-                out.extend(account);
-                out.extend(reference.relationship);
-                out.extend(reference.context);
+                out.extend_from_slice(&account);
+                out.extend_from_slice(&reference.relationship);
+                out.extend_from_slice(&reference.context);
                 out.push(namespace);
             }
             _ => return Err(Error::Bound("local crypto scope")),

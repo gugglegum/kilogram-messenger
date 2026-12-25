@@ -284,9 +284,9 @@ impl Crypto {
         let mut aad = self
             .scope(scope)?
             .prefix(self.incarnation, self.account, self.contexts)?;
-        aad.extend((kind.len() as u16).to_be_bytes());
-        aad.extend(kind);
-        aad.extend(address);
+        aad.extend_from_slice(&(kind.len() as u16).to_be_bytes());
+        aad.extend_from_slice(kind);
+        aad.extend_from_slice(&address);
         Ok(aad)
     }
     fn address(&self, scope: u16, kind: &[u8], key: &[u8]) -> Result<Id> {
@@ -331,7 +331,7 @@ fn seal(key: &Id, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
         .map_err(|_| Error::Integrity("encrypt"))?;
     let mut out = Vec::with_capacity(25 + encrypted.len());
     out.push(5);
-    out.extend(nonce);
+    out.extend_from_slice(&nonce);
     out.extend(encrypted);
     Ok(out)
 }
@@ -636,6 +636,7 @@ impl Root {
 }
 
 fn read_root<M: ReadableTable<&'static str, &'static [u8]>>(
+    tx: &redb::ReadTransaction,
     meta: &M,
     master: &Id,
     expected: RootLayout,
@@ -674,7 +675,8 @@ fn read_root<M: ReadableTable<&'static str, &'static [u8]>>(
         master,
     ));
     let plain = open(&derived, &root_aad(incarnation), &raw[32..], 32 * 1024)?;
-    let root = Root::decode(&plain)?;
+    let fixed = root_parts::load(tx)?;
+    let (root, _) = root_parts::decode(&derived, incarnation, &plain, fixed.as_deref())?;
     if root.incarnation != incarnation {
         return Err(Error::Integrity("incarnation binding"));
     }
@@ -694,7 +696,11 @@ enum VerifiedRead {
     Structure(checked_envelopes::Shape),
 }
 
+#[path = "indexed_dialog/root_parts.rs"]
+mod root_parts;
+
 struct PublishedAnchor {
+    directory: root_parts::Directory,
     // Owned by this exact committed generation. A write, reopen or change
     // of account cannot carry a decoded runtime view across the boundary.
     snapshot: Option<Box<runtime2::ProvedSnapshot>>,
@@ -929,7 +935,7 @@ impl IndexedDialogVault {
         let root = {
             let tx = database.begin_read().map_err(db)?;
             let meta = tx.open_table(META_TABLE).map_err(db)?;
-            read_root(&meta, &key.master_key.0, expected_layout)?
+            read_root(&tx, &meta, &key.master_key.0, expected_layout)?
         };
         if root.account != owner.account || root.claim != owner.claim {
             return Err(Error::OwnerMismatch);
@@ -1334,7 +1340,7 @@ impl IndexedDialogVault {
                 return Err(Error::Bound("unfunded retention mutation"));
             }
         }
-        w.root.check()?;
+        let checked = root_parts::CheckedRoot::check(&w.root)?;
         self.backend.contacts_reserve(w.root.contacts_physical_reserve()?)?;
         w.tree.seal_changes()?;
         // Runtime's bounded IPC/QUIC queues, two prefetch windows and crypto caches
@@ -1385,8 +1391,6 @@ impl IndexedDialogVault {
             .ok_or(Error::Bound("generation"))?;
         w.root.commit_id = id;
         w.root.request_digest = digest;
-        let canonical = w.root.encode();
-        let (new_anchor, new_sentinel) = self.anchor_bytes(&w.root, &canonical)?;
         // Admission uses only the encoded size. Count the exact tag,
         // generations and id, then every old/new entry, without making
         // another copy of the entire transaction.
@@ -1403,9 +1407,13 @@ impl IndexedDialogVault {
             guard.value().to_vec()
         };
         let current = self.root.encode();
-        if !self.published_anchor.as_ref().is_some_and(|prior| {
-            prior.raw == old_anchor && prior.canonical == current
-        }) {
+        let stored_directory = root_parts::load(&tx)?;
+        let prior_directory = if let Some(prior) = self.published_anchor.as_ref()
+            && prior.raw == old_anchor && prior.canonical == current
+            && root_parts::raw(&prior.directory) == stored_directory.as_deref()
+        {
+            prior.directory.clone()
+        } else {
             let plain = open(
                 &self.crypto.value,
                 &root_aad(self.root.incarnation),
@@ -1414,7 +1422,9 @@ impl IndexedDialogVault {
                     .ok_or(Error::Integrity("anchor length"))?,
                 32 * 1024,
             )?;
-            let mut old = Root::decode(&plain)?;
+            let (mut old, prior) = root_parts::decode(
+                &self.crypto.value, self.root.incarnation, &plain, stored_directory.as_deref(),
+            )?;
             if old.encode() != current {
                 // A configured quota change is applied below, not a second writer's state.
                 for c in 0..self.root.context_count() {
@@ -1424,7 +1434,8 @@ impl IndexedDialogVault {
                     return Err(Error::StaleGeneration);
                 }
             }
-        }
+            prior
+        };
         let old_sentinel = meta
             .get(MANIFEST_KEY)
             .map_err(db)?
@@ -1439,6 +1450,12 @@ impl IndexedDialogVault {
         {
             return Err(Error::Integrity("sentinel/root binding before commit"));
         }
+        let packed =
+            root_parts::PackedRoot::new(&w.root, &self.crypto.value, &prior_directory, checked)?;
+        let (new_anchor, new_sentinel) = self.anchor_bytes(&w.root, packed.payload())?;
+        let directory_written = packed.plan(stored_directory.as_deref(), &mut plan)?;
+        #[cfg(not(feature = "verification-scoped-fixture"))]
+        let _ = directory_written;
         plan_entry(
             &mut plan,
             2,
@@ -1477,8 +1494,9 @@ impl IndexedDialogVault {
         let write_sizes = [
             w.changed.values().flatten().map(Vec::len).sum::<usize>(),
             w.tree.changed.values().flatten().map(Vec::len).sum(),
-            new_anchor.len(),
+            new_anchor.len() + directory_written,
             new_sentinel.len(),
+            directory_written,
         ];
         let projection_changed = w.projection_changed;
         let incoming = w.incoming;
@@ -1507,6 +1525,7 @@ impl IndexedDialogVault {
                     }
                 }
                 {
+                    packed.install(&tx, stored_directory.as_deref())?;
                     let mut table = tx.open_table(NODES).map_err(db)?;
                     for (key, value) in changed_nodes {
                         match value {
@@ -1564,7 +1583,12 @@ impl IndexedDialogVault {
             }
             return Err(e);
         }
-        self.published_anchor = Some(PublishedAnchor { raw: new_anchor, canonical, snapshot: None });
+        self.published_anchor = Some(PublishedAnchor {
+            raw: new_anchor,
+            canonical: packed.canonical,
+            directory: packed.directory,
+            snapshot: None,
+        });
         self.root = new_root;
         self.crypto = self.crypto.rebind(&self.root)?;
         if projection_changed {

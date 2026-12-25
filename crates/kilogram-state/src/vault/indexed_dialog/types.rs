@@ -486,10 +486,10 @@ pub(crate) struct Summary {
 }
 impl Summary {
     pub fn encode(self, out: &mut Vec<u8>) {
-        out.extend(self.digest);
-        out.extend(self.count.to_be_bytes());
+        out.extend_from_slice(&self.digest);
+        out.extend_from_slice(&self.count.to_be_bytes());
         for v in self.used[..2].iter().chain(&self.reserved[..2]) {
-            out.extend(v.to_be_bytes());
+            out.extend_from_slice(&v.to_be_bytes());
         }
     }
     pub fn decode(r: &mut Reader<'_>) -> Result<Self> {
@@ -509,8 +509,8 @@ impl Summary {
             .any(|n| *n != 0)
     }
     pub fn encode_contacts(self, out: &mut Vec<u8>) {
-        out.extend(self.digest);
-        out.extend(self.count.to_be_bytes());
+        out.extend_from_slice(&self.digest);
+        out.extend_from_slice(&self.count.to_be_bytes());
         let mask = (0..OWNERS).fold(0u16, |mask, c| {
             mask | if self.used[c] != 0 || self.reserved[c] != 0 {
                 1 << c
@@ -518,11 +518,11 @@ impl Summary {
                 0
             }
         });
-        out.extend(mask.to_be_bytes());
+        out.extend_from_slice(&mask.to_be_bytes());
         for c in 0..OWNERS {
             if mask & (1 << c) != 0 {
-                out.extend(self.used[c].to_be_bytes());
-                out.extend(self.reserved[c].to_be_bytes());
+                out.extend_from_slice(&self.used[c].to_be_bytes());
+                out.extend_from_slice(&self.reserved[c].to_be_bytes());
             }
         }
     }

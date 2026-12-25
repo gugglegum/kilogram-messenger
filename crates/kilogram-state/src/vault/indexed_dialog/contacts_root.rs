@@ -262,9 +262,23 @@ impl Root {
             Ok(crypto)
         }
     }
+    pub(super) fn commit_stamp(&self) -> [u8; 72] {
+        let mut stamp = [0; 72];
+        stamp[..8].copy_from_slice(&self.generation.to_be_bytes());
+        stamp[8..40].copy_from_slice(&self.commit_id);
+        stamp[40..].copy_from_slice(&self.request_digest);
+        stamp
+    }
+
     pub(super) fn encode_contacts(&self) -> Zeroizing<Vec<u8>> {
+        self.encode_sections(&mut [0; 6])
+    }
+
+    // Keep a single canonical serialization for upgrades, proofs and disk.
+    // These three spans locate the frequently changing fields within it.
+    pub(super) fn encode_sections(&self, cuts: &mut [usize; 6]) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(16 * 1024));
-        out.extend(match self.layout {
+        out.extend_from_slice(match self.layout {
             RootLayout::RuntimeReading15 => HEADER_READING,
             RootLayout::RuntimeReplies16 => HEADER_REPLIES,
             RootLayout::RuntimeReactions17 => HEADER_REACTIONS,
@@ -288,28 +302,28 @@ impl Root {
             self.contexts[0],
             self.contexts[1],
         ] {
-            out.extend(id);
+            out.extend_from_slice(&id);
         }
-        out.extend(self.generation.to_be_bytes());
-        out.extend(self.commit_id);
-        out.extend(self.request_digest);
+        cuts[0] = out.len();
+        out.extend_from_slice(&self.commit_stamp());
+        cuts[1] = out.len();
         // A missing extension is deliberately not a decodable contacts anchor.
         let Some(contacts) = &self.contacts else {
             return out;
         };
         out.push(u8::from(contacts.legacy_origin));
-        out.extend(contacts.account_quota.to_be_bytes());
+        out.extend_from_slice(&contacts.account_quota.to_be_bytes());
         for n in contacts
             .upgrade_reserve
             .into_iter()
             .chain(contacts.context_quotas)
         {
-            out.extend(n.to_be_bytes());
+            out.extend_from_slice(&n.to_be_bytes());
         }
         out.push(contacts.directory.relationships.len() as u8);
         for r in &contacts.directory.relationships {
             for id in [r.id, r.invitation, r.contexts[0], r.contexts[1]] {
-                out.extend(id);
+                out.extend_from_slice(&id);
             }
             out.push(
                 u8::from(r.active) | (u8::from(r.irreversible) << 1) | (u8::from(r.retired) << 2) | (u8::from(r.renewing)<<3),
@@ -317,7 +331,7 @@ impl Root {
             out.push(u8::from(r.peer.is_some()));
             if let Some(p) = &r.peer {
                 for id in [p.account, p.device, p.certificate] {
-                    out.extend(id);
+                    out.extend_from_slice(&id);
                 }
             }
         }
@@ -326,80 +340,87 @@ impl Root {
             .iter()
             .filter(|s| **s != Summary::default())
             .count();
-        out.extend((count as u16).to_be_bytes());
+        cuts[2] = out.len();
+        out.extend_from_slice(&(count as u16).to_be_bytes());
         for (slot, summary) in self.roots.iter().enumerate() {
             if *summary != Summary::default() {
                 if self.layout.scoped() {
-                    out.extend((slot as u16).to_be_bytes());
+                    out.extend_from_slice(&(slot as u16).to_be_bytes());
                 } else {
                     out.push(slot as u8);
                 }
                 summary.encode_contacts(&mut out);
             }
         }
+        cuts[3] = out.len();
         for ledger in &self.ledger {
             ledger.encode(&mut out);
         }
         for ledger in &contacts.extra_ledgers {
             ledger.encode(&mut out);
         }
+        if !contacts.directory.relationships.is_empty() {
+            cuts[3] = out.len();
+        }
         if let Some(upgrade) = &contacts.attachment_upgrade {
-            out.extend(upgrade.source_generation.to_be_bytes());
-            out.extend(upgrade.source_digest);
-            out.extend(upgrade.token);
+            out.extend_from_slice(&upgrade.source_generation.to_be_bytes());
+            out.extend_from_slice(&upgrade.source_digest);
+            out.extend_from_slice(&upgrade.token);
         }
         if let Some(upgrade) = &contacts.group_upgrade {
-            out.extend(upgrade.source_generation.to_be_bytes());
-            out.extend(upgrade.source_digest);
-            out.extend(upgrade.token);
+            out.extend_from_slice(&upgrade.source_generation.to_be_bytes());
+            out.extend_from_slice(&upgrade.source_digest);
+            out.extend_from_slice(&upgrade.token);
         }
         if let Some(upgrade) = &contacts.group_file_upgrade {
-            out.extend(upgrade.source_generation.to_be_bytes());
-            out.extend(upgrade.source_digest);
-            out.extend(upgrade.token);
+            out.extend_from_slice(&upgrade.source_generation.to_be_bytes());
+            out.extend_from_slice(&upgrade.source_digest);
+            out.extend_from_slice(&upgrade.token);
         }
         if let Some(upgrade) = &contacts.channel_upgrade {
-            out.extend(upgrade.source_generation.to_be_bytes());
-            out.extend(upgrade.source_digest);
-            out.extend(upgrade.token);
+            out.extend_from_slice(&upgrade.source_generation.to_be_bytes());
+            out.extend_from_slice(&upgrade.source_digest);
+            out.extend_from_slice(&upgrade.token);
         }
         if let Some(upgrade) = &contacts.revision_upgrade {
-            out.extend(upgrade.source_generation.to_be_bytes());
-            out.extend(upgrade.source_digest);
-            out.extend(upgrade.token);
+            out.extend_from_slice(&upgrade.source_generation.to_be_bytes());
+            out.extend_from_slice(&upgrade.source_digest);
+            out.extend_from_slice(&upgrade.token);
         }
         if let Some(upgrade) = &contacts.scoped_upgrade {
-            out.extend(upgrade.source_generation.to_be_bytes());
-            out.extend(upgrade.source_digest);
-            out.extend(upgrade.token);
+            out.extend_from_slice(&upgrade.source_generation.to_be_bytes());
+            out.extend_from_slice(&upgrade.source_digest);
+            out.extend_from_slice(&upgrade.token);
         }
+        cuts[4] = out.len();
         if let Some(scoped) = &contacts.scoped {
             scoped.encode(&mut out);
         }
+        cuts[5] = out.len();
         if let Some(upgrade) = &contacts.reading_upgrade {
-            out.extend(upgrade.source_generation.to_be_bytes());
-            out.extend(upgrade.source_digest);
-            out.extend(upgrade.token);
+            out.extend_from_slice(&upgrade.source_generation.to_be_bytes());
+            out.extend_from_slice(&upgrade.source_digest);
+            out.extend_from_slice(&upgrade.token);
         }
         if let Some(upgrade) = &contacts.replies_upgrade {
-            out.extend(upgrade.source_generation.to_be_bytes());
-            out.extend(upgrade.source_digest);
-            out.extend(upgrade.token);
+            out.extend_from_slice(&upgrade.source_generation.to_be_bytes());
+            out.extend_from_slice(&upgrade.source_digest);
+            out.extend_from_slice(&upgrade.token);
         }
         if let Some(upgrade) = &contacts.reactions_upgrade {
-            out.extend(upgrade.source_generation.to_be_bytes());
-            out.extend(upgrade.source_digest);
-            out.extend(upgrade.token);
+            out.extend_from_slice(&upgrade.source_generation.to_be_bytes());
+            out.extend_from_slice(&upgrade.source_digest);
+            out.extend_from_slice(&upgrade.token);
         }
         if let Some(upgrade) = &contacts.forwarding_upgrade {
-            out.extend(upgrade.source_generation.to_be_bytes());
-            out.extend(upgrade.source_digest);
-            out.extend(upgrade.token);
+            out.extend_from_slice(&upgrade.source_generation.to_be_bytes());
+            out.extend_from_slice(&upgrade.source_digest);
+            out.extend_from_slice(&upgrade.token);
         }
         if let Some(upgrade) = &contacts.notifications_upgrade {
-            out.extend(upgrade.source_generation.to_be_bytes());
-            out.extend(upgrade.source_digest);
-            out.extend(upgrade.token);
+            out.extend_from_slice(&upgrade.source_generation.to_be_bytes());
+            out.extend_from_slice(&upgrade.source_digest);
+            out.extend_from_slice(&upgrade.token);
         }
         if let Some(recovery) = &contacts.recovery {
             recovery.encode(&mut out);
@@ -667,6 +688,10 @@ impl Root {
         Ok(result)
     }
     pub(super) fn check_contacts(&self) -> Result<()> {
+        self.checked_sections(&mut [0; 6]).map(|_| ())
+    }
+
+    pub(super) fn checked_sections(&self, cuts: &mut [usize; 6]) -> Result<Zeroizing<Vec<u8>>> {
         let extension = self
             .contacts
             .as_ref()
@@ -1002,11 +1027,11 @@ impl Root {
             return Err(Error::Quota);
         }
         // This is a fixed-format upper bound, not an enlarged legacy anchor cap.
-        if self.encode_contacts().len() > 16 * 1024 || self.encode_contacts().len() + 73 > 32 * 1024
-        {
+        let bytes = self.encode_sections(cuts);
+        if bytes.len() > 16 * 1024 {
             return Err(Error::Bound("contacts anchor cap"));
         }
-        Ok(())
+        Ok(bytes)
     }
 }
 impl Crypto {

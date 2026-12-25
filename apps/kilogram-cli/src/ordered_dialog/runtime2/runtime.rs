@@ -91,7 +91,16 @@ impl Handle2 {
         permit.send(Box::new(move |owner| {
             timing::record(timing::Metric::MailboxQueue, queued);
             let _timing = timing::span(timing::Metric::OwnerJob);
-            let _ = tx.send(f(owner));
+            let generation = owner.repository.generation();
+            let result = f(owner);
+            if tx.send(result).is_ok()
+                && matches!(owner.scoped_text_turn, Some(ScopedTextTurn::Send(_)))
+                && owner.repository.generation() != generation
+            {
+                // A durable enqueue wakes the caller. Give it a scheduling
+                // opportunity before this thread starts the native send turn.
+                std::thread::yield_now();
+            }
         }));
         rx.await.context("owner response cancelled")?
     }

@@ -346,16 +346,16 @@ impl Ledger {
     }
     pub fn encode(&self, out: &mut Vec<u8>) {
         for n in [self.quota, self.repair_free, self.outstanding, self.pending] {
-            out.extend(n.to_be_bytes());
+            out.extend_from_slice(&n.to_be_bytes());
         }
         out.push(u8::from(self.head.is_some()));
-        out.extend(self.head.unwrap_or(0).to_be_bytes());
+        out.extend_from_slice(&self.head.unwrap_or(0).to_be_bytes());
         out.push(u8::from(self.grant.is_some()));
         if let Some(g) = &self.grant {
-            out.extend(g.id);
-            out.extend(g.start.to_be_bytes());
-            out.extend(g.end.to_be_bytes());
-            out.extend(g.available);
+            out.extend_from_slice(&g.id);
+            out.extend_from_slice(&g.start.to_be_bytes());
+            out.extend_from_slice(&g.end.to_be_bytes());
+            out.extend_from_slice(&g.available);
         }
     }
     pub fn decode(r: &mut Reader<'_>) -> Result<Self> {

@@ -240,6 +240,24 @@ fn scoped_pair_prepare_commits_once_and_reopens_exact_original() -> Result<()> {
     ] {
         let layout = layout(&repository)?;
         let token = [marker; 32];
+        if marker == 16 {
+            // The first split must be atomic, including table creation.
+            let update = operation(groups::GroupsUpgrade {
+                source_generation: layout.generation,
+                source_digest: layout.digest,
+                token,
+            });
+            assert!(matches!(
+                repository.account_commit(layout.generation, token, update,
+                    &mut || Err(Error::PolicyRejected("withheld directory install"))),
+                Err(Error::PolicyRejected("withheld directory install"))
+            ));
+            drop(repository);
+            repository = RuntimeRepository::open(StateDirectoryLock::acquire(&data)?, owner, config)?;
+            assert_eq!(repository.generation(), layout.generation);
+            let tx = repository.store.vault.database.begin_read().map_err(db)?;
+            assert!(super::super::root_parts::load(&tx)?.is_none());
+        }
         repository.account_commit(
             layout.generation,
             token,
@@ -335,6 +353,12 @@ fn scoped_pair_prepare_commits_once_and_reopens_exact_original() -> Result<()> {
             assert!(repository.ready_snapshot(c).is_err());
         }
     }
+    super::super::root_parts::exercise_directory(&repository.store)?;
+    let directory = |r: &RuntimeRepository| -> Result<Vec<u8>> {
+        let tx = r.store.vault.database.begin_read().map_err(db)?;
+        super::super::root_parts::load(&tx)?.ok_or(Error::OwnerMismatch)
+    };
+    let saved_directory = directory(&repository)?;
     let wall = snapshot.profile.wall_high_water + 1;
     let block = |context, fence| runtime2::RuntimeOperation::Block {
         context, fence, reason: "clock fixture".into(), evidence: vec![vec![42]],
@@ -342,10 +366,12 @@ fn scoped_pair_prepare_commits_once_and_reopens_exact_original() -> Result<()> {
     repository.commit(snapshot.root_generation, [83; 32], block(c, snapshot.fence(wall)), &mut || Ok(()))?;
     assert!(repository.store.published_anchor.as_ref().is_some_and(|a| a.snapshot.is_none()));
     assert_eq!(stored(&repository)?, original);
+    assert_eq!(directory(&repository)?, saved_directory);
     assert_eq!(repository.clock_high_water()?, wall);
     drop(repository);
     let mut repository =
         RuntimeRepository::open(StateDirectoryLock::acquire(&data)?, owner, config)?;
+    assert_eq!(directory(&repository)?, saved_directory);
     let contexts = repository.registered_context_slots()?;
     assert_eq!(contexts.len(), 2);
     for (wire, c) in contexts.into_iter().enumerate() {
