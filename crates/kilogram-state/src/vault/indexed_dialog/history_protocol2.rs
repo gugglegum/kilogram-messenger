@@ -211,6 +211,9 @@ impl StoredBinding {
             slots: binding.author_slots,
         }
     }
+    fn matches_scope(&self, s: &HistoryScope) -> bool {
+        s.context == self.c && s.dialog == self.d && s.epoch == self.e && s.session_id == self.sid
+    }
     fn init(&self) -> HistoryInit {
         HistoryInit {
             scope: HistoryScope {
@@ -584,6 +587,16 @@ impl<
         n: u64,
     ) -> Result<(EventFields, Vec<u8>)> {
         let position = self.runtime_position(c, role, n)?;
+        self.runtime_event_at_ordinal(c, role, position, n)
+    }
+
+    pub(in crate::vault::indexed_dialog) fn runtime_event_at_ordinal(
+        &mut self,
+        c: u8,
+        role: u8,
+        position: u64,
+        n: u64,
+    ) -> Result<(EventFields, Vec<u8>)> {
         let (source, raw) = self.runtime_event_at_position(c, role, position)?;
         if source.n != n {
             return Err(Error::Integrity("runtime source wire ordinal"));
@@ -979,7 +992,7 @@ impl<
         Ok(HistoryAuth { id, bytes })
     }
     fn check_scope(&self, e: &EventFields, b: &StoredBinding, p: &FreshFields) -> Result<()> {
-        if e.scope != b.init().scope || e.q != p.q {
+        if !b.matches_scope(&e.scope) || e.q != p.q {
             return Err(Error::Conflict);
         }
         if e.n == 0 {
@@ -1007,22 +1020,20 @@ impl<
             || r.n != e.n
             || r.event != e.id
             || r.cert != p.certs[usize::from(1 - e.role)]
-            || r.scope != b.init().scope
+            || !b.matches_scope(&r.scope)
         {
             return Err(Error::Conflict);
         }
         self.resolve_auth(c, r.auth, r.cert, map, &BTreeMap::new())
     }
-    pub(crate) fn history2_source_check(
+    pub(in crate::vault::indexed_dialog) fn history2_source_check(
         &mut self,
         c: u8,
         id: Id,
         binding: &Binding,
         raw: &[u8],
     ) -> Result<()> {
-        if !self.history2_bound_view(c)? {
-            return Ok(());
-        }
+        // projection_for already established the protocol-2 view.
         let e = self.parsed_events.parse(raw)?;
         let (mut b, mut p) = self.proto_required(c)?;
         let boundary = self.scoped_history_boundary(c, e.scope.epoch)?;
@@ -1047,7 +1058,11 @@ impl<
             &[&[2], core_span(raw, e.core_offset, e.core_len)?],
         );
         expected.source_hash = hash_parts(b"kg:history2:source\0", &[&[2], raw]);
-        if e.id != id || expected.encode()? != binding.encode()? {
+        // Every encoded field participates in Eq. Check the same bounds
+        // without serializing both structures on every tail and parent read.
+        expected.check()?;
+        binding.check()?;
+        if e.id != id || &expected != binding {
             return Err(Error::Integrity(
                 "protocol2 source/projection correspondence",
             ));
@@ -1093,7 +1108,7 @@ impl<
         view: Id,
         parents: Vec<HistoryParent>,
     ) -> Result<Binding> {
-        if parents.iter().map(|p| p.event).collect::<Vec<_>>() != e.parents {
+        if !parents.iter().map(|p| p.event).eq(e.parents.iter().copied()) {
             return Err(Error::Integrity("source parents"));
         }
         Ok(Binding {

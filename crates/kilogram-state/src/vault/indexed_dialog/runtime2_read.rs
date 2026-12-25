@@ -397,7 +397,7 @@ impl<
         if self.get_metadata(history::lane(c, role, position)?)?.is_none() {
             return Ok(None);
         }
-        let (e, raw) = self.runtime_event(c, role, n)?;
+        let (e, raw) = self.runtime_event_at_ordinal(c, role, position, n)?;
         Ok(Some(RuntimeSource {
             id: e.id,
             role,

@@ -21,6 +21,98 @@ pub(super) fn packed(raw: &[u8]) -> bool {
     raw.first() == Some(&TAG)
 }
 
+// A zero node length was invalid in a page. Use it inside the encrypted
+// payload for a branch with two single-owner summaries. The hash input
+// remains the full canonical Node encoding. No narrowing on overflow.
+const SHORT_BRANCH: u16 = 0;
+
+fn small_share(s: &Summary) -> Option<(u8, [u32; 3])> {
+    let owner = s.used.iter().position(|&n| n != 0)?;
+    let fields = [
+        s.count.try_into().ok()?,
+        s.used[owner].try_into().ok()?,
+        s.reserved[owner].try_into().ok()?,
+    ];
+    if s.used[owner + 1..].iter().any(|&v| v != 0)
+        || s.reserved[..owner]
+            .iter()
+            .chain(&s.reserved[owner + 1..])
+            .any(|&v| v != 0)
+    {
+        return None;
+    }
+    Some((owner.try_into().ok()?, fields))
+}
+
+fn pack_branch(node: &Node, bytes: &mut Vec<u8>) -> bool {
+    let Body::Branch { left, right } = &node.body else {
+        return false;
+    };
+    let (Some(a), Some(b)) = (small_share(left), small_share(right)) else {
+        return false;
+    };
+    // Branches always have 0..=255 significant prefix bits.
+    let Ok(bits) = u8::try_from(node.bits) else {
+        return false;
+    };
+    bytes.extend_from_slice(&SHORT_BRANCH.to_be_bytes());
+    bytes.push(bits);
+    bytes.extend_from_slice(&node.prefix[..usize::from(node.bits).div_ceil(8)]);
+    for (child, (owner, fields)) in [(left, a), (right, b)] {
+        bytes.extend_from_slice(&child.digest);
+        bytes.push(owner);
+        for value in fields {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+    true
+}
+
+fn expand_branch(input: &mut Reader<'_>) -> Result<Node> {
+    fn number(input: &mut Reader<'_>) -> Result<u64> {
+        Ok(u32::from_be_bytes(
+            input
+                .take(4)?
+                .try_into()
+                .map_err(|_| Error::Integrity("short branch number"))?,
+        ) as u64)
+    }
+    fn side(input: &mut Reader<'_>) -> Result<Summary> {
+        let digest = input.id()?;
+        let owner = usize::from(input.byte()?);
+        let count = number(input)?;
+        let mut s = Summary {
+            digest,
+            count,
+            ..Summary::default()
+        };
+        if owner >= s.used.len() || count == 0 {
+            return Err(Error::Integrity("short branch owner/count"));
+        }
+        s.used[owner] = number(input)?;
+        s.reserved[owner] = number(input)?;
+        if s.used[owner] == 0 {
+            return Err(Error::Integrity("short branch empty share"));
+        }
+        Ok(s)
+    }
+    let bits = u16::from(input.byte()?);
+    let len = usize::from(bits).div_ceil(8);
+    let mut key = [0; 32];
+    key[..len].copy_from_slice(input.take(len)?);
+    if prefix(key, bits) != key {
+        return Err(Error::Integrity("short branch prefix"));
+    }
+    Ok(Node {
+        bits,
+        prefix: key,
+        body: Body::Branch {
+            left: side(input)?,
+            right: side(input)?,
+        },
+    })
+}
+
 impl Page {
     fn insert(&mut self, address: Id, entry: (Node, Summary)) -> Result<()> {
         if self.entries.len() >= MEMBERS || self.entries.insert(address, entry).is_some() {
@@ -33,6 +125,10 @@ impl Page {
         let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(CAP));
         bytes.push(self.entries.len() as u8);
         for (address, (node, _)) in &self.entries {
+            bytes.extend_from_slice(address);
+            if pack_branch(node, &mut bytes) {
+                continue;
+            }
             // seal_changes already verified this exact canonical preimage.
             // Retained siblings and rebound nodes have no staged encoding.
             let fallback;
@@ -43,7 +139,6 @@ impl Page {
                     fallback.as_slice()
                 }
             };
-            bytes.extend_from_slice(address);
             bytes.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
             bytes.extend_from_slice(encoded);
         }
@@ -65,7 +160,8 @@ impl Page {
         };
         for _ in 0..count {
             let address = input.id()?;
-            let len = usize::from(input.u16()?);
+            let size = input.u16()?;
+            let len = usize::from(size);
             if len + 41 > cap
                 || page
                     .entries
@@ -74,7 +170,16 @@ impl Page {
             {
                 return Err(Error::Integrity("node page order/length"));
             }
-            let raw = input.take(len)?;
+            let expanded;
+            let raw = if size == SHORT_BRANCH {
+                expanded = expand_branch(&mut input)?.encode();
+                if expanded.len() + 41 > cap {
+                    return Err(Error::Integrity("expanded branch bound"));
+                }
+                expanded.as_slice()
+            } else {
+                input.take(len)?
+            };
             let node = Node::decode(raw)?;
             if node.encode() != raw || (raw[34] >= 2 && crypto.contacts.is_none()) {
                 return Err(Error::Integrity("node page encoding"));
@@ -268,4 +373,74 @@ pub(super) fn stage_member(
     }
     page.insert(address, (node.clone(), summary))?;
     Ok(true)
+}
+
+
+#[test]
+fn short_branch_round_trip_and_bounds() -> Result<()> {
+    let mut left = Summary {
+        digest: [3; 32],
+        count: 1,
+        ..Summary::default()
+    };
+    left.used[0] = u64::from(u32::MAX);
+    left.reserved[0] = 1234;
+    let last = left.used.len() - 1;
+    let mut right = Summary {
+        digest: [4; 32],
+        count: 17,
+        ..Summary::default()
+    };
+    right.used[last] = 77;
+    right.reserved[last] = u64::from(u32::MAX);
+    for bits in 0..=255 {
+        let node = Node {
+            bits,
+            prefix: prefix([0xfe; 32], bits),
+            body: Body::Branch { left, right },
+        };
+        let mut bytes = vec![];
+        assert!(pack_branch(&node, &mut bytes));
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.u16()?, SHORT_BRANCH);
+        let expanded = expand_branch(&mut r)?;
+        r.end()?;
+        assert!(node == expanded);
+        assert_eq!(node.encode(), expanded.encode());
+        assert!(bytes.len() < node.encode().len());
+        if bits == 1 {
+            for cut in 2..bytes.len() {
+                assert!(expand_branch(&mut Reader::new(&bytes[2..cut])).is_err());
+            }
+            // One prefix byte, then digest/owner/count/used/reserved.
+            let payload = &bytes[2..];
+            for (at, count, value) in [(1, 1, 1), (34, 1, 255), (35, 4, 0), (39, 4, 0)] {
+                let mut bad = payload.to_vec();
+                bad[at..at + count].fill(value);
+                assert!(expand_branch(&mut Reader::new(&bad)).is_err());
+            }
+        }
+    }
+    for i in 0..5 {
+        let mut changed = left;
+        match i {
+            0 => changed.used[1] = 1,
+            1 => changed.reserved[1] = 1,
+            2 => changed.count = 1 << 32,
+            3 => changed.used[0] += 1,
+            _ => changed.reserved[0] = 1 << 32,
+        }
+        let node = Node {
+            bits: 0,
+            prefix: [0; 32],
+            body: Body::Branch {
+                left: changed,
+                right,
+            },
+        };
+        let mut bytes = vec![];
+        assert!(!pack_branch(&node, &mut bytes) && bytes.is_empty());
+        assert!(Node::decode(&node.encode())? == node);
+    }
+    Ok(())
 }

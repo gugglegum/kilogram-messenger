@@ -322,8 +322,45 @@ impl ParsedReceipt2 {
     }
     pub fn sign(fields: ReceiptFields2, signer: &DeviceIdentity) -> Result<Self> {
         let sig = signer.sign(&signing_bytes(RECEIPT_SIGN, &fields.value(), MAX_RECEIPT)?);
-        Self::parse(&encode(&a([fields.value(), b(sig)]), MAX_RECEIPT)?)
+        let parsed = Self::parse(&encode(&a([fields.value(), b(sig)]), MAX_RECEIPT)?)?;
+        require(parsed.fields == fields && parsed.sig == sig, "receipt signing round trip")?;
+        Ok(parsed)
     }
+
+    /// The signer is a local capability. Construct the exact receipt here,
+    /// without accepting either caller-supplied bytes or a verification flag.
+    /// The opposite side must still verify the signature over the wire.
+    pub fn sign_for_event(
+        event: &VerifiedEvent2,
+        selection: &StaticSelection2,
+        receiver: &RootVerifiedCredential,
+        signer: &DeviceIdentity,
+    ) -> Result<Self> {
+        let current = MixedEvent::Current(VerifiedEvent2(event.event().clone()));
+        let source = receipt_source(&current, selection)?;
+        require(
+            signer.device_id() == receiver.cert.device_id()
+                && receiver.cert_ref() == selection.proof.certs()[usize::from(1 - source.role)],
+            "local receipt signer",
+        )?;
+        Self::sign(
+            ReceiptFields2 {
+                c: selection.c,
+                d: selection.d,
+                e: selection.e,
+                sid: source.sid.to_owned(),
+                q: selection.proof.q(),
+                format: source.format,
+                lane: source.role,
+                n: source.n,
+                event: source.id,
+                receiver_cert: receiver.cert_ref(),
+                receiver_auth: receiver.reference(),
+            },
+            signer,
+        )
+    }
+
     pub fn fields(&self) -> &ReceiptFields2 {
         &self.fields
     }

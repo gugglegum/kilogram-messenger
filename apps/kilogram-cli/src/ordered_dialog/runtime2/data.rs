@@ -1030,23 +1030,18 @@ impl Owner2 {
                         return Err(error);
                     }
                 };
-                let receipt = wire::ParsedReceipt2::sign(
-                    wire::ReceiptFields2 {
-                        c: s.head.context,
-                        d: selected.d(),
-                        e: selected.e(),
-                        sid: selected.sid().context("SID")?.to_owned(),
-                        q: selected.proof().q(),
-                        format: 2,
-                        lane: event.core().role,
-                        n,
-                        event: event.id(),
-                        receiver_cert: own.cert_ref(),
-                        receiver_auth: own.reference(),
-                    },
+                #[cfg(all(test, feature = "verification-scoped-fixture"))]
+                db::direct_probe::mark("receipt_start");
+                ensure!(s.head.context == selected.c() && event.core().n == n,
+                    "receipt runtime scope/ordinal");
+                let receipt = wire::ParsedReceipt2::sign_for_event(
+                    &verified,
+                    selected,
+                    own,
                     self.context_device(c)?,
                 )?;
-                receipt.clone().verify(&verified, selected, own)?;
+                #[cfg(all(test, feature = "verification-scoped-fixture"))]
+                db::direct_probe::mark("receipt_checked");
                 let (text, attachment, revision, reply) = match body {
                     db::HistoryBody::Reaction(_) => (String::new(), None, None, None),
                     db::HistoryBody::Text(text) => (text, None, None, None),

@@ -733,8 +733,12 @@ impl<
         frontiers: [u64; 2],
         link_only: bool,
     ) -> Result<(Id, Binding, Option<HistoryBody>)> {
-        // A page never accumulates proof paths for all candidates in its output.
-        self.tree.clear_read_proofs();
+        // Pages discard paths between candidates. A single inline text
+        // checks overlapping tails and parents in one bounded Work. Keep
+        // their proofs there until a staged change replaces the node.
+        if !self.tree.pack_nodes {
+            self.tree.clear_read_proofs();
+        }
         if n >= frontiers[usize::from(role)] && n != 0 {
             return Err(Error::Integrity("history candidate frontier"));
         }

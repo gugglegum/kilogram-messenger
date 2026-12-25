@@ -54,6 +54,7 @@ pub(super) struct CommitTiming {
     slices: Vec<(&'static str, u128)>,
     pub io: IoTiming,
     pub seals: [usize; 5],
+    pub index: [u64; 8],
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -75,6 +76,7 @@ impl CommitTiming {
             slices: Vec::with_capacity(24),
             io: IoTiming::default(),
             seals: [0; 5],
+            index: [0; 8],
         }
     }
     pub fn mark(&mut self, phase: &'static str) {
@@ -130,6 +132,8 @@ pub fn finish() -> ([usize; 5], Option<std::time::Instant>) {
             .collect::<Vec<_>>()
             .join(" ");
         eprintln!("DIRECT_COMMIT_NS {phases} {:?}", timing.io);
+        let [reads, values_read, leaves, branches, page_bytes, prepare, single, publish] = timing.index;
+        eprintln!("DIRECT_INDEX reads={reads} values_read={values_read} leaves={leaves} branches={branches} page_bytes={page_bytes} prepare_ns={prepare} single_ns={single} publish_ns={publish}");
         let [values_sealed, transient, logical, node_seals, pages] = timing.seals;
         eprintln!("DIRECT_SEALS values={values_sealed} transient={transient} logical={logical} node_seals={node_seals} pages={pages} root=1 directory={}", usize::from(directory > 0));
         eprintln!(

@@ -233,6 +233,8 @@ pub(super) struct Tree<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>>
     pub(super) logical_plan: super::OverlaySize,
     pub snapshot_reads: Option<Box<super::runtime2::SnapshotReads>>,
     pub reads: u64,
+    #[cfg(feature = "verification-scoped-fixture")]
+    pub index_stats: [u64; 8],
     pub plan_bytes: super::OverlaySize,
 }
 impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
@@ -303,6 +305,8 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             logical_plan: Default::default(),
             snapshot_reads: None,
             reads: 0,
+            #[cfg(feature = "verification-scoped-fixture")]
+            index_stats: [0; 8],
             plan_bytes: super::OverlaySize::default(),
         }
     }
@@ -508,6 +512,11 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
     /// associated data and expected proof. This never publishes a pending root.
     pub fn seal_changes(&mut self) -> Result<()> {
         let cap = self.node_cap();
+        #[cfg(feature = "verification-scoped-fixture")]
+        let start = {
+            self.index_stats = [0; 8];
+            std::time::Instant::now()
+        };
         self.logical_plan = self.plan_bytes;
         let mut plans = self.page_plan()?;
         self.page_peak = pages::scratch_bound(plans.len());
@@ -555,10 +564,27 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
                 continue;
             }
             let aad = self.crypto.aad(scope, b"node", *address)?;
+            #[cfg(feature = "verification-scoped-fixture")]
+            let seal = std::time::Instant::now();
             self.crypto.seal_node(&aad, encoded, raw)?;
+            #[cfg(feature = "verification-scoped-fixture")]
+            {
+                self.index_stats[6] += seal.elapsed().as_nanos() as u64;
+                self.index_stats[if matches!(node.body, Body::Leaf { .. }) { 2 } else { 3 }] += 1;
+            }
             self.crypto.checked_nodes.remember(address, &aad, raw, || (canonical, *summary, contacts));
         }
-        self.publish_pages(plans)
+        #[cfg(feature = "verification-scoped-fixture")]
+        let publish = std::time::Instant::now();
+        self.publish_pages(plans)?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        {
+            self.index_stats[7] = publish.elapsed().as_nanos() as u64;
+            self.index_stats[5] = (publish - start).as_nanos() as u64 - self.index_stats[6];
+            self.index_stats[4] = self.changed.values().flatten().filter(|v| pages::packed(v))
+                .map(|v| v.len() as u64).sum();
+        }
+        Ok(())
     }
     #[cfg(feature = "verification-scoped-fixture")]
     pub(super) fn logical_nodes(&self) -> usize {

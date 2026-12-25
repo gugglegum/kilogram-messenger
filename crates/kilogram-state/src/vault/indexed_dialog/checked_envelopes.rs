@@ -34,7 +34,8 @@ struct Entry<T> {
 }
 
 pub(super) struct Checked<T, const N: usize, const MAX: usize, const WAYS: usize = 8> {
-    slots: Mutex<Vec<Vec<Entry<T>>>>,
+    // Rotate pointers on a hit, not the contents of up to 112 entries.
+    slots: Mutex<Vec<Vec<Box<Entry<T>>>>>,
 }
 
 impl<T, const N: usize, const MAX: usize, const WAYS: usize> Default for Checked<T, N, MAX, WAYS> {
@@ -80,12 +81,12 @@ impl<T: Clone, const N: usize, const MAX: usize, const WAYS: usize> Checked<T, N
             } else if set.len() == WAYS {
                 set.pop();
             }
-            set.insert(0, Entry {
+            set.insert(0, Box::new(Entry {
                 address: *address,
                 aad: aad.into(),
                 raw: raw.into(),
                 checked: checked(),
-            });
+            }));
         }
     }
 }

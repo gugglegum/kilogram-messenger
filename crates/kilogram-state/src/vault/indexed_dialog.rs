@@ -1452,6 +1452,9 @@ impl IndexedDialogVault {
         #[cfg(feature = "verification-scoped-fixture")]
         {
             timing.mark("tree");
+            timing.index = w.tree.index_stats;
+            timing.index[0] = w.tree.reads;
+            timing.index[1] = w.values_read;
             timing.seals = [w.seals[0], w.seals[1], w.tree.logical_nodes(),
                 w.tree.changed.values().flatten().count(),
                 w.tree.changed.values().flatten().filter(|v| v.first() == Some(&6)).count()];

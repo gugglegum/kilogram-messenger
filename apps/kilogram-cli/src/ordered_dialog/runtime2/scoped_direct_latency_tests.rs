@@ -24,11 +24,15 @@ async fn series(actors: &Accounts) -> Result<()> {
     }
     let links = [bound(&handles[0], c).await?, bound(&handles[1], c).await?];
     ensure!(links[0].0 != links[1].0 && links[0].1 == links[1].1);
-    for seq in 0..8u8 {
+    // A separate history-depth probe. Keep the original alternating
+    // series and its pauses unchanged. Both end on exact ACK checkpoints.
+    let depth = std::env::var_os("KILOGRAM_TEST_DIRECT_DEPTH").is_some();
+    let next = if depth { [41u64, 1] } else { [5, 5] };
+    for seq in 0..if depth { 40u8 } else { 8 } {
         if seq > 0 {
-            tokio::time::sleep(Duration::from_millis(750)).await;
+            tokio::time::sleep(Duration::from_millis(if depth { 300 } else { 750 })).await;
         }
-        let role = seq % 2;
+        let role = if depth { 0 } else { seq % 2 };
         let n = usize::from(links[0].0 != role);
         let sender = &handles[n];
         let request = [120 + seq; 16];
@@ -121,19 +125,19 @@ async fn series(actors: &Accounts) -> Result<()> {
         on_commit(h, 30, async || {
             h.call(move |o| {
                 let head = o.snapshot(c)?.head;
-                if head.ack_next != 5 {
+                let peer = usize::from(1 - head.role);
+                if head.ack_next != next[peer] {
                     return Ok(false);
                 }
                 let tips = o.repository.frontiers(c)?;
-                let peer = usize::from(1 - head.role);
-                ensure!(head.peer_source_next == 5 && tips.next[peer] == 5);
+                ensure!(head.peer_source_next == next[peer] && tips.next == next);
                 ensure!(head.peer_source_last == tips.tails[peer]);
                 Ok(true)
             }).await
         }).await?;
         ensure!(bound(h, c).await? == links[index]);
     }
-    eprintln!("DIRECT_CURSOR durable=5,5 retained_bindings=true");
+    eprintln!("DIRECT_CURSOR durable={},{} retained_bindings=true", next[0], next[1]);
     // Outside all timed intervals. A reusable static proof is not a
     // grant for another directory entry, changed control, or expired consent.
     for h in handles {
@@ -220,6 +224,26 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
             == (initial.peer_source_next, initial.peer_source_last));
         let (id, reply) = o.ingest_push(c, first.clone(), &Default::default())?;
         let (ack, unsent) = reply.context("missing correlated receipt")?;
+        // Strict independent check on the bytes actually committed. A
+        // different signer cannot claim to be this source's receiver.
+        let (snapshot, current) = o.require(c, true)?;
+        let selection = o.selected(&snapshot)?;
+        let author = &current.peers[usize::from(role)];
+        let receiver = &current.peers[usize::from(1 - role)];
+        let verified = event.clone().verify(&selection, author)?;
+        let raw = o.repository.receipt(c, role, n)?.context("durable receipt")?;
+        let parsed = wire::ParsedReceipt2::parse(&raw)?;
+        parsed.clone().verify(&verified, &selection, receiver)?;
+        let signer = o.context_device(c)?;
+        let expected = wire::ParsedReceipt2::sign(parsed.fields().clone(), signer)?;
+        ensure!(expected.raw() == raw);
+        let sign = wire::ParsedReceipt2::sign_for_event;
+        ensure!(sign(&verified, &selection, receiver, &DeviceIdentity::generate()?).is_err());
+        ensure!(sign(&verified, &selection, author, signer).is_err());
+        let mut altered = raw;
+        *altered.last_mut().context("missing receipt signature")? ^= 1;
+        ensure!(wire::ParsedReceipt2::parse(&altered)?.verify(&verified, &selection, receiver).is_err());
+        eprintln!("DIRECT_LOCAL_RECEIPT strict=true exact=true other_key=refused wrong_role=refused altered=refused");
         let check = crate::ordered_dialog::runtime2::runtime::check_push_ack;
         check(&ack, &[id], n + 1)?;
         ensure!(check(&ack, &[[0; 32]], n + 1).is_err());
