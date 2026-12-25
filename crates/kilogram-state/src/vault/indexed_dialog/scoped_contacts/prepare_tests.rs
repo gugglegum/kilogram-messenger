@@ -1,4 +1,6 @@
 use super::*;
+use super::super::{db, VALUES};
+use redb::ReadableDatabase;
 use crate::StateDirectoryLock;
 use crate::vault::indexed_dialog::{
     AccountCreationClaim, AccountOperation, AttachmentUpgrade, Config, ExpectedOwner,
@@ -304,6 +306,43 @@ fn scoped_pair_prepare_commits_once_and_reopens_exact_original() -> Result<()> {
         &mut || Ok(()),
     )?;
     assert!(repository.relationship_ready(first.tag())?);
+    let c = first.tag();
+    let snapshot = repository.ready_snapshot(c)?.ok_or(Error::OwnerMismatch)?;
+    assert!(repository.store.published_anchor.as_ref().and_then(|a| a.snapshot.as_ref()).is_some());
+    assert_eq!(repository.snapshot(c)?.context_ordinal, c);
+    let key = profile_key(first)?;
+    let address = repository.store.crypto.address(key.slot()? as u16, b"value", &key.bytes)?;
+    let stored = |r: &RuntimeRepository| -> Result<Vec<u8>> {
+        let tx = r.store.vault.database.begin_read().map_err(db)?;
+        let values = tx.open_table(VALUES).map_err(db)?;
+        let row = values.get(address.as_slice()).map_err(db)?.ok_or(Error::OwnerMismatch)?;
+        Ok(row.value().to_vec())
+    };
+    let original = stored(&repository)?;
+    // Out-of-band damage must be noticed even on a hit with identical generation.
+    for corrupt in [true, false] {
+        let mut bytes = original.clone();
+        if corrupt {
+            bytes[0] ^= 1;
+        }
+        let tx = repository.store.vault.database.begin_write().map_err(db)?;
+        {
+            let mut values = tx.open_table(VALUES).map_err(db)?;
+            values.insert(address.as_slice(), bytes.as_slice()).map_err(db)?;
+        }
+        tx.commit().map_err(db)?;
+        if corrupt {
+            assert!(repository.ready_snapshot(c).is_err());
+        }
+    }
+    let wall = snapshot.profile.wall_high_water + 1;
+    let block = |context, fence| runtime2::RuntimeOperation::Block {
+        context, fence, reason: "clock fixture".into(), evidence: vec![vec![42]],
+    };
+    repository.commit(snapshot.root_generation, [83; 32], block(c, snapshot.fence(wall)), &mut || Ok(()))?;
+    assert!(repository.store.published_anchor.as_ref().is_some_and(|a| a.snapshot.is_none()));
+    assert_eq!(stored(&repository)?, original);
+    assert_eq!(repository.clock_high_water()?, wall);
     drop(repository);
     let mut repository =
         RuntimeRepository::open(StateDirectoryLock::acquire(&data)?, owner, config)?;
@@ -316,6 +355,13 @@ fn scoped_pair_prepare_commits_once_and_reopens_exact_original() -> Result<()> {
             c
         );
         let snapshot = repository.snapshot(c)?;
+        assert_eq!(snapshot.profile.wall_high_water, wall);
+        let generation = repository.generation();
+        assert!(matches!(
+            repository.commit(generation, [84; 32], block(c, snapshot.fence(wall - 1)), &mut || Ok(())),
+            Err(Error::PolicyRejected("clock rollback"))
+        ));
+        assert_eq!(repository.generation(), generation);
         assert_eq!(snapshot.profile.next_author_sequence, 0);
         assert_eq!(snapshot.spec.role, candidate.local_role);
         assert_eq!(

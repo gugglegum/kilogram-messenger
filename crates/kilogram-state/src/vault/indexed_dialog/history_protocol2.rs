@@ -1188,7 +1188,7 @@ impl<
                     (p.role, epoch.as_ref().map_or(Ok(p.n), |span| span.position(p.role, p.n))?)
                 } else {
                     let (p, _) = self
-                        .history_projection(c, *parent, &heads.view)?
+                        .projection_for(c, *parent, &heads.view, true)?
                         .ok_or(Error::Conflict)?;
                     if !is_user_event(p.kind) {
                         return Err(Error::Conflict);

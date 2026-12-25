@@ -95,7 +95,7 @@ impl Owner2 {
                 return Ok(true);
             }
         }
-        Ok(self.repository.history_point(c, id)?.is_some())
+        Ok(self.repository.history_has_parent(c, id)?)
     }
     fn record_trial(&mut self, event: &wire::ParsedEvent2, seen: SeenObservation) -> Result<()> {
         if let Some(view) = &mut self.trial_view {
@@ -239,7 +239,7 @@ impl Owner2 {
             let mut meta = expected.clone();
             meta.key = own.key.context("own key")?;
             ensure!(
-                self.seen(c, &meta)?
+                self.seen(c, s, &meta)?
                     == SeenObservation::Present(Seen {
                         generation: own.g,
                         first: own.first.context("own first")?
@@ -276,7 +276,7 @@ impl Owner2 {
             .verify(selected, credential)?
             .verify_inner(&plain)?;
         let meta = event.meta();
-        let seen = self.seen(c, &meta)?;
+        let seen = self.seen(c, s, &meta)?;
         private.guard_mut()?.apply(step, &meta, event.id(), seen)?;
         self.record_trial(&event, seen)?;
         Ok((
@@ -324,7 +324,7 @@ impl Owner2 {
                 return Ok(None);
             }
         }
-        let seen = self.seen(c, &meta)?;
+        let seen = self.seen(c, s, &meta)?;
         let step = private.guard()?.preflight_receive(
             &meta,
             seen,

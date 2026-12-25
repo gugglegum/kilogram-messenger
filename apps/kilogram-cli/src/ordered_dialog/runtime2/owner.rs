@@ -1319,6 +1319,7 @@ impl Owner2 {
     pub(super) fn seen(
         &mut self,
         c: u8,
+        snapshot: &db::RuntimeSnapshot,
         event: &kilogram_ratchet::ordered_v2::EventMeta,
     ) -> Result<kilogram_ratchet::ordered_v2::SeenObservation> {
         let _timing = timing::span(timing::Metric::Seen);
@@ -1329,7 +1330,11 @@ impl Owner2 {
                 return Ok(SeenObservation::Present(*seen));
             }
         }
-        if self.repository.snapshot(c)?.head.phase < 3 {
+        ensure!(
+            snapshot.context_ordinal == c && snapshot.root_generation == self.repository.generation(),
+            "stale trial snapshot"
+        );
+        if snapshot.head.phase < 3 {
             return Ok(SeenObservation::Absent);
         }
         Ok(self
@@ -1349,11 +1354,8 @@ impl Owner2 {
     ) -> Result<(db::RuntimeSnapshot, policy::Current2)> {
         let _timing = timing::span(timing::Metric::Require);
         let result = (|| {
-            ensure!(
-                self.repository.relationship_ready(c)?,
-                "RelationshipNotActive"
-            );
-            let s = self.snapshot(c)?;
+            ensure!(self.enabled.contains(&c), "context is paused");
+            let s = self.repository.ready_snapshot(c)?.context("RelationshipNotActive")?;
             let current = self.current(&s, now()?)?;
             if peer {
                 self.live_lease(c, &s)?;

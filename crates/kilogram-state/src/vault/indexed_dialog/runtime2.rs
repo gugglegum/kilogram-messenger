@@ -245,6 +245,7 @@ pub struct RuntimeOwnerMaterial {
     pub signing: Zeroizing<Id>,
     pub encryption: Zeroizing<Id>,
 }
+#[derive(Clone)]
 pub struct RuntimeSnapshot {
     /// Resolved from the authenticated account directory, never inferred from
     /// the pair-local two-party role/context arrays.
@@ -260,6 +261,61 @@ pub struct RuntimeSnapshot {
     pub head: RuntimeHead,
     pub selection: RuntimeSelection,
     pub pre_native: Option<Vec<u8>>,
+}
+
+// A single small view per open Vault. Capture only during a fresh read of
+// the scoped profile, never a writer overlay. Missing records are proved
+// by the same root and the exact path to the missing key. A partial set of
+// inputs can never be published, including when either bound is exceeded.
+#[derive(Default)]
+pub(super) struct SnapshotReads {
+    nodes: Vec<(Id, Box<[u8]>)>,
+    values: Vec<(Id, Box<[u8]>)>,
+    bytes: usize,
+}
+
+impl SnapshotReads {
+    fn fits(&mut self, len: usize) -> bool {
+        self.bytes = self.bytes.saturating_add(len);
+        self.bytes <= 128 * 1024 && self.nodes.len() + self.values.len() < 128
+    }
+
+    pub(super) fn node(&mut self, address: Id, raw: &[u8]) {
+        if self.fits(raw.len()) {
+            self.nodes.push((address, raw.into()));
+        }
+    }
+
+    pub(super) fn value(&mut self, address: Id, raw: &[u8]) {
+        if self.fits(raw.len()) {
+            self.values.push((address, raw.into()));
+        }
+    }
+
+    fn complete(&self, nodes: u64, values: u64) -> bool {
+        nodes > 0 && values > 0
+            && self.nodes.len() as u64 == nodes && self.values.len() as u64 == values
+    }
+
+    fn matches<T: ReadableTable<&'static [u8], &'static [u8]>>(
+        table: &T,
+        rows: &[(Id, Box<[u8]>)],
+    ) -> Result<bool> {
+        for (address, raw) in rows {
+            let Some(current) = table.get(address.as_slice()).map_err(db)? else {
+                return Ok(false);
+            };
+            if current.value() != raw.as_ref() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+pub(super) struct ProvedSnapshot {
+    reads: Box<SnapshotReads>,
+    snapshot: RuntimeSnapshot,
 }
 
 /// Closed inputs; no caller-supplied key list, retention refs or commit digest.
@@ -538,20 +594,92 @@ impl RuntimeRepository {
         })
     }
     pub fn snapshot(&mut self, c: u8) -> Result<RuntimeSnapshot> {
+        self.read_snapshot(c, false)?.ok_or(Error::OwnerMismatch)
+    }
+
+    /// Check readiness in the same read as the context. Policy, clock,
+    /// transport generation and lease checks remain live in the Owner.
+    pub fn ready_snapshot(&mut self, c: u8) -> Result<Option<RuntimeSnapshot>> {
+        if scoped_contacts::ScopedSlot::from_tag(c).is_none() {
+            if !self.relationship_ready(c)? {
+                return Ok(None);
+            }
+            return self.snapshot(c).map(Some);
+        }
+        self.read_snapshot(c, true)
+    }
+
+    fn read_snapshot(&mut self, c: u8, need_ready: bool) -> Result<Option<RuntimeSnapshot>> {
         self.store.root.context_id(c)?;
         if self.store.poisoned {
             return Err(Error::ReopenRequired);
         }
-        // Rebuild every snapshot against the current root. Only verified opens
-        // of byte-identical envelopes may be reused across transactions.
         let tx = self.store.vault.database.begin_read().map_err(db)?;
         let nodes = tx.open_table(NODES).map_err(db)?;
         let values = tx.open_table(VALUES).map_err(db)?;
+        if let Some(view) = self.proved_snapshot(c, &nodes, &values)? {
+            return Ok(Some(view));
+        }
         let mut w = Work::new(&nodes, &values, &self.store.crypto, self.store.root.clone());
         w.tree.enable_read_reuse();
-        self.snapshot_in(c, &mut w)
+        let scoped = scoped_contacts::ScopedSlot::from_tag(c).is_some();
+        let capture = scoped && self.store.published_anchor.is_some();
+        if capture {
+            w.tree.snapshot_reads = Some(Box::default());
+        }
+        let ready = (need_ready || capture) && w.scoped_ready(c)?;
+        if need_ready && !ready {
+            return Ok(None);
+        }
+        let snapshot = self.build_snapshot(c, &mut w)?;
+        if ready && snapshot.pre_native.is_none()
+            && !snapshot.scoped_authority_changed && !snapshot.scoped_advance_pending
+            && let Some(anchor) = &mut self.store.published_anchor
+            && let Some(reads) = w.tree.snapshot_reads.take()
+            && reads.complete(w.tree.reads, w.values_read)
+        {
+            anchor.snapshot = Some(Box::new(ProvedSnapshot { reads, snapshot: snapshot.clone() }));
+        }
+        Ok(Some(snapshot))
     }
+
+    fn proved_snapshot<
+        N: ReadableTable<&'static [u8], &'static [u8]>,
+        V: ReadableTable<&'static [u8], &'static [u8]>,
+    >(&self, c: u8, nodes: &N, values: &V) -> Result<Option<RuntimeSnapshot>> {
+        let Some(prior) = self.store.published_anchor.as_ref().and_then(|a| a.snapshot.as_ref()) else {
+            return Ok(None);
+        };
+        let s = &prior.snapshot;
+        if s.context_ordinal != c || s.root_generation != self.store.root.generation
+            || s.profile.incarnation != self.store.root.incarnation
+            || s.profile.claim != self.store.root.claim
+            || s.context_ref != self.store.root.contact_reference(c)?
+            || !SnapshotReads::matches(nodes, &prior.reads.nodes)?
+            || !SnapshotReads::matches(values, &prior.reads.values)?
+        {
+            return Ok(None);
+        }
+        #[cfg(feature = "verification-scoped-fixture")]
+        super::direct_probe::reused();
+        Ok(Some(s.clone()))
+    }
+
+    // Only read_work! on the current repository, before any mutation.
     fn snapshot_in<
+        N: ReadableTable<&'static [u8], &'static [u8]>,
+        V: ReadableTable<&'static [u8], &'static [u8]>,
+    >(&self, c: u8, w: &mut Work<'_, N, V>) -> Result<RuntimeSnapshot> {
+        if w.changed.is_empty() && w.tree.changed.is_empty()
+            && let Some(view) = self.proved_snapshot(c, w.tree.table, w.values)?
+        {
+            w.runtime_scope = Some(c);
+            return Ok(view);
+        }
+        self.build_snapshot(c, w)
+    }
+
+    fn build_snapshot<
         N: ReadableTable<&'static [u8], &'static [u8]>,
         V: ReadableTable<&'static [u8], &'static [u8]>,
     >(&self, c: u8, w: &mut Work<'_, N, V>) -> Result<RuntimeSnapshot> {
@@ -833,9 +961,9 @@ impl<
         retry: bool,
     ) -> Result<()> {
         self.set_runtime_scope(operation)?;
-        let profile = self.runtime_profile()?;
         match operation {
             RuntimeOperation::InstallContext { context, spec, .. } => {
+                let profile = self.runtime_profile()?;
                 self.root.context_id(*context)?;
                 if let Some(contacts) = &self.root.contacts {
                     let r = contacts
@@ -890,13 +1018,13 @@ impl<
     }
     pub(super) fn runtime_apply(&mut self, operation: RuntimeOperation) -> Result<()> {
         self.set_runtime_scope(&operation)?;
-        let mut profile = self.runtime_profile()?;
         match operation {
             RuntimeOperation::InstallContext {
                 context: c,
                 spec,
                 peer_revision,
             } => {
+                let mut profile = self.runtime_profile()?;
                 if self.get(key(c, b"spec")?)?.is_some() {
                     return Err(Error::Conflict);
                 }

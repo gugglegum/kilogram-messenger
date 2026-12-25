@@ -2,6 +2,23 @@ use super::tests::{TestResult, fixture, id};
 use super::*;
 
 #[test]
+fn encoded_plan_counts_both_sides_and_rejects_one_excess_byte() -> TestResult {
+    let mut size = 0;
+    plan_entry(&mut size, 1, &[1; 32], None, Some(&[1; 3]))?;
+    assert_eq!(size, 1 + 2 + 32 + 2 + 8 + 3);
+    let entry = 1 + 2 + 32 + 2 + 8 + 3 + 8 + 2;
+    size = MAX_PLAN - entry;
+    plan_entry(&mut size, 2, &[1; 32], Some(&[1; 3]), Some(&[2; 2]))?;
+    assert_eq!(size, MAX_PLAN);
+    size = MAX_PLAN - entry + 1;
+    assert!(matches!(
+        plan_entry(&mut size, 2, &[1; 32], Some(&[1; 3]), Some(&[2; 2])),
+        Err(Error::Bound("encoded old/new plan"))
+    ));
+    Ok(())
+}
+
+#[test]
 fn history_verified_cache_mutable_updates_negative_entries_and_stale_versions() -> TestResult {
     let (_dir, store) = fixture()?;
     let tx = store.vault.database.begin_read()?;

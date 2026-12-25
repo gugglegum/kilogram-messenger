@@ -595,6 +595,23 @@ impl<
         }))
     }
 
+    // Parent admission uses the same source, lane and causal checks as a
+    // rendered point. A verified text link does not require the text itself.
+    pub(super) fn history_has_parent(&mut self, c: u8, event: Id) -> Result<bool> {
+        let (_, heads) = self.history_view(c)?;
+        let Some((binding, _)) = self.projection_for(c, event, &heads.view, true)? else {
+            if self.hget(Key::hash(c, Namespace::Event, event)?)?.is_some() {
+                return Err(Error::Integrity("history orphan source"));
+            }
+            return Ok(false);
+        };
+        let (id, kind) = self.history_edge(c, binding.role, binding.ordinal, &heads)?;
+        if id != event || kind != binding.kind {
+            return Err(Error::Integrity("history point Lane mismatch"));
+        }
+        Ok(kilogram_protocol::ordered_dialog_v2::is_user_event(kind))
+    }
+
     pub(super) fn exact_history_point(
         &mut self, context: u8, event: Id,
     ) -> Result<Option<HistoryRow>> {

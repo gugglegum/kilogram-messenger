@@ -6,6 +6,8 @@ use std::sync::Mutex;
 struct Probe {
     seen: HashSet<[u8; 32]>,
     counts: [usize; 5],
+    reused: usize,
+    writes: Vec<[usize; 4]>,
     readable: Option<std::time::Instant>,
 }
 
@@ -31,6 +33,20 @@ pub(super) fn snapshot() {
     }
 }
 
+pub(super) fn reused() {
+    if let Some(p) = ACTIVE.lock().unwrap().as_mut() {
+        p.reused += 1;
+    }
+}
+
+pub(super) fn committed(sizes: [usize; 4]) {
+    if let Some(p) = ACTIVE.lock().unwrap().as_mut()
+        && p.writes.len() < 16
+    {
+        p.writes.push(sizes);
+    }
+}
+
 pub fn counts() -> [usize; 5] {
     ACTIVE.lock().unwrap().as_ref().unwrap().counts
 }
@@ -43,5 +59,9 @@ pub fn readable() {
 
 pub fn finish() -> ([usize; 5], Option<std::time::Instant>) {
     let p = ACTIVE.lock().unwrap().take().unwrap();
+    eprintln!("DIRECT_REUSED count={}", p.reused);
+    for [values, nodes, anchor, manifest] in p.writes {
+        eprintln!("DIRECT_WRITE values={values} nodes={nodes} anchor={anchor} manifest={manifest}");
+    }
     (p.counts, p.readable)
 }

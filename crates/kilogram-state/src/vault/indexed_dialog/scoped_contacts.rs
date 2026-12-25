@@ -960,6 +960,14 @@ where
     }
 
     pub(super) fn scoped_profile(&mut self, c: u8) -> Result<RuntimeProfile> {
+        // The account floor is durable in the same commit, across lanes
+        // and reopen. Never discard a higher legacy per-lane floor.
+        let mut profile = self.stored_scoped_profile(c)?;
+        profile.wall_high_water = profile.wall_high_water.max(self.account_profile()?.wall_high_water);
+        Ok(profile)
+    }
+
+    fn stored_scoped_profile(&mut self, c: u8) -> Result<RuntimeProfile> {
         let slot = ScopedSlot::from_tag(c).ok_or(Error::OwnerMismatch)?;
         let raw = self.get_metadata(profile_key(slot)?)?.ok_or(Error::OwnerMismatch)?;
         let profile: RuntimeProfile = runtime2::unpack(&raw, PROFILE_CAP)?;
@@ -1039,7 +1047,8 @@ where
 
     pub(super) fn save_scoped_profile(&mut self, c: u8, profile: &RuntimeProfile) -> Result<()> {
         let slot = ScopedSlot::from_tag(c).ok_or(Error::OwnerMismatch)?;
-        let previous = self.scoped_profile(c)?;
+        let previous = self.stored_scoped_profile(c)?;
+        let mut account = self.account_profile()?;
         if (
             previous.incarnation,
             previous.claim,
@@ -1056,12 +1065,15 @@ where
             || previous.enrollment.authority_revision != profile.enrollment.authority_revision
             || profile.policy_generation < previous.policy_generation
             || profile.next_author_sequence < previous.next_author_sequence
-            || profile.wall_high_water < previous.wall_high_water
+            || profile.wall_high_water < previous.wall_high_water.max(account.wall_high_water)
         {
             return Err(Error::Conflict);
         }
-        self.put_scoped_profile(slot, profile)?;
-        let mut account = self.account_profile()?;
+        // Keep the prepaid leaf validation, but avoid rewriting this path
+        // just to duplicate the account clock in each conversation.
+        let mut local = profile.clone();
+        local.wall_high_water = previous.wall_high_water;
+        self.put_scoped_profile(slot, &local)?;
         if profile.wall_high_water > account.wall_high_water {
             account.wall_high_water = profile.wall_high_water;
             self.save_account(&account)?;

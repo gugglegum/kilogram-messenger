@@ -192,35 +192,36 @@ impl RuntimeRepository {
         })
     }
     pub fn queue(&mut self, c: u8, first: u64, limit: usize) -> Result<Vec<RuntimeQueueItem>> {
-        let raw = self
-            .store
-            .range(Key::ordinal(c, Namespace::Queue, first)?, limit)?;
-        let mut out = Vec::with_capacity(raw.len());
-        for (key, raw) in raw {
-            let sequence = key.ordinal_value()?;
-            let (handle, body) = credits::history_ticket(&raw, 1)?;
-            if handle[16..] != [0; 16] {
-                return Err(Error::Integrity("queue request handle"));
+        read_work!(self, w, {
+            let raw = w.range_entries(Key::ordinal(c, Namespace::Queue, first)?, limit)?;
+            let mut out = Vec::with_capacity(raw.len());
+            for (key, raw) in raw {
+                let sequence = key.ordinal_value()?;
+                let (handle, body) = credits::history_ticket(&raw, 1)?;
+                if handle[16..] != [0; 16] {
+                    return Err(Error::Integrity("queue request handle"));
+                }
+                let request = handle[..16]
+                    .try_into()
+                    .map_err(|_| Error::Integrity("queue request"))?;
+                w.tree.clear_read_proofs();
+                let (record, typed) = w
+                    .runtime_request(c, request)?
+                    .ok_or(Error::Integrity("queue request missing"))?;
+                if record.queue_sequence != sequence
+                    || record.event.is_some()
+                    || typed.as_bytes() != body
+                {
+                    return Err(Error::Integrity("queue request correspondence"));
+                }
+                out.push(RuntimeQueueItem {
+                    sequence,
+                    request,
+                    body: typed,
+                });
             }
-            let request = handle[..16]
-                .try_into()
-                .map_err(|_| Error::Integrity("queue request"))?;
-            let (record, typed) = self
-                .request_body(c, request)?
-                .ok_or(Error::Integrity("queue request missing"))?;
-            if record.queue_sequence != sequence
-                || record.event.is_some()
-                || typed.as_bytes() != body
-            {
-                return Err(Error::Integrity("queue request correspondence"));
-            }
-            out.push(RuntimeQueueItem {
-                sequence,
-                request,
-                body: typed,
-            });
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
     pub fn frontiers(&mut self, c: u8) -> Result<RuntimeFrontiers> {
         read_work!(self, w, {
@@ -313,8 +314,8 @@ impl RuntimeRepository {
         if first == 0 || !(1..=32).contains(&limit) {
             return Err(Error::Bound("receipt page"));
         }
-        let role = 1 - self.snapshot(c)?.head.role;
         read_work!(self, w, {
+            let role = 1 - self.snapshot_in(c, &mut w)?.head.role;
             let (next, _) = w.runtime_frontiers(c)?;
             let mut out = Vec::with_capacity(limit);
             for n in first
@@ -364,6 +365,10 @@ impl RuntimeRepository {
         read_work!(self, w, { w.history_file(c, event) })
     }
 
+    pub fn history_has_parent(&mut self, c: u8, event: Id) -> Result<bool> {
+        read_work!(self, w, { w.history_has_parent(c, event) })
+    }
+
     pub fn history_point(&mut self, c: u8, event: Id) -> Result<Option<HistoryRow>> {
         self.store.history_point(c, event)
     }
@@ -376,7 +381,7 @@ impl<
 {
     fn direct_source(&mut self, c: u8, role: u8, n: u64) -> Result<Option<RuntimeSource>> {
         let position = self.runtime_position(c, role, n)?;
-        if self.get(history::lane(c, role, position)?)?.is_none() {
+        if self.get_metadata(history::lane(c, role, position)?)?.is_none() {
             return Ok(None);
         }
         let (e, raw) = self.runtime_event(c, role, n)?;

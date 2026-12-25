@@ -695,6 +695,9 @@ enum VerifiedRead {
 }
 
 struct PublishedAnchor {
+    // Owned by this exact committed generation. A write, reopen or change
+    // of account cannot carry a decoded runtime view across the boundary.
+    snapshot: Option<Box<runtime2::ProvedSnapshot>>,
     raw: Vec<u8>,
     canonical: Zeroizing<Vec<u8>>,
 }
@@ -1384,11 +1387,10 @@ impl IndexedDialogVault {
         w.root.request_digest = digest;
         let canonical = w.root.encode();
         let (new_anchor, new_sentinel) = self.anchor_bytes(&w.root, &canonical)?;
-        let mut plan = Vec::with_capacity((w.tree.plan_bytes + w.plan_bytes + 32768).min(MAX_PLAN));
-        plan.push(5);
-        plan.extend(expected.to_be_bytes());
-        plan.extend(w.root.generation.to_be_bytes());
-        plan.extend(id);
+        // Admission uses only the encoded size. Count the exact tag,
+        // generations and id, then every old/new entry, without making
+        // another copy of the entire transaction.
+        let mut plan = 1usize + 8 + 8 + id.len();
         let meta = tx.open_table(META_TABLE).map_err(db)?;
         let old_anchor = {
             let guard = meta
@@ -1471,7 +1473,13 @@ impl IndexedDialogVault {
                 value.as_deref(),
             )?;
         }
-        let plan = plan.len();
+        #[cfg(feature = "verification-scoped-fixture")]
+        let write_sizes = [
+            w.changed.values().flatten().map(Vec::len).sum::<usize>(),
+            w.tree.changed.values().flatten().map(Vec::len).sum(),
+            new_anchor.len(),
+            new_sentinel.len(),
+        ];
         let projection_changed = w.projection_changed;
         let incoming = w.incoming;
         let new_root = w.root;
@@ -1556,7 +1564,7 @@ impl IndexedDialogVault {
             }
             return Err(e);
         }
-        self.published_anchor = Some(PublishedAnchor { raw: new_anchor, canonical });
+        self.published_anchor = Some(PublishedAnchor { raw: new_anchor, canonical, snapshot: None });
         self.root = new_root;
         self.crypto = self.crypto.rebind(&self.root)?;
         if projection_changed {
@@ -1566,6 +1574,8 @@ impl IndexedDialogVault {
         report.commit_id = id;
         report.encoded_plan_bytes = plan as u64;
         report.incoming = incoming;
+        #[cfg(feature = "verification-scoped-fixture")]
+        direct_probe::committed(write_sizes);
         report.enqueued = enqueued;
         Ok(report)
     }
@@ -1589,8 +1599,8 @@ fn account_external(root: &std::path::Path, mut config: Config) -> Result<Config
     Ok(config)
 }
 fn plan_entry(
-    out: &mut Vec<u8>,
-    table: u8,
+    out: &mut usize,
+    _table: u8,
     key: &[u8],
     old: Option<&[u8]>,
     new: Option<&[u8]>,
@@ -1601,19 +1611,9 @@ fn plan_entry(
         .and_then(|v| v.checked_add(old.map_or(0, |b| 8 + b.len())))
         .and_then(|v| v.checked_add(new.map_or(0, |b| 8 + b.len())))
         .ok_or(Error::Bound("plan length"))?;
-    if out.len().checked_add(length).is_none_or(|v| v > MAX_PLAN) {
-        return Err(Error::Bound("encoded old/new plan"));
-    }
-    out.push(table);
-    out.extend((key.len() as u16).to_be_bytes());
-    out.extend(key);
-    for bytes in [old, new] {
-        out.push(u8::from(bytes.is_some()));
-        if let Some(bytes) = bytes {
-            out.extend((bytes.len() as u64).to_be_bytes());
-            out.extend(bytes);
-        }
-    }
+    *out = out.checked_add(length)
+        .filter(|n| *n <= MAX_PLAN)
+        .ok_or(Error::Bound("encoded old/new plan"))?;
     Ok(())
 }
 fn checkpoint(_point: &str) {
@@ -1827,6 +1827,9 @@ impl<
                 .ok_or(Error::Integrity("missing expected value"))?;
             if g.value().len() > MAX_VALUE + 41 {
                 return Err(Error::Integrity("value cap"));
+            }
+            if let Some(reads) = &mut self.tree.snapshot_reads {
+                reads.value(address, g.value());
             }
             g.value().to_vec()
         };

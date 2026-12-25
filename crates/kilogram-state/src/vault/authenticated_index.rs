@@ -202,6 +202,7 @@ pub(super) struct Tree<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>>
     // Trusted new nodes already live in decoded. The changed map reserves their
     // exact envelope lengths; only final versions are sealed before publication.
     pending_scopes: BTreeMap<Id, u16>,
+    pub snapshot_reads: Option<Box<super::runtime2::SnapshotReads>>,
     pub reads: u64,
     pub plan_bytes: usize,
 }
@@ -260,6 +261,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             reused: BTreeMap::new(),
             reuse_fifo: VecDeque::new(),
             pending_scopes: BTreeMap::new(),
+            snapshot_reads: None,
             reads: 0,
             plan_bytes: 0,
         }
@@ -316,6 +318,9 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
                 .ok_or(Error::Integrity("missing expected node"))?;
             if guard.value().len() > self.node_cap() {
                 return Err(Error::Integrity("node envelope cap"));
+            }
+            if let Some(reads) = &mut self.snapshot_reads {
+                reads.node(address, guard.value());
             }
             guard.value().to_vec()
         };
