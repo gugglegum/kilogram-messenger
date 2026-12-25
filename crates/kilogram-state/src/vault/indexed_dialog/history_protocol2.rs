@@ -136,6 +136,37 @@ pub struct HistoryCheckpointRead {
     pub view: Id,
     pub native: Option<HistoryNativeRecord>,
 }
+// One Work only. Parsing the same small wire event for a tail, a lane,
+// a parent and a receipt is pure. An ID alone is never a cache hit.
+// Every caller still checks storage, active binding and correspondence.
+#[derive(Default)]
+pub(in crate::vault::indexed_dialog) struct ParsedEvents(Vec<(Vec<u8>, EventFields)>);
+
+impl ParsedEvents {
+    fn parse(&mut self, raw: &[u8]) -> Result<EventFields> {
+        if raw.len() > 2048 {
+            return read_event2(raw);
+        }
+        if let Some((_, fields)) = self.0.iter().rev().find(|(bytes, _)| bytes == raw) {
+            return Ok(fields.clone());
+        }
+        let fields = read_event2(raw)?;
+        if self.0.len() == 4 {
+            self.0.remove(0);
+        }
+        self.0.push((raw.to_vec(), fields.clone()));
+        Ok(fields)
+    }
+
+    pub(in crate::vault::indexed_dialog) fn buffer_bound_bytes(&self) -> usize {
+        self.0.capacity() * std::mem::size_of::<(Vec<u8>, EventFields)>()
+            + self.0.iter().map(|(raw, event)| {
+                raw.capacity() + event.scope.session_id.capacity()
+                    + event.parents.capacity() * std::mem::size_of::<Id>()
+            }).sum::<usize>()
+    }
+}
+
 // Only the pure decoder result. The authenticated row is still fetched
 // and compared, and the current root's context and slots checked every time.
 pub(in crate::vault::indexed_dialog) struct ParsedBinding {
@@ -536,7 +567,8 @@ impl<
         self.proto_epoch_binding(c, epoch)
     }
     fn proto_source(&mut self, c: u8, id: Id, heads: &Heads) -> Result<EventFields> {
-        let e = read_event2(&self.hrequired(Key::hash(c, Namespace::Event, id)?)?)?;
+        let raw = self.hrequired(Key::hash(c, Namespace::Event, id)?)?;
+        let e = self.parsed_events.parse(&raw)?;
         let ordinal = self.scoped_history_boundary(c, e.scope.epoch)?
             .map_or(Ok(e.n), |epoch| epoch.position(e.role, e.n))?;
         let (event, _) = self.history_edge(c, e.role, ordinal, heads)?;
@@ -586,19 +618,31 @@ impl<
         self.proto_required(c)?;
         let (identity, heads) = self.history_view(c)?;
         self.history_coherent(c, &identity, &heads)?;
+        let event = self.event_in_view(c, role, position, &heads)?;
+        let raw = self.hrequired(Key::hash(c, Namespace::Event, event.id)?)?;
+        Ok((event, raw))
+    }
+
+    fn event_in_view(
+        &mut self,
+        c: u8,
+        role: u8,
+        position: u64,
+        heads: &Heads,
+    ) -> Result<EventFields> {
         let id: Id = self
             .hrequired(lane(c, role, position)?)?
             .as_slice()
             .try_into()
             .map_err(|_| Error::Integrity("runtime source slot"))?;
-        let e = self.proto_source(c, id, &heads)?;
+        let e = self.proto_source(c, id, heads)?;
         if e.role != role || self.scoped_history_boundary(c, e.scope.epoch)?
             .map_or(Ok(e.n), |epoch| epoch.position(role, e.n))? != position {
             return Err(Error::Integrity("runtime source role/ordinal"));
         }
-        let raw = self.hrequired(Key::hash(c, Namespace::Event, id)?)?;
-        Ok((e, raw))
+        Ok(e)
     }
+
     pub(in crate::vault::indexed_dialog) fn runtime_frontiers(
         &mut self,
         c: u8,
@@ -606,6 +650,10 @@ impl<
         self.proto_required(c)?;
         let (identity, heads) = self.history_view(c)?;
         self.history_coherent(c, &identity, &heads)?;
+        self.frontiers_in_view(c, &heads)
+    }
+
+    fn frontiers_in_view(&mut self, c: u8, heads: &Heads) -> Result<([u64; 2], [Option<Id>; 2])> {
         let Some(epoch) = self.scoped_active_boundary(c)? else {
             return Ok((heads.frontiers, heads.tails));
         };
@@ -621,6 +669,40 @@ impl<
         }
         Ok((next, tails))
     }
+    /// One immutable view for one bounded page. Check its genesis, both
+    /// tails and the lane suffix once. Each item must still prove its own
+    /// source, epoch position, parents, author and exact receipt.
+    pub(in crate::vault::indexed_dialog) fn visit_receipts(
+        &mut self,
+        c: u8,
+        role: u8,
+        first: u64,
+        limit: usize,
+        mut visit: impl FnMut(u64, Id, &[u8]) -> Result<()>,
+    ) -> Result<usize> {
+        if role > 1 || first == 0 || !(1..=32).contains(&limit) {
+            return Err(Error::Bound("receipt page"));
+        }
+        self.with_checked_links(|w| {
+            w.proto_required(c)?;
+            let (identity, heads) = w.history_view(c)?;
+            w.history_coherent(c, &identity, &heads)?;
+            let (next, _) = w.frontiers_in_view(c, &heads)?;
+            let end = first.saturating_add(limit as u64).min(next[usize::from(role)]);
+            for n in first..end {
+                let position = w.runtime_position(c, role, n)?;
+                let e = w.event_in_view(c, role, position, &heads)?;
+                if e.n != n || !is_user_event(e.kind) {
+                    return Err(Error::Integrity("receipt source ordinal/kind"));
+                }
+                let value = w.hrequired(wire_receipt_key(c, heads.view, role, position)?)?;
+                let raw = receipt_raw(&value)?;
+                visit(n, hash_parts(b"kg:od2:receipt-id\0", &[raw]), raw)?;
+            }
+            Ok(end.saturating_sub(first) as usize)
+        })
+    }
+
     pub(in crate::vault::indexed_dialog) fn runtime_receipt(
         &mut self,
         c: u8,
@@ -836,7 +918,7 @@ impl<
         native: &HistoryNativeTransition,
     ) -> Result<()> {
         for row in rows {
-            let e = read_event2(&row.source)?;
+            let e = self.parsed_events.parse(&row.source)?;
             self.proto_source(c, e.id, heads)?;
             let raw = self.hrequired(Key::hash(c, Namespace::Event, e.id)?)?;
             let (projection, revision, reply, reaction) = ProjectionValue::decode_fields(&self.hrequired(Key::hash(
@@ -934,7 +1016,7 @@ impl<
         if !self.history2_bound_view(c)? {
             return Ok(());
         }
-        let e = read_event2(raw)?;
+        let e = self.parsed_events.parse(raw)?;
         let (mut b, mut p) = self.proto_required(c)?;
         let boundary = self.scoped_history_boundary(c, e.scope.epoch)?;
         if let Some(epoch) = &boundary {
@@ -1060,7 +1142,7 @@ impl<
             }
         }
         for row in rows {
-            let e = read_event2(&row.source)?;
+            let e = self.parsed_events.parse(&row.source)?;
             self.check_scope(&e, b, fresh)?;
             if genesis != (e.n == 0)
                 || (e.kind == 4) != row.attachment.is_some()

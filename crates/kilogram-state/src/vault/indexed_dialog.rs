@@ -174,7 +174,6 @@ struct CryptoKeys {
     checked_nodes: checked_envelopes::Nodes,
     checked_metadata: checked_envelopes::Metadata,
     checked_shapes: checked_envelopes::Shapes,
-    checked_pairs: scoped_contacts::CheckedPairs,
     // Only lookup coordinates. Never cache node contents or proof of presence here.
     addresses: std::sync::Mutex<std::collections::HashMap<Vec<u8>, Id>>,
     event_signatures: kilogram_protocol::ordered_dialog_v2::EventSignatures2,
@@ -182,6 +181,9 @@ struct CryptoKeys {
 #[derive(Clone)]
 struct Crypto {
     queue_pack: queue_pack::Pack,
+    // Pure public credential verification, independent of the database
+    // snapshot. Reusable across reopen under the same retained owner lease.
+    checked_pairs: std::sync::Arc<scoped_contacts::CheckedPairs>,
     keys: std::sync::Arc<CryptoKeys>,
     incarnation: Id,
     contexts: [Id; 2],
@@ -200,6 +202,7 @@ impl Crypto {
     fn new(master: &Id, incarnation: Id, contexts: [Id; 2], account: Id) -> Self {
         Self {
             queue_pack: None,
+            checked_pairs: Default::default(),
             keys: std::sync::Arc::new(CryptoKeys {
                 node: Zeroizing::new(blake3::derive_key("kilogram a3 v5 node encryption", master)),
                 value: Zeroizing::new(blake3::derive_key(
@@ -214,7 +217,6 @@ impl Crypto {
                 checked_nodes: Default::default(),
                 checked_metadata: Default::default(),
                 checked_shapes: Default::default(),
-                checked_pairs: Default::default(),
                 addresses: Default::default(),
                 event_signatures: Default::default(),
             }),
@@ -1859,6 +1861,7 @@ struct Work<
     history_buffer_peak: usize,
     verified_values: verified_values::VerifiedValues,
     parsed_binding: Option<Box<history::protocol2::ParsedBinding>>,
+    parsed_events: history::protocol2::ParsedEvents,
     checked_links: Option<Vec<(u8, Id, history_types::Binding)>>,
     enqueued: Option<(u8, [u8; 16], u64)>,
     #[cfg(test)]
@@ -1890,6 +1893,7 @@ impl<
             history_buffer_peak: 0,
             verified_values: verified_values::VerifiedValues::default(),
             parsed_binding: None,
+            parsed_events: Default::default(),
             checked_links: None,
             enqueued: None,
             #[cfg(test)]
@@ -2202,6 +2206,7 @@ impl<
                     }).sum::<usize>()
             })
             + self.parsed_binding.as_ref().map_or(0, |entry| entry.buffer_bound_bytes())
+            + self.parsed_events.buffer_bound_bytes()
             + maps * 3 * 256
             + self
                 .changed

@@ -271,6 +271,36 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
             let receipt = o.repository.receipt(c, role, n + offset as u64)?.context("missing receipt")?;
             ensure!(wire::ParsedReceipt2::parse(&receipt)?.fields().event == expected);
         }
+        let snapshot = o.snapshot(c)?;
+        let head = snapshot.head.ack_next;
+        let page = o.repository.receipts(c, head, 4)?;
+        ensure!(head == 1 && page.len() == 3);
+        for (offset, row) in page.iter().enumerate() {
+            ensure!(row.ordinal == head + offset as u64);
+            let one = o.repository.receipt(c, role, row.ordinal)?.context("missing receipt")?;
+            ensure!(one == row.raw && row.id == wire::ParsedReceipt2::parse(&one)?.id());
+        }
+        let ids = page.iter().map(|row| row.id).collect::<Vec<_>>();
+        let mut wrong = ids.clone();
+        wrong[1] = ids[2];
+        let mut short = ids.clone();
+        short.push([0xee; 32]);
+        let last = o.repository.last_commit()?;
+        for (index, candidate) in [wrong, short, ids].into_iter().enumerate() {
+            let mut arrived = false;
+            let result = o.repository.commit(fixed, [201 + index as u8; 32],
+                db::RuntimeOperation::AckProgress {
+                    context: c, fence: snapshot.fence(now()?), first: head, ids: candidate,
+                }, &mut || { arrived = true; Err(db::Error::PolicyRejected("checkpoint gate")) });
+            match index {
+                0 => ensure!(!arrived && matches!(result, Err(db::Error::Conflict))),
+                1 => ensure!(!arrived && matches!(result, Err(db::Error::Integrity("missing ACK receipt")))),
+                _ => ensure!(arrived && matches!(result, Err(db::Error::PolicyRejected("checkpoint gate")))),
+            }
+            ensure!(o.repository.generation() == fixed && o.repository.last_commit()? == last);
+            ensure!(o.snapshot(c)?.head.ack_next == head);
+        }
+        eprintln!("DIRECT_ACK_PAGE exact=3 wrong_middle=refused missing_tail=refused final_gate=refused unchanged=true");
         eprintln!("DIRECT_ATOMIC gate_refused=true unchanged=true retry_generations=1 replay_generations=0 gap_order=1,3,2 receipts=3");
         Ok(())
     });

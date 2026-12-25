@@ -318,23 +318,11 @@ impl RuntimeRepository {
         }
         read_work!(self, w, {
             let role = 1 - self.snapshot_in(c, &mut w)?.head.role;
-            let (next, _) = w.runtime_frontiers(c)?;
             let mut out = Vec::with_capacity(limit);
-            for n in first
-                ..first
-                    .saturating_add(limit as u64)
-                    .min(next[usize::from(role)])
-            {
-                let raw = w
-                    .runtime_receipt(c, role, n)?
-                    .ok_or(Error::Integrity("readable receipt missing"))?;
-                let id = history_types::hash_parts(b"kg:od2:receipt-id\0", &[&raw]);
-                out.push(RuntimeReceipt {
-                    ordinal: n,
-                    id,
-                    raw,
-                });
-            }
+            w.visit_receipts(c, role, first, limit, |ordinal, id, raw| {
+                out.push(RuntimeReceipt { ordinal, id, raw: raw.to_vec() });
+                Ok(())
+            })?;
             Ok(out)
         })
     }

@@ -536,6 +536,9 @@ impl RuntimeRepository {
     /// Drop the poisoned backend and recover redb while retaining the same lifetime directory lock.
     pub fn reopen(self) -> std::result::Result<Self, RuntimeReopenFailure> {
         let config = self.config;
+        let previous = &self.store.crypto;
+        let (incarnation, account) = (previous.incarnation, previous.account);
+        let pairs = previous.checked_pairs.clone();
         let (lease, owner) = self.store.into_owner_lease();
         let loaded =
             match IndexedDialogVault::load_borrowed(&lease, owner, config, RootLayout::Runtime6) {
@@ -549,6 +552,13 @@ impl RuntimeRepository {
         if let Err(error) = this.validate_profile() {
             let (lease, _) = this.store.into_owner_lease();
             return Err(RuntimeReopenFailure { error, lease });
+        }
+        // Only the result of ScopedPairPrepare::binding for EXACT bytes.
+        // Never carry forward a row, slot membership, current authority,
+        // event proof, encryption key or a storage-integrity assertion.
+        let fresh = &mut this.store.crypto;
+        if fresh.incarnation == incarnation && fresh.account == account {
+            fresh.checked_pairs = pairs;
         }
         Ok(this)
     }

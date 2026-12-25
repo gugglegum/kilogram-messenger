@@ -838,16 +838,16 @@ impl<
         self.rt_native_link(c)
     }
     fn rt_ack_ids(&mut self, c: u8, h: &RuntimeHead, first: u64, ids: &[Id]) -> Result<()> {
-        for (offset, id) in ids.iter().enumerate() {
-            let n = first
-                .checked_add(offset as u64)
-                .ok_or(Error::Bound("ACK ordinal"))?;
-            let raw = self
-                .runtime_receipt(c, 1 - h.role, n)?
-                .ok_or(Error::Integrity("missing ACK receipt"))?;
-            if history_types::hash_parts(b"kg:od2:receipt-id\0", &[&raw]) != *id {
+        // A stored checkpoint cannot cover a short page or a different ID.
+        self.tree.enable_read_reuse();
+        let count = self.visit_receipts(c, 1 - h.role, first, ids.len(), |n, actual, _| {
+            if actual != ids[(n - first) as usize] {
                 return Err(Error::Conflict);
             }
+            Ok(())
+        })?;
+        if count != ids.len() {
+            return Err(Error::Integrity("missing ACK receipt"));
         }
         Ok(())
     }

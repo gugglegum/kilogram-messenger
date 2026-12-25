@@ -456,6 +456,17 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
     fn store(&mut self, scope: u16, entrance: (Id, u16), node: Node) -> Result<Summary> {
         let encoded = node.encode();
         let summary = node.encoded_summary(&self.crypto, scope, &encoded)?;
+        self.stage_node(scope, entrance, node, encoded, summary)
+    }
+
+    fn stage_node(
+        &mut self,
+        scope: u16,
+        entrance: (Id, u16),
+        node: Node,
+        encoded: Vec<u8>,
+        summary: Summary,
+    ) -> Result<Summary> {
         let address = self.address(scope, entrance.0, entrance.1)?;
         let envelope_len = encoded.len() + 41;
         if envelope_len > self.node_cap() {
@@ -563,7 +574,9 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
                 },
             };
             let new_right = bit(leaf.prefix, common);
-            let a = self.store(scope, child(&parent, !new_right), old)?;
+            // The unmodified old node was loaded against this exact summary.
+            let encoded = old.encode();
+            let a = self.stage_node(scope, child(&parent, !new_right), old, encoded, summary)?;
             let b = self.store(scope, child(&parent, new_right), leaf)?;
             return self.store(
                 scope,
@@ -647,7 +660,8 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             let promoted = self.load(scope, survivor_ent, survivor)?;
             let address = self.address(scope, survivor_ent.0, survivor_ent.1)?;
             self.change(address, None)?;
-            return self.store(scope, ent, promoted);
+            let encoded = promoted.encode();
+            return self.stage_node(scope, ent, promoted, encoded, survivor);
         }
         if b {
             right = changed
