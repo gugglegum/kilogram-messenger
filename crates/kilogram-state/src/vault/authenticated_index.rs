@@ -218,6 +218,9 @@ pub(super) struct Tree<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>>
     addresses: BTreeMap<(u16, u16, Id), Id>,
     pub changed: BTreeMap<Id, Option<Vec<u8>>>,
     pub(super) original_nodes: super::OriginalRows,
+    // These rows existed inside a block. Delay standalone accounting
+    // until the final layout tells us whether that row is touched at all.
+    embedded: std::collections::BTreeSet<Id>,
     // Verified nodes only, scoped to this operation/read transaction. No history cache.
     decoded: BTreeMap<Id, (Node, Summary)>,
     // Only a short history read enables this fixed FIFO. Full candidate proofs
@@ -230,6 +233,8 @@ pub(super) struct Tree<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>>
     pending_scopes: BTreeMap<Id, PendingNode>,
     pages: pages::Pages,
     pub(super) pack_nodes: bool,
+    #[cfg(test)]
+    pub(super) root_only: bool,
     page_peak: usize,
     pub(super) logical_plan: super::OverlaySize,
     pub snapshot_reads: Option<Box<super::runtime2::SnapshotReads>>,
@@ -243,6 +248,7 @@ pub(super) struct Tree<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>>
 impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
     // Read-only history pages discard proofs between candidates; write overlays remain intact.
     pub fn clear_read_proofs(&mut self) {
+        self.pages.clear_blocks(&self.changed);
         self.decoded
             .retain(|address, _| self.pending_scopes.contains_key(address));
     }
@@ -289,6 +295,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         let pending = self.pending_scopes.values().map(|n| n.encoded.capacity()).sum::<usize>();
         addresses + decoded + changed + self.reuse_bound_bytes() + pending
             + self.pages.bound() + self.page_peak + self.original_nodes.bound()
+            + (self.embedded.len() + 11) * 3 * 96
             + (self.pending_scopes.len() + 11) * 3 * 192
     }
     pub fn new(table: &'a T, crypto: &Crypto) -> Self {
@@ -298,6 +305,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             addresses: BTreeMap::new(),
             changed: BTreeMap::new(),
             original_nodes: super::OriginalRows::default(),
+            embedded: Default::default(),
             decoded: BTreeMap::new(),
             read_reuse: false,
             reused: BTreeMap::new(),
@@ -305,6 +313,8 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             pending_scopes: BTreeMap::new(),
             pages: Default::default(),
             pack_nodes: false,
+            #[cfg(test)]
+            root_only: false,
             page_peak: 0,
             logical_plan: Default::default(),
             snapshot_reads: None,
@@ -321,6 +331,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
     pub fn fork_for_digest(&self) -> Self {
         let mut result = Self::new(self.table, &self.crypto);
         result.changed = self.changed.clone();
+        result.embedded = self.embedded.clone();
         result.decoded = self.decoded.clone();
         result.pending_scopes = self.pending_scopes.clone();
         result.pages = self.pages.clone();
@@ -413,7 +424,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
                 }
                 stored.value()
             };
-            let cap = if entrance.1 == 0 && pages::packed(raw) { pages::CAP } else { self.node_cap() };
+            let cap = if pages::packed(raw) { pages::CAP } else { self.node_cap() };
             if raw.len() > cap {
                 return Err(Error::Integrity("node envelope cap"));
             }
@@ -422,6 +433,9 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             }
             raw.to_vec()
         };
+        if pages::blocked(&raw) {
+            return self.read_block(scope, address, entrance, &raw, expected);
+        }
         if entrance.1 == 0 && pages::packed(&raw) {
             return self.read_page(scope, address, &raw, expected);
         }
@@ -490,7 +504,13 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         self.reuse_fifo.clear();
         self.pending_scopes.remove(&address);
         self.decoded.remove(&address);
+        let cap = self.node_cap();
         self.plan_bytes.replace(self.changed.get(&address), value.as_deref(), || {
+            // Reserve a full logical node for the old embedded member.
+            // Its containing page is accounted separately at its own key.
+            if self.embedded.contains(&address) {
+                return Ok(Some(cap));
+            }
             self.original_nodes.length(address, self.pack_nodes, || {
                 Ok(self.table.get(address.as_slice()).map_err(super::db)?.map(|v| v.value().len()))
             })
@@ -520,6 +540,11 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         if envelope_len > self.node_cap() {
             return Err(Error::Bound("node envelope"));
         }
+        if self.pack_nodes && self.crypto.queue_pack.is_none()
+            && !self.changed.contains_key(&address) && self.pages.embedded(scope, address)
+        {
+            self.embedded.insert(address);
+        }
         self.change(address, Some(vec![0; envelope_len]))?;
         self.pending_scopes.insert(address, PendingNode { scope, root: entrance.1 == 0, encoded, digest: summary.digest });
         self.remember(address, node, summary)?;
@@ -537,6 +562,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             std::time::Instant::now()
         };
         self.logical_plan = self.plan_bytes;
+        let mut blocks = self.block_plan()?;
         let mut plans = self.page_plan()?;
         self.page_peak = pages::scratch_bound(plans.len());
         for (address, pending) in &self.pending_scopes {
@@ -571,6 +597,9 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
                 .ok_or(Error::Integrity("pending node change missing"))?;
             if raw.len() != encoded.len() + 41 || raw.len() > cap {
                 return Err(Error::Integrity("pending node envelope bound"));
+            }
+            if blocks.stage(scope, *address, node, *summary) {
+                continue;
             }
             // An ordinary queue pack only supports replacements. Keep old
             // untouched page members, but write changed children separately
@@ -612,7 +641,10 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         }
         #[cfg(feature = "verification-scoped-fixture")]
         let publish = std::time::Instant::now();
+        self.page_peak += blocks.bound();
         self.publish_pages(plans)?;
+        self.publish_blocks(blocks)?;
+        self.resolve_embedded()?;
         #[cfg(feature = "verification-scoped-fixture")]
         {
             self.index_stats[7] = publish.elapsed().as_nanos() as u64;

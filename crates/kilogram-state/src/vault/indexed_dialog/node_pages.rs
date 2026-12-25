@@ -1,8 +1,13 @@
 //! A bounded page at the physical root address of one radix tree. The
 //! logical tree, child addresses, digests and accounting do not change.
-//! Old single-node envelopes remain readable. Pages never refer to pages.
+//! Old single-node envelopes remain readable. Root pages have no nested members.
+//! Connected branch blocks can also start below a root (see node_blocks).
 use super::*;
 use std::sync::Arc;
+
+#[path = "node_blocks.rs"]
+mod blocks;
+pub(super) use blocks::blocked;
 
 const TAG: u8 = 6;
 const MEMBERS: usize = 8; // includes root
@@ -17,8 +22,8 @@ pub(in crate::vault::indexed_dialog) struct Page {
     entries: BTreeMap<Id, (Node, Summary)>,
 }
 
-pub(super) fn packed(raw: &[u8]) -> bool {
-    raw.first() == Some(&TAG)
+pub(in crate::vault::indexed_dialog) fn packed(raw: &[u8]) -> bool {
+    raw.first() == Some(&TAG) || blocked(raw)
 }
 
 // A zero node length was invalid in a page. Use it inside the encrypted
@@ -93,43 +98,41 @@ fn pack_branch(node: &Node, bytes: &mut Vec<u8>) -> bool {
     bytes.push(bits);
     bytes.extend_from_slice(&node.prefix[..usize::from(node.bits).div_ceil(8)]);
     for (child, (owner, fields)) in [(left, a), (right, b)] {
-        bytes.extend_from_slice(&child.digest);
-        bytes.push(owner);
-        for value in fields {
-            bytes.extend_from_slice(&value.to_be_bytes());
-        }
+        put_side(bytes, child, (owner, fields));
     }
     true
 }
 
-fn expand_branch(input: &mut Reader<'_>) -> Result<Node> {
+fn put_side(bytes: &mut Vec<u8>, child: &Summary, (owner, fields): (u8, [u32; 3])) {
+    bytes.extend_from_slice(&child.digest);
+    bytes.push(owner);
+    for value in fields {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+}
+
+fn side(input: &mut Reader<'_>) -> Result<Summary> {
     fn number(input: &mut Reader<'_>) -> Result<u64> {
         Ok(u32::from_be_bytes(
-            input
-                .take(4)?
-                .try_into()
-                .map_err(|_| Error::Integrity("short branch number"))?,
+            input.take(4)?.try_into().map_err(|_| Error::Integrity("short branch number"))?,
         ) as u64)
     }
-    fn side(input: &mut Reader<'_>) -> Result<Summary> {
-        let digest = input.id()?;
-        let owner = usize::from(input.byte()?);
-        let count = number(input)?;
-        let mut s = Summary {
-            digest,
-            count,
-            ..Summary::default()
-        };
-        if owner >= s.used.len() || count == 0 {
-            return Err(Error::Integrity("short branch owner/count"));
-        }
-        s.used[owner] = number(input)?;
-        s.reserved[owner] = number(input)?;
-        if s.used[owner] == 0 {
-            return Err(Error::Integrity("short branch empty share"));
-        }
-        Ok(s)
+    let digest = input.id()?;
+    let owner = usize::from(input.byte()?);
+    let count = number(input)?;
+    let mut s = Summary { digest, count, ..Summary::default() };
+    if owner >= s.used.len() || count == 0 {
+        return Err(Error::Integrity("short branch owner/count"));
     }
+    s.used[owner] = number(input)?;
+    s.reserved[owner] = number(input)?;
+    if s.used[owner] == 0 {
+        return Err(Error::Integrity("short branch empty share"));
+    }
+    Ok(s)
+}
+
+fn expand_branch(input: &mut Reader<'_>) -> Result<Node> {
     let bits = u16::from(input.byte()?);
     let len = usize::from(bits).div_ceil(8);
     let mut key = [0; 32];
@@ -230,7 +233,7 @@ impl Page {
 }
 
 #[derive(Default, Clone)]
-pub(super) struct Pages(BTreeMap<u16, Arc<Page>>);
+pub(super) struct Pages(BTreeMap<u16, Arc<Page>>, blocks::Loaded);
 
 pub(super) fn scratch_bound(count: usize) -> usize {
     count * (3 * CAP + MEMBERS * 3 * (std::mem::size_of::<(Id, Node, Summary)>() + 128))
@@ -238,10 +241,11 @@ pub(super) fn scratch_bound(count: usize) -> usize {
 
 impl Pages {
     pub(super) fn bound(&self) -> usize {
-        self.0.len() * (CAP + MEMBERS * 3 * (std::mem::size_of::<(Id, Node, Summary)>() + 128))
+        self.1.bound() + self.0.len() * (CAP + MEMBERS * 3 * (std::mem::size_of::<(Id, Node, Summary)>() + 128))
     }
 
     pub(super) fn rebind(&mut self, crypto: &Crypto) {
+        self.1.rebind(crypto);
         self.0.retain(|scope, page| {
             crypto.address(*scope, b"node", &[0; 34]).ok() == Some(page.root)
         });
@@ -254,7 +258,8 @@ impl Pages {
         ent: (Id, u16),
         expected: Summary,
     ) -> Result<Option<Node>> {
-        let Some((node, proof)) = self.0.get(&scope).and_then(|p| p.entries.get(&address)) else {
+        let Some((node, proof)) = self.0.get(&scope).and_then(|p| p.entries.get(&address))
+            .or_else(|| self.1.get(scope, &address)) else {
             return Ok(None);
         };
         if *proof != expected || node.bits < ent.1 || prefix(node.prefix, ent.1) != ent.0 {
@@ -308,6 +313,9 @@ impl<T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'_, T> {
                 continue;
             }
             let scope = pending.scope;
+            if self.blocks_enabled(scope) {
+                continue;
+            }
             let old = self.pages.0.get(&scope);
             if old.is_none() && !self.pack_nodes {
                 continue;

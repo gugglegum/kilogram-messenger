@@ -1481,7 +1481,7 @@ impl IndexedDialogVault {
             timing.index[1] = w.values_read;
             timing.seals = [w.seals[0], w.seals[1], w.tree.logical_nodes(),
                 w.tree.changed.values().flatten().count(),
-                w.tree.changed.values().flatten().filter(|v| v.first() == Some(&6)).count()];
+                w.tree.changed.values().flatten().filter(|v| tree::pages::packed(v)).count()];
         }
         // Runtime's bounded IPC/QUIC queues, two prefetch windows and crypto caches
         // retain a separate 32 MiB arena while this single writer is in flight.
@@ -1923,6 +1923,27 @@ impl OverlaySize {
         if let Some(bytes) = next {
             self.payload = self.payload.checked_add(bytes.len()).ok_or(Error::Bound("plan"))?;
             self.framing += 8;
+        }
+        Ok(())
+    }
+
+    // The logical overlay retained a full node reservation. Replace that
+    // reserve in the physical plan with the measured old size. No edit
+    // means the provisional new payload has already been removed as well.
+    fn resolve_member(&mut self, cap: usize, edit: Option<Option<usize>>) -> Result<()> {
+        self.payload = self.payload.checked_sub(cap)
+            .ok_or(Error::Integrity("member payload"))?;
+        match edit {
+            Some(Some(len)) => {
+                self.payload = self.payload.checked_add(len).ok_or(Error::Bound("member size"))?;
+            }
+            Some(None) => {
+                self.framing = self.framing.checked_sub(8).ok_or(Error::Integrity("member length"))?;
+            }
+            None => {
+                self.payload = self.payload.checked_sub(32).ok_or(Error::Integrity("member address"))?;
+                self.framing = self.framing.checked_sub(5 + 8).ok_or(Error::Integrity("member framing"))?;
+            }
         }
         Ok(())
     }

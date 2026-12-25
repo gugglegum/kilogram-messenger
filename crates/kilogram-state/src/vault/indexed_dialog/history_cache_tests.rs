@@ -503,9 +503,14 @@ fn original_rows_only_prune_proven_absence_in_one_snapshot() -> TestResult {
 
 #[test]
 fn scoped_index_page_split_reopen_shrink_and_corruption() -> TestResult {
+    exercise_page_transition(0)?;
+    // Start with old eight-member pages, switch to blocks mid-history.
+    exercise_page_transition(59)
+}
+
+fn exercise_page_transition(scope: u16) -> TestResult {
     let (_dir, store) = fixture()?;
     let db = &store.vault.database;
-    let scope = 0;
     let address = store.crypto.address(scope, b"node", &[0; 34])?;
     let mut root = Summary::default();
     let mut prior = Vec::new();
@@ -517,6 +522,7 @@ fn scoped_index_page_split_reopen_shrink_and_corruption() -> TestResult {
         // → empty. Subsequent writes must also work outside SendText.
         let ordinary_insert = count == 4 && root.count == 3;
         tree.pack_nodes = count >= 3 && !ordinary_insert;
+        tree.root_only = count > root.count;
         root = if count > root.count {
             tree.put(scope, root, tree::leaf(id(count), id(count + 50), 23, 0, 0))?
         } else {
@@ -611,6 +617,208 @@ fn scoped_index_page_split_reopen_shrink_and_corruption() -> TestResult {
                 write.open_table(NODES)?.insert(address.as_slice(), raw.as_slice())?;
                 write.commit()?;
             }
+        }
+    }
+    Ok(())
+}
+
+// Compare the old root-only layout with connected blocks at the same
+// physical addresses, under the same key and for identical logical edits.
+#[test]
+fn connected_blocks_bound_paths_and_preserve_every_proof() -> TestResult {
+    const OLD: TableDefinition<&[u8], &[u8]> = TableDefinition::new("root-only-control");
+    const S: u16 = 59;
+    let (dir, store) = fixture()?;
+    let db = &store.vault.database;
+    let init = db.begin_write()?;
+    init.open_table(OLD)?;
+    init.commit()?;
+    let address = store.crypto.address(S, b"node", &[0; 34])?;
+    let mut root = Summary::default();
+    let mut prior = Vec::new();
+    let mut nested = None;
+    for end in [8u64, 32, 128, 256, 384, 512, 640, 768, 896, 1024] {
+        let tx = db.begin_read()?;
+        let mut next = Summary::default();
+        for (def, legacy) in [(OLD, true), (NODES, false)] {
+            let table = tx.open_table(def)?;
+            let mut work = tree::Tree::new(&table, &store.crypto);
+            work.pack_nodes = true;
+            work.root_only = legacy;
+            let mut summary = root;
+            for n in root.count..end {
+                summary = work.put(S, summary, tree::leaf(id(n), id(n + 5000), 23, 0, 0))?;
+            }
+            if legacy {
+                next = summary
+            } else {
+                assert!(summary == next);
+            }
+            work.seal_changes()?;
+            let mut reported = 0;
+            work.plan_bytes.add_to(&mut reported)?;
+            let mut measured = 0;
+            let writer = db.begin_write()?;
+            {
+                let mut out = writer.open_table(def)?;
+                for (key, value) in work.changed {
+                    let old = table.get(key.as_slice())?;
+                    plan_entry(
+                        &mut measured,
+                        0,
+                        &key,
+                        old.as_ref().map(|v| v.value()),
+                        value.as_deref(),
+                    )?;
+                    if let Some(raw) = value {
+                        out.insert(key.as_slice(), raw.as_slice())?;
+                    } else {
+                        out.remove(key.as_slice())?;
+                    }
+                }
+            }
+            assert_eq!(reported, measured);
+            writer.commit()?;
+        }
+        root = next;
+        if !matches!(end, 8 | 32 | 128 | 512 | 1024) {
+            continue;
+        }
+        let tx = db.begin_read()?;
+        let table = tx.open_table(NODES)?;
+        let old = tx.open_table(OLD)?;
+        let raw = table
+            .get(address.as_slice())?
+            .ok_or("missing block")?
+            .value()
+            .to_vec();
+        assert_eq!(raw[0], 7);
+        if end == 32 {
+            prior = raw;
+        }
+        if end == 1024 {
+            for pair in table.iter()? {
+                let (key, value) = pair?;
+                if key.value() != address && value.value()[0] == 7 {
+                    nested = Some((key.value().to_vec(), value.value().to_vec()));
+                    break;
+                }
+            }
+        }
+        let mut totals = [[0u64; 4]; 2];
+        for n in 0..16 {
+            let key = id(10000 + n);
+            let mut before = Summary::default();
+            for (idx, table) in [&old, &table].into_iter().enumerate() {
+                let mut tree = tree::Tree::new(table, &store.crypto);
+                tree.pack_nodes = true;
+                tree.root_only = idx == 0;
+                let after = tree.put(S, root, tree::leaf(key, id(n), 23, 0, 0))?;
+                if idx == 0 {
+                    before = after;
+                } else {
+                    assert!(before == after);
+                }
+                tree.seal_changes()?;
+                totals[idx][0] += tree.reads;
+                #[cfg(feature = "verification-scoped-fixture")]
+                { totals[idx][3] += tree.reads + tree.original_nodes.fetched; }
+                let mut measured = 0;
+                let mut reported = 0;
+                tree.plan_bytes.add_to(&mut reported)?;
+                for (key, value) in &tree.changed {
+                    let old = table.get(key.as_slice())?;
+                    plan_entry(&mut measured, 0, key, old.as_ref().map(|v| v.value()), value.as_deref())?;
+                }
+                assert_eq!(measured, reported);
+                for value in tree.changed.values().flatten() {
+                    totals[idx][1] += 1;
+                    totals[idx][2] += value.len() as u64;
+                }
+            }
+        }
+        eprintln!(
+            "DIRECT_BLOCKS keys={end} inserts=16 root_only={:?} connected={:?}",
+            totals[0], totals[1]
+        );
+        if end >= 128 {
+            assert!(totals[1][0] < totals[0][0]);
+            assert!(totals[1][1] < totals[0][1]);
+            #[cfg(feature = "verification-scoped-fixture")]
+            assert!(totals[1][3] < totals[0][3]);
+        }
+    }
+    drop(store);
+    let store = super::tests::reopen(dir.path())?;
+    let db = &store.vault.database;
+    let (sub, raw) = nested.ok_or("no nested block")?;
+    let mut damaged = raw.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    let tx = db.begin_read()?;
+    let table = tx.open_table(NODES)?;
+    let top = table
+        .get(address.as_slice())?
+        .ok_or("cold root")?
+        .value()
+        .to_vec();
+    let mut cold = tree::Tree::new(&table, &store.crypto);
+    assert_eq!(cold.range(S, root, [0; 32], 1025)?.len(), 1024);
+    for n in 0..1024 {
+        let row = cold.find(S, root, id(n))?.ok_or("missing after reopen")?;
+        assert!(row == tree::leaf(id(n), id(n + 5000), 23, 0, 0));
+    }
+    for (key, bad, good) in [
+        (sub.as_slice(), &damaged, &raw),
+        (sub.as_slice(), &top, &raw),
+        (address.as_slice(), &prior, &top),
+    ] {
+        let write = db.begin_write()?;
+        write.open_table(NODES)?.insert(key, bad.as_slice())?;
+        write.commit()?;
+        let check = db.begin_read()?;
+        let rows = check.open_table(NODES)?;
+        assert!(
+            tree::Tree::new(&rows, &store.crypto)
+                .range(S, root, [0; 32], 1025)
+                .is_err()
+        );
+        let write = db.begin_write()?;
+        write.open_table(NODES)?.insert(key, good.as_slice())?;
+        write.commit()?;
+    }
+    // Alternate ordinary and inline writers. Include a collapsed subtree,
+    // a promoted sibling, and a final empty table with no unreachable rows.
+    for batch in 0..16 {
+        let tx = db.begin_read()?;
+        let table = tx.open_table(NODES)?;
+        let mut work = tree::Tree::new(&table, &store.crypto);
+        work.pack_nodes = batch % 2 == 1;
+        for n in batch * 64..(batch + 1) * 64 {
+            root = work.remove(S, root, id(n))?;
+        }
+        work.seal_changes()?;
+        let write = db.begin_write()?;
+        {
+            let mut out = write.open_table(NODES)?;
+            for (key, value) in work.changed {
+                if let Some(raw) = value {
+                    out.insert(key.as_slice(), raw.as_slice())?;
+                } else {
+                    out.remove(key.as_slice())?;
+                }
+            }
+        }
+        write.commit()?;
+        let check = db.begin_read()?;
+        let rows = check.open_table(NODES)?;
+        assert_eq!(
+            tree::Tree::new(&rows, &store.crypto)
+                .range(S, root, [0; 32], 1025)?
+                .len() as u64,
+            root.count
+        );
+        if root.count == 0 {
+            assert!(rows.iter()?.next().is_none());
         }
     }
     Ok(())
