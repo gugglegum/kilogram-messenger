@@ -106,9 +106,15 @@ pub(super) struct PrefixPlan2 {
     pub grant: Option<Id>,
 }
 type AuthenticatedItems2 = (Vec<Vec<u8>>, BTreeMap<Id, Vec<u8>>);
+// An ACK advertisement is a hint, never a delivery receipt. At most three
+// already advertised IDs may replay on reconnect. A query always reads the
+// exact durable receipt, even below this transient cursor.
+const ACK_CHECKPOINT: usize = 4;
 pub(super) struct AckProgress2 {
-    pub first: u64,
-    pub ids: Vec<Id>,
+    binding: Id,
+    generation: u64,
+    first: u64,
+    ids: Vec<Id>,
 }
 impl Owner2 {
     pub(super) fn live_window(&mut self, c: u8, first: u64) -> Result<Option<LiveWindow2>> {
@@ -703,11 +709,22 @@ impl Owner2 {
                 }
             }
         } else {
-            receipts = self.repository.receipts(c, s.head.ack_next, 16)?;
+            let lease = self.leases[context_index(c)].as_ref().context("NeedAdmission")?;
+            let first = s.head.ack_next;
+            let prior = self.advertised[context_index(c)].as_ref()
+                .filter(|last| last.binding == lease.binding && last.generation == lease.generation
+                    && last.first == first)
+                .map_or(&[][..], |last| last.ids.as_slice());
+            let start = first.checked_add(prior.len() as u64).context("ACK cursor")?;
+            receipts = self.repository.receipts(c, start, 16)?;
             if !receipts.is_empty() {
+                let mut ids = prior.to_vec();
+                ids.extend(receipts.iter().map(|r| r.id));
                 progress = Some(AckProgress2 {
-                    first: s.head.ack_next,
-                    ids: receipts.iter().map(|r| r.id).collect(),
+                    binding: lease.binding,
+                    generation: lease.generation,
+                    first,
+                    ids,
                 });
             }
         }
@@ -759,6 +776,32 @@ impl Owner2 {
     pub(super) fn ack_progress(&mut self, c: u8, progress: AckProgress2) -> Result<()> {
         let _timing = timing::span(timing::Metric::AckProgress);
         let (s, _) = self.require(c, true)?;
+        let slot = context_index(c);
+        let lease = self.leases[slot].as_ref().context("NeedAdmission")?;
+        ensure!(lease.binding == progress.binding && lease.generation == progress.generation,
+            "ACK lease changed");
+        if progress.first < s.head.ack_next {
+            // A concurrent page already checkpointed this prefix. Any tail
+            // remains selectable from the durable cursor.
+            return Ok(());
+        }
+        ensure!(progress.first == s.head.ack_next, "ACK cursor changed");
+        if let Some(last) = &self.advertised[slot]
+            && last.binding == lease.binding && last.generation == lease.generation
+            && last.first == progress.first
+        {
+            let old = &last.ids;
+            if old.starts_with(&progress.ids) {
+                return Ok(());
+            }
+            ensure!(progress.ids.starts_with(old), "ACK prefix changed");
+        }
+        if db::scoped_context_index(c).is_some() && progress.ids.len() < ACK_CHECKPOINT {
+            self.advertised[slot] = Some(progress);
+            return Ok(());
+        }
+        // The normal transaction rechecks every ID against the signed
+        // receipts and checks the live lease again at the final write gate.
         self.commit(
             &s,
             db::RuntimeOperation::AckProgress {
@@ -770,6 +813,7 @@ impl Owner2 {
             Purpose2::Peer,
             (0, 0),
         )?;
+        self.advertised[slot] = None;
         Ok(())
     }
     pub(super) fn ack_query(&mut self, c: u8, end: u64) -> Result<Option<PreparedBody2>> {

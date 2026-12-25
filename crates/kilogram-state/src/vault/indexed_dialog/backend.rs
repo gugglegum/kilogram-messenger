@@ -312,6 +312,7 @@ impl StorageBackend for Backend {
             c.io.writes += 1;
             c.io.bytes += data.len();
             c.io.write_ns += start.elapsed().as_nanos();
+            super::direct_probe::page(offset, data);
         }
         c.stats.writes += 1;
         c.stats.write_bytes = c.stats.write_bytes.saturating_add(data.len() as u64);

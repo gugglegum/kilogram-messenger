@@ -246,6 +246,7 @@ pub struct Owner2 {
     scoped_devices: [Option<(DeviceIdentity, DeviceEncryptionIdentity)>; MAX_CONTEXTS],
     pub(super) local_scope_authorized: bool,
     pub(super) leases: [Option<Lease2>; MAX_CONTEXTS],
+    pub(super) advertised: [Option<network::AckProgress2>; MAX_CONTEXTS],
     pub(super) group_file_claims: [Option<kilogram_protocol::attachments_v1::FeatureClaims>; MAX_CONTEXTS],
     pub(super) channel_claims: [Option<kilogram_protocol::attachments_v1::FeatureClaims>; MAX_CONTEXTS],
     pub(super) route: FreshRoute2,
@@ -440,6 +441,7 @@ impl Owner2 {
             scoped_devices,
             local_scope_authorized,
             leases: std::array::from_fn(|_| None),
+            advertised: std::array::from_fn(|_| None),
             group_file_claims: [None; MAX_CONTEXTS],
             channel_claims: [None; MAX_CONTEXTS],
             route,
@@ -794,6 +796,8 @@ impl Owner2 {
         calls: (u64, u64),
         forward: Option<(u64, u64)>,
     ) -> Result<db::CommitReport> {
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::phase("dispatch");
         let _timing = timing::span(timing::Metric::ClosedCommit);
         ensure!(
             matches!(&op, db::RuntimeOperation::AutoLanPeerHint { .. })
@@ -844,11 +848,15 @@ impl Owner2 {
         let route = self.route.clone();
         let lan_endpoint = self.lan_endpoint.clone();
         let is_import = matches!(purpose, Purpose2::Import | Purpose2::RemoteAuthority(_));
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::phase("prepare");
         let verified = if is_import {
             None
         } else {
             Some(self.current(s, now()?)?)
         };
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::phase("current");
         let reply_operation = match &op {
             db::RuntimeOperation::QueueReply { .. } | db::RuntimeOperation::QueueReplyRevision { .. } => true,
             db::RuntimeOperation::Materialize { rows, .. } | db::RuntimeOperation::Drain { rows, .. } => {
@@ -1054,24 +1062,36 @@ impl Owner2 {
                 self.used_faults.insert(token);
             }
         }
-        eprintln!(
-            "od2_commit_begin operation={name} context={c} generation={} native_calls={}",
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::phase("purpose");
+        let line = format!(
+            "od2_commit_begin operation={name} context={c} generation={} native_calls={}\n",
             s.root_generation,
             calls.0 + calls.1
         );
+        eprint!("{line}");
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::phase("log");
         let commit_id = shared_admin::random()?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::phase("random");
         let result = if let Some((revision, _)) = forward {
             self.repository.commit_forward(s.root_generation, commit_id,
                 db::forwarding::Commit::Direct { revision, operation: Box::new(op) }, &mut gate)
         } else {
             self.repository.commit(s.root_generation, commit_id, op, &mut gate)
         };
-        eprintln!(
-            "od2_commit_end operation={name} context={c} generation={} ok={} micros={}",
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::phase("result");
+        let line = format!(
+            "od2_commit_end operation={name} context={c} generation={} ok={} micros={}\n",
             self.repository.generation(),
             result.is_ok(),
             started.elapsed().as_micros()
         );
+        eprint!("{line}");
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::phase("log_end");
         match &result {
             Ok(report) => {
                 self.stats.max_commit_app_bytes = self
@@ -1128,12 +1148,15 @@ impl Owner2 {
             }
             self.notification_effects(report.incoming, Some(s));
         }
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::phase("post");
         Ok(result?)
     }
     pub(super) fn recover(&mut self) -> Result<()> {
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
         timing::phase("recover", 255);
         self.notifications = Default::default();
+        self.advertised.fill_with(|| None);
         self.search.invalidate();
         self.reply_preview = None;
         self.reaction_captures.clear();

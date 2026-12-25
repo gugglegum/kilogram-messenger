@@ -181,6 +181,7 @@ struct CryptoKeys {
 }
 #[derive(Clone)]
 struct Crypto {
+    queue_pack: queue_pack::Pack,
     keys: std::sync::Arc<CryptoKeys>,
     incarnation: Id,
     contexts: [Id; 2],
@@ -198,6 +199,7 @@ impl std::ops::Deref for Crypto {
 impl Crypto {
     fn new(master: &Id, incarnation: Id, contexts: [Id; 2], account: Id) -> Self {
         Self {
+            queue_pack: None,
             keys: std::sync::Arc::new(CryptoKeys {
                 node: Zeroizing::new(blake3::derive_key("kilogram a3 v5 node encryption", master)),
                 value: Zeroizing::new(blake3::derive_key(
@@ -674,12 +676,28 @@ impl Root {
     }
 }
 
+#[path = "indexed_dialog/queue_pack.rs"]
+mod queue_pack;
+
 fn read_root<M: ReadableTable<&'static str, &'static [u8]>>(
     tx: &redb::ReadTransaction,
     meta: &M,
     master: &Id,
     expected: RootLayout,
 ) -> Result<Root> {
+    let (root, pack) = read_state(tx, meta, master, expected)?;
+    if pack.is_some() {
+        return Err(Error::UnsupportedRuntimeProfile);
+    }
+    Ok(root)
+}
+
+fn read_state<M: ReadableTable<&'static str, &'static [u8]>>(
+    tx: &redb::ReadTransaction,
+    meta: &M,
+    master: &Id,
+    expected: RootLayout,
+) -> Result<(Root, queue_pack::Pack)> {
     let manifest = meta
         .get(MANIFEST_KEY)
         .map_err(db)?
@@ -715,11 +733,15 @@ fn read_root<M: ReadableTable<&'static str, &'static [u8]>>(
     ));
     let plain = open(&derived, &root_aad(incarnation), &raw[32..], 32 * 1024)?;
     let fixed = root_parts::load(tx)?;
-    let (root, _) = root_parts::decode(&derived, incarnation, &plain, fixed.as_deref())?;
+    let (payload, pack) = queue_pack::split(meta, &plain)?;
+    let (root, _) = root_parts::decode(&derived, incarnation, payload, fixed.as_deref())?;
+    if pack.is_some() && !root.layout.scoped() {
+        return Err(Error::Integrity("queue pack layout"));
+    }
     if root.incarnation != incarnation {
         return Err(Error::Integrity("incarnation binding"));
     }
-    Ok(root)
+    Ok((root, pack))
 }
 
 #[derive(Clone, Copy)]
@@ -975,10 +997,10 @@ impl IndexedDialogVault {
         let mut builder = Database::builder();
         builder.set_cache_size(64 * 1024 * 1024);
         let database = builder.create_with_backend(backend).map_err(db)?;
-        let root = {
+        let (root, queue_pack) = {
             let tx = database.begin_read().map_err(db)?;
             let meta = tx.open_table(META_TABLE).map_err(db)?;
-            read_root(&tx, &meta, &key.master_key.0, expected_layout)?
+            read_state(&tx, &meta, &key.master_key.0, expected_layout)?
         };
         if root.account != owner.account || root.claim != owner.claim {
             return Err(Error::OwnerMismatch);
@@ -1008,7 +1030,8 @@ impl IndexedDialogVault {
         checked.check()?;
         control.contacts_reserve(checked.contacts_physical_reserve()?)?;
         let root = checked;
-        let crypto = root.crypto(&key.master_key.0)?;
+        let mut crypto = root.crypto(&key.master_key.0)?;
+        crypto.queue_pack = queue_pack;
         let vault = EncryptedStateVault {
             root: lease.root().to_path_buf(),
             database,
@@ -1192,6 +1215,8 @@ impl IndexedDialogVault {
         }
         #[cfg(feature = "verification-scoped-fixture")]
         let mut timing = direct_probe::CommitTiming::start();
+        #[cfg(feature = "verification-scoped-fixture")]
+        direct_probe::phase("enter");
         if id == [0; 32] {
             return Err(Error::Bound("commit ID"));
         }
@@ -1237,6 +1262,11 @@ impl IndexedDialogVault {
         {
             return Err(Error::Conflict);
         }
+        let pack_text = self.root.layout.scoped()
+            && self.crypto.queue_pack.is_none()
+            && matches!(&input, CommitInput::Runtime2(op)
+                if matches!(op.as_ref(), RuntimeOperation::Queue { context, .. }
+                    if scoped_context_index(*context).is_some()));
         let managed_history = !matches!(&input, CommitInput::Generic { .. });
         let tx = self.vault.database.begin_read().map_err(db)?;
         let nodes = tx.open_table(NODES).map_err(db)?;
@@ -1449,6 +1479,7 @@ impl IndexedDialogVault {
         // another copy of the entire transaction.
         let mut plan = 1usize + 8 + 8 + id.len();
         let meta = tx.open_table(META_TABLE).map_err(db)?;
+        queue_pack::check(&meta, &self.crypto.queue_pack)?;
         let old_anchor = {
             let guard = meta
                 .get(ANCHOR)
@@ -1485,8 +1516,9 @@ impl IndexedDialogVault {
                     .ok_or(Error::Integrity("anchor length"))?,
                 32 * 1024,
             )?;
+            let (payload, _) = queue_pack::split(&meta, &plain)?;
             let (mut old, prior) = root_parts::decode(
-                &self.crypto.value, self.root.incarnation, &plain, stored_directory.as_deref(),
+                &self.crypto.value, self.root.incarnation, payload, stored_directory.as_deref(),
             )?;
             if old.encode() != current {
                 // A configured quota change is applied below, not a second writer's state.
@@ -1515,7 +1547,14 @@ impl IndexedDialogVault {
             root_parts::PackedRoot::new(&w.root, &self.crypto.value, &prior_directory, checked)?;
         #[cfg(feature = "verification-scoped-fixture")]
         timing.mark("pack");
-        let (new_anchor, new_sentinel) = self.anchor_bytes(&w.root, packed.payload())?;
+        let next_pack = if pack_text {
+            queue_pack::create(&w.tree.changed, &w.changed)
+        } else {
+            None
+        };
+        let wrapped = next_pack.as_ref().map(|p| queue_pack::wrap(p, packed.payload()));
+        let payload = wrapped.as_ref().map_or_else(|| packed.payload(), |v| v.as_slice());
+        let (new_anchor, new_sentinel) = self.anchor_bytes(&w.root, payload)?;
         #[cfg(feature = "verification-scoped-fixture")]
         timing.mark("anchor");
         let directory_written = packed.plan(stored_directory.as_deref(), &mut plan)?;
@@ -1537,8 +1576,19 @@ impl IndexedDialogVault {
         )?;
         // The overlays already captured all old sizes from nodes/values in
         // this snapshot. Sealing each pending node checks its reserved length.
-        w.tree.plan_bytes.add_to(&mut plan)?;
-        w.plan_bytes.add_to(&mut plan)?;
+        // Preserve the logical bound even for a packed commit. Its physical
+        // plan then replaces these entries with just one metadata change.
+        let mut logical = plan;
+        w.tree.plan_bytes.add_to(&mut logical)?;
+        w.plan_bytes.add_to(&mut logical)?;
+        if next_pack.is_none() {
+            plan = logical;
+        }
+        let prior = &self.crypto.queue_pack;
+        if prior.is_some() || next_pack.is_some() {
+            plan_entry(&mut plan, 2, queue_pack::KEY.as_bytes(),
+                queue_pack::raw(prior), queue_pack::raw(&next_pack))?;
+        }
         #[cfg(feature = "verification-scoped-fixture")]
         let write_sizes = [
             w.changed.values().flatten().map(Vec::len).sum::<usize>(),
@@ -1547,6 +1597,12 @@ impl IndexedDialogVault {
             new_sentinel.len(),
             directory_written,
         ];
+        // Fold the immediately preceding generation only. Newer writes win,
+        // including deletion of a just-materialized queue entry.
+        if let Some(p) = prior {
+            queue_pack::fold(&mut plan, &nodes, &p.nodes, &mut w.tree.changed)?;
+            queue_pack::fold(&mut plan, &values, &p.values, &mut w.changed)?;
+        }
         let projection_changed = w.projection_changed;
         let incoming = w.incoming;
         let new_root = w.root;
@@ -1582,34 +1638,42 @@ impl IndexedDialogVault {
                     #[cfg(feature = "verification-scoped-fixture")]
                     timing.mark("stale");
                     packed.install(&tx, stored_directory.as_deref())?;
-                    let mut table = tx.open_table(NODES).map_err(db)?;
-                    for (key, value) in changed_nodes {
-                        match value {
-                            Some(value) => {
-                                table.insert(key.as_slice(), value.as_slice()).map_err(db)?;
-                            }
-                            None => {
-                                table.remove(key.as_slice()).map_err(db)?;
+                    queue_pack::check(&meta, prior)?;
+                    if let Some(bytes) = queue_pack::raw(&next_pack) {
+                        meta.insert(queue_pack::KEY, bytes).map_err(db)?;
+                    } else {
+                        if prior.is_some() {
+                            meta.remove(queue_pack::KEY).map_err(db)?;
+                        }
+                        let mut table = tx.open_table(NODES).map_err(db)?;
+                        for (key, value) in changed_nodes {
+                            match value {
+                                Some(value) => {
+                                    table.insert(key.as_slice(), value.as_slice()).map_err(db)?;
+                                }
+                                None => {
+                                    table.remove(key.as_slice()).map_err(db)?;
+                                }
                             }
                         }
-                    }
-                    drop(table);
-                    #[cfg(feature = "verification-scoped-fixture")]
-                    timing.mark("nodes");
-                    let mut table = tx.open_table(VALUES).map_err(db)?;
-                    for (key, value) in &changed {
-                        match value {
-                            Some(value) => {
-                                table.insert(key.as_slice(), value.as_slice()).map_err(db)?;
-                            }
-                            None => {
-                                table.remove(key.as_slice()).map_err(db)?;
+                        drop(table);
+                        #[cfg(feature = "verification-scoped-fixture")]
+                        timing.mark("nodes");
+                        let mut table = tx.open_table(VALUES).map_err(db)?;
+                        for (key, value) in &changed {
+                            match value {
+                                Some(value) => {
+                                    table.insert(key.as_slice(), value.as_slice()).map_err(db)?;
+                                }
+                                None => {
+                                    table.remove(key.as_slice()).map_err(db)?;
+                                }
                             }
                         }
+                        drop(table);
+                        #[cfg(feature = "verification-scoped-fixture")]
+                        timing.mark("values");
                     }
-                    drop(table);
-                    #[cfg(feature = "verification-scoped-fixture")]
-                    timing.mark("values");
                     meta.insert(ANCHOR, new_anchor.as_slice()).map_err(db)?;
                     meta.insert(MANIFEST_KEY, new_sentinel.as_slice())
                         .map_err(db)?;
@@ -1658,6 +1722,7 @@ impl IndexedDialogVault {
         });
         self.root = new_root;
         self.crypto = self.crypto.rebind(&self.root)?;
+        self.crypto.queue_pack = next_pack;
         if projection_changed {
             self.projection_generation = self.root.generation;
         }
@@ -1671,6 +1736,8 @@ impl IndexedDialogVault {
             timing.io = self.backend.io_timing();
             direct_probe::committed(write_sizes, timing);
         }
+        #[cfg(feature = "verification-scoped-fixture")]
+        direct_probe::phase("db");
         report.enqueued = enqueued;
         Ok(report)
     }
@@ -1962,18 +2029,23 @@ impl<
             value.clone().ok_or(Error::Integrity("removed value"))?
         } else {
             self.values_read += 1;
-            let g = self
-                .values
-                .get(address.as_slice())
-                .map_err(db)?
-                .ok_or(Error::Integrity("missing expected value"))?;
-            if g.value().len() > MAX_VALUE + 41 {
+            let stored;
+            let raw = if let Some(row) = self.crypto.queue_pack.as_ref()
+                .and_then(|p| p.values.get(&address))
+            {
+                row.as_slice()
+            } else {
+                stored = self.values.get(address.as_slice()).map_err(db)?
+                    .ok_or(Error::Integrity("missing expected value"))?;
+                stored.value()
+            };
+            if raw.len() > MAX_VALUE + 41 {
                 return Err(Error::Integrity("value cap"));
             }
             if let Some(reads) = &mut self.tree.snapshot_reads {
-                reads.value(address, g.value());
+                reads.value(address, raw);
             }
-            g.value().to_vec()
+            raw.to_vec()
         };
         let aad = self.crypto.aad(scope, b"value", address)?;
         let stored = !self.changed.contains_key(&address);
@@ -2178,6 +2250,8 @@ impl<
     }
 
     fn put(&mut self, key: Key, value: &[u8], reserved: u64, internal: bool) -> Result<()> {
+        #[cfg(feature = "verification-scoped-fixture")]
+        direct_probe::put(key.namespace, value.len());
         if key.namespace == Namespace::Recovery && !internal {
             return Err(Error::RuntimeWriterRequired);
         }

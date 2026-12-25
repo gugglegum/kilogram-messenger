@@ -355,18 +355,23 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             c.clone().ok_or(Error::Integrity("removed expected node"))?
         } else {
             self.reads += 1;
-            let guard = self
-                .table
-                .get(address.as_slice())
-                .map_err(super::db)?
-                .ok_or(Error::Integrity("missing expected node"))?;
-            if guard.value().len() > self.node_cap() {
+            let stored;
+            let raw = if let Some(row) = self.crypto.queue_pack.as_ref()
+                .and_then(|p| p.nodes.get(&address))
+            {
+                row.as_slice()
+            } else {
+                stored = self.table.get(address.as_slice()).map_err(super::db)?
+                    .ok_or(Error::Integrity("missing expected node"))?;
+                stored.value()
+            };
+            if raw.len() > self.node_cap() {
                 return Err(Error::Integrity("node envelope cap"));
             }
             if let Some(reads) = &mut self.snapshot_reads {
-                reads.node(address, guard.value());
+                reads.node(address, raw);
             }
-            guard.value().to_vec()
+            raw.to_vec()
         };
         let aad = self.crypto.aad(scope, b"node", address)?;
         let contacts = self.crypto.contacts.is_some();

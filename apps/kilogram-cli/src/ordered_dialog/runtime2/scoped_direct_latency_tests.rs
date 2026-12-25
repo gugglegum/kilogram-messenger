@@ -40,7 +40,9 @@ async fn series(actors: &Accounts) -> Result<()> {
             .call(move |o| {
                 let entered = Instant::now();
                 let before = db::direct_probe::counts();
+                db::direct_probe::phase("queue");
                 o.queue(c, request, body.into())?;
+                db::direct_probe::phase("end");
                 let work = entered.elapsed().as_micros();
                 let after = db::direct_probe::counts();
                 Ok((
@@ -111,6 +113,13 @@ async fn series(actors: &Accounts) -> Result<()> {
             hex(&event)
         );
     }
+    for (index, h) in handles.iter().enumerate() {
+        on_commit(h, 30, async || {
+            h.call(move |o| Ok(o.snapshot(c)?.head.ack_next == 5)).await
+        }).await?;
+        ensure!(bound(h, c).await? == links[index]);
+    }
+    eprintln!("DIRECT_CURSOR durable=5,5 retained_bindings=true");
     // Outside all timed intervals. A reusable static proof is not a
     // grant for another directory entry, changed control, or expired consent.
     for h in handles {
@@ -282,7 +291,69 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
         ensure!(bound(h, c).await? == links[index]);
     }
     eprintln!("DIRECT_CROSS exact=2 debt=0 original_binding=true");
-    Ok(())
+    // The single reverse receipt was advertised, but the cursor has not
+    // checkpointed. Simulate losing only that hint and verify exact replay.
+    let again = handles[0].call(move |o| {
+        let baseline = o.snapshot(c)?.head.ack_next;
+        let slot = context_index(c);
+        o.advertised[slot] = None;
+        let (_, retry) = o.ack_body(c, None)?;
+        ensure!(baseline == 1 && retry.is_some());
+        let lane = 1 - o.snapshot(c)?.head.role;
+        o.repository.receipt(c, lane, baseline)?
+            .context("missing durable replay receipt")
+    }).await?;
+    handles[1].call(move |o| {
+        let generation = o.repository.generation();
+        o.acknowledge(c, again, &Default::default())?;
+        ensure!(o.repository.generation() == generation);
+        Ok(())
+    }).await?;
+    eprintln!("DIRECT_REPLAY same_receipt=true additional_generations=0");
+    // No other Owner job can run between the Queue, rejected fold, reopen
+    // and Materialize, or provide a clean close that folds the pack for us.
+    handles[0].call(move |o| {
+        let request = [197; 16];
+        let body = "one local message";
+        let snapshot = o.snapshot(c)?;
+        let reject = |o: &mut Owner2, s: &db::RuntimeSnapshot| -> Result<()> {
+            let generation = o.repository.generation();
+            let last = o.repository.last_commit()?;
+            let packed = o.repository.verification_queue_pack_bytes();
+            let mut arrived = false;
+            let result = o.repository.commit(generation, [213; 32],
+                db::RuntimeOperation::Queue {
+                    context: c, fence: s.fence(now()?), request: [198;16], text: "rollback".to_owned()
+                }, &mut || { arrived = true; Err(db::Error::PolicyRejected("queue gate")) });
+            ensure!(arrived && matches!(result, Err(db::Error::PolicyRejected("queue gate"))));
+            ensure!(generation == o.repository.generation() && last == o.repository.last_commit()?);
+            ensure!(o.repository.request(c,[198;16])?.is_none());
+            ensure!(o.repository.verification_queue_pack_bytes() == packed);
+            Ok(())
+        };
+        reject(o, &snapshot)?;
+        let queued = o.queue(c, request, body.into())?;
+        let generation = o.repository.generation();
+        let size = o.repository.verification_queue_pack_bytes();
+        ensure!((1..=8192).contains(&size));
+        let snapshot = o.snapshot(c)?;
+        reject(o, &snapshot)?;
+        o.recover()?;
+        ensure!(o.repository.verification_queue_pack_bytes() == size);
+        ensure!(o.queue(c, request, body.into())? == queued);
+        ensure!(o.queue(c, request, "other".into()).is_err());
+        ensure!(o.repository.generation() == generation);
+        ensure!(o.repository.counts(c)?.queued == 1);
+        ensure!(o.materialize(c)?);
+        ensure!(o.repository.verification_queue_pack_bytes() == 0);
+        let saved = o.repository.request(c, request)?.context("packed original")?;
+        ensure!(saved.0.event.is_some() && saved.1 == body);
+        o.recover()?;
+        ensure!(o.repository.request(c, request)? == Some(saved));
+        ensure!(o.repository.counts(c)?.queued == 0);
+        eprintln!("DIRECT_PACK bytes={size} refused=2 reopens=2 folded=true");
+        Ok(())
+    }).await
 }
 
 #[test]

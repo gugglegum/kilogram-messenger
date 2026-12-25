@@ -434,6 +434,8 @@ impl Owner2 {
         let _timing = timing::span(timing::Metric::QueueOperation);
         ensure!(text.len() <= wire::MAX_TEXT, "Text cap");
         let (s, previous) = self.repository.text_queue_input(c, request)?.context("NeedHandshake")?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::phase("input");
         if let Some((outcome, old)) = previous {
             ensure!(old == text, "RequestIdConflict");
             return Ok(outcome);
@@ -462,6 +464,8 @@ impl Owner2 {
         if db::scoped_context_index(c).is_some() {
             self.scoped_text_turn = Some(ScopedTextTurn::Send(c));
         }
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::phase("returned");
         if let Some(queue_sequence) = report.queued_sequence(c, request) {
             return Ok(db::HistoryRequestOutcome { queue_sequence, event: None });
         }

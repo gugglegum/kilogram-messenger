@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 struct Probe {
+    queue: QueueTrace,
     seen: HashSet<[u8; 32]>,
     counts: [usize; 5],
     reused: usize,
@@ -100,13 +101,136 @@ pub fn readable() {
 
 pub fn finish() -> ([usize; 5], Option<std::time::Instant>) {
     let p = ACTIVE.lock().unwrap().take().unwrap();
+    p.queue.report();
     eprintln!("DIRECT_OPEN_TYPES {:?}", p.by_kind);
     eprintln!("DIRECT_REUSED count={}", p.reused);
     for ([values, nodes, anchor, manifest, directory], timing) in p.writes {
-        let phases = timing.slices.iter().map(|(label, ns)| format!("{label}={ns}"))
-            .collect::<Vec<_>>().join(" ");
+        let phases = timing
+            .slices
+            .iter()
+            .map(|(label, ns)| format!("{label}={ns}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         eprintln!("DIRECT_COMMIT_NS {phases} {:?}", timing.io);
-        eprintln!("DIRECT_WRITE values={values} nodes={nodes} anchor={anchor} manifest={manifest} directory={directory}");
+        eprintln!(
+            "DIRECT_WRITE values={values} nodes={nodes} anchor={anchor} manifest={manifest} directory={directory}"
+        );
     }
     (p.counts, p.readable)
+}
+
+#[derive(Default)]
+struct QueueTrace {
+    owner: Option<std::thread::ThreadId>,
+    times: Vec<(&'static str, std::time::Instant)>,
+    writes: Vec<(u64, Vec<u8>)>,
+    sizes: BTreeMap<super::Namespace, Vec<usize>>,
+}
+
+pub fn phase(name: &'static str) {
+    if let Some(p) = ACTIVE.lock().unwrap().as_mut() {
+        let q = &mut p.queue;
+        if name == "queue" {
+            q.owner = Some(std::thread::current().id());
+        }
+        if q.owner == Some(std::thread::current().id()) {
+            q.times.push((name, std::time::Instant::now()));
+            if name == "end" {
+                q.owner = None;
+            }
+        }
+    }
+}
+
+pub(super) fn put(kind: super::Namespace, len: usize) {
+    if let Some(p) = ACTIVE.lock().unwrap().as_mut()
+        && p.queue.owner == Some(std::thread::current().id())
+    {
+        p.queue.sizes.entry(kind).or_default().push(len);
+    }
+}
+
+pub(super) fn page(offset: u64, bytes: &[u8]) {
+    if let Some(p) = ACTIVE.lock().unwrap().as_mut()
+        && p.queue.owner == Some(std::thread::current().id())
+        && p.queue.writes.len() < 128
+        && bytes.len() <= 32768
+    {
+        p.queue.writes.push((offset, bytes.to_vec()));
+    }
+}
+
+impl QueueTrace {
+    // Diagnostic only, decoded after the interval. Assumes redb 4.2, region 0,
+    // a single leaf per directory and variable-width table definitions.
+    fn report(&self) {
+        use std::collections::BTreeMap;
+        let phases = self
+            .times
+            .windows(2)
+            .map(|p| format!("{}={}", p[1].0, (p[1].1 - p[0].1).as_nanos()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!("DIRECT_QUEUE_NS {phases}");
+        eprintln!("DIRECT_PUT {:?}", self.sizes);
+        let mut pages: BTreeMap<_, _> = self
+            .writes
+            .iter()
+            .map(|(off, b)| (*off, b.as_slice()))
+            .collect();
+        let Some(h) = pages.remove(&0) else { return };
+        let u32at = |b: &[u8], n| u32::from_le_bytes(b[n..n + 4].try_into().unwrap()) as usize;
+        let page = |b: &[u8], n| {
+            let p = u64::from_le_bytes(b[n..n + 8].try_into().unwrap());
+            assert_eq!(p >> 20 & 0xfffff, 0);
+            (1 + u32at(h, 16) as u64 + ((p & 0xfffff) << (p >> 59))) * 4096
+        };
+        let count = |b: &[u8]| usize::from(u16::from_le_bytes([b[2], b[3]]));
+        assert_eq!(u32at(h, 12), 4096);
+        let slot = 64 + 128 * usize::from(h[9] & 1);
+        let mut stack = Vec::new();
+        let mut result = BTreeMap::new();
+        for (root, system) in [(slot + 8, false), (slot + 40, true)] {
+            let Some(b) = pages.remove(&page(h, root)) else {
+                continue;
+            };
+            assert_eq!(b[0], 1);
+            let n = count(b);
+            let mut k = 4 + 8 * n;
+            let mut val = u32at(b, 4 * n);
+            for j in 0..n {
+                let end = u32at(b, 4 + 4 * j);
+                let label = match &b[k..end] {
+                    b"od2-values-v5" => "values",
+                    b"od2-nodes-v5" => "nodes",
+                    b"vault-meta-v1" => "meta",
+                    _ if system => "system",
+                    _ => "other",
+                };
+                if b[val + 9] != 0 {
+                    stack.push((label, page(b, val + 10)));
+                }
+                k = end;
+                val = u32at(b, 4 + 4 * (n + j));
+            }
+            *result.entry(("directory", 1)).or_insert(0usize) += b.len();
+        }
+        while let Some((label, addr)) = stack.pop() {
+            if let Some(b) = pages.remove(&addr) {
+                *result.entry((label, b[0])).or_insert(0usize) += b.len();
+                if b[0] == 2 {
+                    let n = count(b) + 1;
+                    for k in 0..n {
+                        stack.push((label, page(b, 8 + 16 * n + 8 * k)));
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "DIRECT_PAGES header={} unmatched={} {:?}",
+            h.len(),
+            pages.values().map(|p| p.len()).sum::<usize>(),
+            result
+        );
+    }
 }

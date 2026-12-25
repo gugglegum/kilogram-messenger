@@ -539,6 +539,11 @@ impl RuntimeRepository {
     pub fn state_directory(&self) -> &std::path::Path {
         self.store._lease.root()
     }
+    #[cfg(feature = "verification-scoped-fixture")]
+    pub fn verification_queue_pack_bytes(&self) -> usize {
+        queue_pack::raw(&self.store.crypto.queue_pack).map_or(0, <[u8]>::len)
+    }
+
     pub fn requires_reopen(&self) -> bool {
         self.store.poisoned
     }
@@ -739,6 +744,8 @@ impl RuntimeRepository {
         operation: RuntimeOperation,
         gate: &mut dyn FnMut() -> Result<()>,
     ) -> Result<CommitReport> {
+        #[cfg(feature = "verification-scoped-fixture")]
+        super::direct_probe::phase("api");
         operation.bound()?;
         let raw = Zeroizing::new(
             postcard::to_allocvec(&(expected, &operation))
@@ -752,6 +759,8 @@ impl RuntimeRepository {
             b"runtime2-operation/v1",
             &raw,
         )?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        super::direct_probe::phase("digest");
         self.store.commit_with_gate(
             expected,
             commit_id,
