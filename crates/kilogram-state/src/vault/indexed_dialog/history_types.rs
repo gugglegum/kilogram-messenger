@@ -639,7 +639,7 @@ impl Heads {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Binding {
     pub format: u8,
     pub view: Id,

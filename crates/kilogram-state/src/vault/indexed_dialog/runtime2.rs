@@ -858,20 +858,9 @@ impl<
             return Err(Error::Bound("runtime metadata purpose"));
         }
         let slot = key.slot()?;
-        let old = self
-            .tree
-            .find(slot as u16, self.root.roots[slot], key.bytes)?;
+        let old = self.leaf_version(slot as u16, key.bytes)?;
         let mut prepaid = None;
-        if let Some(old) = &old {
-            let tree::Body::Leaf {
-                charge,
-                reserved,
-                length,
-                ..
-            } = old.body
-            else {
-                return Err(Error::Integrity("runtime metadata leaf"));
-            };
+        if let Some(verified_values::Version { charge, reserved, length, .. }) = old {
             let overhead = charge
                 .checked_sub(length)
                 .ok_or(Error::Integrity("metadata charge"))?;

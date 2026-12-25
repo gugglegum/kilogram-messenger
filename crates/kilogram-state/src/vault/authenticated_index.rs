@@ -36,12 +36,11 @@ pub(super) fn prefix(mut key: Id, bits: u16) -> Id {
     })
 }
 fn common(a: Id, b: Id) -> u16 {
-    profiled!(
-        Common,
-        (0..256)
-            .find(|at| bit(a, *at) != bit(b, *at))
-            .unwrap_or(256)
-    )
+    profiled!(Common, {
+        a.iter().zip(&b).position(|(x, y)| x != y).map_or(256, |i| {
+            (i * 8 + (a[i] ^ b[i]).leading_zeros() as usize) as u16
+        })
+    })
 }
 pub(super) fn child(parent: &Node, right: bool) -> (Id, u16) {
     let mut p = parent.prefix;
@@ -673,6 +672,17 @@ pub(super) fn leaf(key: Id, hash: Id, length: u64, owner: u8, reserved: u64) -> 
 
 #[cfg(test)]
 mod contacts_codec_tests {
+    #[test]
+    fn common_prefix_covers_every_bit() {
+        let a = [0xa5; 32];
+        assert_eq!(super::common(a, a), 256);
+        for at in 0..256usize {
+            let mut b = a;
+            b[at / 8] ^= 0x80 >> (at % 8);
+            assert_eq!(super::common(a, b), at as u16);
+        }
+    }
+
     use super::*;
     #[test]
     fn contacts_codec_keeps_legacy_node_bytes_and_hash_inputs() -> super::super::Result<()> {

@@ -500,7 +500,7 @@ fn key(namespace: Namespace, id: Id) -> Result<Key> {
     Key::hash(OWNER, namespace, id)
 }
 
-fn index_key() -> Result<Key> {
+pub(super) fn index_key() -> Result<Key> {
     key(
         Namespace::GroupCatalogue,
         group::digest(b"catalogue", b"v1"),
@@ -803,7 +803,7 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
     pub(super) fn group_ids(&mut self) -> Result<group::Limited<Id, RECORD_LIMIT>> {
         decode(
             &self
-                .get(index_key()?)?
+                .get_metadata(index_key()?)?
                 .ok_or(Error::Integrity("missing group index"))?,
         )
     }

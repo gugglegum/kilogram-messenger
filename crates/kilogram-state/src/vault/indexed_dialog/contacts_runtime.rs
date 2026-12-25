@@ -280,7 +280,7 @@ pub enum RelationshipTransition {
     CancelPending,
     RetireFailed,
 }
-fn account_key() -> Result<Key> {
+pub(super) fn account_key() -> Result<Key> {
     Key::hash(
         contacts::MAX_CONTEXTS as u8,
         Namespace::Account,
@@ -1849,6 +1849,7 @@ impl<
     pub(super) fn refresh_crypto(&mut self) -> Result<()> {
         self.crypto = self.crypto.rebind(&self.root)?;
         self.tree.rebind(self.crypto.clone());
+        self.checked_links = None;
         self.verified_values = verified_values::VerifiedValues::default();
         Ok(())
     }

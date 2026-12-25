@@ -301,12 +301,29 @@ impl Crypto {
         h.update(bytes);
         Ok(*h.finalize().as_bytes())
     }
+    fn remember_shape(
+        &self, namespace: Namespace, address: &Id, aad: &[u8], raw: &[u8], plain: &[u8], hash: Id,
+    ) {
+        use checked_envelopes::Shape;
+        if raw.len() > checked_envelopes::SHAPE_CAP {
+            return;
+        }
+        let shape = match namespace {
+            Namespace::Native => Some(Shape::Native(plain.len())),
+            Namespace::Projection => history::text_link(plain).map(Shape::Text),
+            _ => None,
+        };
+        if let Some(shape) = shape {
+            self.checked_shapes.remember(address, aad, raw, || (shape, hash, plain.len() as u64));
+        }
+    }
+
     fn seal_node(&self, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
         profiled!(NodeSeal, seal(&self.node, aad, plain))
     }
     fn open_node(&self, aad: &[u8], raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         #[cfg(feature = "verification-scoped-fixture")]
-        direct_probe::opened(true, raw);
+        direct_probe::opened(None, raw);
         profiled!(
             NodeOpen,
             open(
@@ -1502,6 +1519,7 @@ impl IndexedDialogVault {
         let incoming = w.incoming;
         let new_root = w.root;
         let changed = w.changed;
+        let verified_values = w.verified_values;
         let changed_nodes = w.tree.changed;
         drop(nodes);
         drop(values);
@@ -1540,7 +1558,7 @@ impl IndexedDialogVault {
                 }
                 {
                     let mut table = tx.open_table(VALUES).map_err(db)?;
-                    for (key, value) in changed {
+                    for (key, value) in &changed {
                         match value {
                             Some(value) => {
                                 table.insert(key.as_slice(), value.as_slice()).map_err(db)?;
@@ -1583,6 +1601,7 @@ impl IndexedDialogVault {
             }
             return Err(e);
         }
+        verified_values.publish(&self.crypto, &changed);
         self.published_anchor = Some(PublishedAnchor {
             raw: new_anchor,
             canonical: packed.canonical,
@@ -1665,6 +1684,7 @@ struct Work<
     history_buffer_peak: usize,
     verified_values: verified_values::VerifiedValues,
     parsed_binding: Option<Box<history::protocol2::ParsedBinding>>,
+    checked_links: Option<Vec<(u8, Id, history_types::Binding)>>,
     enqueued: Option<(u8, [u8; 16], u64)>,
     #[cfg(test)]
     profile_work: u64,
@@ -1695,6 +1715,7 @@ impl<
             history_buffer_peak: 0,
             verified_values: verified_values::VerifiedValues::default(),
             parsed_binding: None,
+            checked_links: None,
             enqueued: None,
             #[cfg(test)]
             profile_work: profile::new_work(),
@@ -1871,6 +1892,7 @@ impl<
         let reusable = stored && match reuse {
             ReadReuse::Transaction | ReadReuse::Structure => false,
             ReadReuse::Metadata => matches!(key.namespace, Namespace::Runtime | Namespace::Account)
+                || (key.namespace == Namespace::GroupCatalogue && key == groups::index_key()?)
                 || (self.root.layout.is_contacts() && key.namespace.history_metadata()),
             ReadReuse::EmptyPreNative => key.namespace == Namespace::Runtime && length == 9,
         };
@@ -1884,6 +1906,11 @@ impl<
             if digest != hash || plain.len() as u64 != length {
                 return Err(Error::Integrity("metadata digest/length"));
             }
+            if key.namespace == Namespace::GlobalRequest
+                && !self.valid_global_scope(key.namespace, owner, &plain)?
+            {
+                return Err(Error::Integrity("cached request scope"));
+            }
             let result = plain.to_vec();
             self.verified_values.insert(scope, key.bytes, root, version, Some(plain));
             return Ok(Some(VerifiedRead::Bytes(result)));
@@ -1891,7 +1918,7 @@ impl<
         #[cfg(test)]
         profile::value_open(key.namespace as usize, raw.len());
         #[cfg(feature = "verification-scoped-fixture")]
-        direct_probe::opened(false, &raw);
+        direct_probe::opened(Some(key.namespace), &raw);
         let plain = profiled!(
             ValueOpen,
             open(
@@ -1918,16 +1945,8 @@ impl<
         {
             self.crypto.checked_metadata.remember(&address, &aad, &raw, || (plain.clone(), hash));
         }
-        if structural && raw.len() <= checked_envelopes::SHAPE_CAP {
-            use checked_envelopes::Shape;
-            let shape = match key.namespace {
-                Namespace::Native => Some(Shape::Native(plain.len())),
-                Namespace::Projection => history::text_link(&plain).map(Shape::Text),
-                _ => None,
-            };
-            if let Some(shape) = shape {
-                self.crypto.checked_shapes.remember(&address, &aad, &raw, || (shape, hash, length));
-            }
+        if structural {
+            self.crypto.remember_shape(key.namespace, &address, &aad, &raw, &plain, hash);
         }
         let result = plain.to_vec();
         self.verified_values
@@ -1981,6 +2000,12 @@ impl<
             + 44;
         self.tree.buffer_bound_bytes()
             + self.verified_values.buffer_bound_bytes()
+            + self.checked_links.as_ref().map_or(0, |links| {
+                links.capacity() * std::mem::size_of::<(u8, Id, history_types::Binding)>()
+                    + links.iter().map(|(_, _, link)| {
+                        link.parents.capacity() * std::mem::size_of::<history_types::HistoryParent>()
+                    }).sum::<usize>()
+            })
             + self.parsed_binding.as_ref().map_or(0, |entry| entry.buffer_bound_bytes())
             + maps * 3 * 256
             + self
@@ -1994,6 +2019,7 @@ impl<
             + 3 * (MAX_VALUE + 41)
     }
     fn change_value(&mut self, address: Id, value: Option<Vec<u8>>) -> Result<()> {
+        self.checked_links = None;
         if let Some(old) = self.changed.get(&address) {
             self.plan_bytes = self
                 .plan_bytes
@@ -2015,6 +2041,41 @@ impl<
         self.changed.insert(address, value);
         Ok(())
     }
+    // A verified value already includes the exact authenticated leaf charge,
+    // including the historical overhead of a pre-upgrade leaf. An intervening
+    // write to this tree invalidates the shortcut, even for an unrelated key.
+    fn leaf_version(&mut self, slot: u16, bytes: Id) -> Result<Option<verified_values::Version>> {
+        let root = self.root.roots[usize::from(slot)];
+        if let Some((proved, version)) = self.verified_values.stamp(slot, bytes)
+            && proved == root
+        {
+            return Ok(version);
+        }
+        self.tree.find(slot, root, bytes)?
+            .as_ref()
+            .map(verified_values::Version::of)
+            .transpose()
+    }
+
+    // Only the specifically named records already read as metadata. Runtime
+    // and Account also contain secrets; never admit either namespace wholesale.
+    fn reusable_write(&self, key: Key, size: usize) -> bool {
+        if matches!(key.namespace, Namespace::Projection | Namespace::Native) {
+            return size <= checked_envelopes::SHAPE_CAP;
+        }
+        if !self.root.layout.is_contacts() || size > checked_envelopes::METADATA_CAP {
+            return false;
+        }
+        match key.namespace {
+            Namespace::Runtime => {
+                runtime2::key(key.context, b"head").ok() == Some(key)
+                    || key.scoped_slot().is_some_and(|s| scoped_contacts::profile_key(s).ok() == Some(key))
+            }
+            Namespace::Account => contacts_runtime::account_key().ok() == Some(key),
+            _ => key.namespace.history_metadata(),
+        }
+    }
+
     fn put(&mut self, key: Key, value: &[u8], reserved: u64, internal: bool) -> Result<()> {
         if key.namespace == Namespace::Recovery && !internal {
             return Err(Error::RuntimeWriterRequired);
@@ -2057,19 +2118,10 @@ impl<
             return Err(Error::Bound("typed fixed value"));
         }
         let slot = key.slot()?;
-        if let Some(old) = self.get(key)? {
-            let leaf = self
-                .tree
-                .find(slot as u16, self.root.roots[slot], key.bytes)?
+        let old_charge = if let Some(old) = self.get(key)? {
+            let verified_values::Version { charge, reserved: old_reserved, owner, .. } = self
+                .leaf_version(slot as u16, key.bytes)?
                 .ok_or(Error::Integrity("existing leaf"))?;
-            let tree::Body::Leaf {
-                reserved: old_reserved,
-                owner,
-                ..
-            } = leaf.body
-            else {
-                return Err(Error::Integrity("leaf"));
-            };
             if key.namespace.global() && owner != key.quota_owner() {
                 return Err(Error::Conflict);
             }
@@ -2079,19 +2131,15 @@ impl<
             if !internal && !key.namespace.mutable() {
                 return Err(Error::Conflict);
             }
-        }
+            charge
+        } else {
+            0
+        };
         if (key.namespace.author() || key.namespace == Namespace::GlobalRequest)
             && !self.valid_global_scope(key.namespace, key.context, value)?
         {
             return Err(Error::Bound("author context/EventId value"));
         }
-        let old = self
-            .tree
-            .find(slot as u16, self.root.roots[slot], key.bytes)?;
-        let old_charge = old.as_ref().map_or(0, |n| match n.body {
-            tree::Body::Leaf { charge, .. } => charge,
-            _ => 0,
-        });
         let charge = self.value_charge(value.len());
         let mut leaf = tree::leaf(
             key.bytes,
@@ -2110,14 +2158,8 @@ impl<
         let baseline = *self.baseline_charge.entry(key).or_insert(old_charge);
         self.new_charge.insert(key, charge.saturating_sub(baseline));
         let address = self.crypto.address(slot as u16, b"value", &key.bytes)?;
-        let encrypted = profiled!(
-            ValueSeal,
-            seal(
-                &self.crypto.value,
-                &self.crypto.aad(slot as u16, b"value", address)?,
-                value,
-            )
-        )?;
+        let aad = self.crypto.aad(slot as u16, b"value", address)?;
+        let encrypted = profiled!(ValueSeal, seal(&self.crypto.value, &aad, value))?;
         self.change_value(address, Some(encrypted))?;
         let version = verified_values::Version::of(&leaf)?;
         self.root.roots[slot] = self.tree.put(slot as u16, self.root.roots[slot], leaf)?;
@@ -2128,6 +2170,11 @@ impl<
             Some(version),
             Some(Zeroizing::new(value.to_vec())),
         );
+        if let Some(Some(raw)) = self.changed.get(&address)
+            && self.reusable_write(key, raw.len())
+        {
+            self.verified_values.issued(slot as u16, key, address, aad, raw);
+        }
         Ok(())
     }
     fn remove(&mut self, key: Key) -> Result<()> {
@@ -2135,13 +2182,10 @@ impl<
             return Err(Error::Conflict);
         }
         let slot = key.slot()?;
-        let leaf = self
-            .tree
-            .find(slot as u16, self.root.roots[slot], key.bytes)?
-            .ok_or(Error::Integrity("removed leaf"))?;
-        let tree::Body::Leaf { charge, .. } = leaf.body else {
-            return Err(Error::Integrity("removed leaf kind"));
-        };
+        let charge = self
+            .leaf_version(slot as u16, key.bytes)?
+            .ok_or(Error::Integrity("removed leaf"))?
+            .charge;
         self.baseline_charge.entry(key).or_insert(charge);
         self.new_charge.insert(key, 0);
         self.root.roots[slot] = self

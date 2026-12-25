@@ -574,6 +574,15 @@ impl<
         role: u8,
         position: u64,
     ) -> Result<(EventFields, Vec<u8>)> {
+        self.with_checked_links(|w| w.checked_event_at_position(c, role, position))
+    }
+
+    fn checked_event_at_position(
+        &mut self,
+        c: u8,
+        role: u8,
+        position: u64,
+    ) -> Result<(EventFields, Vec<u8>)> {
         self.proto_required(c)?;
         let (identity, heads) = self.history_view(c)?;
         self.history_coherent(c, &identity, &heads)?;
@@ -1475,18 +1484,10 @@ impl<
                 self.history_execute(plan)
             }
             HistoryProtocol2Operation::TextBatch { rows, native } => {
-                let plan = self.proto_rows(
-                    c,
-                    &identity,
-                    heads,
-                    &b,
-                    &fresh,
-                    RowsInput2 {
-                        rows,
-                        native,
-                        genesis: false,
-                    },
-                )?;
+                let input = RowsInput2 { rows, native, genesis: false };
+                let plan = self.with_checked_links(|w| {
+                    w.proto_rows(c, &identity, heads, &b, &fresh, input)
+                })?;
                 self.history_execute(plan)
             }
             HistoryProtocol2Operation::AcceptPending {

@@ -8,7 +8,11 @@ use zeroize::Zeroizing;
 pub(super) type Nodes = Checked<(Node, Summary, bool), 1024, 512>;
 // Include the common 4,216-byte negotiated selection without increasing
 // the aggregate raw/plain ceiling (112 * 4608 < 128 * 4096).
-pub(super) type Metadata = Checked<(Zeroizing<Vec<u8>>, Id), 112, 4608>;
+pub(super) const METADATA_CAP: usize = 4608;
+// Each Direct turn touches many related metadata rows. Let them share all
+// 112 slots: eight collisions must not evict a hot row while other sets are
+// empty. Nodes and structures still use the small partitioned sets.
+pub(super) type Metadata = Checked<(Zeroizing<Vec<u8>>, Id), 112, METADATA_CAP, 112>;
 
 // A proof-only read can use the structure of a previously authenticated
 // text projection, or the size of Native. Neither cache holds either body.
@@ -20,8 +24,6 @@ pub(super) enum Shape {
 pub(super) const SHAPE_CAP: usize = 8192;
 pub(super) type Shapes = Checked<(Shape, Id, u64), 32, SHAPE_CAP>;
 
-const WAYS: usize = 8;
-
 struct Entry<T> {
     address: Id,
     aad: Box<[u8]>,
@@ -29,11 +31,11 @@ struct Entry<T> {
     checked: T,
 }
 
-pub(super) struct Checked<T, const N: usize, const MAX: usize> {
+pub(super) struct Checked<T, const N: usize, const MAX: usize, const WAYS: usize = 8> {
     slots: Mutex<Vec<Vec<Entry<T>>>>,
 }
 
-impl<T, const N: usize, const MAX: usize> Default for Checked<T, N, MAX> {
+impl<T, const N: usize, const MAX: usize, const WAYS: usize> Default for Checked<T, N, MAX, WAYS> {
     fn default() -> Self {
         Self {
             slots: Mutex::new(Vec::new()),
@@ -41,7 +43,7 @@ impl<T, const N: usize, const MAX: usize> Default for Checked<T, N, MAX> {
     }
 }
 
-impl<T: Clone, const N: usize, const MAX: usize> Checked<T, N, MAX> {
+impl<T: Clone, const N: usize, const MAX: usize, const WAYS: usize> Checked<T, N, MAX, WAYS> {
     fn index(address: &Id) -> usize {
         usize::from(u16::from_le_bytes([address[0], address[1]])) % (N / WAYS)
     }
@@ -68,7 +70,7 @@ impl<T: Clone, const N: usize, const MAX: usize> Checked<T, N, MAX> {
         }
         if let Ok(mut slots) = self.slots.lock() {
             if slots.is_empty() {
-                slots.resize_with(N / WAYS, Vec::new);
+                slots.resize_with(N / WAYS, || Vec::with_capacity(WAYS));
             }
             let set = &mut slots[Self::index(address)];
             if let Some(at) = set.iter().position(|e| e.address == *address && e.aad.as_ref() == aad) {

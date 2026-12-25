@@ -271,6 +271,20 @@ fn envelope_memo_requires_fresh_bytes_scope_and_prefix() -> TestResult {
     cache.remember(&address, b"scope1", &[1; 4609], || panic!("oversized envelope"));
     // Fill one set with identical envelopes at distinct addresses. A hit
     // refreshes only that address and eviction cannot turn a miss into a hit.
+    let hot = Metadata::default();
+    let colliding = |n: u8| {
+        let mut a = [0; 32];
+        a[31] = n;
+        a
+    };
+    for n in 0..112 {
+        hot.remember(&colliding(n), b"a", b"x", || (Zeroizing::new(vec![n]), id(957)));
+    }
+    assert!(hot.lookup(&colliding(0), b"a", b"x").is_some());
+    hot.remember(&colliding(112), b"a", b"x", || (Zeroizing::new(vec![112]), id(957)));
+    assert!(hot.lookup(&colliding(1), b"a", b"x").is_none());
+    assert!(hot.lookup(&colliding(0), b"a", b"x").is_some());
+
     let collisions = super::checked_envelopes::Checked::<u8, 8, 4>::default();
     for n in 0..8 {
         collisions.remember(&[n; 32], b"a", b"raw", || n);
@@ -312,12 +326,18 @@ fn structural_read_rechecks_envelope_and_never_substitutes_for_a_body() -> TestR
         Mutation::put(projection, value.clone()),
         Mutation::put(native, vec![7; 3072]),
     ], vec![])?;
-    assert_eq!(store.get(projection)?, Some(value.clone()));
-    assert_eq!(store.get(native)?, Some(vec![7; 3072]));
     {
+        // No priming read. Only structure may survive the write transaction.
         let tx = store.vault.database.begin_read()?;
         let nodes = tx.open_table(NODES)?;
         let values = tx.open_table(VALUES)?;
+        for key in [projection, native] {
+            let scope = key.slot()? as u16;
+            let address = store.crypto.address(scope, b"value", &key.bytes)?;
+            let aad = store.crypto.aad(scope, b"value", address)?;
+            let raw = values.get(address.as_slice())?.ok_or("cipher")?;
+            assert!(store.crypto.checked_metadata.lookup(&address, &aad, raw.value()).is_none());
+        }
         let mut w = Work::new(&nodes, &values, &store.crypto, store.root.clone());
         assert!(matches!(
             w.history_structure(projection)?,

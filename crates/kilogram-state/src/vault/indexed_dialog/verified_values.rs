@@ -1,4 +1,5 @@
-//! A single Work's authenticated values; never shared across transactions.
+//! One Work's proofs. Only specifically allowed records can seed the open Vault's
+//! bounded memo after commit. No transaction proof survives publication.
 use super::{Error, Id, Result, Summary, tree};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
@@ -9,6 +10,7 @@ pub(super) const BYTE_CAP: usize = 1024 * 1024;
 pub(super) struct Version {
     pub hash: Id,
     pub length: u64,
+    pub charge: u64,
     pub reserved: u64,
     pub owner: u8,
 }
@@ -18,12 +20,13 @@ impl Version {
             tree::Body::Leaf {
                 hash,
                 length,
+                charge,
                 reserved,
                 owner,
-                ..
             } => Ok(Self {
                 hash,
                 length,
+                charge,
                 reserved,
                 owner,
             }),
@@ -35,6 +38,22 @@ struct Entry {
     root: Summary,
     version: Option<Version>,
     plain: Option<Zeroizing<Vec<u8>>>,
+    issued: Option<Issued>,
+}
+
+// Captured only by a successful local seal. This is discarded along with
+// the transaction entry on replacement, eviction, scope change or abort.
+struct Issued {
+    address: Id,
+    aad: Box<[u8]>,
+    raw: Box<[u8]>,
+    namespace: super::Namespace,
+}
+
+impl Issued {
+    fn bytes(&self) -> usize {
+        self.aad.len() + self.raw.len()
+    }
 }
 #[derive(Default)]
 pub(super) struct VerifiedValues {
@@ -55,7 +74,8 @@ impl VerifiedValues {
     }
     pub fn remove(&mut self, scope: u16, key: Id) {
         if let Some(entry) = self.entries.remove(&(scope, key)) {
-            self.bytes -= entry.plain.as_ref().map_or(0, |p| p.capacity());
+            self.bytes -= entry.plain.as_ref().map_or(0, |p| p.capacity())
+                + entry.issued.as_ref().map_or(0, Issued::bytes);
         }
     }
     pub fn insert(
@@ -82,9 +102,51 @@ impl VerifiedValues {
                 root,
                 version,
                 plain,
+                issued: None,
             },
         );
     }
+    pub fn issued(
+        &mut self,
+        scope: u16,
+        key: super::Key,
+        address: Id,
+        aad: Vec<u8>,
+        raw: &[u8],
+    ) {
+        let Some(entry) = self.entries.get_mut(&(scope, key.bytes)) else { return };
+        let size = aad.len() + raw.len();
+        if self.bytes + size > BYTE_CAP || entry.issued.is_some() {
+            return;
+        }
+        entry.issued = Some(Issued {
+            address,
+            aad: aad.into_boxed_slice(),
+            raw: raw.into(),
+            namespace: key.namespace,
+        });
+        self.bytes += size;
+    }
+
+    /// The caller has already committed. No fallible work or disk reads here.
+    /// A later lookup still has to prove its own leaf and reread the envelope.
+    pub fn publish(self, crypto: &super::Crypto, changes: &BTreeMap<Id, Option<Vec<u8>>>) {
+        for entry in self.entries.into_values() {
+            let (Some(issued), Some(version), Some(plain)) =
+                (entry.issued, entry.version, entry.plain)
+            else { continue };
+            let Issued { address, aad, raw, namespace } = issued;
+            if changes.get(&address).and_then(Option::as_deref) != Some(raw.as_ref()) {
+                continue;
+            }
+            if matches!(namespace, super::Namespace::Native | super::Namespace::Projection) {
+                crypto.remember_shape(namespace, &address, &aad, &raw, &plain, version.hash);
+            } else {
+                crypto.checked_metadata.remember(&address, &aad, &raw, || (plain, version.hash));
+            }
+        }
+    }
+
     pub fn buffer_bound_bytes(&self) -> usize {
         self.bytes
             + (self.entries.len() + 11) * 3 * (std::mem::size_of::<((u8, Id), Entry)>() + 128)

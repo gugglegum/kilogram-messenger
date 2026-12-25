@@ -491,6 +491,16 @@ impl<
         Ok(value)
     }
 
+    // A single read-only traversal often encounters the same event as tail,
+    // predecessor and parent. Share its source check only inside that traversal.
+    // The caller still checks each edge against its own lane and frontier.
+    fn with_checked_links<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.checked_links = Some(Vec::new());
+        let result = read(self);
+        self.checked_links = None;
+        result
+    }
+
     fn projection_for(
         &mut self,
         c: u8,
@@ -518,7 +528,18 @@ impl<
         }
         if self.history2_bound_view(c)? {
             let source = self.hrequired(Key::hash(c, Namespace::Event, id)?)?;
+            let text_link = link_only && matches!(binding.kind, 1..=3);
+            if text_link && self.checked_links.as_ref().is_some_and(|links| {
+                links.iter().any(|(context, event, link)| {
+                    *context == c && *event == id && link == &binding
+                })
+            }) {
+                return Ok(Some((binding, body)));
+            }
             self.history2_source_check(c, id, &binding, &source)?;
+            if text_link && let Some(links) = &mut self.checked_links && links.len() < 8 {
+                links.push((c, id, binding.clone()));
+            }
         }
         Ok(Some((binding, body)))
     }
@@ -598,6 +619,10 @@ impl<
     // Parent admission uses the same source, lane and causal checks as a
     // rendered point. A verified text link does not require the text itself.
     pub(super) fn history_has_parent(&mut self, c: u8, event: Id) -> Result<bool> {
+        self.with_checked_links(|w| w.check_history_parent(c, event))
+    }
+
+    fn check_history_parent(&mut self, c: u8, event: Id) -> Result<bool> {
         let (_, heads) = self.history_view(c)?;
         let Some((binding, _)) = self.projection_for(c, event, &heads.view, true)? else {
             if self.hget(Key::hash(c, Namespace::Event, event)?)?.is_some() {

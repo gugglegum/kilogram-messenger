@@ -545,6 +545,20 @@ macro_rules! work {
 #[test]
 fn a3_s3_s03_s04_atomic_retry_and_shared_fences() -> TestResult {
     let mut f = Fixture::new()?;
+    work!(f, w, {
+        let (_, heads) = w.history_view(0)?;
+        let event = heads.tails[0].ok_or("missing tail")?;
+        let result: Result<()> = w.with_checked_links(|r| {
+            for _ in 0..2 {
+                assert!(r.projection_for(0, event, &heads.view, true)?.is_some());
+                assert_eq!(r.checked_links.as_ref().map(Vec::len), Some(1));
+            }
+            assert!(r.projection_for(0, event, &[0; 32], true).is_err());
+            Err(Error::Conflict)
+        });
+        assert!(matches!(result, Err(Error::Conflict)));
+        assert!(w.checked_links.is_none());
+    });
     let c2 = f.c2()?;
     let c2_roots = f.store.root.roots[24..48].to_vec();
     let source = f.next(0)?;

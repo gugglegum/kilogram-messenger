@@ -270,7 +270,14 @@ impl<
         self.runtime_put(c, b"head", &head, HEAD_BYTES)
     }
 
-    fn runtime_queue_body(&mut self, c: u8, role: u8, request: [u8; 16], body: HistoryBody) -> Result<()> {
+    fn runtime_queue_body(
+        &mut self,
+        c: u8,
+        profile: &RuntimeProfile,
+        role: u8,
+        request: [u8; 16],
+        body: HistoryBody,
+    ) -> Result<()> {
         if self.root.layout.reactions()
             && !matches!(&body, HistoryBody::Reaction(_))
             && self.reaction_outcome(request)?.is_some()
@@ -280,8 +287,12 @@ impl<
         let context = self.root.context_id(c)?;
         let digest = body.digest(context)?;
         let incarnation = self.root.scoped_incarnation(c)?;
-        let device_revision = incarnation.map(|_| self.scoped_profile(c)
-            .map(|profile| profile.enrollment.authority_revision)).transpose()?;
+        // runtime_apply_operation already loaded this exact projection in
+        // the current Work. No queue branch stages a new author profile.
+        if incarnation.is_some() && self.runtime_scope != Some(c) {
+            return Err(Error::OwnerMismatch);
+        }
+        let device_revision = incarnation.map(|_| profile.enrollment.authority_revision);
         let recovery_epoch = scoped_contacts::ScopedSlot::from_tag(c)
             .and_then(|slot| self.root.contacts.as_ref()?.recovery.as_ref()?.active_scope(slot));
         let binding = history::GlobalRequestBinding {
@@ -321,7 +332,7 @@ impl<
             let queue_slot = Key::ordinal(c, Namespace::Queue, 0)?.slot()?;
             let needed = self.root.roots[queue_slot].count.checked_add(1)
                 .ok_or(Error::Bound("scoped author sequence"))?;
-            self.scoped_profile(c)?.next_author_sequence.checked_add(needed)
+            profile.next_author_sequence.checked_add(needed)
                 .ok_or(Error::Bound("scoped author sequence"))?;
         }
         if self.legacy_originals_closed_for_scoped(c, role)? {
@@ -1071,7 +1082,7 @@ impl<
                 if h.phase != 3 || h.blocked.is_some() {
                     return Err(Error::PolicyRejected("NeedHandshake/Blocked"));
                 }
-                self.runtime_queue_body(c, h.role, request, HistoryBody::Text(text))?;
+                self.runtime_queue_body(c, &p, h.role, request, HistoryBody::Text(text))?;
             }
             RuntimeOperation::QueueFile { request, attachment, .. } => {
                 Self::rt_active(&h)?;
@@ -1079,7 +1090,7 @@ impl<
                     return Err(Error::UnsupportedRuntimeProfile);
                 }
                 self.consume_file_draft(c, request, &attachment)?;
-                self.runtime_queue_body(c, h.role, request, HistoryBody::File(attachment))?;
+                self.runtime_queue_body(c, &p, h.role, request, HistoryBody::File(attachment))?;
             }
             RuntimeOperation::QueueRevision { revision, .. } => {
                 Self::rt_active(&h)?;
@@ -1089,7 +1100,7 @@ impl<
                     self.reserve_direct_revision(c, &intent)?;
                     self.require_revisions(super::revisions::Location::Contact(c), [0; 32])?;
                 }
-                self.runtime_queue_body(c, h.role, intent.request, HistoryBody::Revision(revision))?;
+                self.runtime_queue_body(c, &p, h.role, intent.request, HistoryBody::Revision(revision))?;
             }
             RuntimeOperation::RetireRevision { request, sequence, .. } => {
                 Self::rt_active(&h)?;
@@ -1100,7 +1111,7 @@ impl<
                 if self.runtime_request(c, request)?.is_none() {
                     self.check_direct_reply_target(c, &spec, &h, reply.reply()?.target, true)?.ok_or(Error::Conflict)?;
                 }
-                self.runtime_queue_body(c, h.role, request, HistoryBody::Reply(reply))?;
+                self.runtime_queue_body(c, &p, h.role, request, HistoryBody::Reply(reply))?;
             }
             RuntimeOperation::QueueReaction { request, intent, .. } => {
                 Self::rt_active(&h)?;
@@ -1111,7 +1122,7 @@ impl<
                     || !self.check_direct_reaction_target(c, &spec, &h, intent)? {
                     return Err(Error::Conflict);
                 }
-                self.runtime_queue_body(c, h.role, request, HistoryBody::Reaction(HistoryReaction::from_intent(&intent)?))?;
+                self.runtime_queue_body(c, &p, h.role, request, HistoryBody::Reaction(HistoryReaction::from_intent(&intent)?))?;
                 self.set_reaction_request_state(request, super::reactions::RequestState::Queued)?;
             }
             RuntimeOperation::RetireReaction { request, sequence, .. } => {
@@ -1138,7 +1149,7 @@ impl<
                     if !self.check_direct_revision_kind(c, &spec, &h, &intent, h.role, true)? { return Err(Error::Conflict); }
                     self.reserve_direct_revision(c, &intent)?;
                 }
-                self.runtime_queue_body(c, h.role, intent.request, HistoryBody::ReplyRevision(revision))?;
+                self.runtime_queue_body(c, &p, h.role, intent.request, HistoryBody::ReplyRevision(revision))?;
             }
             RuntimeOperation::Materialize { rows, native, .. }
             | RuntimeOperation::Drain { rows, native, .. }

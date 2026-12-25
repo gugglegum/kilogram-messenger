@@ -517,7 +517,7 @@ fn pending_key(slot: ScopedSlot) -> Result<Key> {
     )
 }
 
-fn profile_key(slot: ScopedSlot) -> Result<Key> {
+pub(super) fn profile_key(slot: ScopedSlot) -> Result<Key> {
     Key::scoped(
         slot,
         Namespace::Runtime,
@@ -992,7 +992,7 @@ where
             return Ok(None);
         };
         let first = ScopedSlot::from_ordinal(slot.ordinal() / 2 * 2).ok_or(Error::OwnerMismatch)?;
-        let prepared = self.get(pending_key(first)?)?.ok_or(Error::OwnerMismatch)?;
+        let prepared = self.get_metadata(pending_key(first)?)?.ok_or(Error::OwnerMismatch)?;
         let event = ParsedEvent2::parse(raw)
             .map_err(|_| Error::PolicyRejected("scoped author event"))?;
         let binding = if let Some(epoch) = self.scoped_history_boundary(c, event.core().e)? {

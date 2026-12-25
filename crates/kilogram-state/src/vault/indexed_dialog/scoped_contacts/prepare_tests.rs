@@ -280,6 +280,19 @@ fn scoped_pair_prepare_commits_once_and_reopens_exact_original() -> Result<()> {
     assert_eq!(repository.generation(), before);
     repository.account_commit(before, [26; 32], request(), &mut || Ok(()))?;
     let first = candidate.first_slot()?;
+    // Two records in the very same namespace. Never retain device secrets.
+    {
+        let crypto = &repository.store.crypto;
+        let tx = repository.store.vault.database.begin_read().map_err(db)?;
+        let values = tx.open_table(VALUES).map_err(db)?;
+        for (key, cached) in [(profile_key(first)?, true), (keys_key(first)?, false)] {
+            let scope = key.slot()? as u16;
+            let address = crypto.address(scope, b"value", &key.bytes)?;
+            let aad = crypto.aad(scope, b"value", address)?;
+            let raw = values.get(address.as_slice()).map_err(db)?.ok_or(Error::OwnerMismatch)?;
+            assert_eq!(crypto.checked_metadata.lookup(&address, &aad, raw.value()).is_some(), cached);
+        }
+    }
     assert!(!repository.relationship_ready(first.tag())?);
     assert_eq!(
         repository
