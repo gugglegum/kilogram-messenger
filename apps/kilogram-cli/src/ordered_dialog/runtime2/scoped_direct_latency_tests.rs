@@ -115,7 +115,17 @@ async fn series(actors: &Accounts) -> Result<()> {
     }
     for (index, h) in handles.iter().enumerate() {
         on_commit(h, 30, async || {
-            h.call(move |o| Ok(o.snapshot(c)?.head.ack_next == 5)).await
+            h.call(move |o| {
+                let head = o.snapshot(c)?.head;
+                if head.ack_next != 5 {
+                    return Ok(false);
+                }
+                let tips = o.repository.frontiers(c)?;
+                let peer = usize::from(1 - head.role);
+                ensure!(head.peer_source_next == 5 && tips.next[peer] == 5);
+                ensure!(head.peer_source_last == tips.tails[peer]);
+                Ok(true)
+            }).await
         }).await?;
         ensure!(bound(h, c).await? == links[index]);
     }
@@ -157,10 +167,10 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
     let links = [bound(&handles[0], c).await?, bound(&handles[1], c).await?];
     ensure!(links[0].0 != links[1].0 && links[0].1 == links[1].1);
     let (held, waiting) = tokio::sync::oneshot::channel();
-    let (tx, rx) = std::sync::mpsc::sync_channel::<[Vec<u8>; 3]>(1);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<([Vec<u8>; 3], Vec<Value>)>(1);
     let reader = handles[1].call(move |o| {
         held.send(()).map_err(|_| anyhow::anyhow!("sender stopped"))?;
-        let [first, second, third] = rx.recv_timeout(Duration::from_secs(12))?;
+        let ([first, second, third], heads) = rx.recv_timeout(Duration::from_secs(12))?;
         let event = wire::ParsedEvent2::parse(&first)?;
         let role = event.core().role;
         let n = event.core().n;
@@ -168,7 +178,11 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
         let last = o.repository.last_commit()?;
         let credit = serde_json::to_value(o.repository.credits()?)?;
         let receipts = o.repository.counts(c)?.receipts;
-        let native = o.snapshot(c)?.head.native_hash;
+        let initial = o.snapshot(c)?.head;
+        let native = initial.native_hash;
+        let start = o.repository.frontiers(c)?;
+        ensure!(n == 1 && initial.peer_source_next == n);
+        ensure!(initial.peer_source_last == start.tails[usize::from(role)]);
         o.test_reaction_authority_read_failure = Some((c, "ReceiveText"));
         let failed = o.ingest_live_text(c, first.clone(), &Default::default());
         o.test_reaction_authority_read_failure = None;
@@ -197,16 +211,35 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
             ensure!(o.repository.source(c, role, n)?.is_none());
         }
         eprintln!("DIRECT_SIGNATURE changed_signature=refused changed_payload=refused unchanged=true");
+        let refused = o.snapshot(c)?.head;
+        ensure!((refused.peer_source_next, refused.peer_source_last)
+            == (initial.peer_source_next, initial.peer_source_last));
         let id = o.ingest_live_text(c, first.clone(), &Default::default())?;
         ensure!(id == event.id() && o.repository.generation() == generation + 1);
         ensure!(o.repository.pending_status(c)? == (0, false));
         ensure!(o.ingest_live_text(c, first, &Default::default())? == id);
         ensure!(o.repository.generation() == generation + 1);
+        let head = o.snapshot(c)?.head;
+        ensure!((head.peer_source_next, head.peer_source_last) == (n + 1, Some(id)));
+        ensure!(!o.accept_head(c, &heads[0])?);
+        let mut wrong = heads[0].fields(9)?.to_vec();
+        wrong[4] = a([u(n + 1), opt(Some(b([0xee; 32])))]);
+        ensure!(o.accept_head(c, &a(wrong)).is_err());
+        ensure!(o.repository.generation() == generation + 1);
         let late = o.ingest_live_text(c, third, &Default::default())?;
         ensure!(o.repository.pending(c, n + 2)?.is_some() && !o.drain(c)?);
         ensure!(o.repository.history_point(c, late)?.is_none());
+        ensure!(o.snapshot(c)?.head.peer_source_next == n + 1);
+        let gap = o.repository.generation();
+        ensure!(o.accept_head(c, &heads[2])? && o.accept_head(c, &heads[0])?);
+        ensure!(o.repository.generation() == gap + 1);
         let middle = o.ingest_live_text(c, second, &Default::default())?;
         ensure!(o.drain(c)? && o.repository.pending_status(c)? == (0, false));
+        let fixed = o.repository.generation();
+        let head = o.snapshot(c)?.head;
+        ensure!((head.peer_source_next, head.peer_source_last) == (n + 3, Some(late)));
+        ensure!(!o.accept_head(c, &heads[2])? && o.repository.generation() == fixed);
+        eprintln!("DIRECT_CURSOR contiguous_extra=0 conflicting_tip=refused gap_commits=1 stale_repair=true caught_up_extra=0");
         for (offset, expected) in [id, middle, late].into_iter().enumerate() {
             let item = o.repository.history_point(c, expected)?.context("missing after gap")?;
             ensure!(item.request == [180 + offset as u8; 16]);
@@ -222,6 +255,7 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
             .call(move |o| {
                 let role = o.snapshot(c)?.head.role;
                 let n = o.repository.frontiers(c)?.next[usize::from(role)];
+                let mut heads = Vec::new();
                 let mut rows = [Vec::new(), Vec::new(), Vec::new()];
                 for (offset, raw) in rows.iter_mut().enumerate() {
                     let request = [180 + offset as u8; 16];
@@ -234,13 +268,14 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
                     ensure!(o.queue(c, request, "conflicting body".into()).is_err());
                     ensure!(o.repository.generation() == generation);
                     ensure!(o.materialize(c)?);
+                    heads.push(o.head_body(c)?);
                     *raw = o
                         .repository
                         .source(c, role, n + offset as u64)?
                         .context("missing source")?
                         .raw;
                 }
-                tx.send(rows)
+                tx.send((rows, heads))
                     .map_err(|_| anyhow::anyhow!("receiver stopped"))?;
                 Ok(())
             })
@@ -338,7 +373,13 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
         ensure!((1..=8192).contains(&size));
         let snapshot = o.snapshot(c)?;
         reject(o, &snapshot)?;
+        let received = o.repository.frontiers(c)?;
+        let peer = usize::from(1 - snapshot.head.role);
+        ensure!(received.next[peer] > 1);
         o.recover()?;
+        let durable = o.snapshot(c)?.head;
+        ensure!((durable.peer_source_next, durable.peer_source_last)
+            == (received.next[peer], received.tails[peer]));
         ensure!(o.repository.verification_queue_pack_bytes() == size);
         ensure!(o.queue(c, request, body.into())? == queued);
         ensure!(o.queue(c, request, "other".into()).is_err());

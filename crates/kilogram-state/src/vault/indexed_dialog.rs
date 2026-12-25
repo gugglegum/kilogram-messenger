@@ -94,7 +94,7 @@ use crate::{
 pub use backend::BackendStats;
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
-    aead::{Aead, Payload},
+    aead::{Aead, AeadInPlace, Payload},
 };
 pub use credits::{CreditAction, CreditReport, PendingView};
 pub use history::protocol2::{
@@ -342,8 +342,8 @@ impl Crypto {
         }
     }
 
-    fn seal_node(&self, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-        profiled!(NodeSeal, seal(&self.node, aad, plain))
+    fn seal_node(&self, aad: &[u8], plain: &[u8], out: &mut [u8]) -> Result<()> {
+        profiled!(NodeSeal, seal_into(&self.node, aad, plain, out))
     }
     fn open_node(&self, aad: &[u8], raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         #[cfg(feature = "verification-scoped-fixture")]
@@ -364,17 +364,29 @@ impl Crypto {
     }
 }
 fn seal(key: &Id, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-    let mut nonce = [0; 24];
-    getrandom::fill(&mut nonce).map_err(|_| Error::Bound("secure random"))?;
-    let cipher = XChaCha20Poly1305::new(key.into());
-    let encrypted = cipher
-        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad })
-        .map_err(|_| Error::Integrity("encrypt"))?;
-    let mut out = Vec::with_capacity(25 + encrypted.len());
-    out.push(5);
-    out.extend_from_slice(&nonce);
-    out.extend(encrypted);
+    let mut out = vec![0; plain.len() + 41];
+    seal_into(key, aad, plain, &mut out)?;
     Ok(out)
+}
+
+fn seal_into(key: &Id, aad: &[u8], plain: &[u8], out: &mut [u8]) -> Result<()> {
+    if out.len().checked_sub(41) != Some(plain.len()) {
+        return Err(Error::Integrity("envelope buffer"));
+    }
+    let (header, bytes) = out.split_at_mut(25);
+    header[0] = 5;
+    getrandom::fill(&mut header[1..]).map_err(|_| Error::Bound("secure random"))?;
+    let (body, tag) = bytes.split_at_mut(plain.len());
+    body.copy_from_slice(plain);
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let mac = cipher
+        .encrypt_in_place_detached(XNonce::from_slice(&header[1..]), aad, body)
+        .map_err(|_| {
+            body.fill(0);
+            Error::Integrity("encrypt")
+        })?;
+    tag.copy_from_slice(&mac);
+    Ok(())
 }
 fn open(key: &Id, aad: &[u8], raw: &[u8], cap: usize) -> Result<Zeroizing<Vec<u8>>> {
     if raw.len() < 41 || raw.len() > cap || raw[0] != 5 {
@@ -733,7 +745,7 @@ fn read_state<M: ReadableTable<&'static str, &'static [u8]>>(
     ));
     let plain = open(&derived, &root_aad(incarnation), &raw[32..], 32 * 1024)?;
     let fixed = root_parts::load(tx)?;
-    let (payload, pack) = queue_pack::split(meta, &plain)?;
+    let (payload, pack) = queue_pack::unwrap(&plain, queue_pack::load(tx, meta)?.as_deref())?;
     let (root, _) = root_parts::decode(&derived, incarnation, payload, fixed.as_deref())?;
     if pack.is_some() && !root.layout.scoped() {
         return Err(Error::Integrity("queue pack layout"));
@@ -1272,6 +1284,7 @@ impl IndexedDialogVault {
         let nodes = tx.open_table(NODES).map_err(db)?;
         let values = tx.open_table(VALUES).map_err(db)?;
         let mut w = Work::new(&nodes, &values, &self.crypto, self.root.clone());
+        let mut checked_context = None;
         match &input {
             CommitInput::Contacts(op) => {
                 w.ordinary_account_file(op)?;
@@ -1281,7 +1294,7 @@ impl IndexedDialogVault {
             CommitInput::Legacy1(op) => w.l1_check(op, id == self.root.commit_id)?,
             CommitInput::Runtime2(op) => {
                 w.ordinary_direct_send(op)?;
-                w.runtime_check(op, id == self.root.commit_id)?;
+                checked_context = w.runtime_check(op, id == self.root.commit_id)?;
             }
             CommitInput::Forward(_) => {}
             CommitInput::Migration7(op) => {
@@ -1350,7 +1363,7 @@ impl IndexedDialogVault {
             CommitInput::Contacts(op) => w.account_apply(*op)?,
             CommitInput::Existing7(op) => w.existing_apply7(*op)?,
             CommitInput::Legacy1(op) => w.l1_apply(*op)?,
-            CommitInput::Runtime2(op) => w.runtime_apply(*op)?,
+            CommitInput::Runtime2(op) => w.runtime_apply_checked(*op, checked_context)?,
             CommitInput::Forward(op) => w.forward_apply(*op)?,
             CommitInput::Migration7(op) => w.migration_apply(*op)?,
             CommitInput::Protocol2 { context, operation } => {
@@ -1479,7 +1492,10 @@ impl IndexedDialogVault {
         // another copy of the entire transaction.
         let mut plan = 1usize + 8 + 8 + id.len();
         let meta = tx.open_table(META_TABLE).map_err(db)?;
-        queue_pack::check(&meta, &self.crypto.queue_pack)?;
+        let stored_pack = queue_pack::load(&tx, &meta)?;
+        if stored_pack.as_deref() != queue_pack::raw(&self.crypto.queue_pack) {
+            return Err(Error::Integrity("queue pack changed"));
+        }
         let old_anchor = {
             let guard = meta
                 .get(ANCHOR)
@@ -1516,7 +1532,7 @@ impl IndexedDialogVault {
                     .ok_or(Error::Integrity("anchor length"))?,
                 32 * 1024,
             )?;
-            let (payload, _) = queue_pack::split(&meta, &plain)?;
+            let (payload, _) = queue_pack::unwrap(&plain, stored_pack.as_deref())?;
             let (mut old, prior) = root_parts::decode(
                 &self.crypto.value, self.root.incarnation, payload, stored_directory.as_deref(),
             )?;
@@ -1638,13 +1654,8 @@ impl IndexedDialogVault {
                     #[cfg(feature = "verification-scoped-fixture")]
                     timing.mark("stale");
                     packed.install(&tx, stored_directory.as_deref())?;
-                    queue_pack::check(&meta, prior)?;
-                    if let Some(bytes) = queue_pack::raw(&next_pack) {
-                        meta.insert(queue_pack::KEY, bytes).map_err(db)?;
-                    } else {
-                        if prior.is_some() {
-                            meta.remove(queue_pack::KEY).map_err(db)?;
-                        }
+                    queue_pack::install(&tx, &mut meta, prior, &next_pack)?;
+                    if next_pack.is_none() {
                         let mut table = tx.open_table(NODES).map_err(db)?;
                         for (key, value) in changed_nodes {
                             match value {

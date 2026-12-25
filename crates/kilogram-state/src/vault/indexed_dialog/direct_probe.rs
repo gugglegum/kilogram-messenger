@@ -204,6 +204,7 @@ impl QueueTrace {
                     b"od2-values-v5" => "values",
                     b"od2-nodes-v5" => "nodes",
                     b"vault-meta-v1" => "meta",
+                    b"od2-queue-pack-v1" => "queue_pack",
                     _ if system => "system",
                     _ => "other",
                 };

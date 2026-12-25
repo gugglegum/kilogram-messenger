@@ -30,6 +30,24 @@ pub struct RuntimeFence {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_policy_generation: Option<u64>,
 }
+impl RuntimeHead {
+    /// A committed, contiguous peer row is already evidence for this prefix.
+    /// A later advertised tip still governs repair until we catch up to it.
+    fn observe_peer_source(&mut self, next: u64, last: Option<Id>) -> Result<bool> {
+        if (next == 0) != last.is_none()
+            || (next == self.peer_source_next && last != self.peer_source_last)
+        {
+            return Err(Error::Conflict);
+        }
+        if next <= self.peer_source_next {
+            return Ok(false);
+        }
+        self.peer_source_next = next;
+        self.peer_source_last = last;
+        Ok(true)
+    }
+}
+
 impl RuntimeSnapshot {
     pub fn fence(&self, wall: u64) -> RuntimeFence {
         RuntimeFence {
@@ -351,20 +369,30 @@ impl<
         };
         self.history_apply(c, operation)
     }
-    fn rt_finish(
-        &mut self,
-        c: u8,
-        mut h: RuntimeHead,
-        p: &mut RuntimeProfile,
-        fence: &RuntimeFence,
-    ) -> Result<()> {
+    fn rt_save_head(&mut self, c: u8, mut h: RuntimeHead) -> Result<()> {
         h.generation = h
             .generation
             .checked_add(1)
             .ok_or(Error::Bound("context generation"))?;
+        self.runtime_put(c, b"head", &h, HEAD_BYTES)
+    }
+    fn rt_finish(
+        &mut self,
+        c: u8,
+        h: RuntimeHead,
+        p: &mut RuntimeProfile,
+        fence: &RuntimeFence,
+    ) -> Result<()> {
         p.wall_high_water = p.wall_high_water.max(fence.wall);
-        self.runtime_put(c, b"head", &h, HEAD_BYTES)?;
-        self.runtime_put_key(profile_key()?, p, PROFILE_BYTES)
+        self.rt_save_head(c, h)?;
+        if self.root.layout.is_contacts() {
+            // Enforce the same serialized bound without parsing our typed
+            // profile again. save_projection checks the persisted identity.
+            packed(p, PROFILE_BYTES)?;
+            self.save_projection(p)
+        } else {
+            self.runtime_put_key(profile_key()?, p, PROFILE_BYTES)
+        }
     }
     pub(in crate::vault::indexed_dialog) fn rt_selection_check(
         &mut self,
@@ -418,9 +446,19 @@ impl<
         &mut self,
         op: &RuntimeOperation,
         retry: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<CheckedContext>> {
         op.bound()?;
-        let p = self.runtime_profile()?;
+        let (p, account_policy) = match self.runtime_scope {
+            Some(c) if scoped_contacts::ScopedSlot::from_tag(c).is_some() => {
+                let (profile, policy) = self.scoped_profile_and_policy(c)?;
+                (profile, Some(policy))
+            }
+            Some(c) if self.root.layout.is_contacts() => {
+                let account = self.account_profile()?;
+                (account.projection(c)?, Some(account.policy_generation))
+            }
+            _ => (self.runtime_profile()?, None),
+        };
         if let Some((c, f)) = op.context_fence() {
             if !retry && self.scoped_authority_changed(c)? {
                 return Err(Error::PolicyRejected("scoped authority changed"));
@@ -440,11 +478,6 @@ impl<
                 return Err(Error::PolicyRejected("scoped successor frontier staged"));
             }
             let h = self.rt_head(c)?;
-            let account_policy = if self.root.layout.is_contacts() {
-                Some(self.account_profile()?.policy_generation)
-            } else {
-                None
-            };
             if !retry
                 && (h.generation != f.context_generation
                     || f.account_policy_generation != account_policy
@@ -457,11 +490,14 @@ impl<
             if !retry && f.wall < p.wall_high_water {
                 return Err(Error::PolicyRejected("clock rollback"));
             }
+            if !retry {
+                return Ok(Some(CheckedContext { context: c, profile: p, head: h }));
+            }
         }
         if retry {
             self.rt_retry(op)?;
         }
-        Ok(())
+        Ok(None)
     }
     fn rt_retry(&mut self, op: &RuntimeOperation) -> Result<()> {
         match op {
@@ -766,8 +802,18 @@ impl<
         }
         Ok(())
     }
-    pub(super) fn runtime_apply_operation(&mut self, op: RuntimeOperation) -> Result<()> {
-        let mut p = self.runtime_profile()?;
+    pub(super) fn runtime_apply_operation(
+        &mut self,
+        op: RuntimeOperation,
+        checked: Option<CheckedContext>,
+    ) -> Result<()> {
+        let (mut p, checked_head) = match checked {
+            Some(checked) if op.context_fence().map(|(c, _)| c) == Some(checked.context) => {
+                (checked.profile, Some(checked.head))
+            }
+            Some(_) => return Err(Error::Integrity("runtime check scope")),
+            None => (self.runtime_profile()?, None),
+        };
         if let RuntimeOperation::PinAuthority {
             account,
             revision,
@@ -826,7 +872,10 @@ impl<
         }
         let (c, fence) = op.context_fence().ok_or(Error::Bound("runtime purpose"))?;
         let fence = fence.clone();
-        let mut h = self.rt_head(c)?;
+        let mut h = match checked_head {
+            Some(head) => head,
+            None => self.rt_head(c)?,
+        };
         let mut spec: RuntimeContextSpec = self.rt_read(c, b"spec", SPEC_BYTES)?;
         let locator_purpose = match &op {
             RuntimeOperation::Locator { own: true, .. } => Some(LocatorPurpose::Own),
@@ -1037,6 +1086,11 @@ impl<
                             .checked_add(1)
                             .ok_or(Error::Bound("author sequence"))?;
                     }
+                    if e.role != h.role {
+                        // The first remote source is also part of the durable
+                        // prefix, even if this peer has never sent a message.
+                        h.observe_peer_source(1, Some(e.id))?;
+                    }
                     self.history2_apply(
                         c,
                         HistoryProtocol2Operation::Genesis {
@@ -1083,6 +1137,12 @@ impl<
                     return Err(Error::PolicyRejected("NeedHandshake/Blocked"));
                 }
                 self.runtime_queue_body(c, &p, h.role, request, HistoryBody::Text(text))?;
+                if let Some(slot) = scoped_contacts::ScopedSlot::from_tag(c) {
+                    // QueueAccept only inserts request/queue rows. Its immutable
+                    // profile has no sequence change until Materialize.
+                    self.rt_save_head(c, h)?;
+                    return self.finish_scoped_queue_clock(slot, fence.wall);
+                }
             }
             RuntimeOperation::QueueFile { request, attachment, .. } => {
                 Self::rt_active(&h)?;
@@ -1166,6 +1226,12 @@ impl<
                     }
                     if !sending {
                         self.check_retained_legacy_event(c, h.role, &e)?;
+                        // Only the staged head changes here. TextBatch must still
+                        // verify every row and commit history and receipts together.
+                        h.observe_peer_source(
+                            e.n.checked_add(1).ok_or(Error::Bound("peer source cursor"))?,
+                            Some(e.id),
+                        )?;
                     }
                     if live_text {
                         // Do not skip credit reservation, evidence capture, or the
@@ -1333,21 +1399,9 @@ impl<
                 h.ack_next = next;
             }
             RuntimeOperation::PeerHead { next, last, .. } => {
-                if (next == 0) != last.is_none() {
-                    return Err(Error::Conflict);
-                }
-                if next < h.peer_source_next {
+                if !h.observe_peer_source(next, last)? {
                     return Ok(());
                 }
-                if next == h.peer_source_next {
-                    return if last == h.peer_source_last {
-                        Ok(())
-                    } else {
-                        Err(Error::Conflict)
-                    };
-                }
-                h.peer_source_next = next;
-                h.peer_source_last = last;
             }
             RuntimeOperation::Block {
                 reason, evidence, ..

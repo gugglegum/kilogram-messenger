@@ -960,11 +960,16 @@ where
     }
 
     pub(super) fn scoped_profile(&mut self, c: u8) -> Result<RuntimeProfile> {
+        Ok(self.scoped_profile_and_policy(c)?.0)
+    }
+
+    pub(super) fn scoped_profile_and_policy(&mut self, c: u8) -> Result<(RuntimeProfile, u64)> {
         // The account floor is durable in the same commit, across lanes
         // and reopen. Never discard a higher legacy per-lane floor.
         let mut profile = self.stored_scoped_profile(c)?;
-        profile.wall_high_water = profile.wall_high_water.max(self.account_profile()?.wall_high_water);
-        Ok(profile)
+        let account = self.account_profile()?;
+        profile.wall_high_water = profile.wall_high_water.max(account.wall_high_water);
+        Ok((profile, account.policy_generation))
     }
 
     fn stored_scoped_profile(&mut self, c: u8) -> Result<RuntimeProfile> {
@@ -1043,6 +1048,34 @@ where
             return Err(Error::Integrity("scoped author original binding"));
         }
         Ok(Some(evidence))
+    }
+
+    /// Only for QueueAccept after the scoped profile and clock fence have
+    /// been checked in this Work. The local profile stays byte-for-byte
+    /// unchanged. Validate its prepaid leaf against the current tree just
+    /// as runtime_put_key would, without packing the same enrollment again.
+    pub(super) fn finish_scoped_queue_clock(&mut self, slot: ScopedSlot, wall: u64) -> Result<()> {
+        if self.runtime_scope != Some(slot.tag()) {
+            return Err(Error::OwnerMismatch);
+        }
+        let key = profile_key(slot)?;
+        let version = self.leaf_version(key.slot()? as u16, key.bytes)?
+            .ok_or(Error::Integrity("missing prepaid scoped profile"))?;
+        if version.length > PROFILE_CAP as u64
+            || version.charge != self.value_charge(version.length as usize)
+            || version.reserved != PROFILE_CAP as u64 - version.length
+        {
+            return Err(Error::Integrity("runtime metadata prepaid capacity"));
+        }
+        let mut account = self.account_profile()?;
+        if wall < account.wall_high_water {
+            return Err(Error::PolicyRejected("clock rollback"));
+        }
+        if wall > account.wall_high_water {
+            account.wall_high_water = wall;
+            self.save_account(&account)?;
+        }
+        Ok(())
     }
 
     pub(super) fn save_scoped_profile(&mut self, c: u8, profile: &RuntimeProfile) -> Result<()> {

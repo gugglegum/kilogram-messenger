@@ -161,6 +161,14 @@ pub struct RuntimeHead {
     pub peer_source_last: Option<Id>,
     pub blocked: Option<String>,
 }
+/// Short-lived result of the commit preflight. Only used for a fresh
+/// operation in the same Work, before any mutation or scope change.
+pub(super) struct CheckedContext {
+    context: u8,
+    profile: RuntimeProfile,
+    head: RuntimeHead,
+}
+
 impl RuntimeHead {
     pub(super) fn new(context: Id, role: u8) -> Self {
         Self {
@@ -961,7 +969,7 @@ impl<
         &mut self,
         operation: &RuntimeOperation,
         retry: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<CheckedContext>> {
         self.set_runtime_scope(operation)?;
         match operation {
             RuntimeOperation::InstallContext { context, spec, .. } => {
@@ -1014,11 +1022,18 @@ impl<
                     }
                 }
             }
-            other => self.runtime_check_operation(other, retry)?,
+            other => return self.runtime_check_operation(other, retry),
         }
-        Ok(())
+        Ok(None)
     }
     pub(super) fn runtime_apply(&mut self, operation: RuntimeOperation) -> Result<()> {
+        self.runtime_apply_checked(operation, None)
+    }
+    pub(super) fn runtime_apply_checked(
+        &mut self,
+        operation: RuntimeOperation,
+        checked: Option<CheckedContext>,
+    ) -> Result<()> {
         self.set_runtime_scope(&operation)?;
         match operation {
             RuntimeOperation::InstallContext {
@@ -1058,7 +1073,7 @@ impl<
                     .ok_or(Error::Bound("policy generation"))?;
                 self.runtime_put_key(profile_key()?, &profile, PROFILE_BYTES)
             }
-            other => self.runtime_apply_operation(other),
+            other => self.runtime_apply_operation(other, checked),
         }
     }
 }

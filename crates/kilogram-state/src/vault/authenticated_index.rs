@@ -2,7 +2,7 @@
 use super::{Crypto, Error, Id, NODE_CAP, Reader, Result, Summary};
 use std::collections::{BTreeMap, VecDeque};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Body {
     Leaf {
         hash: Id,
@@ -16,7 +16,7 @@ pub(super) enum Body {
         right: Summary,
     },
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Node {
     pub prefix: Id,
     pub bits: u16,
@@ -466,28 +466,36 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
                 .decoded
                 .get(address)
                 .ok_or(Error::Integrity("pending node missing"))?;
-            let encoded = node.encode();
-            let canonical = Node::decode(&encoded)?;
-            let contacts = self.crypto.contacts.is_some();
-            let proof = if pending.encoded == encoded {
-                canonical.with_digest(pending.digest)?
+            // store() already produced the exact canonical bytes for the
+            // parent digest. Rebinding invalidates that preimage explicitly.
+            let rebound;
+            let encoded = if pending.encoded.is_empty() {
+                rebound = node.encode();
+                rebound.as_slice()
             } else {
-                canonical.encoded_summary(&self.crypto, scope, &encoded)?
+                pending.encoded.as_slice()
             };
-            if (!contacts && encoded[34] >= 2) || proof != *summary {
+            let canonical = Node::decode(encoded)?;
+            let contacts = self.crypto.contacts.is_some();
+            let proof = if pending.encoded.is_empty() {
+                canonical.encoded_summary(&self.crypto, scope, encoded)?
+            } else {
+                canonical.with_digest(pending.digest)?
+            };
+            if canonical != *node || (!contacts && encoded[34] >= 2) || proof != *summary {
                 return Err(Error::Integrity("pending node proof"));
             }
             let aad = self.crypto.aad(scope, b"node", *address)?;
-            let raw = self.crypto.seal_node(&aad, &encoded)?;
-            let slot = self
+            let raw = self
                 .changed
                 .get_mut(address)
+                .and_then(Option::as_mut)
                 .ok_or(Error::Integrity("pending node change missing"))?;
-            if slot.as_ref().is_none_or(|old| old.len() != raw.len()) || raw.len() > cap {
+            if raw.len() != encoded.len() + 41 || raw.len() > cap {
                 return Err(Error::Integrity("pending node envelope bound"));
             }
-            self.crypto.checked_nodes.remember(address, &aad, &raw, || (canonical, *summary, contacts));
-            *slot = Some(raw);
+            self.crypto.seal_node(&aad, encoded, raw)?;
+            self.crypto.checked_nodes.remember(address, &aad, raw, || (canonical, *summary, contacts));
         }
         Ok(())
     }
