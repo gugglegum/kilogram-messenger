@@ -422,10 +422,7 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
         let n = profiled!(
             NodeProof,
             (|| {
-                let n = Node::decode(&plain)?;
-                if plain.get(34).is_some_and(|kind| *kind >= 2) && self.crypto.contacts.is_none() {
-                    return Err(Error::Integrity("contact node in legacy scope"));
-                }
+                let n = pages::decode_single(&plain, self.node_cap(), contacts)?;
                 if n.bits < entrance.1
                     || prefix(n.prefix, entrance.1) != entrance.0
                     || n.summary(&self.crypto, scope)? != expected
@@ -566,7 +563,24 @@ impl<'a, T: redb::ReadableTable<&'static [u8], &'static [u8]>> Tree<'a, T> {
             let aad = self.crypto.aad(scope, b"node", *address)?;
             #[cfg(feature = "verification-scoped-fixture")]
             let seal = std::time::Instant::now();
-            self.crypto.seal_node(&aad, encoded, raw)?;
+            // Preserve the full logical bound and digest. Only overflow
+            // branches of an inline write need a smaller physical envelope.
+            let short = if self.pack_nodes && matches!(node.body, Body::Branch { .. }) {
+                pages::single(node)
+            } else {
+                None
+            };
+            let payload = if let Some(short) = &short {
+                let saved = encoded.len().checked_sub(short.len())
+                    .ok_or(Error::Integrity("compact node length"))?;
+                self.plan_bytes.payload = self.plan_bytes.payload.checked_sub(saved)
+                    .ok_or(Error::Integrity("compact node plan"))?;
+                raw.truncate(short.len() + 41);
+                short.as_slice()
+            } else {
+                encoded
+            };
+            self.crypto.seal_node(&aad, payload, raw)?;
             #[cfg(feature = "verification-scoped-fixture")]
             {
                 self.index_stats[6] += seal.elapsed().as_nanos() as u64;

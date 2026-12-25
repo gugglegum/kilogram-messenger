@@ -12,7 +12,7 @@ enum LocatorPurpose {
     AutoLanPeerHint,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RuntimePeerPin {
     pub account: Id,
     pub certificate: Id,

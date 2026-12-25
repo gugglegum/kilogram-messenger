@@ -306,8 +306,8 @@ pub struct Owner2 {
     standby_last_admitted: [Option<Instant>; MAX_CONTEXTS],
     standby_free_since: [Option<Instant>; db::contacts::MAX_RELATIONSHIPS],
     pub(super) group_chain_unavailable: std::collections::BTreeSet<(Id, Id)>,
-    current_cache: Box<[Option<(Id, policy::Current2)>]>,
-    selection_cache: Box<[Option<(Id, wire::StaticSelection2)>]>,
+    current_cache: Box<[Option<(policy::CurrentInputs, policy::Current2)>]>,
+    selection_cache: Box<[Option<(policy::SelectionInputs, wire::StaticSelection2)>]>,
     native_cache: Box<[Option<(Id, Native2)>]>,
     pub(super) credential_cache: std::collections::VecDeque<(Id, wire::RootVerifiedCredential)>,
     pub(super) needs_reopen: bool,
@@ -704,23 +704,9 @@ impl Owner2 {
             ensure!(wall >= self.clock_high_water.load(Ordering::Acquire), "ClockBlocked");
         }
         let c = context_index(s.context_ordinal);
-        let raw = postcard::to_allocvec(&(
-            s.context_ordinal,
-            s.context_ref,
-            s.head.context,
-            s.head.role,
-            s.profile.policy_generation,
-            &s.profile.enrollment,
-            &s.profile.peer,
-            &s.directory_peer,
-            &s.spec,
-        ))?;
-        let key = wire::hash(b"kg:od2:current-crypto-cache\0", &raw);
-        if self.current_cache[c]
-            .as_ref()
-            .is_none_or(|(old, _)| *old != key)
-        {
-            self.current_cache[c] = Some((key, policy::current(s, wall)?));
+        if self.current_cache[c].as_ref().is_none_or(|(inputs, _)| !inputs.matches(s)) {
+            let checked = policy::current(s, wall)?;
+            self.current_cache[c] = Some((policy::CurrentInputs::new(s), checked));
         }
         let current = self.current_cache[c]
             .as_ref()
@@ -733,9 +719,9 @@ impl Owner2 {
     pub(super) fn selected(&mut self, s: &db::RuntimeSnapshot) -> Result<wire::StaticSelection2> {
         let _timing = timing::span(timing::Metric::Selected);
         let c = context_index(s.context_ordinal);
-        let key = Self::selection_key(s)?;
-        if self.selection_cache[c].as_ref().is_none_or(|(old, _)| *old != key) {
-            self.selection_cache[c] = Some((key, policy::selected(s)?));
+        if self.selection_cache[c].as_ref().is_none_or(|(inputs, _)| !inputs.matches(s)) {
+            let checked = policy::selected(s)?;
+            self.selection_cache[c] = Some((policy::SelectionInputs::new(s), checked));
         }
         Ok(self.selection_cache[c].as_ref().context("selected cache")?.1.clone())
     }
@@ -743,31 +729,12 @@ impl Owner2 {
     // Restoration can reuse a previously checked static proof. On a miss
     // it must still be possible to validate a historical (offline) pair.
     pub(super) fn known_selection(&self, s: &db::RuntimeSnapshot) -> Result<Option<wire::StaticSelection2>> {
-        let key = Self::selection_key(s)?;
         Ok(self.selection_cache[context_index(s.context_ordinal)]
             .as_ref()
-            .filter(|(old, _)| *old == key)
+            .filter(|(inputs, _)| inputs.matches(s))
             .map(|(_, selection)| selection.clone()))
     }
 
-    fn selection_key(s: &db::RuntimeSnapshot) -> Result<Id> {
-        let raw = postcard::to_allocvec(&(
-            s.context_ordinal,
-            s.context_ref,
-            s.head.role,
-            &s.directory_peer,
-            &s.selection,
-            &s.spec.certs,
-            &s.spec.credentials,
-            &s.spec.membership,
-            s.head.context,
-            s.head.dialog,
-            s.head.epoch,
-            &s.head.sid,
-            s.head.mode_ref,
-        ))?;
-        Ok(wire::hash(b"kg:od2:selected-crypto-cache\0", &raw))
-    }
     pub(super) fn commit(
         &mut self,
         s: &db::RuntimeSnapshot,

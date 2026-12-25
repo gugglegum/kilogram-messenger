@@ -336,7 +336,7 @@ impl Crypto {
             return;
         }
         let shape = match namespace {
-            Namespace::Native => Some(Shape::Native(plain.len())),
+            Namespace::Native => Some(Shape::Native(plain.len(), *blake3::hash(plain).as_bytes())),
             Namespace::Queue => Some(Shape::Queue),
             Namespace::Projection => history::text_link(plain).map(Shape::Text),
             _ => None,
@@ -2304,6 +2304,26 @@ impl<
         }
     }
 
+    // Distinguish an insert from a replacement or byte-exact no-op.
+    // In a live text transaction, a different size or transition hash
+    // proves inequality without opening the old session snapshot again.
+    // Equality still requires reading and comparing the actual bytes.
+    fn prior_value_matches(&mut self, key: Key, value: &[u8]) -> Result<Option<bool>> {
+        if self.tree.pack_nodes && key.namespace == Namespace::Native {
+            match self.read_verified(key, ReadReuse::Structure)? {
+                None => return Ok(None),
+                Some(VerifiedRead::Bytes(old)) => return Ok(Some(old == value)),
+                Some(VerifiedRead::Structure(checked_envelopes::Shape::Native(size, hash))) => {
+                    if size != value.len() || blake3::hash(value).as_bytes() != &hash {
+                        return Ok(Some(false));
+                    }
+                }
+                Some(VerifiedRead::Structure(_)) => return Err(Error::Integrity("Native shape")),
+            }
+        }
+        Ok(self.get(key)?.map(|old| old == value))
+    }
+
     fn put(&mut self, key: Key, value: &[u8], reserved: u64, internal: bool) -> Result<()> {
         #[cfg(feature = "verification-scoped-fixture")]
         direct_probe::put(key.namespace, value.len());
@@ -2348,14 +2368,14 @@ impl<
             return Err(Error::Bound("typed fixed value"));
         }
         let slot = key.slot()?;
-        let old_charge = if let Some(old) = self.get(key)? {
+        let old_charge = if let Some(same) = self.prior_value_matches(key, value)? {
             let verified_values::Version { charge, reserved: old_reserved, owner, .. } = self
                 .leaf_version(slot as u16, key.bytes)?
                 .ok_or(Error::Integrity("existing leaf"))?;
             if key.namespace.global() && owner != key.quota_owner() {
                 return Err(Error::Conflict);
             }
-            if old == value && old_reserved == reserved {
+            if same && old_reserved == reserved {
                 return Ok(());
             }
             if !internal && !key.namespace.mutable() {

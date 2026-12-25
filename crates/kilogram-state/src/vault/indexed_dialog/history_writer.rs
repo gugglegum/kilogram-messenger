@@ -284,7 +284,7 @@ impl<
         let native = match self.history_structure(native_key)? {
             None => None,
             Some(VerifiedRead::Bytes(raw)) => Some(raw.len()),
-            Some(VerifiedRead::Structure(checked_envelopes::Shape::Native(len))) => Some(len),
+            Some(VerifiedRead::Structure(checked_envelopes::Shape::Native(len, _))) => Some(len),
             Some(VerifiedRead::Structure(_)) => return Err(Error::Integrity("Native shape")),
         };
         let awaiting_genesis = self.scoped_active_boundary(c)?
@@ -884,8 +884,16 @@ impl<
             return Err(Error::Conflict);
         }
         let key = Key::hash(c, Namespace::Native, [0; 32])?;
-        let old = self.hget(key)?;
-        if old.as_ref().map(|bytes| *blake3::hash(bytes).as_bytes()) != native.before_hash {
+        // The transition compares an ordinary blob digest, not the
+        // domain-bound value hash in the authenticated leaf. A shape hit
+        // has proved the current leaf and the exact encrypted bytes.
+        let old = match self.history_structure(key)? {
+            None => None,
+            Some(VerifiedRead::Bytes(raw)) => Some(*blake3::hash(&raw).as_bytes()),
+            Some(VerifiedRead::Structure(checked_envelopes::Shape::Native(_, hash))) => Some(hash),
+            Some(VerifiedRead::Structure(_)) => return Err(Error::Integrity("Native shape")),
+        };
+        if old != native.before_hash {
             return Err(Error::Conflict);
         }
         if old.is_none() && (!genesis || p.rows.first().is_none_or(|r| r.role != 0)) {

@@ -849,8 +849,14 @@ impl Owner2 {
         if old.as_ref() == Some(&raw) {
             return Ok((event.id(), None));
         }
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("source_credential");
         let original = self.credential(c, event.core().author_auth, supplied, &current)?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("event_signature");
         let verified = event.clone().verify_using(&selected, &original, Some(self.repository.event_signatures()))?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        db::direct_probe::mark("event_checked");
         if let Some(old) = old {
             self.block(
                 c,

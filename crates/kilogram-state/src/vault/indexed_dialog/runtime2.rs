@@ -64,7 +64,7 @@ pub(super) fn key(c: u8, name: &[u8]) -> Result<Key> {
     Key::hash(c, Namespace::Runtime, *h.finalize().as_bytes())
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeEnrollment {
     pub device: Id,
     pub certificate: Vec<u8>,
@@ -97,7 +97,7 @@ pub struct RuntimeProfile {
     pub next_author_sequence: u64,
     pub wall_high_water: u64,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeContextSpec {
     pub role: u8,
     pub accounts: [Id; 2],
@@ -132,7 +132,7 @@ impl RuntimeContextSpec {
         Ok(())
     }
 }
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeSelection {
     pub initial_pair: Vec<u8>,
     pub selected_consent: Vec<u8>,

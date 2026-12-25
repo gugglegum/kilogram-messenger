@@ -44,6 +44,40 @@ fn small_share(s: &Summary) -> Option<(u8, [u32; 3])> {
     Some((owner.try_into().ok()?, fields))
 }
 
+// A standalone node starts with a bit count in 0..=256. This escape
+// therefore cannot alias the existing representation, including bit 0.
+const SHORT_SINGLE: [u8; 2] = u16::MAX.to_be_bytes();
+
+pub(super) fn single(node: &Node) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(125));
+    if !pack_branch(node, &mut bytes) {
+        return None;
+    }
+    bytes[..2].copy_from_slice(&SHORT_SINGLE);
+    Some(bytes)
+}
+
+pub(super) fn decode_single(raw: &[u8], cap: usize, contacts: bool) -> Result<Node> {
+    let expanded;
+    let canonical = if let Some(short) = raw.strip_prefix(&SHORT_SINGLE) {
+        let mut input = Reader::new(short);
+        expanded = zeroize::Zeroizing::new(expand_branch(&mut input)?.encode());
+        input.end()?;
+        expanded.as_slice()
+    } else {
+        raw
+    };
+    if canonical.len() + 41 > cap {
+        return Err(Error::Integrity("expanded node bound"));
+    }
+    // Only the canonical encoding has a fixed offset for the node kind.
+    let node = Node::decode(canonical)?;
+    if !contacts && canonical[34] >= 2 {
+        return Err(Error::Integrity("contact node in legacy scope"));
+    }
+    Ok(node)
+}
+
 fn pack_branch(node: &Node, bytes: &mut Vec<u8>) -> bool {
     let Body::Branch { left, right } = &node.body else {
         return false;
@@ -375,7 +409,6 @@ pub(super) fn stage_member(
     Ok(true)
 }
 
-
 #[test]
 fn short_branch_round_trip_and_bounds() -> Result<()> {
     let mut left = Summary {
@@ -408,6 +441,21 @@ fn short_branch_round_trip_and_bounds() -> Result<()> {
         assert!(node == expanded);
         assert_eq!(node.encode(), expanded.encode());
         assert!(bytes.len() < node.encode().len());
+        let single = single(&node).unwrap();
+        let size = node.encode().len() + 41;
+        assert!(decode_single(&single, size, true)? == node);
+        for raw in [single.as_slice(), node.encode().as_slice()] {
+            assert!(matches!(
+                decode_single(raw, size, false),
+                Err(Error::Integrity("contact node in legacy scope"))
+            ));
+        }
+        assert!(decode_single(&single, size - 1, true).is_err());
+        assert!(decode_single(&single[..single.len() - 1], size, true).is_err());
+        let mut extra = single.to_vec();
+        extra.push(0);
+        assert!(decode_single(&extra, size, true).is_err());
+        assert!(decode_single(&node.encode(), size, true)? == node);
         if bits == 1 {
             for cut in 2..bytes.len() {
                 assert!(expand_branch(&mut Reader::new(&bytes[2..cut])).is_err());
@@ -439,6 +487,7 @@ fn short_branch_round_trip_and_bounds() -> Result<()> {
             },
         };
         let mut bytes = vec![];
+        assert!(single(&node).is_none());
         assert!(!pack_branch(&node, &mut bytes) && bytes.is_empty());
         assert!(Node::decode(&node.encode())? == node);
     }

@@ -228,6 +228,36 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
         // different signer cannot claim to be this source's receiver.
         let (snapshot, current) = o.require(c, true)?;
         let selection = o.selected(&snapshot)?;
+        let inputs = policy::CurrentInputs::new(&snapshot);
+        ensure!(inputs.matches(&snapshot) && o.known_selection(&snapshot)?.is_some());
+        // The same ordinal can be rebound. Even a single changed byte
+        // must miss before considering the previously checked credentials.
+        let mut changed = snapshot.clone();
+        changed.spec.credentials[usize::from(role)].push(0);
+        ensure!(!inputs.matches(&changed) && o.known_selection(&changed)?.is_none());
+        let mut changed = snapshot.clone();
+        changed.head.role ^= 1;
+        ensure!(!inputs.matches(&changed) && o.known_selection(&changed)?.is_none());
+        let mut changed = snapshot.clone();
+        changed.context_ref.as_mut().context("scoped reference")?.relationship[0] ^= 1;
+        ensure!(!inputs.matches(&changed) && o.known_selection(&changed)?.is_none());
+        let mut changed = snapshot.clone();
+        changed.profile.policy_generation ^= 1;
+        ensure!(!inputs.matches(&changed));
+        let mut changed = snapshot.clone();
+        changed.profile.enrollment.authority.push(0);
+        ensure!(!inputs.matches(&changed));
+        let mut changed = snapshot.clone();
+        changed.spec.consent.push(0);
+        ensure!(!inputs.matches(&changed) && o.current(&changed, now()?).is_err());
+        let mut changed = snapshot.clone();
+        changed.selection.proof.push(0);
+        ensure!(o.known_selection(&changed)?.is_none() && o.selected(&changed).is_err());
+        let mut stale = snapshot.clone();
+        stale.profile.wall_high_water = u64::MAX;
+        ensure!(inputs.matches(&stale) && o.current(&stale, now()?).is_err());
+        ensure!(o.known_selection(&snapshot)?.is_some());
+        eprintln!("DIRECT_POLICY same=true credentials_role_binding_consent_proof_clock=refused");
         let author = &current.peers[usize::from(role)];
         let receiver = &current.peers[usize::from(1 - role)];
         let verified = event.clone().verify(&selection, author)?;

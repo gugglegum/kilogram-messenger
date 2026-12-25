@@ -15,11 +15,11 @@ pub(super) const METADATA_CAP: usize = 4608;
 pub(super) type Metadata = Checked<(Zeroizing<Vec<u8>>, Id), 112, METADATA_CAP, 112>;
 
 // A proof-only read can use the structure of a previously authenticated
-// text projection, or the size of Native. Neither cache holds either body.
+// text projection, or the size and transition hash of Native. No body is retained.
 #[derive(Clone)]
 pub(super) enum Shape {
     Text(super::history_types::Binding),
-    Native(usize),
+    Native(usize, Id),
     // No queue plaintext. A reader must supply and authenticate its own bytes.
     Queue,
 }

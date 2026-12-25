@@ -405,8 +405,16 @@ fn structural_read_rechecks_envelope_and_never_substitutes_for_a_body() -> TestR
         ));
         assert!(matches!(
             w.history_structure(native)?,
-            Some(VerifiedRead::Structure(Shape::Native(3072)))
+            Some(VerifiedRead::Structure(Shape::Native(3072, hash)))
+                if hash == *blake3::hash(&[7; 3072]).as_bytes()
         ));
+        w.tree.pack_nodes = true;
+        assert_eq!(w.prior_value_matches(native, &[8; 3072])?, Some(false));
+        assert_eq!(w.prior_value_matches(native, &[7; 3000])?, Some(false));
+        assert!(matches!(w.history_structure(native)?,
+            Some(VerifiedRead::Structure(Shape::Native(3072, _)))));
+        assert_eq!(w.prior_value_matches(native, &[7; 3072])?, Some(true));
+        w.tree.pack_nodes = false;
         assert!(w.projection_for(0, id(970), &id(976), true).is_err());
         assert_eq!(w.get(projection)?, Some(value));
         assert_eq!(w.get(native)?, Some(vec![7; 3072]));
@@ -439,6 +447,8 @@ fn structural_read_rechecks_envelope_and_never_substitutes_for_a_body() -> TestR
     let mut w = Work::new(&nodes, &values, &store.crypto, store.root.clone());
     assert!(matches!(w.get_verified(queue, ReadReuse::QueueCandidate(&ticket)),
         Err(Error::Integrity(_))));
+    w.tree.pack_nodes = true;
+    assert!(matches!(w.prior_value_matches(native, &[8; 3072]), Err(Error::Integrity(_))));
     for key in [native, projection] {
         assert!(matches!(w.history_structure(key), Err(Error::Integrity(_))));
         assert!(matches!(w.get(key), Err(Error::Integrity(_))));
@@ -454,7 +464,7 @@ fn scoped_index_page_split_reopen_shrink_and_corruption() -> TestResult {
     let address = store.crypto.address(scope, b"node", &[0; 34])?;
     let mut root = Summary::default();
     let mut prior = Vec::new();
-    for count in (1u64..=13).chain((0..13).rev()) {
+    for count in (1u64..=23).chain((0..23).rev()) {
         let tx = db.begin_read()?;
         let table = tx.open_table(NODES)?;
         let mut tree = tree::Tree::new(&table, &store.crypto);
@@ -506,7 +516,39 @@ fn scoped_index_page_split_reopen_shrink_and_corruption() -> TestResult {
                 assert_eq!(nodes.iter()?.count(), 4);
                 assert_eq!(raw[0], 6);
                 prior = raw;
-            } else if count == 13 {
+            } else if count == 23 {
+                // All 23 leaves are separate, 8 of the 22 branches
+                // fit in the page and 14 remain individually sealed.
+                assert_eq!(nodes.iter()?.count(), 23 + 1 + 14);
+                // Fresh nonces force cold reads through the standalone
+                // decoder, even with the open Vault's memo still populated.
+                let mut compact = 0;
+                let write = db.begin_write()?;
+                {
+                    let mut out = write.open_table(NODES)?;
+                    for pair in nodes.iter()? {
+                        let (key, value) = pair?;
+                        if key.value() == address.as_slice() {
+                            continue;
+                        }
+                        let aad = store.crypto.aad(scope, b"node", key.value().try_into()?)?;
+                        let bytes = store.crypto.open_node(&aad, value.value())?;
+                        if bytes.starts_with(&u16::MAX.to_be_bytes()) {
+                            let mut fresh = vec![0; value.value().len()];
+                            store.crypto.seal_node(&aad, &bytes, &mut fresh)?;
+                            out.insert(key.value(), fresh.as_slice())?;
+                            compact += 1;
+                        }
+                    }
+                }
+                assert!(compact > 0);
+                write.commit()?;
+                let cold = db.begin_read()?;
+                let rows = cold.open_table(NODES)?;
+                let mut check = tree::Tree::new(&rows, &store.crypto);
+                for n in 1..=count {
+                    assert!(check.find(scope, root, id(n))?.is_some());
+                }
                 assert_eq!(raw[0], 6);
                 let mut damaged = raw.clone();
                 *damaged.last_mut().unwrap() ^= 1;

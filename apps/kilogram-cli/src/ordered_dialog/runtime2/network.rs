@@ -253,12 +253,20 @@ impl Owner2 {
             lease.generation == link.generation && lease.binding == link.binding,
             "connection generation changed"
         );
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        if frame.body().kind() == wire::FrameKind::Deliver {
+            db::direct_probe::mark("frame_signature");
+        }
         frame.clone().verify(
             link.binding,
             current.peers[usize::from(1 - s.head.role)]
                 .certificate()
                 .device_id(),
         )?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        if frame.body().kind() == wire::FrameKind::Deliver {
+            db::direct_probe::mark("frame_checked");
+        }
         Ok(())
     }
     pub(super) fn frame(
