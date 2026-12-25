@@ -400,6 +400,14 @@ pub fn sign_event(
     packet: &kilogram_ratchet::ordered::Packet,
     signer: &DeviceIdentity,
 ) -> Result<ParsedEvent2> {
+    signed_event(core, packet, signer).map(|(event, _)| event)
+}
+
+fn signed_event(
+    core: Core2,
+    packet: &kilogram_ratchet::ordered::Packet,
+    signer: &DeviceIdentity,
+) -> Result<(ParsedEvent2, CheckedSignature2)> {
     Core2::parse(&core.value())?;
     let h = packet
         .header()
@@ -410,14 +418,22 @@ pub fn sign_event(
         a([u(u64::from(packet.kind)), b(h.key), u(h.index)]),
         b(&packet.bytes),
     ]);
-    let sig = signer.sign(&signing_bytes(EVENT_SIGN, &fields, MAX_EVENT)?);
+    let signed = signing_bytes(EVENT_SIGN, &fields, MAX_EVENT)?;
+    let sig = signer.sign(&signed);
     let mut f = fields.list()?.to_vec();
     f.push(b(sig));
-    ParsedEvent2::parse(&encode(&a(f), MAX_EVENT)?)
+    let event = ParsedEvent2::parse(&encode(&a(f), MAX_EVENT)?)?;
+    Ok((event, CheckedSignature2 {
+        device: signer.device_id(),
+        signed,
+        signature: sig,
+    }))
 }
-/// Only positive signature checks, owned by one open repository. This remembers
-/// at most one batch of encrypted events, never an authorization, a selection,
-/// an inner payload or a successful commit. There is no public insertion API.
+
+/// Exact signatures either produced here by a DeviceIdentity or strictly
+/// verified. Owned by one open repository, at most one batch. Never remembers
+/// authorization, selection, plaintext or commit success. Callers cannot
+/// supply a cache entry, a device ID in place of a signer or a trust flag.
 #[derive(Default)]
 pub struct EventSignatures2(std::sync::Mutex<std::collections::VecDeque<CheckedSignature2>>);
 
@@ -438,6 +454,21 @@ impl ParsedEvent2 {
 }
 
 impl EventSignatures2 {
+    /// Record the signing input, not a reconstruction supplied by a caller.
+    /// The ordinary event checks independently reconstruct the signed bytes
+    /// and require the device from the current credential. A miss, including
+    /// a poisoned or evicted entry, always goes through strict verification.
+    pub fn sign_local(
+        &self,
+        core: Core2,
+        packet: &kilogram_ratchet::ordered::Packet,
+        signer: &DeviceIdentity,
+    ) -> Result<ParsedEvent2> {
+        let (event, evidence) = signed_event(core, packet, signer)?;
+        self.remember(evidence);
+        Ok(event)
+    }
+
     fn verify(&self, device: DeviceId, signed: Vec<u8>, signature: [u8; 64]) -> Result<()> {
         if let Ok(entries) = self.0.lock()
             && entries.iter().any(|entry| {
@@ -447,13 +478,17 @@ impl EventSignatures2 {
             return Ok(());
         }
         device.verify(&signed, &signature)?;
+        self.remember(CheckedSignature2 { device, signed, signature });
+        Ok(())
+    }
+
+    fn remember(&self, evidence: CheckedSignature2) {
         if let Ok(mut entries) = self.0.lock() {
             if entries.len() == 4 {
                 entries.pop_front();
             }
-            entries.push_back(CheckedSignature2 { device, signed, signature });
+            entries.push_back(evidence);
         }
-        Ok(())
     }
 }
 

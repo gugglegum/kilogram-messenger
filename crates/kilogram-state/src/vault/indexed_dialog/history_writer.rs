@@ -1198,8 +1198,16 @@ impl<
 
     fn history_execute(&mut self, p: Plan) -> Result<()> {
         profiled!(WriterValidation, self.history_validate_plan(&p))?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        if p.purpose == Purpose::Text {
+            crate::vault::indexed_dialog::direct_probe::mark("rows_validated");
+        }
         for (key, value) in p.puts {
             self.put(key, &value, 0, false)?;
+        }
+        #[cfg(feature = "verification-scoped-fixture")]
+        if p.purpose == Purpose::Text {
+            crate::vault::indexed_dialog::direct_probe::mark("rows_written");
         }
         for action in p.credits {
             credits::apply(self, action)?;

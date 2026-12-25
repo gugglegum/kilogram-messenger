@@ -354,6 +354,32 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
                         .context("missing source")?
                         .raw;
                 }
+                // Independently verify the committed bytes without the sender memo.
+                let (snapshot, current) = o.require(c, true)?;
+                let selection = o.selected(&snapshot)?;
+                let author = &current.peers[usize::from(role)];
+                let memo = o.repository.event_signatures();
+                for raw in &rows {
+                    let event = wire::ParsedEvent2::parse(raw)?;
+                    event.clone().verify(&selection, author)?;
+                    event.clone().verify_using(&selection, author, Some(memo))?;
+                    let mut bad = raw.clone();
+                    *bad.last_mut().context("event signature")? ^= 1;
+                    ensure!(wire::ParsedEvent2::parse(&bad)?
+                        .verify_using(&selection, author, Some(memo)).is_err());
+                    let other = DeviceIdentity::generate()?;
+                    let alien = memo.sign_local(event.core().clone(), &event.packet(), &other)?;
+                    ensure!(alien.verify_using(&selection, author, Some(memo)).is_err());
+                    let mut altered = event.core().clone();
+                    altered.request[0] ^= 1;
+                    let altered = wire::sign_event(altered, &event.packet(), o.context_device(c)?)?;
+                    let mut splice = altered.raw().to_vec();
+                    let end = splice.len() - 64;
+                    splice[end..].copy_from_slice(&raw[raw.len() - 64..]);
+                    ensure!(wire::ParsedEvent2::parse(&splice)?
+                        .verify_using(&selection, author, Some(memo)).is_err());
+                }
+                eprintln!("DIRECT_LOCAL_SIGNATURE strict=3 changed_body_key_signature=refused");
                 eprintln!("DIRECT_INLINE gate_refused=true unchanged=true retry_generations=1 replay_generations=0 backlog_deferred=2");
                 tx.send((rows, heads))
                     .map_err(|_| anyhow::anyhow!("receiver stopped"))?;
@@ -527,6 +553,50 @@ fn direct_atomic_refusal_gap_and_crossed_delivery() -> Result<()> {
     }
     eprintln!("DIRECT_FEATURE_RESPONSE exact_offer=true missing_changed_wrong_link=refused repair=false");
     eprintln!("DIRECT_FEATURES kinds=6 roles=2 wrong_signers=refused exact=true");
+    use kilogram_protocol::attachments_v1::{DirectFeatureOffer, FileFrameHeader as Header};
+    let controls = FeatureClaims { consent: [19; 32], ..claims };
+    let relay = |proofs| -> Result<_> {
+        let wire = Header::DirectFeatures(proofs).encode()?;
+        let Header::DirectFeatures(set) = Header::decode(&wire)? else {
+            anyhow::bail!("unexpected feature set header")
+        };
+        Ok(set)
+    };
+    for local in 0..2 {
+        let peer = 1 - local;
+        let sent = DirectFeatureOffer::sign(controls, claims, local, &devices[local])?;
+        let request = relay(sent.encode()?)?;
+        let respond = |raw: &[Vec<u8>; 4]| DirectFeatureOffer::finish(
+            raw, None, controls, claims, peer, &devices[peer], signers,
+        );
+        let (reply, id) = respond(&request)?;
+        let reply = relay(reply)?;
+        let accept = |raw: &[Vec<u8>; 4]| DirectFeatureOffer::finish(
+            raw, Some(&sent), controls, claims, local, &devices[local], signers,
+        );
+        ensure!(accept(&reply)? == (reply.clone(), id));
+        ensure!(accept(&request).is_err() && respond(&reply).is_err());
+        let mut mixed = request.clone();
+        mixed.swap(0, 3);
+        ensure!(respond(&mixed).is_err());
+        let wrong = FeatureClaims { negotiation_binding: [91; 32], ..claims };
+        ensure!(DirectFeatureOffer::finish(
+            &reply, Some(&sent), controls, wrong, local, &devices[local], signers,
+        ).is_err());
+        for (index, kind) in [FeatureKind::Revision, FeatureKind::Reply,
+            FeatureKind::Reaction, FeatureKind::Direct].into_iter().enumerate()
+        {
+            let proof = FileFeatureProof1::decode_kind(&reply[index], kind)?;
+            let strict = proof.verify(signers)?;
+            ensure!(kind != FeatureKind::Direct || strict == id);
+            let mut bad = reply.clone();
+            *bad[index].last_mut().context("missing signature")? ^= 1;
+            ensure!(accept(&bad).is_err());
+            bad[index].clear();
+            ensure!(relay(bad).is_err());
+        }
+    }
+    eprintln!("DIRECT_SET roles=2 strict=8 incomplete_mixed_stale_corrupt=refused");
     let extend = Owner2::extend_direct_change;
     let first = extend(None, 6, 7);
     assert_eq!(extend(first, 7, 8), Some((6, 8)));

@@ -284,7 +284,9 @@ impl Owner2 {
         hooks::after_native_trial(c, self.trial_number())?;
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
         db::direct_probe::mark("encrypted");
-        let event = wire::sign_event(core, &packet, self.context_device(c)?)?;
+        let event = self.repository.event_signatures().sign_local(
+            core, &packet, self.context_device(c)?,
+        )?;
         #[cfg(all(test, feature = "verification-scoped-fixture"))]
         db::direct_probe::mark("signed");
         let line = format!(

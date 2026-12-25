@@ -520,6 +520,16 @@ impl<
         view: &Id,
         link_only: bool,
     ) -> Result<Option<(Binding, Option<HistoryBody>)>> {
+        // A text link has already passed projection decoding and source
+        // correspondence in this read-only traversal. Writes clear the list.
+        // Never answer a body request from a structural result.
+        if link_only && let Some((_, _, binding)) = self.checked_links.as_ref()
+            .and_then(|links| links.iter().find(|(context, event, binding)| {
+                *context == c && *event == id && binding.view == *view
+            }))
+        {
+            return Ok(Some((binding.clone(), None)));
+        }
         let key = Key::hash(c, Namespace::Projection, id)?;
         let value = if link_only {
             self.history_structure(key)?

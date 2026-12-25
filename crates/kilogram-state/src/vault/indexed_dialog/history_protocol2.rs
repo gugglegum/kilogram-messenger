@@ -770,11 +770,18 @@ impl<
         seen: &HistorySeenRecord,
         lane: &EventFields,
         staged: &BTreeMap<Id, EventFields>,
+        tail: Option<&EventFields>,
     ) -> Result<Id> {
-        let first = if let Some(first) = staged.get(&seen.first_event) {
-            first.clone()
+        // Only a tail already checked against these exact heads, or a row
+        // validated earlier in this same plan. The incoming row is neither.
+        let loaded;
+        let first = if let Some(first) = staged.get(&seen.first_event)
+            .or_else(|| tail.filter(|prior| prior.id == seen.first_event))
+        {
+            first
         } else {
-            self.proto_source(c, seen.first_event, heads)?
+            loaded = self.proto_source(c, seen.first_event, heads)?;
+            &loaded
         };
         if seen.generation != lane.g
             || first.id != seen.first_event
@@ -1119,6 +1126,8 @@ impl<
             native,
             genesis,
         } = input;
+        #[cfg(feature = "verification-scoped-fixture")]
+        crate::vault::indexed_dialog::direct_probe::mark("rows_begin");
         let mut prepared = vec![];
         let mut links = vec![];
         let mut staged_auth = BTreeMap::new();
@@ -1141,6 +1150,8 @@ impl<
                 *entry = Some(source);
             }
         }
+        #[cfg(feature = "verification-scoped-fixture")]
+        crate::vault::indexed_dialog::direct_probe::mark("tails_checked");
         for row in rows {
             let e = self.parsed_events.parse(&row.source)?;
             self.check_scope(&e, b, fresh)?;
@@ -1265,7 +1276,7 @@ impl<
                     } else {
                         seen_record(&self.hrequired(seen_key(c, 1 - e.role, other.key)?)?)?
                     };
-                    Some(self.proto_first(c, &heads, &seen, other, &staged_events)?)
+                    Some(self.proto_first(c, &heads, &seen, other, &staged_events, Some(other))?)
                 };
                 if e.parent != parent
                     || staged_seen.contains_key(&(e.role, e.key))
@@ -1294,7 +1305,7 @@ impl<
                 } else {
                     seen_record(&self.hrequired(seen_key(c, e.role, e.key)?)?)?
                 };
-                self.proto_first(c, &heads, &seen, &e, &staged_events)?;
+                self.proto_first(c, &heads, &seen, &e, &staged_events, prior)?;
             }
             e.index
                 .checked_add(1)
@@ -1367,7 +1378,11 @@ impl<
             last[role] = Some(e.clone());
             staged_events.insert(e.id, e);
         }
+        #[cfg(feature = "verification-scoped-fixture")]
+        crate::vault::indexed_dialog::direct_probe::mark("rows_checked");
         let mut p = self.history_rows(c, identity, heads, prepared, native, genesis)?;
+        #[cfg(feature = "verification-scoped-fixture")]
+        crate::vault::indexed_dialog::direct_probe::mark("rows_planned");
         p.protocol2 = true;
         for (id, role, n, final_ref, receipt_raw) in links {
             let mut added = vec![];

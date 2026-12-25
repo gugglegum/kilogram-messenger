@@ -267,6 +267,7 @@ pub enum AttachmentChange {
     },
     SaveReplyFeature { context: u8, proof: Vec<u8> },
     SaveReactionFeature { context: u8, proof: Vec<u8> },
+    SaveDirectFeatures { context: u8, id: Id, proofs: [Vec<u8>; 4] },
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -433,6 +434,21 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
         self.save_attachment_catalogue(&Catalogue::default())
     }
 
+    fn save_file_feature(&mut self, context: u8, id: Id, proof: Vec<u8>) -> Result<()> {
+        if proof.len() > 1024 || id == [0; 32] {
+            return Err(Error::Bound("attachment feature proof"));
+        }
+        let record = proof_key(context, id)?;
+        if let Some(old) = self.get(record)? {
+            if old != proof {
+                return Err(Error::Conflict);
+            }
+        } else {
+            self.put(record, &proof, 0, false)?;
+        }
+        self.put(key(context, b"attachment-current-proof/v1")?, &id, 0, false)
+    }
+
     pub(super) fn apply_attachment_change(&mut self, change: AttachmentChange) -> Result<()> {
         let mut catalogue = self.attachment_catalogue()?;
         let mut tracked = None;
@@ -505,18 +521,22 @@ impl<N: ReadableTable<&'static [u8], &'static [u8]>, V: ReadableTable<&'static [
                 return self.put(key(context, b"reaction-proof/v1")?, &proof, 0, false);
             }
             AttachmentChange::SaveFeature { context, id, proof } => {
-                if proof.len() > 1024 || id == [0; 32] {
-                    return Err(Error::Bound("attachment feature proof"));
+                return self.save_file_feature(context, id, proof);
+            }
+            AttachmentChange::SaveDirectFeatures { context, id, proofs } => {
+                if context % 2 == 0 || !self.root.layout.supports_revisions()
+                    || !self.root.layout.replies() || !self.root.layout.reactions()
+                    || proofs.iter().any(|proof| proof.is_empty() || proof.len() > 1024)
+                {
+                    return Err(Error::Conflict);
                 }
-                let record = proof_key(context, id)?;
-                if let Some(old) = self.get(record)? {
-                    if old != proof {
-                        return Err(Error::Conflict);
-                    }
-                } else {
-                    self.put(record, &proof, 0, false)?;
-                }
-                return self.put(key(context, b"attachment-current-proof/v1")?, &id, 0, false);
+                // One account transaction. The original, separately readable
+                // proof records and the immutable Direct proof ID stay intact.
+                let [revision, reply, reaction, file] = proofs;
+                self.put(key(context, b"revision-proof/v1")?, &revision, 0, false)?;
+                self.put(key(context, b"reply-proof/v1")?, &reply, 0, false)?;
+                self.put(key(context, b"reaction-proof/v1")?, &reaction, 0, false)?;
+                return self.save_file_feature(context, id, file);
             }
             AttachmentChange::ReserveImport {
                 context,

@@ -100,6 +100,9 @@ pub enum FileFrameHeader {
     RevisionFeature(Vec<u8>),
     ReplyFeature(Vec<u8>),
     ReactionFeature(Vec<u8>),
+    /// Fixed secondary-lane order: revision, reply, reaction, direct files.
+    DirectFeatures([Vec<u8>; 4]),
+    DirectFeaturesUnavailable,
 }
 
 const VERIFIED_SIGN: &[u8] = b"kg:od2:file-verified/v1\0";
@@ -208,6 +211,13 @@ impl FileFrameHeader {
             Self::ReactionFeature(raw) if raw.len() <= PROOF_CAP => (15, b(raw)),
             Self::ReactionFeature(_) => return Err(Error::Invalid("reaction feature frame length")),
             Self::ReplyFeature(_) => return Err(Error::Invalid("reply feature frame length")),
+            Self::DirectFeatures(proofs) => {
+                if proofs.iter().any(|raw| raw.is_empty() || raw.len() > PROOF_CAP) {
+                    return Err(Error::Invalid("direct feature set length"));
+                }
+                (16, a(proofs.iter().map(b)))
+            }
+            Self::DirectFeaturesUnavailable => (17, u(0)),
         };
         Ok(a([u(VERSION), u(tag), body]))
     }
@@ -253,6 +263,14 @@ impl FileFrameHeader {
             13 => Self::RevisionFeature(fields[2].bytes()?.to_vec()),
             14 => Self::ReplyFeature(fields[2].bytes()?.to_vec()),
             15 => Self::ReactionFeature(fields[2].bytes()?.to_vec()),
+            16 => {
+                let set = fields[2].fields(4)?;
+                Self::DirectFeatures([
+                    set[0].bytes()?.to_vec(), set[1].bytes()?.to_vec(),
+                    set[2].bytes()?.to_vec(), set[3].bytes()?.to_vec(),
+                ])
+            }
+            17 if fields[2].uint()? == 0 => Self::DirectFeaturesUnavailable,
             _ => return Err(Error::Invalid("file frame kind")),
         };
         frame.value()?;
@@ -368,6 +386,78 @@ pub enum FeatureKind {
     Revision,
     Reply,
     Reaction,
+}
+
+/// Only locally signed offers can be used to bind a response. Wire data
+/// cannot be decoded into this type, and callers cannot edit its proofs.
+pub struct DirectFeatureOffer {
+    device: DeviceId,
+    local: usize,
+    proofs: [FileFeatureProof1; 4],
+}
+
+impl DirectFeatureOffer {
+    const KINDS: [FeatureKind; 4] = [
+        FeatureKind::Revision, FeatureKind::Reply, FeatureKind::Reaction, FeatureKind::Direct,
+    ];
+
+    pub fn sign(
+        controls: FeatureClaims, files: FeatureClaims, local: usize, device: &DeviceIdentity,
+    ) -> Result<Self> {
+        let mut proofs = Self::KINDS.map(|kind| FileFeatureProof1::offer_kind(
+            if kind == FeatureKind::Direct { files } else { controls }, kind,
+        ));
+        for proof in &mut proofs {
+            proof.sign(local, device)?;
+        }
+        Ok(Self { device: device.device_id(), local, proofs })
+    }
+
+    pub fn encode(&self) -> Result<[Vec<u8>; 4]> {
+        Self::encode_set(&self.proofs)
+    }
+
+    fn encode_set(proofs: &[FileFeatureProof1; 4]) -> Result<[Vec<u8>; 4]> {
+        let [a, b, c, d] = proofs;
+        Ok([a.encode()?, b.encode()?, c.encode()?, d.encode()?])
+    }
+
+    /// Check every remote signature and every current claim before signing
+    /// any part of an offer. On a response our slot must be exactly the one
+    /// we generated, under the same current device. Never repair wire bytes.
+    pub fn finish(
+        raw: &[Vec<u8>; 4], sent: Option<&Self>, controls: FeatureClaims, files: FeatureClaims,
+        local: usize, device: &DeviceIdentity, signers: [DeviceId; 2],
+    ) -> Result<([Vec<u8>; 4], Id)> {
+        let peer = 1usize.checked_sub(local).ok_or(Error::Invalid("feature role"))?;
+        if signers[local] != device.device_id() || signers[local] == signers[peer]
+            || sent.is_some_and(|s| s.local != local || s.device != signers[local])
+        {
+            return Err(Error::Invalid("direct feature devices"));
+        }
+        let decode = |index: usize| -> Result<_> {
+            let kind = Self::KINDS[index];
+            let proof = FileFeatureProof1::decode_kind(&raw[index], kind)?;
+            let expected = if kind == FeatureKind::Direct { files } else { controls };
+            if proof.claims != expected {
+                return Err(Error::Invalid("direct feature claims"));
+            }
+            if let Some(sent) = sent {
+                proof.check_response_to(&sent.proofs[index])?;
+            } else if proof.signatures[local].is_some() {
+                return Err(Error::Invalid("unexpected local feature signature"));
+            }
+            proof.verify_signer(peer, signers[peer])?;
+            Ok(proof)
+        };
+        let mut proofs = [decode(0)?, decode(1)?, decode(2)?, decode(3)?];
+        if sent.is_none() {
+            for proof in &mut proofs {
+                proof.sign(local, device)?;
+            }
+        }
+        Ok((Self::encode_set(&proofs)?, proofs[3].proof_id()?))
+    }
 }
 
 impl FeatureKind {

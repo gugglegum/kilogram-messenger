@@ -101,6 +101,11 @@ pub(super) async fn negotiate(
     connection: &Connection,
     link: &Link2,
 ) -> Result<()> {
+    if link.c % 2 == 1 && super::group_transfer::supports_reactions(connection)
+        && negotiate_secondary(handle, connection, link).await?
+    {
+        return Ok(());
+    }
     let channels = link.c % 2 == 0 && super::group_transfer::supports_channels(connection);
     if super::group_transfer::supports_revisions(connection) {
         if let Err(error) = negotiate_feature(handle, connection, link, FeatureKind::Revision).await {
@@ -134,6 +139,45 @@ pub(super) async fn negotiate(
         }
     }
     Ok(())
+}
+
+// There is only one incoming file worker per link. A bounded request on
+// one stream avoids parallel offers being discarded by that worker.
+async fn negotiate_secondary(
+    handle: &Handle2,
+    connection: &Connection,
+    link: &Link2,
+) -> Result<bool> {
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    let start = Instant::now();
+    let owned = link.clone();
+    let Some(offer) = handle.call(move |owner| owner.offer_secondary(&owned)).await? else {
+        return Ok(false);
+    };
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    let offered = start.elapsed().as_micros();
+    let response = tokio::time::timeout_at(deadline(link), async {
+        let (mut send, mut receive) = connection.open_bi().await?;
+        write_frame(&mut send, link, Header::DirectFeatures(offer.encode()?), &[]).await?;
+        read_frame(&mut receive, false).await
+    }).await??;
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    let replied = start.elapsed().as_micros();
+    let raw = match response {
+        (Header::DirectFeatures(raw), _) => raw,
+        (Header::DirectFeaturesUnavailable, _) => return Ok(false),
+        _ => anyhow::bail!("Expected secondary feature set"),
+    };
+    let owned = link.clone();
+    handle.call(move |owner| {
+        owner.finish_secondary(&owned, &raw, Some(&offer))?.context("Lost secondary offer")?;
+        Ok(())
+    }).await?;
+    handle.stored.send_replace(());
+    #[cfg(all(test, feature = "verification-scoped-fixture"))]
+    eprintln!("feature_cost c={} kind=secondary-set offer_us={offered} reply_us={} accept_us={}",
+        link.c, replied - offered, start.elapsed().as_micros() - replied);
+    Ok(true)
 }
 
 async fn negotiate_feature(
@@ -313,6 +357,18 @@ async fn serve(
             let raw = proof.encode()?;
             let header = feature_header(raw, kind);
             write_frame(&mut send, link, header, &[]).await
+        }
+        Header::DirectFeatures(raw) => {
+            ensure!(link.c % 2 == 1, "Secondary features on primary link");
+            let owned = link.clone();
+            let response = handle.call(move |owner| owner.finish_secondary(&owned, &raw, None)).await?;
+            let reply = if let Some(proofs) = response {
+                handle.stored.send_replace(());
+                Header::DirectFeatures(proofs)
+            } else {
+                Header::DirectFeaturesUnavailable
+            };
+            write_frame(&mut send, link, reply, &[]).await
         }
         Header::Pull(request) => {
             let _permit = handle.file_serve.acquire().await?;

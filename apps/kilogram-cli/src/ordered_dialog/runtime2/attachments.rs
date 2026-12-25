@@ -9,7 +9,7 @@ use db::{
     ExportResult as Export,
 };
 use kilogram_protocol::attachments_v1::{
-    FeatureClaims, FeatureKind, FileBinding, FileEvent1, FileFeatureProof1, FileScope,
+    DirectFeatureOffer, FeatureClaims, FeatureKind, FileBinding, FileEvent1, FileFeatureProof1, FileScope,
 };
 use kilogram_protocol::group_files_v1::{Audience, GroupFileBinding, GroupFileDescriptor, GroupFileScope};
 use db::group_attachments::{Change as GroupChange, Copy as GroupCopy, FileRecord, State as GroupState};
@@ -503,12 +503,20 @@ impl Owner2 {
     }
 
     pub(super) fn change_file(&mut self, change: Change) -> Result<()> {
+        self.change_file_guarded(change, &mut || Ok(()))
+    }
+
+    fn change_file_guarded(
+        &mut self,
+        change: Change,
+        gate: &mut dyn FnMut() -> std::result::Result<(), db::Error>,
+    ) -> Result<()> {
         let generation = self.repository.generation();
         let result = self.repository.account_commit(
             generation,
             shared_admin::random()?,
             db::AccountOperation::Attachments(change),
-            &mut || Ok(()),
+            gate,
         );
         if self.repository.requires_reopen() {
             self.needs_reopen = true;
@@ -1654,6 +1662,81 @@ impl Owner2 {
         ensure!(claims == group_feature_claims(snapshot, current, link.binding)?
             && claims.valid_at(now()?), "Channel lease claims changed");
         Ok(())
+    }
+
+    // The secondary Direct lane has no channel or group-file negotiation.
+    // No aggregate permissions are persisted: the four proofs keep their
+    // individual domains and ordinary readers still verify them separately.
+    fn secondary_claims(
+        &mut self, link: &Link2,
+    ) -> Result<(db::RuntimeSnapshot, policy::Current2, FeatureClaims, FeatureClaims)> {
+        ensure!(link.c % 2 == 1 && self.repository.revisions_layout()?.upgrade.is_some()
+            && self.repository.replies_layout()?.upgrade.is_some(), "Secondary proof layout");
+        self.file_io()?;
+        // Reaction ALPN includes revisions and replies. Check the actual
+        // lease, current consent and active account again on the reply.
+        let (snapshot, current, controls) = self.reaction_link_claims(link)?;
+        let files = feature_claims(&snapshot, &current, link.binding)?;
+        ensure!(files.valid_at(now()?), "Secondary file consent expired");
+        Ok((snapshot, current, controls, files))
+    }
+
+    pub(super) fn offer_secondary(&mut self, link: &Link2) -> Result<Option<DirectFeatureOffer>> {
+        if self.files.is_none() {
+            return Ok(None);
+        }
+        let (snapshot, _, controls, files) = self.secondary_claims(link)?;
+        Ok(Some(DirectFeatureOffer::sign(
+            controls, files, usize::from(snapshot.head.role), self.context_device(link.c)?,
+        )?))
+    }
+
+    pub(super) fn finish_secondary(
+        &mut self, link: &Link2, raw: &[Vec<u8>; 4], sent: Option<&DirectFeatureOffer>,
+    ) -> Result<Option<[Vec<u8>; 4]>> {
+        if sent.is_none() && self.files.is_none() {
+            // No set was accepted or written. Let a peer with a worker
+            // use the ordinary independent control offers instead.
+            return Ok(None);
+        }
+        let (snapshot, current, controls, files) = self.secondary_claims(link)?;
+        let signers = current.peers.each_ref().map(|peer| peer.certificate().device_id());
+        let (proofs, id) = DirectFeatureOffer::finish(
+            raw, sent, controls, files, usize::from(snapshot.head.role),
+            self.context_device(link.c)?, signers,
+        )?;
+        let stop = self.stop.clone();
+        let clock = self.clock_high_water.clone();
+        let mut gate = || {
+            let wall = now().map_err(|_| db::Error::PolicyRejected("feature clock"))?;
+            if !link.valid.load(Ordering::Acquire) || Instant::now() >= link.deadline
+                || stop.load(Ordering::Acquire) || wall < clock.load(Ordering::Acquire)
+                || !controls.valid_at(wall) || !files.valid_at(wall)
+            {
+                return Err(db::Error::PolicyRejected("secondary feature lease"));
+            }
+            Ok(())
+        };
+        gate()?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        let before = self.repository.generation();
+        self.change_file_guarded(
+            Change::SaveDirectFeatures { context: link.c, id, proofs: proofs.clone() },
+            &mut gate,
+        )?;
+        #[cfg(all(test, feature = "verification-scoped-fixture"))]
+        {
+            let repository = &self.repository;
+            ensure!(repository.generation() == before + 1
+                && repository.revision_feature(link.c)?.as_ref() == Some(&proofs[0])
+                && repository.reply_feature(link.c)?.as_ref() == Some(&proofs[1])
+                && repository.reaction_feature(link.c)?.as_ref() == Some(&proofs[2])
+                && repository.file_feature_id(link.c)? == Some(id)
+                && repository.file_feature(link.c, id)?.as_ref() == Some(&proofs[3]));
+            eprintln!("secondary_proofs c={} initiator={} count=4 generations=1 exact=true",
+                link.c, sent.is_some());
+        }
+        Ok(Some(proofs))
     }
 
     pub(super) fn offer_channel(&mut self, link: &Link2) -> Result<FileFeatureProof1> {
