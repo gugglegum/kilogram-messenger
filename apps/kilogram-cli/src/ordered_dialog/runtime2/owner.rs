@@ -331,6 +331,21 @@ fn empty_context_slots<T>() -> Box<[Option<T>]> {
 }
 
 impl Owner2 {
+    // One turn can queue and materialize the same text. Only merge adjacent
+    // known writes. Any gap forces the outer before/after comparison to fail.
+    pub(super) fn extend_direct_change(
+        previous: Option<(u64, u64)>, before: u64, after: u64,
+    ) -> Option<(u64, u64)> {
+        if before.checked_add(1) != Some(after) {
+            return None;
+        }
+        let start = match previous {
+            Some((start, end)) if end == before && start < end => start,
+            _ => before,
+        };
+        Some((start, after))
+    }
+
     pub fn new(
         mut repository: db::RuntimeRepository,
         route: FreshRoute2,
@@ -1107,7 +1122,9 @@ impl Owner2 {
         }
         if let Ok(report) = &result {
             if direct_only && !report.duplicate {
-                self.direct_only_change = Some((s.root_generation, self.repository.generation()));
+                self.direct_only_change = Self::extend_direct_change(
+                    self.direct_only_change, s.root_generation, self.repository.generation(),
+                );
             }
             self.notification_effects(report.incoming, Some(s));
         }

@@ -1006,7 +1006,7 @@ where
             self.crypto.checked_pairs.original(first, &prepared)?
         };
         let author = binding
-            .verify_author(slot.wire_slot() as u8, &event)
+            .verify_author_using(slot.wire_slot() as u8, &event, Some(&self.crypto.event_signatures))
             .map_err(|_| Error::PolicyRejected("scoped author proof"))?;
         let bytes = author
             .index_key()

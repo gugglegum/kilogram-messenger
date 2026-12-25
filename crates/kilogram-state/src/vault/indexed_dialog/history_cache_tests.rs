@@ -258,6 +258,23 @@ fn history_read_node_reuse_never_crosses_transaction_corruption_boundary() -> Te
 #[test]
 fn envelope_memo_requires_fresh_bytes_scope_and_prefix() -> TestResult {
     use super::checked_envelopes::Metadata;
+    let (_dir, store) = fixture()?;
+    let mut crypto = store.crypto.clone();
+    for n in 1..=540 {
+        let key = id(n);
+        let mut old = blake3::Hasher::new_keyed(&crypto.lookup);
+        old.update(&crypto.aad(0, b"value", [0; 32])?);
+        old.update(&key);
+        let expected = *old.finalize().as_bytes();
+        assert_eq!(crypto.address(0, b"value", &key)?, expected);
+        assert_eq!(crypto.address(0, b"value", &key)?, expected);
+    }
+    assert!(crypto.addresses.lock().unwrap().len() <= 512);
+    let at = crypto.address(0, b"value", &id(540))?;
+    assert_ne!(crypto.address(1, b"value", &id(540))?, at);
+    assert_ne!(crypto.address(0, b"node", &id(540))?, at);
+    crypto.incarnation[0] ^= 1;
+    assert_ne!(crypto.address(0, b"value", &id(540))?, at);
     let cache = Metadata::default();
     let address = id(955);
     let checked = (Zeroizing::new(b"metadata".to_vec()), id(956));
@@ -325,7 +342,12 @@ fn structural_read_rechecks_envelope_and_never_substitutes_for_a_body() -> TestR
     store.commit(store.generation(), id(975), vec![
         Mutation::put(projection, value.clone()),
         Mutation::put(native, vec![7; 3072]),
-    ], vec![])?;
+    ], vec![CreditAction::Queue {
+        context: 0, sequence: 1, id: id(977), body: b"original".to_vec(),
+    }])?;
+    let queue = Key::ordinal(0, Namespace::Queue, 1)?;
+    let ticket = credits::queued_bytes(id(977), b"original".to_vec());
+    let wrong = credits::queued_bytes(id(977), b"modified".to_vec());
     {
         // No priming read. Only structure may survive the write transaction.
         let tx = store.vault.database.begin_read()?;
@@ -350,6 +372,12 @@ fn structural_read_rechecks_envelope_and_never_substitutes_for_a_body() -> TestR
         assert!(w.projection_for(0, id(970), &id(976), true).is_err());
         assert_eq!(w.get(projection)?, Some(value));
         assert_eq!(w.get(native)?, Some(vec![7; 3072]));
+        assert_eq!(w.get(queue)?, Some(ticket.clone()));
+        for offered in [&wrong, &ticket] {
+            let mut reader = Work::new(&nodes, &values, &store.crypto, store.root.clone());
+            assert_eq!(reader.get_verified(queue, ReadReuse::QueueCandidate(offered))?,
+                Some(ticket.clone()));
+        }
         w.put(native, &[8; 128], 0, false)?;
         assert!(matches!(
             w.history_structure(native)?,
@@ -359,7 +387,7 @@ fn structural_read_rechecks_envelope_and_never_substitutes_for_a_body() -> TestR
     let tx = store.vault.database.begin_write()?;
     {
         let mut table = tx.open_table(VALUES)?;
-        for key in [native, projection] {
+        for key in [native, projection, queue] {
             let address = store.crypto.address(key.slot()? as u16, b"value", &key.bytes)?;
             let mut raw = table.get(address.as_slice())?.ok_or("cipher")?.value().to_vec();
             raw[30] ^= 1;
@@ -371,6 +399,8 @@ fn structural_read_rechecks_envelope_and_never_substitutes_for_a_body() -> TestR
     let nodes = tx.open_table(NODES)?;
     let values = tx.open_table(VALUES)?;
     let mut w = Work::new(&nodes, &values, &store.crypto, store.root.clone());
+    assert!(matches!(w.get_verified(queue, ReadReuse::QueueCandidate(&ticket)),
+        Err(Error::Integrity(_))));
     for key in [native, projection] {
         assert!(matches!(w.history_structure(key), Err(Error::Integrity(_))));
         assert!(matches!(w.get(key), Err(Error::Integrity(_))));

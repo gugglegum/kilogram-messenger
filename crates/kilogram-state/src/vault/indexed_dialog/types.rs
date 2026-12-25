@@ -205,7 +205,9 @@ impl Namespace {
     pub(super) fn history_metadata(self) -> bool {
         matches!(self, Self::Control | Self::Current | Self::Auth | Self::Admission
             | Self::Event | Self::LaneA | Self::LaneB | Self::ReceiptA | Self::ReceiptB
-            | Self::SeenA | Self::SeenB | Self::Request | Self::GlobalRequest)
+            | Self::SeenA | Self::SeenB | Self::Request | Self::GlobalRequest
+            // Stage 3 contains the event id and serialized retention keys only.
+            | Self::Undelivered)
     }
 
     pub(crate) fn mutable(self) -> bool {

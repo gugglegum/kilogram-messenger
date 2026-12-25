@@ -20,6 +20,8 @@ pub(super) type Metadata = Checked<(Zeroizing<Vec<u8>>, Id), 112, METADATA_CAP, 
 pub(super) enum Shape {
     Text(super::history_types::Binding),
     Native(usize),
+    // No queue plaintext. A reader must supply and authenticate its own bytes.
+    Queue,
 }
 pub(super) const SHAPE_CAP: usize = 8192;
 pub(super) type Shapes = Checked<(Shape, Id, u64), 32, SHAPE_CAP>;

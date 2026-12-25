@@ -175,6 +175,9 @@ struct CryptoKeys {
     checked_metadata: checked_envelopes::Metadata,
     checked_shapes: checked_envelopes::Shapes,
     checked_pairs: scoped_contacts::CheckedPairs,
+    // Only lookup coordinates. Never cache node contents or proof of presence here.
+    addresses: std::sync::Mutex<std::collections::HashMap<Vec<u8>, Id>>,
+    event_signatures: kilogram_protocol::ordered_dialog_v2::EventSignatures2,
 }
 #[derive(Clone)]
 struct Crypto {
@@ -210,6 +213,8 @@ impl Crypto {
                 checked_metadata: Default::default(),
                 checked_shapes: Default::default(),
                 checked_pairs: Default::default(),
+                addresses: Default::default(),
+                event_signatures: Default::default(),
             }),
             incarnation,
             contexts,
@@ -290,10 +295,26 @@ impl Crypto {
         Ok(aad)
     }
     fn address(&self, scope: u16, kind: &[u8], key: &[u8]) -> Result<Id> {
-        let mut h = blake3::Hasher::new_keyed(&self.lookup);
-        h.update(&self.aad(scope, kind, [0; 32])?);
-        h.update(key);
-        Ok(*h.finalize().as_bytes())
+        // The lookup key belongs to this open Vault. Include the complete
+        // domain, context and incarnation, even when a physical slot is reused.
+        let mut input = self.aad(scope, kind, [0; 32])?;
+        input.extend_from_slice(key);
+        let mut memo = if input.len() <= 320 {
+            self.addresses.try_lock().ok()
+        } else {
+            None
+        };
+        if let Some(address) = memo.as_ref().and_then(|m| m.get(&input)) {
+            return Ok(*address);
+        }
+        let address = *blake3::keyed_hash(&self.lookup, &input).as_bytes();
+        if let Some(ref mut entries) = memo {
+            if entries.len() >= 512 {
+                entries.clear();
+            }
+            entries.insert(input, address);
+        }
+        Ok(address)
     }
     fn hash(&self, scope: u16, kind: &[u8], bytes: &[u8]) -> Result<Id> {
         let mut h = blake3::Hasher::new_keyed(&self.integrity);
@@ -310,6 +331,7 @@ impl Crypto {
         }
         let shape = match namespace {
             Namespace::Native => Some(Shape::Native(plain.len())),
+            Namespace::Queue => Some(Shape::Queue),
             Namespace::Projection => history::text_link(plain).map(Shape::Text),
             _ => None,
         };
@@ -701,7 +723,8 @@ fn read_root<M: ReadableTable<&'static str, &'static [u8]>>(
 }
 
 #[derive(Clone, Copy)]
-enum ReadReuse {
+enum ReadReuse<'a> {
+    QueueCandidate(&'a [u8]),
     Transaction,
     Metadata,
     EmptyPreNative,
@@ -1810,7 +1833,7 @@ impl<
     fn value_charge(&self, length: usize) -> u64 {
         length as u64 + 41 + 32 + 2 * self.tree.node_cap() as u64
     }
-    fn get_verified(&mut self, key: Key, reuse: ReadReuse) -> Result<Option<Vec<u8>>> {
+    fn get_verified(&mut self, key: Key, reuse: ReadReuse<'_>) -> Result<Option<Vec<u8>>> {
         match self.read_verified(key, reuse)? {
             Some(VerifiedRead::Bytes(bytes)) => Ok(Some(bytes)),
             Some(VerifiedRead::Structure(_)) => Err(Error::Integrity("expected full value")),
@@ -1818,7 +1841,7 @@ impl<
         }
     }
 
-    fn read_verified(&mut self, key: Key, reuse: ReadReuse) -> Result<Option<VerifiedRead>> {
+    fn read_verified(&mut self, key: Key, reuse: ReadReuse<'_>) -> Result<Option<VerifiedRead>> {
         let slot = key.slot()?;
         self.check_key(key)?;
         if self.root.incarnation != self.crypto.incarnation
@@ -1880,7 +1903,22 @@ impl<
         };
         let aad = self.crypto.aad(scope, b"value", address)?;
         let stored = !self.changed.contains_key(&address);
-        let structural = stored && matches!(key.namespace, Namespace::Projection | Namespace::Native);
+        let structural = stored && matches!(key.namespace, Namespace::Projection | Namespace::Native | Namespace::Queue);
+        // The sender just read the FIFO to build this text. Compare its
+        // canonical ticket with the proven current leaf and the exact envelope
+        // authenticated on that read. A miss takes the ordinary decrypt path.
+        if stored && key.namespace == Namespace::Queue
+            && let ReadReuse::QueueCandidate(candidate) = reuse
+            && candidate.len() as u64 == length
+            && let Some((checked_envelopes::Shape::Queue, digest, size)) =
+                self.crypto.checked_shapes.lookup(&address, &aad, &raw)
+            && hash == digest && size == length
+            && self.crypto.hash(scope, b"value", candidate)? == hash
+        {
+            self.verified_values.insert(scope, key.bytes, root, version,
+                Some(Zeroizing::new(candidate.to_vec())));
+            return Ok(Some(VerifiedRead::Bytes(candidate.to_vec())));
+        }
         if structural && matches!(reuse, ReadReuse::Structure)
             && let Some((shape, digest, size)) = self.crypto.checked_shapes.lookup(&address, &aad, &raw)
         {
@@ -1890,7 +1928,7 @@ impl<
             return Ok(Some(VerifiedRead::Structure(shape)));
         }
         let reusable = stored && match reuse {
-            ReadReuse::Transaction | ReadReuse::Structure => false,
+            ReadReuse::Transaction | ReadReuse::Structure | ReadReuse::QueueCandidate(_) => false,
             ReadReuse::Metadata => matches!(key.namespace, Namespace::Runtime | Namespace::Account)
                 || (key.namespace == Namespace::GroupCatalogue && key == groups::index_key()?)
                 || (self.root.layout.is_contacts() && key.namespace.history_metadata()),

@@ -273,7 +273,7 @@ impl Owner2 {
         );
         event
             .clone()
-            .verify(selected, credential)?
+            .verify_using(selected, credential, Some(self.repository.event_signatures()))?
             .verify_inner(&plain)?;
         let meta = event.meta();
         let seen = self.seen(c, s, &meta)?;
@@ -723,7 +723,7 @@ impl Owner2 {
             return Ok(event.id());
         }
         let original = self.credential(c, event.core().author_auth, supplied, &current)?;
-        let verified = event.clone().verify(&selected, &original)?;
+        let verified = event.clone().verify_using(&selected, &original, Some(self.repository.event_signatures()))?;
         if let Some(old) = old {
             self.block(
                 c,
@@ -867,7 +867,7 @@ impl Owner2 {
                             &BTreeMap::new(),
                             current,
                         )?;
-                        (event.verify(selected, &credential)?, credential)
+                        (event.verify_using(selected, &credential, Some(self.repository.event_signatures()))?, credential)
                     }
                 };
                 let event = verified.event();
@@ -1042,7 +1042,7 @@ impl Owner2 {
             .context("receipt source")?;
         let event = wire::ParsedEvent2::parse(&source.raw)?;
         let author = self.credential(c, event.core().author_auth, &BTreeMap::new(), &current)?;
-        let verified = event.verify(&selected, &author)?;
+        let verified = event.verify_using(&selected, &author, Some(self.repository.event_signatures()))?;
         let receiver = self.credential(c, r.receiver_auth, supplied, &current)?;
         receipt.verify(&verified, &selected, &receiver)?;
         self.commit(

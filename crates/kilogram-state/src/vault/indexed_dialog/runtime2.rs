@@ -474,6 +474,10 @@ pub struct RuntimeReopenFailure {
     pub lease: StateDirectoryLock,
 }
 impl RuntimeRepository {
+    pub fn event_signatures(&self) -> &kilogram_protocol::ordered_dialog_v2::EventSignatures2 {
+        &self.store.crypto.event_signatures
+    }
+
     pub fn create(
         lock: StateDirectoryLock,
         claim: CreationClaim,

@@ -298,12 +298,19 @@ impl<
 > Work<'a, N, V>
 {
     fn hget(&mut self, key: Key) -> Result<Option<Vec<u8>>> {
-        self.history_gets += 1;
-        let value = if self.root.layout.is_contacts() && key.namespace.history_metadata() {
-            self.get_metadata(key)?
+        let reuse = if self.root.layout.is_contacts() && key.namespace.history_metadata() {
+            ReadReuse::Metadata
         } else {
-            self.get(key)?
+            ReadReuse::Transaction
         };
+        self.history_get(key, reuse)
+    }
+
+    fn history_get(&mut self, key: Key, reuse: ReadReuse<'_>) -> Result<Option<Vec<u8>>> {
+        self.history_gets += 1;
+        #[cfg(test)]
+        profile::get(self.profile_work, key.slot()? as u16, key.bytes);
+        let value = profiled!(ValueGet, self.get_verified(key, reuse))?;
         if self.changed.is_empty() && self.tree.changed.is_empty() {
             self.history_buffer_peak = self.history_buffer_peak.max(self.buffer_bound_bytes());
         }
@@ -791,6 +798,16 @@ impl<
         request: [u8; 16],
         view: &Id,
     ) -> Result<Option<(RequestRecord, HistoryBody)>> {
+        self.history_request_with_text(c, request, view, None)
+    }
+
+    fn history_request_with_text(
+        &mut self,
+        c: u8,
+        request: [u8; 16],
+        view: &Id,
+        expected_text: Option<&str>,
+    ) -> Result<Option<(RequestRecord, HistoryBody)>> {
         let Some(raw) = self.hget(Key::request(c, request)?)? else {
             return Ok(None);
         };
@@ -833,10 +850,17 @@ impl<
         {
             HistoryBody::Reply(terminal)
         } else {
-            let raw = self.hrequired(Key::ordinal(c, Namespace::Queue, record.queue)?)?;
-            let (id, body) = credits::history_ticket(&raw, 1)?;
             let mut handle = [0; 32];
             handle[..16].copy_from_slice(&request);
+            let key = Key::ordinal(c, Namespace::Queue, record.queue)?;
+            let raw = if let Some(text) = expected_text && record.kind == 3 {
+                let ticket = Zeroizing::new(credits::queued_bytes(handle, text.as_bytes().to_vec()));
+                self.history_get(key, ReadReuse::QueueCandidate(&ticket))?
+                    .ok_or(Error::Integrity("history expected record missing"))?
+            } else {
+                self.hrequired(key)?
+            };
+            let (id, body) = credits::history_ticket(&raw, 1)?;
             if id != handle {
                 return Err(Error::Integrity("history Queue request"));
             }

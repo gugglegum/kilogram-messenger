@@ -175,6 +175,19 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
         ensure!(o.repository.source(c, role, n)?.is_none());
         ensure!(o.repository.counts(c)?.receipts == receipts);
         ensure!(o.repository.receipts(c, n, 1)?.is_empty());
+        // The rejected transaction reached the final gate with a valid signature.
+        // Neither another signature nor another signed packet can inherit that check.
+        for offset in [1, 67] {
+            let mut altered = first.clone();
+            let at = altered.len().checked_sub(offset).context("short signed frame")?;
+            altered[at] ^= 1;
+            let parsed = wire::ParsedEvent2::parse(&altered)?;
+            ensure!(parsed.id() != event.id());
+            ensure!(o.ingest_live_text(c, altered, &Default::default()).is_err());
+            ensure!(o.repository.generation() == generation && o.repository.last_commit()? == last);
+            ensure!(o.repository.source(c, role, n)?.is_none());
+        }
+        eprintln!("DIRECT_SIGNATURE changed_signature=refused changed_payload=refused unchanged=true");
         let id = o.ingest_live_text(c, first.clone(), &Default::default())?;
         ensure!(id == event.id() && o.repository.generation() == generation + 1);
         ensure!(o.repository.pending_status(c)? == (0, false));
@@ -274,6 +287,13 @@ async fn atomic_and_gap(actors: &Accounts) -> Result<()> {
 
 #[test]
 fn direct_atomic_refusal_gap_and_crossed_delivery() -> Result<()> {
+    let extend = Owner2::extend_direct_change;
+    let first = extend(None, 6, 7);
+    assert_eq!(extend(first, 7, 8), Some((6, 8)));
+    assert_eq!(extend(first, 8, 9), Some((8, 9)));
+    assert_eq!(extend(first, 7, 9), None);
+    assert_eq!(extend(first, 7, 7), None);
+    assert_eq!(extend(None, u64::MAX, 0), None);
     run_pair(true)
 }
 

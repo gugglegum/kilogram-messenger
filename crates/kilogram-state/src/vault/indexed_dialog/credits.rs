@@ -621,16 +621,7 @@ fn write_queue_ticket<
     body: Vec<u8>,
 ) -> Result<()> {
     let key = key(c, Namespace::Queue, sequence)?;
-    let ticket = Ticket {
-        stage: 1,
-        admission_paid: 0,
-        captures: None,
-        id,
-        repair: false,
-        head: false,
-        body,
-    };
-    let raw = ticket.encode();
+    let raw = queued_bytes(id, body);
     if let Some(old) = w.get(key)? {
         return if old == raw {
             Ok(())
@@ -639,6 +630,18 @@ fn write_queue_ticket<
         };
     }
     w.put(key, &raw, FRAME_CREDIT, true)
+}
+
+pub(super) fn queued_bytes(id: Id, body: Vec<u8>) -> Vec<u8> {
+    Ticket {
+        stage: 1,
+        admission_paid: 0,
+        captures: None,
+        id,
+        repair: false,
+        head: false,
+        body,
+    }.encode()
 }
 
 pub(super) fn apply<

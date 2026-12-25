@@ -1577,9 +1577,10 @@ impl<
                     return Err(Error::Conflict);
                 }
                 let position = self.runtime_position(c, r.role, r.n)?;
-                let candidate =
-                    self.history_candidate(c, b.role, position, &heads.view, heads.frontiers)?;
-                let source = self.hrequired(Key::hash(c, Namespace::Event, candidate.row.id)?)?;
+                // An ACK binds the exact event, never its displayed text.
+                // Keep all edge checks. Non-text rows still get typed validation.
+                let (event, _) = self.history_edge(c, b.role, position, &heads)?;
+                let source = self.hrequired(Key::hash(c, Namespace::Event, event)?)?;
                 let e = read_event2(&source)?;
                 let receiver = self.check_receipt(c, &raw, &e, &b, &fresh, &map)?;
                 let wire_key = wire_receipt_key(c, heads.view, r.role, position)?;

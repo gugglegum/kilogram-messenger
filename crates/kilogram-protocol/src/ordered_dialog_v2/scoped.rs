@@ -147,6 +147,15 @@ impl ScopedPairBinding {
     }
 
     pub fn verify_author(&self, wire_slot: u8, raw: &ParsedEvent2) -> Result<ScopedDirectAuthor> {
+        self.verify_author_using(wire_slot, raw, None)
+    }
+
+    pub fn verify_author_using(
+        &self,
+        wire_slot: u8,
+        raw: &ParsedEvent2,
+        signatures: Option<&super::EventSignatures2>,
+    ) -> Result<ScopedDirectAuthor> {
         let core = raw.core();
         let role = core.role;
         let position = usize::from(wire_slot);
@@ -159,10 +168,7 @@ impl ScopedPairBinding {
             credential.reference() == core.author_auth,
             "scoped event grant binding",
         )?;
-        credential.certificate().device_id().verify(
-            &super::signing_bytes(super::EVENT_SIGN, &raw.unsigned(), super::MAX_EVENT)?,
-            &raw.signature,
-        )?;
+        raw.check_signature(credential.certificate().device_id(), signatures)?;
         let epoch = core.e;
         let sequence = core.sequence;
         let event_id = raw.id();

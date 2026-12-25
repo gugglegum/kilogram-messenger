@@ -328,6 +328,15 @@ impl ParsedEvent2 {
         selection: &StaticSelection2,
         author: &RootVerifiedCredential,
     ) -> Result<VerifiedEvent2> {
+        self.verify_using(selection, author, None)
+    }
+
+    pub fn verify_using(
+        self,
+        selection: &StaticSelection2,
+        author: &RootVerifiedCredential,
+        signatures: Option<&EventSignatures2>,
+    ) -> Result<VerifiedEvent2> {
         let c = &self.core;
         require(
             (c.c, c.d, c.e, c.q) == (selection.c, selection.d, selection.e, selection.proof.q()),
@@ -346,10 +355,7 @@ impl ParsedEvent2 {
                 && author.reference() == c.author_auth,
             "event author",
         )?;
-        author.cert.device_id().verify(
-            &signing_bytes(EVENT_SIGN, &self.unsigned(), MAX_EVENT)?,
-            &self.signature,
-        )?;
+        self.check_signature(author.cert.device_id(), signatures)?;
         if c.n == 0 {
             require(
                 selection
@@ -409,6 +415,75 @@ pub fn sign_event(
     f.push(b(sig));
     ParsedEvent2::parse(&encode(&a(f), MAX_EVENT)?)
 }
+/// Only positive signature checks, owned by one open repository. This remembers
+/// at most one batch of encrypted events, never an authorization, a selection,
+/// an inner payload or a successful commit. There is no public insertion API.
+#[derive(Default)]
+pub struct EventSignatures2(std::sync::Mutex<std::collections::VecDeque<CheckedSignature2>>);
+
+struct CheckedSignature2 {
+    device: DeviceId,
+    signed: Vec<u8>,
+    signature: [u8; 64],
+}
+
+impl ParsedEvent2 {
+    fn check_signature(&self, device: DeviceId, memo: Option<&EventSignatures2>) -> Result<()> {
+        let signed = signing_bytes(EVENT_SIGN, &self.unsigned(), MAX_EVENT)?;
+        let Some(memo) = memo else {
+            return Ok(device.verify(&signed, &self.signature)?);
+        };
+        memo.verify(device, signed, self.signature)
+    }
+}
+
+impl EventSignatures2 {
+    fn verify(&self, device: DeviceId, signed: Vec<u8>, signature: [u8; 64]) -> Result<()> {
+        if let Ok(entries) = self.0.lock()
+            && entries.iter().any(|entry| {
+                entry.device == device && entry.signature == signature && entry.signed == signed
+            })
+        {
+            return Ok(());
+        }
+        device.verify(&signed, &signature)?;
+        if let Ok(mut entries) = self.0.lock() {
+            if entries.len() == 4 {
+                entries.pop_front();
+            }
+            entries.push_back(CheckedSignature2 { device, signed, signature });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn positive_event_signature_requires_exact_key_bytes_and_signature() -> Result<()> {
+    let signer = DeviceIdentity::generate()?;
+    let other = DeviceIdentity::generate()?;
+    let memo = EventSignatures2::default();
+    let message = vec![2, 4, 6];
+    let signature = signer.sign(&message);
+    let key = signer.device_id();
+    for _ in 0..2 {
+        memo.verify(key, message.clone(), signature)?;
+    }
+    assert!(memo.verify(other.device_id(), message.clone(), signature).is_err());
+    assert!(memo.verify(key, vec![2, 4, 7], signature).is_err());
+    let mut different = signature;
+    different[63] ^= 1;
+    assert!(memo.verify(key, message.clone(), different).is_err());
+    assert_eq!(memo.0.lock().unwrap().len(), 1);
+    for n in 0..4 {
+        memo.verify(key, vec![n], signer.sign(&[n]))?;
+    }
+    let entries = memo.0.lock().unwrap();
+    assert_eq!(entries.len(), 4);
+    assert!(entries.iter().all(|e| e.signed != message));
+    Ok(())
+}
+
 pub struct VerifiedEvent2(ParsedEvent2);
 impl VerifiedEvent2 {
     pub fn event(&self) -> &ParsedEvent2 {

@@ -286,7 +286,7 @@ pub(super) fn owner_thread(mut owner: Owner2) -> Result<(Handle2, std::thread::J
                     worked = true;
                     #[cfg(test)]
                     committed.send_replace(());
-                    // Ambiguous or multiple writes always rescan both sources.
+                    // Skip the file/room wake only for an unbroken run of Direct writes.
                     if owner.direct_only_change != Some((before, after)) {
                         stored.send_replace(());
                     }

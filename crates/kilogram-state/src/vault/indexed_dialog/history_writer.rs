@@ -732,7 +732,8 @@ impl<
                 Origin::Genesis
             } else if binding.role == identity.init.own_role {
                 let (mut request, body) = self
-                    .history_request_record(c, binding.request, &heads.view)?
+                    .history_request_with_text(c, binding.request, &heads.view,
+                        (row.kind == 3).then_some(row.text.as_str()))?
                     .ok_or(Error::Conflict)?;
                 let corresponding = match &body {
                     HistoryBody::Text(text) => row.revision.is_none() && row.attachment.is_none() && *text == row.text,
