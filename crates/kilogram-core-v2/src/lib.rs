@@ -139,7 +139,7 @@ struct Incoming {
 
 // Position and link come from the preceding authenticated row or
 // from the block header. Signatures and wire digests stay byte exact.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct StoredIncoming {
     request: Request,
     text: String,
@@ -182,7 +182,7 @@ impl StoredIncoming {
 // Bounded dictionary per direction. Never feed compacted bytes to Olm.
 const WIRE_WINDOW: usize = 160;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Outgoing {
     request: Request,
     text: String,
@@ -204,6 +204,8 @@ enum Batch {
     },
     Acks(Vec<SavedProof>),
     Range(ranges::Applied),
+    #[cfg(not(feature = "redb-control"))]
+    Linked(archive::Linked),
 }
 
 // For an original that must precede the proof in every possible replay,
@@ -274,6 +276,8 @@ struct Prefix {
 
 #[derive(Clone, Default)]
 struct History {
+    #[cfg(not(feature = "redb-control"))]
+    blocks: Vec<archive::Hot>,
     base: Prefix,
     wire_window: Vec<u8>,
     sent: Vec<Sent>,
@@ -290,6 +294,17 @@ fn index(n: u64) -> Result<usize> {
 }
 
 impl History {
+    fn linked_bytes(&self) -> u64 {
+        #[cfg(feature = "redb-control")]
+        {
+            0
+        }
+        #[cfg(not(feature = "redb-control"))]
+        {
+            self.blocks.iter().map(archive::Hot::size).sum()
+        }
+    }
+
     fn reset(&mut self, base: Prefix) {
         *self = Self {
             base,
@@ -320,6 +335,9 @@ impl History {
                 && late.len() <= base.outstanding,
             "wrong checkpoint prefix"
         );
+        // Linked appends are disabled while a prefix is frozen.
+        #[cfg(not(feature = "redb-control"))]
+        self.blocks.clear();
         self.sent.drain(..sent);
         self.received.drain(..received);
         self.outstanding.retain(|n| *n > base.sent.number);
@@ -546,7 +564,8 @@ impl Owner {
             &mut history,
             shared,
         )?;
-        store.append(&Batch::Start(serde_json::to_vec(&session.pickle())?))?;
+        let mut initial = store::Store::snapshot(&session)?;
+        store.append(&Batch::Start(std::mem::take(&mut *initial)))?;
         Ok(Self::new(profile, scope, store, history, session))
     }
 
@@ -572,7 +591,7 @@ impl Owner {
             &mut history,
             shared,
         )?;
-        let session = Session::from_pickle(serde_json::from_slice(&store.session)?);
+        let session = store.restore_session()?;
         ensure!(profile.scope(&session)? == scope, "wrong generation");
         Ok(Self::new(profile, scope, store, history, session))
     }
@@ -771,6 +790,12 @@ impl Owner {
             return Ok(false);
         }
         self.finish_checkpoint()?;
+        // A linked hot block becomes an ordinary cold block before its
+        // first rewrite. A failed edit cannot unpublish the old message.
+        #[cfg(not(feature = "redb-control"))]
+        if self.history.covered(outgoing) >= number && !self.history.blocks.is_empty() {
+            self.checkpoint()?;
+        }
         let edit = archive::Deletion {
             sent: outgoing,
             number,
@@ -1036,7 +1061,10 @@ impl Owner {
         self.store.rotate(&mut self.history, outgoing.len())?;
         self.invalidate_card()?;
         let mut batch = self.change_batch(outgoing, &session)?;
+        #[cfg(feature = "redb-control")]
         self.store.append(&batch)?;
+        #[cfg(not(feature = "redb-control"))]
+        self.store.append_change(&mut self.history, &batch)?;
         self.store.uncertain = true;
         self.apply_change(&mut batch)?;
         self.session = session;
@@ -1047,7 +1075,7 @@ impl Owner {
     fn change_batch(&self, outgoing: Vec<Outgoing>, session: &Session) -> Result<Batch> {
         let snapshot = self
             .store
-            .snapshot_edit(&Zeroizing::new(serde_json::to_vec(&session.pickle())?))?;
+            .snapshot_edit(&store::Store::snapshot(session)?)?;
         let batch = Batch::Change {
             incoming: self.pending.iter().map(StoredIncoming::from).collect(),
             outgoing,

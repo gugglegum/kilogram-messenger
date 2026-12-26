@@ -19,21 +19,34 @@ def checked_member(a, b, n, interval):
     return saved
 
 
-def run(exe, batched, grouped=False, signed=False):
+def run(exe, batched, grouped=False, signed=False, *, root=None, observe=None, send_group=1):
     commands = CASES["one_way"]
     assert len(commands) == 40 and all(len(c.body.encode()) == 17 for c in commands)
     events, samples, proofs = [], [], []
 
-    with pair(exe, "Segmented") as peers:
+    with pair(exe, "Segmented", root=root) as peers:
         a, b = peers
 
         def meter(phase):
             samples.append([phase, a.call("writes"), b.call("writes")])
+            if observe:
+                observe(phase, peers)
+
+        assert 1 <= send_group <= 16 and (send_group == 1 or batched)
+        ready = []
 
         def deliver(n):
             command = commands[n - 1]
             request = list(bytes.fromhex(command.request))
-            event = a.call("send", dict(request=request, text=command.body))
+            if n <= 2 or send_group == 1:
+                event = a.call("send", dict(request=request, text=command.body))
+            else:
+                if not ready:
+                    rows = [[list(bytes.fromhex(c.request)), c.body]
+                            for c in commands[n - 1:n - 1 + send_group]]
+                    ready.extend(a.call("send_ready", rows))
+                    assert len(ready) == len(rows)
+                event = ready.pop(0)
             assert a.call("lookup", request) == [n, event]
             if n > 2:
                 meter("send")
@@ -86,7 +99,7 @@ def run(exe, batched, grouped=False, signed=False):
             interval = b.call("range_proof", [3, 40]) if signed and n > 2 else None
             assert checked_member(a, b, n, interval) == proofs[n - 1]
     result = dict(batched=batched, grouped=grouped, signed=signed, sessions=[p.sessions for p in peers],
-                  events=events, proofs=proofs, samples=samples)
+                  events=events, proofs=proofs, samples=samples, send_group=send_group)
     result["cost"] = check(result)
     return result
 
@@ -119,9 +132,16 @@ def check(result):
                     assert diff >= 0
                     assert not diff or stage == "cut" or role == int(stage == "receive")
                     costs[stage][key] += diff
-    assert costs["send"]["syncs"] == 38
+    group = result.get("send_group", 1)
+    assert costs["send"]["syncs"] == (38 + group - 1) // group
     assert costs["ack"]["syncs"] == (1 if grouped else 38)
-    assert costs["receive"]["syncs"] == (1 if result["batched"] else 38)
+    # Immutable bodies can move from the checkpoint into the receive
+    # phase. Charge that flush too and check the one journal barrier.
+    received = [s for s in samples if s[0] == "receive"]
+    assert len(received) == (1 if result["batched"] else 38)
+    staged = received[-1][2][1]["syncs"] - samples[0][2][1]["syncs"]
+    assert costs["receive"]["syncs"] == len(received) + staged
+    assert received[-1][2][2]["syncs"] - samples[0][2][2]["syncs"] == len(received)
     costs["including_cut"] = sum(costs.values(), Counter())
     return costs
 

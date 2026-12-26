@@ -179,3 +179,110 @@ fn native_directory_snapshot_extension_and_replacement() -> Result<()> {
     assert_eq!(fs::read(&path)?, damaged);
     Ok(())
 }
+
+#[test]
+fn native_linked_crash_replay_and_zero_copy_publish() -> Result<()> {
+    let dir = tempdir()?;
+    let [(va, mut a), (vb, mut b)] = pair(dir.path(), Engine::Segmented)?;
+    let t = Instant::now();
+    for i in [1u8, 3] {
+        let messages = vec![
+            ([i; 16], "a".repeat(16000)),
+            ([i + 1; 16], "b".repeat(18000)),
+        ];
+        a.send_ready(messages)?;
+        for n in u64::from(i)..=u64::from(i) + 1 {
+            b.receive(t, wire(&a, n)?)?;
+        }
+        b.flush()?;
+    }
+    let saved = wire(&a, 4)?;
+    let prior = b.receipt(4)?;
+    drop((a, b));
+    let mut a = va.open()?;
+    let mut b = vb.open()?;
+    assert_eq!(a.history.blocks.len(), 4);
+    assert_eq!(b.history.blocks.len(), 4);
+    assert_eq!(wire(&a, 4)?, saved);
+    assert_eq!(b.receipt(4)?, prior);
+    for n in 1..=4 {
+        assert_eq!(a.row(true, n)?, b.row(false, n)?);
+        a.acknowledge(b.receipt(n)?.context("missing receipt")?)?;
+    }
+    for (v, owner) in [(&va, &mut a), (&vb, &mut b)] {
+        let staged = v
+            .path
+            .with_added_extension("kga")
+            .join("0000000000000000.pending");
+        let bytes = fs::read(&staged)?;
+        let meter = owner.write_meter()?;
+        let before = meter.snapshot()[1].bytes;
+        owner.checkpoint()?;
+        assert_eq!(before, meter.snapshot()[1].bytes);
+        assert_eq!(owner.last_collection().history_appended, 0);
+        assert!(owner.history.blocks.is_empty());
+        assert_eq!(fs::read(staged.with_extension("block"))?, bytes);
+        assert!(!staged.exists());
+    }
+    drop((a, b));
+    let mut a = va.open()?;
+    let mut b = vb.open()?;
+    assert_eq!(a.debt()?, 0);
+    assert_eq!(a.row(true, 4)?, b.row(false, 4)?);
+    let next = a.send([5; 16], "next".into())?;
+    assert_eq!(b.receive(t, wire(&a, 5)?)?, next);
+    Ok(())
+}
+
+#[test]
+fn native_linked_authority_is_the_journal_until_install() -> Result<()> {
+    for fault in [
+        Fault::InterruptedExtension(5),
+        Fault::AfterSync,
+        Fault::BeforeInstall,
+        Fault::AfterInstall,
+    ] {
+        let dir = tempdir()?;
+        let [(v, mut a), _] = pair(dir.path(), Engine::Segmented)?;
+        let pending = v
+            .path
+            .with_added_extension("kga")
+            .join("0000000000000000.pending");
+        let messages = vec![([3; 16], "x".repeat(3000)), ([4; 16], "y".repeat(3000))];
+        let installed = matches!(fault, Fault::AfterInstall);
+        let orphan = matches!(fault, Fault::InterruptedExtension(_));
+        if matches!(fault, Fault::BeforeInstall | Fault::AfterInstall) {
+            a.send_ready(messages.clone())?;
+            a.store.fault = Some(fault);
+            assert!(a.checkpoint().is_err());
+        } else {
+            a.store.fault = Some(fault);
+            assert!(a.send_ready(messages.clone()).is_err());
+        }
+        drop(a);
+        assert!(pending.is_file());
+        let bytes = fs::read(&pending)?;
+        if !orphan && !installed {
+            let mut corrupted = bytes.clone();
+            corrupted[40] ^= 1;
+            fs::write(&pending, &corrupted)?;
+            assert!(v.open().is_err());
+            assert_eq!(fs::read(&pending)?, corrupted);
+            fs::write(&pending, &bytes)?;
+        }
+        let mut a = v.open()?;
+        assert_eq!(a.debt()?, if orphan { 0 } else { 2 });
+        assert_eq!(pending.exists(), !installed && !orphan);
+        let stats = a.stats();
+        let event = a.send_ready(messages)?[0];
+        assert_eq!(a.stats().commits - stats.commits, u64::from(orphan));
+        let envelope = wire(&a, 1)?;
+        assert!(a.delete_local(true, 1, event)?);
+        drop(a);
+        let a = v.open()?;
+        assert!(a.row(true, 1).is_err());
+        assert_eq!(a.lookup([3; 16])?, Some((1, event)));
+        assert_eq!(wire(&a, 1)?, envelope);
+    }
+    Ok(())
+}

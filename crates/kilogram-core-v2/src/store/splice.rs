@@ -4,6 +4,11 @@ use super::*;
 
 const MARK: u8 = 0xff; // Not a legal byte of UTF-8.
 
+// Short code for a frequent exact JSON substring. Never interpret the
+// number that follows it. A different syntax uses ordinary literals/runs.
+#[cfg(not(feature = "redb-control"))]
+const INDEX: &[u8] = br#"],"index":"#;
+
 // One canonical decimal byte followed by a comma. A splice can start
 // or end in the middle of any token. Never normalize a leading zero.
 fn decimal(s: &[u8]) -> Option<(u8, usize)> {
@@ -32,6 +37,26 @@ pub(super) fn pack(mut rest: &[u8]) -> Result<Vec<u8>> {
             count += 1;
             run = &run[n..];
         }
+        #[cfg(not(feature = "redb-control"))]
+        if count == 31
+            && let Some(n) = run.iter().take(4).position(|b| *b == b']')
+            && run[n..].starts_with(INDEX)
+        {
+            // Include the thirty-second decimal without a trailing comma.
+            let mut last = [b','; 4];
+            last[..n].copy_from_slice(&run[..n]);
+            if let Some((b, _)) = decimal(&last) {
+                out.extend_from_slice(&[MARK, 1]);
+                for _ in 0..31 {
+                    let (value, used) = decimal(rest).context("invalid decimal run")?;
+                    out.push(value);
+                    rest = &rest[used..];
+                }
+                out.push(b);
+                rest = &run[n + INDEX.len()..];
+                continue;
+            }
+        }
         if count < 4 {
             out.push(rest[0]);
             rest = &rest[1..];
@@ -52,6 +77,18 @@ pub(super) fn expand(mut rest: &[u8], out: &mut Vec<u8>) -> Result<()> {
         rest = bytes;
         if head == MARK {
             let (&len, values) = rest.split_first().context("missing splice length")?;
+            #[cfg(not(feature = "redb-control"))]
+            if len == 1 {
+                let (packed, next) = values.split_at_checked(32).context("short byte array")?;
+                for b in &packed[..31] {
+                    write!(out, "{b},")?;
+                }
+                write!(out, "{}", packed[31])?;
+                out.extend_from_slice(INDEX);
+                ensure!(out.len() <= MAX_FRAME, "oversize session");
+                rest = next;
+                continue;
+            }
             ensure!(
                 len >= 4 && usize::from(len) <= values.len(),
                 "invalid splice length"
@@ -72,6 +109,21 @@ pub(super) fn expand(mut rest: &[u8], out: &mut Vec<u8>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "redb-control"))]
+    #[test]
+    fn literal_array_and_counter_round_trip() -> Result<()> {
+        for last in ["0", "12", "255", "01", "256", "", "-1"] {
+            let input = format!("{}{}],\"index\":100", "9,".repeat(31), last);
+            let short = pack(input.as_bytes())?;
+            assert_eq!(short[1] == 1, matches!(last, "0" | "12" | "255"));
+            let mut restored = Vec::new();
+            expand(&short, &mut restored)?;
+            assert_eq!(restored, input.as_bytes());
+        }
+        assert!(expand(&[MARK, 1, 1], &mut Vec::new()).is_err());
+        Ok(())
+    }
+
     #[test]
     fn exact_decimal_splices_and_invalid_runs() -> Result<()> {
         let text = (0..=255)

@@ -45,7 +45,7 @@ impl Sidecar {
         }
         if access != Access::Browse {
             part.publish(root)?;
-            part.rollback(root.end)?;
+            // Unpublished names can still belong to the authenticated hot tail.
         }
         Ok(part)
     }

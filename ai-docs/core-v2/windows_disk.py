@@ -151,6 +151,47 @@ def difference(start, end):
     return d
 
 
+class Ntfs:
+    """Read-only FSCTL_FILESYSTEM_GET_STATISTICS_EX from the volume root.
+
+    FILESYSTEM_STATISTICS_EX is 104 bytes. The following NTFS_STATISTICS_EX
+    fields have their native winioctl.h offsets. Do not add these to
+    PDH. In particular LogFileWriteBytes is not covered by MetaDataWriteBytes
+    on the measured host. Reject unknown versions and truncated strides.
+    """
+    offsets = dict(user_ops=32, user_bytes=40, user_disk=48,
+                   meta_ops=80, meta_bytes=88, meta_disk=96,
+                   mft_bytes=104+32, mirror_bytes=104+80,
+                   root_bytes=104+144, bitmap_bytes=104+176,
+                   mft_bitmap_bytes=104+240, index_bytes=104+304, log_bytes=104+336)
+
+    def __init__(self, path):
+        self.root = open_file(str(Path(path).resolve().anchor), 0, 7, None, 3, 0x02000000, None)
+        if self.root == handle(-1).value:
+            raise c.WinError(c.get_last_error())
+        self.buf = c.create_string_buffer(1024*1024)
+
+    def close(self):
+        require(close_file(self.root))
+
+    def snapshot(self):
+        import struct
+        size = word()
+        require(control(self.root, 0x9038c, None, 0, self.buf, len(self.buf), c.byref(size), None))
+        pos = 0
+        data = {"ntfs_" + key: 0 for key in self.offsets}
+        while pos < size.value:
+            kind, version, stride = struct.unpack_from("<HHI", self.buf, pos)
+            if (kind, version) != (1, 1) or stride < 448 or stride % 64 or pos+stride > size.value:
+                raise ValueError("unexpected NTFS statistics layout")
+            for key, offset in self.offsets.items():
+                data["ntfs_" + key] += struct.unpack_from("<Q", self.buf, pos + offset)[0]
+            pos += stride
+        if not pos:
+            raise ValueError("empty NTFS counters")
+        return data
+
+
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)

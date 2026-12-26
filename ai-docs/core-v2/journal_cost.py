@@ -146,7 +146,8 @@ def first_4096(data, summary):
     # block preparation, which can precede publication by one interval.
     step = data["steps"][16]
     assert [s["generation"] for s in step["states"]] == [15, 0]
-    assert step["meters"][1][1]["bytes"] == 0
+    # Directly linked bodies are already charged in the hot interval.
+    assert step["meters"][1][1]["bytes"] == step["states"][1]["journal_cost"].get("linked_bytes", 0)
     return sum(row["application"]["bytes"] for row in summary["intervals"][:16])
 
 
@@ -160,9 +161,11 @@ def measure(directory):
         end = data["steps"][-1]["states"][side]["journal_cost"]
         assert not any(start.values())
         fields = {k: end[k] for k in FIELDS}
-        assert fields["text"] == n * len(TEXT.encode())
-        assert fields["requests"] == 16*n and fields["signatures"] == 64*n
-        assert fields["wire_digests"] == 32*n*side
+        inline = n - end.get("linked_rows", 0)
+        assert fields["text"] + end.get("linked_text", 0) == n * len(TEXT.encode())
+        assert fields["requests"] == 16*inline and fields["signatures"] == 64*inline
+        assert fields["wire_digests"] == 32*inline*side
+        assert 0 <= end.get("linked_bytes", 0) <= meters[1]["bytes"]
         commits = n//data["group"] + (n//data["send_group"] if side == 0 else 0)
         assert fields["protection"] == 88*commits
         move = meters[2]["bytes"] - sum(fields.values())

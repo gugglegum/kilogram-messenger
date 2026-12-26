@@ -108,12 +108,14 @@ class Peer:
             archive, = directory.glob("*.kga")
             blocks = sorted(archive.glob("*.block"))
             queues = sorted(archive.glob("*.kgw"))
-            assert set(blocks + queues) == set(archive.iterdir())
+            linked = sorted(archive.glob("*.pending"))
+            assert all(len(p.stem) == 16 and int(p.stem, 16) >= 0 for p in linked)
+            assert set(blocks + queues + linked) == set(archive.iterdir())
             journals = sorted(directory.glob("*.kgj[01]"))
             assert len(journals) == 2 and not self.path.with_suffix(".catalog").exists()
             assert all(f.stem == archive.stem for f in journals)
             logs = sorted(directory.glob("active.kgp[01]"))
-            files = [self.path, *journals, *blocks, *queues]
+            files = [self.path, *journals, *blocks, *queues, *linked]
             if self.native:
                 assert not logs
                 files.append(Path(str(self.path) + ".lock"))

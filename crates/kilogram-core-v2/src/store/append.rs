@@ -443,7 +443,7 @@ impl State {
 }
 
 impl Store {
-    pub(super) fn snapshot(&self) -> Result<Snapshot> {
+    pub(super) fn index_snapshot(&self) -> Result<Snapshot> {
         let log = self.log.as_ref().map(Log::lock).transpose()?;
         // Never pair a pre-rotation read transaction with a post-rotation map.
         Ok(Snapshot {

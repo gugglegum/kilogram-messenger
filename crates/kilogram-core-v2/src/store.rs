@@ -110,8 +110,12 @@ pub struct JournalCost {
     pub encoding: u64,
     pub protection: u64,
     pub prefix_saved: u64,
+    // Compared to storing the entire next snapshot in this format.
     pub session_saved: u64,
     pub prekey_messages: u64,
+    pub linked_bytes: u64,
+    pub linked_rows: u64,
+    pub linked_text: u64,
 }
 
 impl JournalCost {
@@ -120,6 +124,8 @@ impl JournalCost {
         match batch {
             Batch::Start(_) => return,
             Batch::Acks(_) | Batch::Range(_) => self.receipts += body,
+            #[cfg(not(feature = "redb-control"))]
+            Batch::Linked(saved) => saved.account(self, body, next_len),
             Batch::Change {
                 incoming,
                 outgoing,
@@ -142,8 +148,7 @@ impl JournalCost {
                     - (text + requests + signatures + wires + digests + session.change.len())
                         as u64;
                 self.prefix_saved += outgoing.iter().map(|r| u64::from(r.copied)).sum::<u64>();
-                self.session_saved +=
-                    (next_len - session.prefix - session.suffix - session.change.len()) as u64;
+                self.session_saved += (next_len - session.change.len()) as u64;
                 self.prekey_messages += outgoing.iter().filter(|r| r.kind == 0).count() as u64;
             }
         }
@@ -167,11 +172,11 @@ struct Checkpoint {
 
 // The session library owns the pickle format. Keep it opaque and save
 // just one exact splice relative to the preceding authenticated state.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct SnapshotEdit {
     prefix: usize,
     suffix: usize,
-    change: Vec<u8>,
+    pub(crate) change: Vec<u8>,
 }
 
 impl SnapshotEdit {
@@ -183,7 +188,10 @@ impl SnapshotEdit {
             "bad snapshot edit"
         );
         let mut next = Zeroizing::new(base[..self.prefix].to_vec());
+        #[cfg(feature = "redb-control")]
         splice::expand(&self.change, &mut next)?;
+        #[cfg(not(feature = "redb-control"))]
+        next.extend_from_slice(&self.change);
         next.extend_from_slice(&base[base.len() - self.suffix..]);
         ensure!(
             !next.is_empty() && next.len() <= MAX_FRAME,
@@ -305,6 +313,36 @@ pub(crate) fn unseal(
 }
 
 impl Store {
+    // Pack the entire opaque JSON before differencing. A byte changing
+    // from one to three decimal digits no longer shifts the following
+    // bytes in the middle of the splice. Roots use the same compact form.
+    pub(crate) fn snapshot(session: &crate::Session) -> Result<Zeroizing<Vec<u8>>> {
+        let json = Zeroizing::new(serde_json::to_vec(&session.pickle())?);
+        ensure!(json.len() <= MAX_FRAME, "oversize snapshot");
+        #[cfg(feature = "redb-control")]
+        {
+            Ok(json)
+        }
+        #[cfg(not(feature = "redb-control"))]
+        {
+            Ok(Zeroizing::new(splice::pack(&json)?))
+        }
+    }
+
+    pub(crate) fn restore_session(&self) -> Result<crate::Session> {
+        #[cfg(feature = "redb-control")]
+        let json = &self.session;
+        #[cfg(not(feature = "redb-control"))]
+        let json = {
+            let mut raw = Zeroizing::new(Vec::new());
+            splice::expand(&self.session, &mut raw)?;
+            raw
+        };
+        Ok(crate::Session::from_pickle(serde_json::from_slice(
+            json.as_slice(),
+        )?))
+    }
+
     pub fn open(
         path: &Path,
         engine: Engine,
@@ -334,11 +372,18 @@ impl Store {
             let domain = if cfg!(feature = "redb-control") {
                 "kilogram.segmented.hot.8"
             } else {
-                "kilogram.segmented.native.1"
+                "kilogram.segmented.native.2"
             };
             crate::digest(&(domain, binding, shared))?
         } else {
-            binding
+            #[cfg(feature = "redb-control")]
+            {
+                binding
+            }
+            #[cfg(not(feature = "redb-control"))]
+            {
+                crate::digest(&("kilogram.journal.packed.1", binding))?
+            }
         };
         let locator = Zeroizing::new(blake3::derive_key("kilogram.segmented.locator.1", key));
         let slot = blake3::keyed_hash(&locator, &binding);
@@ -492,7 +537,7 @@ impl Store {
                 }
                 #[cfg(feature = "redb-control")]
                 Medium::Table(_) | Medium::Preview(_) => {
-                    let snapshot = state.snapshot()?;
+                    let snapshot = state.index_snapshot()?;
                     let tip = if segmented {
                         if let Some(record) = snapshot.lookup(&state.head_key(SNAPSHOT))? {
                             state.opening.checkpoint_bytes = record.len() as u64;
@@ -566,22 +611,23 @@ impl Store {
             }
         }
         if segmented {
+            let mut archive = Archive::open(&sidecar, access, key, binding, root)?;
+            archive.inline = inline;
+            state.archive = Some(archive);
             state.open_tail(files.context("missing journal")?, access, history)?;
         }
         if !create {
             ensure!(!state.session.is_empty(), "missing profile");
             state.opening.replay = state.tail();
         }
-        if segmented {
-            let mut archive = Archive::open(&sidecar, access, key, binding, root)?;
-            archive.recover_spool(history.base.sent.number, &cleanup, access != Access::Browse)?;
-            archive.inline = inline;
-            #[cfg(not(feature = "redb-control"))]
+        if let Some(archive) = &state.archive {
             if access != Access::Browse {
+                archive.discard_unused(history)?;
+                #[cfg(not(feature = "redb-control"))]
                 archive.trim(&state.counts)?;
             }
+            archive.recover_spool(history.base.sent.number, &cleanup, access != Access::Browse)?;
             state.opening.archive_read_bytes = archive.reads().bytes;
-            state.archive = Some(archive);
         }
         Ok(state)
     }
@@ -638,6 +684,16 @@ impl Store {
                 }
                 self.session = session.apply(&self.session)?;
             }
+            #[cfg(not(feature = "redb-control"))]
+            Batch::Linked(saved) => {
+                let archive = self.archive.as_ref().context("missing linked archive")?;
+                ensure!(
+                    segmented && !self.session.is_empty(),
+                    "unexpected linked block"
+                );
+                self.opening.hot_read_bytes += saved.replay(archive, history)?;
+                self.session = saved.session.apply(&self.session)?;
+            }
             Batch::Range(saved) => saved.apply(history)?,
             Batch::Acks(acks) => {
                 ensure!(
@@ -691,7 +747,10 @@ impl Store {
         let edit = SnapshotEdit {
             prefix,
             suffix,
+            #[cfg(feature = "redb-control")]
             change: splice::pack(&next[prefix..next.len() - suffix])?,
+            #[cfg(not(feature = "redb-control"))]
+            change: next[prefix..next.len() - suffix].to_vec(),
         };
         ensure!(
             edit.apply(old)?.as_slice() == next,
@@ -725,6 +784,30 @@ impl Store {
                 })
                 .collect(),
         )
+    }
+
+    #[cfg(not(feature = "redb-control"))]
+    pub(crate) fn append_change(&mut self, history: &mut History, batch: &Batch) -> Result<()> {
+        ensure!(!self.uncertain, "reopen required");
+        if !self.running()
+            && let Some(archive) = &self.archive
+        {
+            // Reserve/sync immutable bodies first. Only the authenticated
+            // journal tip can make their names authoritative.
+            self.uncertain = true;
+            let staged = archive.stage_linked(history, batch)?;
+            self.uncertain = false;
+            if let Some(saved) = staged {
+                let entry = Batch::Linked(saved);
+                self.append(&entry)?;
+                let Batch::Linked(saved) = entry else {
+                    unreachable!()
+                };
+                history.blocks.extend(saved.blocks);
+                return Ok(());
+            }
+        }
+        self.append(batch)
     }
 
     pub fn append(&mut self, batch: &Batch) -> Result<()> {
@@ -800,6 +883,8 @@ impl Store {
         match batch {
             Batch::Start(session) => self.session = Zeroizing::new(session.clone()),
             Batch::Change { session, .. } => self.session = session.apply(&self.session)?,
+            #[cfg(not(feature = "redb-control"))]
+            Batch::Linked(saved) => self.session = saved.session.apply(&self.session)?,
             Batch::Acks(_) | Batch::Range(_) => {}
         }
         if self.logs.is_some() {
@@ -857,7 +942,7 @@ impl Store {
             .archive
             .as_ref()
             .context("missing archive")?
-            .view(self.snapshot()?.index()))
+            .view(self.index_snapshot()?.index()))
     }
 
     pub fn running(&self) -> bool {
@@ -903,7 +988,7 @@ impl Store {
         let snapshot = history.clone();
         let archive = archive.clone();
         #[cfg(feature = "redb-control")]
-        let tx = self.snapshot()?.index();
+        let tx = self.index_snapshot()?.index();
         #[cfg(test)]
         let hold = self.hold.take();
         // One immutable, bounded prefix. No redb write transaction or
@@ -961,7 +1046,7 @@ impl Store {
         let begin_bytes = self.counts.written.load(Ordering::Relaxed);
         let begin_pages = self.counts.pages.load(Ordering::Relaxed);
         #[cfg(feature = "redb-control")]
-        let (reader, live) = self.snapshot()?.index();
+        let (reader, live) = self.index_snapshot()?.index();
         #[cfg(feature = "redb-control")]
         let patch = prepared.stage(&live, &reader)?;
         #[cfg(feature = "redb-control")]
@@ -1125,7 +1210,7 @@ impl Store {
             // can settle it in place. Offline sends still force a spill.
             && ((history.outstanding.is_empty() && self.tail().commits >= 192)
                 || (history.outstanding.is_empty() && history.sent.len()>=192 && sends!=0)
-                || self.tail().sealed_bytes >= CUT_BYTES * 3 / 4)
+                || self.tail().sealed_bytes + history.linked_bytes() >= CUT_BYTES * 3 / 4)
         {
             self.begin(history)?;
         }

@@ -51,7 +51,7 @@ impl Store {
             self.shared && self.joint.slots.len() <= CUT_COMMITS as usize,
             "shared tail limit"
         );
-        let snapshot = self.snapshot()?;
+        let snapshot = self.index_snapshot()?;
         let mut check = Joint::default();
         for &pos in &self.joint.slots {
             let frame = snapshot
@@ -78,7 +78,7 @@ impl Store {
         let pos = u16::try_from(self.tail().commits)?;
         let mut joint = self.joint.clone();
         joint.push(pos, &frame)?;
-        let snapshot = self.snapshot()?;
+        let snapshot = self.index_snapshot()?;
         let key = self.head_key(TIP);
         let tag = snapshot.lookup(&key)?.context("missing tip")?;
         let (base, chain, anchor, previous): (Stats, Id, Id, Joint) =

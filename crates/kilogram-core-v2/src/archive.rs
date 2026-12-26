@@ -4,6 +4,10 @@
 use std::{cell::Cell, collections::BTreeMap, fs::File, path::Path, sync::Arc};
 
 mod blocks;
+#[cfg(not(feature = "redb-control"))]
+mod linked;
+#[cfg(not(feature = "redb-control"))]
+pub(crate) use linked::{Hot, Linked};
 mod outbox;
 mod requests;
 use anyhow::{Context, Result, bail, ensure};
@@ -448,6 +452,14 @@ impl Archive {
         })
     }
 
+    pub(crate) fn discard_unused(&self, _history: &History) -> Result<()> {
+        #[cfg(feature = "redb-control")]
+        let end = self.root.end;
+        #[cfg(not(feature = "redb-control"))]
+        let end = self.after_linked(_history)?;
+        self.file.rollback(end)
+    }
+
     pub fn outbox_counts(&self) -> Arc<crate::store_io::Counts> {
         self.spool.counts.clone()
     }
@@ -799,7 +811,7 @@ impl View<'_> {
 
     pub fn prepare(&self, history: &History, mut delete: Option<Deletion>) -> Result<Prepared> {
         let archive = self.archive;
-        archive.file.rollback(archive.root.end)?;
+        archive.discard_unused(history)?;
         archive.recover_spool(history.base.sent.number, &Cleanup::default(), true)?;
         let mut out = Append {
             #[cfg(not(feature = "redb-control"))]
@@ -810,16 +822,20 @@ impl View<'_> {
         };
         // An interrupted earlier cut can only leave an unreferenced suffix.
         let mut edits = Edits::new();
+        #[cfg(not(feature = "redb-control"))]
+        let (sent, received) = archive.adopt(history, &mut edits, &mut out)?;
+        #[cfg(feature = "redb-control")]
+        let (sent, received) = (0, 0);
         self.pack(
             true,
-            history.sent.iter().map(|s| &s.record),
+            history.sent.iter().skip(sent).map(|s| &s.record),
             &mut delete,
             &mut edits,
             &mut out,
         )?;
         self.pack(
             false,
-            history.received.iter(),
+            history.received.iter().skip(received),
             &mut delete,
             &mut edits,
             &mut out,
