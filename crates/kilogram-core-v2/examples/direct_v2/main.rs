@@ -2,7 +2,7 @@
 //! controller via private stdin/stdout pipes, never as a public service.
 mod link;
 use anyhow::{Context, Result, bail, ensure};
-use kilogram_core_v2::{Engine, Id, Owner, Profile, Request};
+use kilogram_core_v2::{Catalog, Engine, Id, Owner, Profile, Request};
 use kilogram_identity::{DeviceId, DeviceIdentity};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -74,8 +74,7 @@ fn output(value: Value) -> Result<()> {
     Ok(())
 }
 
-fn attach() -> Result<Owner> {
-    let start: Start = input()?;
+fn attach(start: Start) -> Result<Owner> {
     let signer = DeviceIdentity::from_secret_bytes(start.device);
     let storage_key = Zeroizing::new(start.storage);
     if let Some((peer, scope)) = start.reopen {
@@ -194,6 +193,9 @@ enum Command {
     Committed(u64),
     Status,
     Checkpoint,
+    Prepare,
+    Finish,
+    Compact,
     Storage,
     Flush,
     Close,
@@ -248,17 +250,24 @@ fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<
         }
         Command::Proof(n) => json!(owner.receipt(n)?),
         Command::Committed(n) => json!(owner.committed(n)?),
-        Command::Flush | Command::Close => {
+        Command::Close => {
+            owner.shutdown()?;
+            json!(owner.frontier()?)
+        }
+        Command::Flush => {
             owner.flush()?;
             json!(owner.frontier()?)
         }
+        Command::Prepare => json!(owner.begin_checkpoint()?),
+        Command::Finish => json!(owner.finish_checkpoint()?),
+        Command::Compact => json!(owner.compact_metadata()?),
         Command::Checkpoint => {
             owner.checkpoint()?;
             json!(owner.generation())
         }
         Command::Storage => json!({
             "generation": owner.generation(), "opening": owner.opening(),
-            "archive": owner.archive_reads(), "tail": owner.tail(),
+            "archive": owner.archive_reads(), "tail": owner.tail(), "collection":owner.last_collection(),
         }),
         Command::Status => json!({
             "frontier":owner.frontier()?, "debt":owner.debt()?, "pending":owner.pending_count(),
@@ -270,10 +279,40 @@ fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<
 }
 
 fn main() -> Result<()> {
-    let mut owner = attach()?;
+    let start: Start = input()?;
+    // In this disposable single-dialog example the controller supplies one
+    // account secret. The catalog derives its own separated keys from it.
+    let mut opening = None;
+    let mut repaired = false;
+    let catalog = if start.engine == Engine::Segmented {
+        let path = start.path.with_extension("catalog");
+        let local = DeviceIdentity::from_secret_bytes(start.device).device_id();
+        if start.reopen.is_some() {
+            let (cards, writer) = Catalog::first_page(&path, local, &start.storage, 20)?;
+            ensure!(cards.len() == 1, "expected one prior card");
+            opening = Some(cards[0]);
+            repaired = writer.is_some();
+            Some(match writer {
+                Some(recovered) => recovered,
+                None => Catalog::open(&path, local, &start.storage)?,
+            })
+        } else {
+            Some(Catalog::create(&path, local, &start.storage)?)
+        }
+    } else {
+        None
+    };
+    let mut owner = attach(start)?;
+    let mut current = None;
+    if let Some(list) = catalog {
+        list.attach(&mut owner)?;
+        let cards = list.snapshot()?.page(20)?;
+        ensure!(cards.len() == 1, "expected one current card");
+        current = Some(cards[0]);
+    }
     let mut link = link::Link::new()?;
     output(
-        json!({"scope":owner.scope(), "pid":std::process::id(), "certificate":link.certificate()}),
+        json!({"catalog_repair":repaired,"prior_card":opening,"card":current,"scope":owner.scope(), "pid":std::process::id(), "certificate":link.certificate()}),
     )?;
     let (tx, rx) = mpsc::sync_channel(1);
     let reader = std::thread::spawn(move || {
@@ -299,7 +338,7 @@ fn main() -> Result<()> {
         };
         owner.advance(Instant::now())?;
         let Ok(command) = input else {
-            owner.flush()?;
+            owner.shutdown()?;
             bail!("controller disconnected");
         };
         let close = matches!(command, Command::Close);

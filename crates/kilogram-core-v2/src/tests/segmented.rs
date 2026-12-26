@@ -153,6 +153,22 @@ fn archived_corruption_is_never_an_absent_request() -> Result<()> {
     let stats = a.stats();
     assert!(a.lookup(key(1)).is_err());
     assert!(a.send(key(1), "never recreate this".into()).is_err());
+    assert_eq!(a.stats(), stats);
+    drop(a);
+    // Restore the history block, then independently remove the index root.
+    let mut file = std::fs::OpenOptions::new().write(true).open(&cold)?;
+    file.seek(SeekFrom::End(-1))?;
+    file.write_all(&[last])?;
+    file.sync_all()?;
+    drop(file);
+    {
+        let db = redb::Database::open(&v.path)?;
+        let tx = db.begin_write()?;
+        tx.open_table(OBJECTS)?.retain(|_, _| false)?;
+        tx.commit()?;
+    }
+    let mut a = v.open()?;
+    assert!(a.lookup(key(1)).is_err());
     assert!(a.send(key(2), "new".into()).is_err());
     assert_eq!(a.stats(), stats);
     drop(a);
@@ -175,20 +191,29 @@ fn automatic_cut_and_paged_outbox() -> Result<()> {
         a.send(key(n), n.to_string())?;
     }
     assert_eq!(a.generation(), 1);
-    assert_eq!(a.tail().commits, 5);
+    assert_eq!(a.tail().commits, 69);
     drop(a);
     let a = v.open()?;
-    assert_eq!(a.opening().replay.commits, 5);
+    assert_eq!(a.opening().replay.commits, 69);
     assert_eq!(a.archive_reads().bytes, 0);
     assert_eq!(a.debt()?, 260);
-    assert_eq!(a.history.sent.len(), 5);
+    assert_eq!(a.history.sent.len(), 69);
     assert!(a.resume(Frontier::default()).is_err());
     assert_eq!(a.archive_reads().bytes, 0);
     let rows = a.history_before(true, None, 50)?;
     assert_eq!(rows.len(), 50);
     assert_eq!(rows[0].0.number, 211);
     assert_eq!(rows[49].0.number, 260);
-    assert!(a.archive_reads().blocks <= 2);
+    assert_eq!(a.archive_reads().blocks, 0);
+    let mix = a.history_before(true, Some(221), 50)?;
+    assert_eq!(
+        (
+            mix.first().context("missing oldest")?.0.number,
+            mix.last().context("missing newest")?.0.number
+        ),
+        (171, 220)
+    );
+    assert!((1..=2).contains(&a.archive_reads().blocks));
     let earlier = a.history_before(true, Some(rows[0].0.number), 256)?;
     assert_eq!(earlier.len(), 210);
     assert_eq!(earlier[209].0.number, 210);
@@ -249,6 +274,7 @@ fn byte_limit_rotates_before_count_limit() -> Result<()> {
     for n in 1..=20 {
         a.send(key(n), text.clone())?;
     }
+    a.finish_checkpoint()?;
     assert_eq!(a.generation(), 1);
     drop(a);
     let a = v.open()?;
@@ -300,6 +326,17 @@ fn startup_reads_only_checkpoint_and_fixed_suffix() -> Result<()> {
         let hot = std::fs::metadata(&v.path)?.len();
         let cold = std::fs::metadata(sidecar(&v.path))?.len();
         drop(a);
+        let view = Timeline::open(&v.path, v.profile(), v.scope)?;
+        assert_eq!(view.archive_reads().bytes, 0);
+        let (misses, cached) = view.cache().context("missing read-only cache")?;
+        assert!(misses < 32 && cached <= 128 * 1024);
+        let screen = view.history_before(false, None, 50)?;
+        assert!(view.archive_reads().blocks <= 2);
+        println!(
+            "TIMELINE n={n} misses={misses} cached={cached} page_bytes={}",
+            view.archive_reads().bytes
+        );
+        drop(view);
         a = v.open()?;
         assert_eq!(a.opening().archive_read_bytes, 0);
         assert_eq!(a.archive_reads().bytes, 0);
@@ -325,6 +362,7 @@ fn startup_reads_only_checkpoint_and_fixed_suffix() -> Result<()> {
         let before = a.archive_reads();
         let rows = a.history_before(false, None, 50)?;
         assert_eq!(rows.len(), n.min(50) as usize);
+        assert_eq!(rows, screen);
         for (i, (row, _)) in rows.iter().rev().enumerate() {
             assert_eq!(row.number, n - i as u64);
         }
@@ -353,6 +391,264 @@ fn startup_reads_only_checkpoint_and_fixed_suffix() -> Result<()> {
             "TAIL_OPEN n={n} open={}",
             serde_json::to_string(&a.opening())?
         );
+    }
+    Ok(())
+}
+const OBJECTS: redb::TableDefinition<&[u8], &[u8]> =
+    redb::TableDefinition::new("kilogram2.objects.1");
+
+#[test]
+fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
+    use redb::{ReadableDatabase, ReadableTableMetadata};
+    let dir = tempdir()?;
+    let [(v, mut a), (_, mut b)] = pair(dir.path(), Engine::Segmented)?;
+    let t = Instant::now();
+    for n in 1..=20 {
+        a.send(key(n), format!("{n:04}-{}", "x".repeat(16_384)))?;
+        b.receive(t, wire(&a, n)?)?;
+    }
+    b.flush()?;
+    a.checkpoint()?;
+    // Begin with a compact profile, so the baseline excludes previous
+    // transient redb growth while staging the 20 sends.
+    a.compact_metadata()?;
+    drop(a);
+    let objects = || -> Result<u64> {
+        let db = redb::Database::open(&v.path)?;
+        Ok(db.begin_read()?.open_table(OBJECTS)?.len()?)
+    };
+    let count_before = objects()?;
+    let payload = std::fs::read(sidecar(&v.path))?;
+    let size = || -> Result<u64> { Ok(std::fs::metadata(&v.path)?.len()) };
+    let start = size()?;
+    let mut a = v.open()?;
+    let mut proofs = Vec::new();
+    for n in 1..=20 {
+        let proof = b.receipt(n)?.context("missing receipt")?;
+        a.acknowledge(proof.clone())?;
+        proofs.push(proof);
+    }
+    let reads = a.archive_reads().blocks;
+    a.checkpoint()?;
+    let change = a.last_collection();
+    assert_eq!(change.envelopes_retired, 20);
+    assert!(change.pages_retired > 0 && change.bytes_retired >= 20 * 16384);
+    assert_eq!(change.history_appended, 0);
+    let pre_compact = size()?;
+    let written = a.compact_metadata()?;
+    assert_eq!(a.archive_reads().blocks, reads);
+    drop(a);
+    let count_after = objects()?;
+    assert_eq!(count_after, 1);
+    assert_eq!(count_before, 21);
+    let after = size()?;
+    println!(
+        "GC history={} before={} before_compact={} after={} written={} objects={}->{} change={}",
+        payload.len(),
+        start,
+        pre_compact,
+        after,
+        written,
+        count_before,
+        count_after,
+        serde_json::to_string(&change)?
+    );
+    assert!(after < start);
+    assert_eq!(payload, std::fs::read(sidecar(&v.path))?);
+    let a = v.open()?;
+    assert_eq!(a.debt()?, 0);
+    for proof in proofs {
+        let n = proof.number;
+        assert_eq!(a.lookup(key(n))?, Some((n, proof.event)));
+        assert_eq!(a.row(true, n)?, b.row(false, n)?);
+        assert!(a.envelope(n)?.is_none());
+        assert_eq!(a.committed(n)?, Some(proof));
+    }
+    Ok(())
+}
+
+#[test]
+fn held_worker_allows_sends_acks_and_reopen_across_install() -> Result<()> {
+    for fault in [None, Some(Fault::BeforeInstall), Some(Fault::AfterInstall)] {
+        let dir = tempdir()?;
+        let [(v, mut a), (_, mut b)] = pair(dir.path(), Engine::Segmented)?;
+        let t = Instant::now();
+        a.send(key(1), "archived".into())?;
+        b.receive(t, wire(&a, 1)?)?;
+        a.checkpoint()?;
+        a.send(key(2), "frozen".into())?;
+        b.receive(t, wire(&a, 2)?)?;
+        b.flush()?;
+        let first = b.receipt(1)?.context("first")?;
+        let second = b.receipt(2)?.context("second")?;
+        let (release, hold) = std::sync::mpsc::channel();
+        a.store.hold = Some(hold);
+        assert!(a.begin_checkpoint()?);
+        assert!(!a.begin_checkpoint()?);
+        assert!(a.compact_metadata().is_err());
+        a.acknowledge(first.clone())?;
+        a.acknowledge(second.clone())?;
+        let id = a.send(key(3), "suffix".into())?;
+        assert_eq!(b.receive(t, wire(&a, 3)?)?, id);
+        b.send(key(4), "reverse".into())?;
+        a.receive(t, wire(&b, 1)?)?;
+        a.flush()?;
+        assert_eq!(a.debt()?, 1);
+        assert_eq!(a.generation(), 1);
+        assert!(a.checkpoint_pending());
+        release.send(())?;
+        let installed = !matches!(fault, Some(Fault::BeforeInstall));
+        let fail = fault.is_some();
+        a.store.fault = fault;
+        assert_eq!(a.finish_checkpoint().is_err(), fail);
+        if fail {
+            assert!(a.debt().is_err());
+        } else {
+            assert_eq!(a.debt()?, 1);
+            assert_eq!(a.lookup(key(3))?, Some((3, id)));
+            assert_eq!(a.committed(2)?, Some(second.clone()));
+            assert_eq!(a.row(false, 1)?, b.row(true, 1)?);
+        }
+        drop(a);
+        let mut a = v.open()?;
+        assert_eq!(a.generation(), if installed { 2 } else { 1 });
+        assert_eq!(a.tail().commits, if installed { 4 } else { 5 });
+        assert_eq!(a.archive_reads().bytes, 0);
+        assert_eq!(a.row(false, 1)?, b.row(true, 1)?);
+        assert_eq!(a.committed(1)?, Some(first));
+        assert_eq!(a.committed(2)?, Some(second));
+        assert_eq!(a.lookup(key(3))?, Some((3, id)));
+        assert_eq!(a.debt()?, 1);
+        a.acknowledge(b.receipt(3)?.context("third")?)?;
+        a.checkpoint()?;
+        let next = a.send(key(5), "next".into())?;
+        assert_eq!(b.receive(t, wire(&a, 4)?)?, next);
+    }
+    Ok(())
+}
+
+#[test]
+fn catalog_tracks_committed_frontiers_and_repairs_only_selected_chat() -> Result<()> {
+    let dir = tempdir()?;
+    let [(va, mut a), (_, mut b)] = pair(dir.path(), Engine::Segmented)?;
+    let account = va.signer.device_id();
+    let path = dir.path().join("list");
+    let secret = [8; 32];
+    let catalog = Catalog::create(&path, account, &secret)?;
+    assert!(catalog.attach(&mut b).is_err());
+    catalog.attach(&mut a)?;
+    let card = |c: &Catalog| -> Result<Card> { c.snapshot()?.page(1)?.pop().context("empty") };
+    let now = Instant::now();
+    for n in 1..=3 {
+        b.send(key(n), format!("incoming {n}"))?;
+        a.receive(now, wire(&b, n)?)?;
+    }
+    assert_eq!(card(&catalog)?.unread(), Some(0));
+    a.flush()?;
+    assert_eq!(card(&catalog)?.unread(), None);
+    a.publish_card()?;
+    let original = card(&catalog)?;
+    assert_eq!(original.unread(), Some(3));
+    assert!(a.mark_read(Frontier::default()).is_err());
+    a.mark_read(a.frontier()?)?;
+    assert_eq!(card(&catalog)?.unread(), Some(0));
+    a.checkpoint()?;
+    let event = a.send(key(1), "first outgoing".into())?;
+    // Process loss before catalog publication. Owner is authoritative.
+    drop((a, catalog));
+    assert!(Catalog::open(&path, account, &[9; 32]).is_err());
+    let catalog = Catalog::open(&path, account, &secret)?;
+    let stale = card(&catalog)?;
+    assert!(stale.needs_refresh);
+    assert_eq!(stale.unread(), None);
+    assert_eq!(stale.outgoing.number, 0);
+    let mut a = va.open()?;
+    catalog.attach(&mut a)?;
+    let fresh = card(&catalog)?;
+    assert_eq!(fresh.outgoing.event, Some(event));
+    assert_eq!(fresh.outstanding, 1);
+    assert_eq!(fresh.unread(), Some(0));
+    assert_eq!(fresh.incoming, original.incoming);
+    assert_eq!(a.archive_reads().bytes, 0);
+    b.receive(now, wire(&a, 1)?)?;
+    b.flush()?;
+    a.acknowledge(b.receipt(1)?.context("missing")?)?;
+    a.shutdown()?;
+    assert_eq!(card(&catalog)?.outstanding, 0);
+    assert_eq!(card(&catalog)?.unread(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn selective_retirement_is_atomic_across_index_branches() -> Result<()> {
+    use redb::{ReadableDatabase, ReadableTable};
+    use std::collections::BTreeSet;
+    let dir = tempdir()?;
+    let [(v, mut a), (_, mut b)] = pair(dir.path(), Engine::Segmented)?;
+    let now = Instant::now();
+    for n in 1..=80 {
+        a.send(key(n), format!("line {n}"))?;
+        b.receive(now, wire(&a, n)?)?;
+    }
+    b.flush()?;
+    a.checkpoint()?;
+    drop(a);
+    let objects = || -> Result<BTreeSet<Vec<u8>>> {
+        let db = redb::Database::open(&v.path)?;
+        let tx = db.begin_read()?;
+        let table = tx.open_table(OBJECTS)?;
+        let mut keys = BTreeSet::new();
+        for row in table.iter()? {
+            let (k, v) = row?;
+            ensure!(
+                k.value() == blake3::hash(v.value()).as_bytes(),
+                "broken object"
+            );
+            keys.insert(k.value().to_vec());
+        }
+        Ok(keys)
+    };
+    let original = objects()?;
+    let bytes = std::fs::read(sidecar(&v.path))?;
+    let mut a = v.open()?;
+    let waiting = wire(&a, 2)?;
+    let proof = b.receipt(1)?.context("missing receipt")?;
+    a.acknowledge(proof.clone())?;
+    a.store.fault = Some(Fault::BeforeInstall);
+    assert!(a.checkpoint().is_err());
+    drop(a);
+    assert_eq!(objects()?, original);
+    let mut a = v.open()?;
+    assert_eq!(a.committed(1)?, Some(proof.clone()));
+    assert_eq!(a.debt()?, 79);
+    a.store.fault = Some(Fault::AfterInstall);
+    assert!(a.checkpoint().is_err());
+    drop(a);
+    let after = objects()?;
+    // One envelope and only the affected tree paths become unreachable.
+    let retired = original.difference(&after).count();
+    let reused = original.intersection(&after).count();
+    println!(
+        "SELECTIVE old={} retired={retired} reused={reused} current={}",
+        original.len(),
+        after.len()
+    );
+    assert!(reused > 79 && retired >= 2);
+    assert_eq!(bytes, std::fs::read(sidecar(&v.path))?);
+    let a = v.open()?;
+    assert_eq!(a.generation(), 2);
+    assert_eq!(a.tail().commits, 0);
+    assert_eq!(a.committed(1)?, Some(proof));
+    assert_eq!(wire(&a, 2)?, waiting);
+    assert!(a.envelope(1)?.is_none());
+    assert_eq!(
+        a.resume_after(b.frontier()?, 0)?,
+        (2..=80).map(|n| (n, true)).collect::<Vec<_>>()
+    );
+    for n in 1..=80 {
+        let row = a.row(true, n)?;
+        assert_eq!(a.lookup(key(n))?, Some((n, row.1)));
+        assert_eq!(row, b.row(false, n)?);
     }
     Ok(())
 }

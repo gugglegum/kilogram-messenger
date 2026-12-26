@@ -14,9 +14,11 @@ use vodozemac::olm::{OlmMessage, Session};
 use zeroize::Zeroizing;
 
 mod archive;
+mod catalog;
+pub use catalog::{Card, Cards, Catalog};
 mod store;
 mod store_io;
-pub use archive::Reads;
+pub use archive::{Collection, Reads};
 pub use store::{Engine, Opening, Stats};
 
 pub type Id = [u8; 32];
@@ -158,6 +160,7 @@ impl Record {
     }
 }
 
+#[derive(Clone)]
 struct Sent {
     record: Record,
     delivery: Delivery,
@@ -169,7 +172,7 @@ enum Delivery {
     Done(Receipt),
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 struct Prefix {
     sent: Frontier,
     received: Frontier,
@@ -177,7 +180,7 @@ struct Prefix {
     outstanding: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct History {
     base: Prefix,
     sent: Vec<Sent>,
@@ -200,6 +203,43 @@ impl History {
             highest_proven: base.highest_proven,
             ..Self::default()
         };
+    }
+
+    // The suffix can include both new sends and ACKs for the frozen prefix.
+    // Reindex only live hot records, without decrypting the suffix again.
+    fn rebase(&mut self, base: Prefix, late: HashMap<u64, Receipt>) -> Result<()> {
+        let tip = self.prefix();
+        let sent = usize::try_from(
+            base.sent
+                .number
+                .checked_sub(self.base.sent.number)
+                .context("outgoing regression")?,
+        )?;
+        let received = usize::try_from(
+            base.received
+                .number
+                .checked_sub(self.base.received.number)
+                .context("incoming regression")?,
+        )?;
+        ensure!(
+            sent <= self.sent.len()
+                && received <= self.received.len()
+                && late.len() <= base.outstanding,
+            "wrong checkpoint prefix"
+        );
+        self.sent.drain(..sent);
+        self.received.drain(..received);
+        self.outstanding.retain(|n| *n > base.sent.number);
+        self.requests = self
+            .sent
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.record.original.row.request, i))
+            .collect();
+        self.late = late;
+        self.base = base;
+        ensure!(self.prefix() == tip, "checkpoint changed live state");
+        Ok(())
     }
 
     fn prefix(&self) -> Prefix {
@@ -311,7 +351,42 @@ impl Profile {
     }
 }
 
+/// A read-only view of a clean segmented conversation, without enabling
+/// the network or starting a writer. Drop before acquiring a writable owner.
+/// After an unclean shutdown redb may require writable recovery first.
+pub struct Timeline(Owner);
+
+impl Timeline {
+    pub fn open(path: &Path, profile: Profile, scope: Id) -> Result<Self> {
+        Ok(Self(Owner::restore(
+            path,
+            Engine::Segmented,
+            profile,
+            scope,
+            store::Access::Browse,
+        )?))
+    }
+
+    pub fn history_before(
+        &self,
+        outgoing: bool,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<(Row, Id)>> {
+        self.0.history_before(outgoing, before, limit)
+    }
+
+    pub fn archive_reads(&self) -> Reads {
+        self.0.archive_reads()
+    }
+
+    pub fn cache(&self) -> Option<(u64, usize)> {
+        self.0.store.preview_cache()
+    }
+}
+
 pub struct Owner {
+    registration: Option<catalog::Registration>,
     pub(crate) store: store::Store,
     profile: Profile,
     scope: Id,
@@ -331,7 +406,7 @@ impl Owner {
             engine,
             &profile.storage_key,
             profile.chain(scope)?,
-            true,
+            store::Access::Create,
             &mut history,
         )?;
         store.append(&Batch::Start(serde_json::to_vec(&session.pickle())?))?;
@@ -339,13 +414,23 @@ impl Owner {
     }
 
     pub fn open(path: &Path, engine: Engine, profile: Profile, scope: Id) -> Result<Self> {
+        Self::restore(path, engine, profile, scope, store::Access::Resume)
+    }
+
+    fn restore(
+        path: &Path,
+        engine: Engine,
+        profile: Profile,
+        scope: Id,
+        access: store::Access,
+    ) -> Result<Self> {
         let mut history = History::default();
         let store = store::Store::open(
             path,
             engine,
             &profile.storage_key,
             profile.chain(scope)?,
-            false,
+            access,
             &mut history,
         )?;
         let session = Session::from_pickle(serde_json::from_slice(&store.session)?);
@@ -361,6 +446,7 @@ impl Owner {
         session: Session,
     ) -> Self {
         Self {
+            registration: None,
             profile,
             scope,
             store,
@@ -416,14 +502,36 @@ impl Owner {
         self.store.checkpoint(&mut self.history)
     }
 
-    fn rotate(&mut self) -> Result<()> {
-        if self.store.due() {
-            self.checkpoint()?;
-        }
-        Ok(())
+    /// Start a single preparation. A false result means empty or already busy.
+    pub fn begin_checkpoint(&mut self) -> Result<bool> {
+        self.store.begin(&self.history)
     }
-    fn archive(&self) -> Result<&archive::Archive> {
-        self.store.archive.as_ref().context("missing archive")
+
+    pub fn checkpoint_pending(&self) -> bool {
+        self.store.running()
+    }
+
+    /// Join and atomically install only the frozen prefix, leaving newer changes hot.
+    pub fn finish_checkpoint(&mut self) -> Result<bool> {
+        self.store.finish(&mut self.history)
+    }
+
+    pub fn last_collection(&self) -> Collection {
+        self.store.collection
+    }
+
+    /// Explicit idle-only reclamation of database file space. Returns bytes
+    /// written by the database backend, excluding filesystem metadata.
+    pub fn compact_metadata(&mut self) -> Result<u64> {
+        ensure!(self.pending.is_empty(), "flush pending messages first");
+        self.store.compact()
+    }
+
+    fn rotate(&mut self) -> Result<()> {
+        self.store.rotate(&mut self.history)
+    }
+    fn archive(&self) -> Result<archive::View<'_>> {
+        self.store.view()
     }
 
     pub fn lookup(&self, request: Request) -> Result<Option<(u64, Id)>> {
@@ -663,6 +771,7 @@ impl Owner {
 
     fn commit(&mut self, outgoing: Option<Outgoing>, session: Session) -> Result<()> {
         self.rotate()?;
+        self.invalidate_card()?;
         let snapshot = serde_json::to_vec(&session.pickle())?;
         let batch = Batch::Change {
             incoming: std::mem::take(&mut self.pending),
@@ -781,6 +890,7 @@ impl Owner {
             &self.record(true, ack.number)?,
         )?;
         self.rotate()?;
+        self.invalidate_card()?;
         self.store.append(&Batch::Ack(ack.clone()))?;
         self.history.finish(ack)
     }

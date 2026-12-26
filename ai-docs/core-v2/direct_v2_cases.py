@@ -68,6 +68,18 @@ class Peer:
             assert storage["archive"]["bytes"] == storage["opening"]["archive_read_bytes"] == 0
             assert storage["opening"]["replay"]["commits"] <= 256
             self.sessions[-1]["storage"] = storage
+            prior, current = reply["prior_card"], reply["card"]
+            status = self.call("status")
+            assert current["scope"] == reply["scope"] and not current["needs_refresh"]
+            assert current["incoming"] == status["frontier"] and current["outstanding"] == status["debt"]
+            if "reopen" in self.init:
+                assert prior["scope"] == current["scope"] and prior["peer"] == current["peer"]
+                assert prior["needs_refresh"] or prior == current
+            else:
+                assert prior is None
+            expected_repair = len(self.sessions) > 1 and self.sessions[-2]["exit"] == 73
+            assert reply["catalog_repair"] == expected_repair
+            self.sessions[-1].update(prior_card=prior, card=current, repaired=expected_repair)
         return reply["scope"]
 
     def stop(self, crash=False):
@@ -216,8 +228,12 @@ def recovery(exe, engine):
             events.append(a.call("send", dict(request=[i]*16, text=f"offline-{i}")))
             envelopes.append(a.call("envelope", i))
         if engine == "Segmented":
-            assert a.call("checkpoint") == 1
+            assert a.call("prepare") and a.call("finish")
+            assert a.call("storage")["generation"] == 1
         a.restart(crash=True)
+        if engine == "Segmented":
+            assert a.sessions[-1]["prior_card"]["needs_refresh"]
+            assert a.sessions[-1]["card"]["outgoing"]["number"] == 10
         assert a.call("status")["debt"] == 10
         b.start()
         assert b.ready() == b.init["reopen"][1]
@@ -255,6 +271,10 @@ def recovery(exe, engine):
         assert transport(b, a, "receipt", 10) == 0
         if engine == "Segmented":
             assert a.call("checkpoint") == 2
+            collection = a.call("storage")["collection"]
+            assert collection["history_appended"] == 0 and collection["envelopes_retired"] == 10
+            a.sessions[-1]["retired"] = collection
+            a.sessions[-1]["compact_written"] = a.call("compact")
         last = a.call("send", dict(request=[11]*16, text="unknown last"))
         tail = a.call("envelope", 11)
         assert transport(a, b, "original", 11) == last

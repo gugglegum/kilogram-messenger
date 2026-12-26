@@ -21,6 +21,7 @@ vodozemac.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+redb = { workspace = true, features = ["cache_metrics"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 tempfile.workspace = true

@@ -15,7 +15,13 @@ use std::{
 #[derive(Debug)]
 struct Meter {
     file: FileBackend,
-    read_bytes: Arc<AtomicU64>,
+    counts: Arc<Counts>,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Counts {
+    pub read: AtomicU64,
+    pub written: AtomicU64,
 }
 
 impl StorageBackend for Meter {
@@ -24,7 +30,8 @@ impl StorageBackend for Meter {
     }
     fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.file.read(offset, buf)?;
-        self.read_bytes
+        self.counts
+            .read
             .fetch_add(buf.len() as u64, Ordering::Relaxed);
         Ok(())
     }
@@ -35,14 +42,18 @@ impl StorageBackend for Meter {
         self.file.sync_data()
     }
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.file.write(offset, data)
+        self.file.write(offset, data)?;
+        self.counts
+            .written
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
     fn close(&self) -> io::Result<()> {
         self.file.close()
     }
 }
 
-pub(crate) fn open(path: &Path, create: bool, bytes: Arc<AtomicU64>) -> Result<Database> {
+pub(crate) fn open(path: &Path, create: bool, counts: Arc<Counts>) -> Result<Database> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -51,7 +62,7 @@ pub(crate) fn open(path: &Path, create: bool, bytes: Arc<AtomicU64>) -> Result<D
     ensure!(create || file.metadata()?.len() > 0, "missing hot store");
     let backend = Meter {
         file: FileBackend::new(file)?,
-        read_bytes: bytes,
+        counts,
     };
     Ok(Database::builder()
         .set_cache_size(4 * 1024 * 1024)

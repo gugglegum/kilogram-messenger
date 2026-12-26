@@ -2,7 +2,7 @@
 //! Journal and Redb retain the original replay-all layout as controls.
 use crate::{
     Batch, History, Id, Prefix,
-    archive::{Archive, Root},
+    archive::{Archive, Collection, Prepared, Root, View},
     decode, store_io,
 };
 use anyhow::{Context, Result, ensure};
@@ -16,10 +16,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 use zeroize::Zeroizing;
 
@@ -39,7 +36,15 @@ pub enum Engine {
     Segmented,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    Create,
+    Resume,
+    Browse,
+}
+
 enum Medium {
+    Preview(redb::ReadOnlyDatabase),
     File(File),
     Table(Database),
 }
@@ -63,11 +68,27 @@ struct Checkpoint {
     generation: u64,
     prefix: Prefix,
     root: Root,
+    chain: Id,
     stats: Stats,
     session: Vec<u8>,
 }
 
+struct Packing {
+    worker: std::thread::JoinHandle<Result<Prepared>>,
+    prefix: Prefix,
+    stats: Stats,
+    chain: Id,
+    session: Zeroizing<Vec<u8>>,
+    late: std::collections::HashMap<u64, crate::Receipt>,
+}
+
 pub(crate) struct Store {
+    counts: Arc<store_io::Counts>,
+    anchor: Id,
+    packing: Option<Packing>,
+    pub collection: Collection,
+    #[cfg(test)]
+    pub(crate) hold: Option<std::sync::mpsc::Receiver<()>>,
     medium: Medium,
     chain: Id,
     snapshot_aad: Id,
@@ -142,15 +163,20 @@ impl Store {
         engine: Engine,
         key: &Id,
         binding: Id,
-        create: bool,
+        access: Access,
         history: &mut History,
     ) -> Result<Self> {
-        let bytes = Arc::new(AtomicU64::new(0));
+        let counts = Arc::new(store_io::Counts::default());
         let segmented = engine == Engine::Segmented;
+        let create = access == Access::Create;
+        ensure!(
+            segmented || access != Access::Browse,
+            "preview requires segmented profile"
+        );
         // Even a not-yet-checkpointed journal must not be writable by the
         // replay-all engine. Its writer would omit the authenticated tip.
         let binding = if segmented {
-            crate::digest(&("kilogram.segmented.hot.1", binding))?
+            crate::digest(&("kilogram.segmented.hot.2", binding))?
         } else {
             binding
         };
@@ -168,7 +194,12 @@ impl Store {
                 );
                 Medium::File(file)
             }
-            Engine::Segmented => Medium::Table(store_io::open(path, create, bytes.clone())?),
+            Engine::Segmented if access == Access::Browse => Medium::Preview(
+                Database::builder()
+                    .set_cache_size(4 * 1024 * 1024)
+                    .open_read_only(path)?,
+            ),
+            Engine::Segmented => Medium::Table(store_io::open(path, create, counts.clone())?),
             Engine::Redb if create => {
                 Medium::Table(Database::builder().create_file(File::create_new(path)?)?)
             }
@@ -176,6 +207,12 @@ impl Store {
         };
         let mut state = Self {
             medium,
+            packing: None,
+            collection: Collection::default(),
+            #[cfg(test)]
+            hold: None,
+            counts,
+            anchor: binding,
             chain: binding,
             snapshot_aad: crate::digest(&("kilogram.segmented.snapshot.1", binding))?,
             tip_aad: crate::digest(&("kilogram.segmented.tip.1", binding))?,
@@ -213,8 +250,8 @@ impl Store {
                     }
                     file.sync_all()?;
                 }
-                Medium::Table(db) => {
-                    let tx = db.begin_read()?;
+                Medium::Table(_) | Medium::Preview(_) => {
+                    let tx = state.read_tx()?;
                     let tip = if segmented {
                         let head = tx.open_table(HEAD)?;
                         if let Some(record) = head.get(SNAPSHOT)? {
@@ -230,7 +267,8 @@ impl Store {
                                     && !cut.session.is_empty(),
                                 "invalid checkpoint"
                             );
-                            state.chain = *blake3::hash(record.value()).as_bytes();
+                            state.anchor = *blake3::hash(record.value()).as_bytes();
+                            state.chain = cut.chain;
                             state.base = cut.stats;
                             state.stats = cut.stats;
                             state.generation = cut.generation;
@@ -239,7 +277,7 @@ impl Store {
                             root = cut.root;
                         }
                         let tag = head.get(TIP)?.context("missing hot tip")?;
-                        Some(decode::<(Stats, Id)>(&unseal(
+                        Some(decode::<(Stats, Id, Id)>(&unseal(
                             &state.cipher,
                             &state.tip_aad,
                             tag.value(),
@@ -255,18 +293,18 @@ impl Store {
                     }
                     if let Some(expected) = tip {
                         ensure!(
-                            expected == (state.stats, state.chain),
+                            expected == (state.stats, state.chain, state.anchor),
                             "missing or mismatched journal suffix"
                         );
                     }
-                    state.opening.hot_read_bytes = bytes.load(Ordering::Relaxed);
+                    state.opening.hot_read_bytes = state.counts.read.load(Ordering::Relaxed);
                 }
             }
             ensure!(!state.session.is_empty(), "missing profile");
             state.opening.replay = state.tail();
         }
         if segmented {
-            let archive = Archive::open(path, create, key, binding, root)?;
+            let archive = Archive::open(path, access, key, binding, root)?;
             state.opening.archive_read_bytes = archive.reads().bytes;
             state.archive = Some(archive);
         }
@@ -353,6 +391,7 @@ impl Store {
             anyhow::bail!("injected write failure");
         }
         match &mut self.medium {
+            Medium::Preview(_) => anyhow::bail!("read-only conversation"),
             Medium::File(file) => {
                 file.write_all(&frame)?;
                 #[cfg(test)]
@@ -374,7 +413,7 @@ impl Store {
                     );
                 }
                 if self.archive.is_some() {
-                    let tag = seal(&self.cipher, &self.tip_aad, &next)?;
+                    let tag = seal(&self.cipher, &self.tip_aad, &(next.0, next.1, self.anchor))?;
                     tx.open_table(HEAD)?.insert(TIP, tag.as_slice())?;
                 }
                 tx.commit()?;
@@ -385,6 +424,12 @@ impl Store {
             anyhow::bail!("injected unknown outcome");
         }
         (self.stats, self.chain) = next;
+        if let Batch::Ack(ack) = batch
+            && let Some(job) = &mut self.packing
+            && ack.number <= job.prefix.sent.number
+        {
+            job.late.insert(ack.number, ack.clone());
+        }
         if let Batch::Start(session) | Batch::Change { session, .. } = batch {
             self.session = Zeroizing::new(session.clone());
         }
@@ -411,12 +456,83 @@ impl Store {
             && (self.tail().commits >= CUT_COMMITS || self.tail().sealed_bytes >= CUT_BYTES)
     }
 
-    pub fn checkpoint(&mut self, history: &mut History) -> Result<()> {
-        ensure!(!self.uncertain, "reopen required");
-        let archive = self.archive.as_mut().context("segmented layout required")?;
-        if history.sent.is_empty() && history.received.is_empty() && history.late.is_empty() {
-            return Ok(());
+    fn read_tx(&self) -> Result<redb::ReadTransaction> {
+        match &self.medium {
+            Medium::Table(db) => Ok(db.begin_read()?),
+            Medium::Preview(db) => Ok(db.begin_read()?),
+            _ => anyhow::bail!("missing transactional store"),
         }
+    }
+
+    pub fn preview_cache(&self) -> Option<(u64, usize)> {
+        let Medium::Preview(db) = &self.medium else {
+            return None;
+        };
+        let stats = db.cache_stats();
+        (stats.read_misses() > 0).then_some((stats.read_misses(), stats.used_bytes()))
+    }
+
+    pub fn view(&self) -> Result<View<'_>> {
+        Ok(self
+            .archive
+            .as_ref()
+            .context("missing archive")?
+            .view(self.read_tx()?))
+    }
+
+    pub fn running(&self) -> bool {
+        self.packing.is_some()
+    }
+
+    pub fn begin(&mut self, history: &History) -> Result<bool> {
+        ensure!(!self.uncertain, "reopen required");
+        let archive = self.archive.as_ref().context("segmented layout required")?;
+        if self.running()
+            || (history.sent.is_empty() && history.received.is_empty() && history.late.is_empty())
+        {
+            return Ok(false);
+        }
+        let Medium::Table(db) = &self.medium else {
+            anyhow::bail!("missing transactional store")
+        };
+        let snapshot = history.clone();
+        let archive = archive.clone();
+        let tx = db.begin_read()?;
+        #[cfg(test)]
+        let hold = self.hold.take();
+        // One immutable, bounded prefix. No redb write transaction or
+        // mutable session is lent to this thread.
+        let worker = std::thread::Builder::new()
+            .name("kg-archive".into())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(rx) = hold {
+                    rx.recv()?;
+                }
+                archive.view(tx).prepare(&snapshot)
+            })?;
+        self.packing = Some(Packing {
+            worker,
+            stats: self.stats,
+            prefix: history.prefix(),
+            chain: self.chain,
+            session: self.session.clone(),
+            late: Default::default(),
+        });
+        Ok(true)
+    }
+
+    // Only the owner can publish a result. Until commit, readers still use
+    // the old root, even if the worker has synced a new extent.
+    pub fn finish(&mut self, history: &mut History) -> Result<bool> {
+        ensure!(!self.uncertain, "reopen required");
+        let Some(mut job) = self.packing.take() else {
+            return Ok(false);
+        };
+        let mut prepared = job
+            .worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("archive worker panicked"))??;
         let Medium::Table(db) = &self.medium else {
             anyhow::bail!("missing transactional store")
         };
@@ -424,24 +540,29 @@ impl Store {
             .generation
             .checked_add(1)
             .context("checkpoint counter exhausted")?;
-        let prefix = history.prefix();
-        let root = archive.prepare(history)?;
-        // The current trial may contain volatile messages. Snapshot only the
-        // session that accompanied the last successful durable transition.
         let checkpoint = Checkpoint {
             generation,
-            prefix,
-            root,
-            stats: self.stats,
-            session: self.session.to_vec(),
+            prefix: job.prefix,
+            root: prepared.root,
+            stats: job.stats,
+            chain: job.chain,
+            session: std::mem::take(&mut *job.session),
         };
         let data = seal(&self.cipher, &self.snapshot_aad, &checkpoint)?;
-        let chain = *blake3::hash(&data).as_bytes();
-        let tip = seal(&self.cipher, &self.tip_aad, &(self.stats, chain))?;
+        let anchor = *blake3::hash(&data).as_bytes();
+        let tip = seal(
+            &self.cipher,
+            &self.tip_aad,
+            &(self.stats, self.chain, anchor),
+        )?;
         self.uncertain = true;
         let mut tx = db.begin_write()?;
         tx.set_durability(Durability::Immediate)?;
-        tx.open_table(TABLE)?.retain(|_, _| false)?;
+        // Newer batches are still chained to the last frozen frame. Keep
+        // their exact bytes and anchor the new checkpoint separately.
+        tx.open_table(TABLE)?
+            .retain(|n, _| n >= job.stats.commits)?;
+        prepared.apply(&tx)?;
         {
             let mut head = tx.open_table(HEAD)?;
             head.insert(SNAPSHOT, data.as_slice())?;
@@ -456,12 +577,76 @@ impl Store {
         if matches!(self.fault, Some(Fault::AfterInstall)) {
             anyhow::bail!("after install");
         }
-        archive.install(root);
-        self.base = self.stats;
+        self.archive
+            .as_mut()
+            .context("missing archive")?
+            .install(prepared.root);
+        self.collection = prepared.stats;
+        self.base = job.stats;
         self.generation = generation;
-        self.chain = chain;
-        history.reset(prefix);
+        self.anchor = anchor;
+        history.rebase(job.prefix, job.late)?;
         self.uncertain = false;
+        Ok(true)
+    }
+
+    pub fn checkpoint(&mut self, history: &mut History) -> Result<()> {
+        self.finish(history)?;
+        if self.begin(history)? {
+            self.finish(history)?;
+        }
         Ok(())
+    }
+
+    pub fn rotate(&mut self, history: &mut History) -> Result<()> {
+        if self.archive.is_none() {
+            return Ok(());
+        }
+        if self
+            .packing
+            .as_ref()
+            .is_some_and(|job| job.worker.is_finished())
+            || self.due()
+        {
+            self.finish(history)?;
+        }
+        if self.due() {
+            // A large frame can cross both watermarks in one step. The hard
+            // replay bound takes precedence over hiding preparation latency.
+            self.checkpoint(history)?;
+        }
+        if !self.running()
+            && (self.tail().commits >= CUT_COMMITS * 3 / 4
+                || self.tail().sealed_bytes >= CUT_BYTES * 3 / 4)
+        {
+            self.begin(history)?;
+        }
+        Ok(())
+    }
+
+    pub fn compact(&mut self) -> Result<u64> {
+        ensure!(
+            !self.uncertain && !self.running() && self.archive.is_some(),
+            "store not idle"
+        );
+        let Medium::Table(db) = &mut self.medium else {
+            anyhow::bail!("missing database")
+        };
+        // Explicit idle maintenance only. Never opens or copies the sidecar.
+        let before = self.counts.written.load(Ordering::Relaxed);
+        self.uncertain = true;
+        db.compact()?;
+        self.uncertain = false;
+        Ok(self.counts.written.load(Ordering::Relaxed) - before)
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if let Some(job) = self.packing.take() {
+            // An uninstalled sidecar suffix is unreachable. The full journal
+            // remains durable and can be reopened without this preparation.
+            let _ = job.worker.join();
+        }
     }
 }
