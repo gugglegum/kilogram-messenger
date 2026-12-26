@@ -3,7 +3,7 @@
 use super::*;
 use std::io::{Seek, SeekFrom};
 
-const FOOTER: u64 = 44 + 8 + 8 + 32;
+const FOOTER: u64 = FRAME_OVERHEAD as u64 + 8 + 8 + 32;
 type Header = ([u8; 8], [u8; 8], Id);
 
 pub(super) struct Files {
@@ -123,7 +123,7 @@ fn split<'a>(
 fn frame(data: &[u8]) -> Result<(&[u8], &[u8])> {
     let size = u32::from_le_bytes(data.get(..4).context("incomplete frame")?.try_into()?) as usize;
     ensure!(
-        (44..=MAX_FRAME).contains(&size) && size <= data.len(),
+        (FRAME_OVERHEAD..=MAX_FRAME).contains(&size) && size <= data.len(),
         "invalid journal frame"
     );
     Ok(data.split_at(size))

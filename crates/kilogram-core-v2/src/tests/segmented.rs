@@ -24,6 +24,35 @@ fn key(n: u64) -> Request {
 }
 
 #[test]
+fn archive_budget_counts_the_sealed_file_and_allows_one_large_row() -> Result<()> {
+    // Two rows with these text lengths fill exactly eight 4 KiB clusters,
+    // including the sequence length, envelope and authenticated tag.
+    for extra in [0, 1] {
+        let dir = tempdir()?;
+        let [(v, mut a), _] = pair(dir.path(), Engine::Segmented)?;
+        let sizes = [16_227, 16_228 + extra, MAX_TEXT];
+        for (i, len) in sizes.iter().enumerate() {
+            a.send(key(i as u64 + 1), "x".repeat(*len))?;
+        }
+        a.checkpoint()?;
+        drop(a);
+        let stored = blocks(&v.path)?;
+        let lengths = stored.values().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(lengths.len(), 2 + extra, "{lengths:?}");
+        assert!(lengths[..1 + extra].iter().all(|&n| n <= 32 * 1024));
+        if extra == 0 {
+            assert_eq!(lengths[0], 32 * 1024);
+        }
+        assert!(lengths[1 + extra] > 32 * 1024);
+        let reopened = v.open()?;
+        for (i, len) in sizes.iter().enumerate() {
+            assert_eq!(reopened.row(true, i as u64 + 1)?.0.text, "x".repeat(*len));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn archived_requests_and_late_receipts_survive_multiple_generations() -> Result<()> {
     let dir = tempdir()?;
     let [(va, mut a), (vb, mut b)] = pair(dir.path(), Engine::Segmented)?;

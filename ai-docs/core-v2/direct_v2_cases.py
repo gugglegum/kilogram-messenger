@@ -27,8 +27,9 @@ def write(path, value):
 
 
 class Peer:
-    def __init__(self, exe, path, engine):
+    def __init__(self, exe, path, engine, *, lifetime=120):
         self.exe = exe
+        self.lifetime = lifetime
         self.path = path
         self.init = dict(path=str(path), engine=engine, device=list(os.urandom(32)),
                          storage=list(os.urandom(32)))
@@ -39,7 +40,7 @@ class Peer:
         assert self.proc is None
         self.proc = subprocess.Popen([self.exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         # One external safety deadline per process, no polling of the owner.
-        self.guard = threading.Timer(120, self.proc.kill)
+        self.guard = threading.Timer(self.lifetime, self.proc.kill)
         self.guard.start()
         self.send(self.init)
 
@@ -130,9 +131,9 @@ class Peer:
 
 
 @contextmanager
-def pair(exe, engine):
-    with TemporaryDirectory(prefix="kilogram-direct-v2-") as directory:
-        a, b = [Peer(exe, Path(directory) / str(i), engine) for i in range(2)]
+def pair(exe, engine, *, root=None, lifetime=120):
+    with TemporaryDirectory(prefix="kilogram-direct-v2-", dir=root) as directory:
+        a, b = [Peer(exe, Path(directory) / str(i), engine, lifetime=lifetime) for i in range(2)]
         try:
             a.start()
             b.start()

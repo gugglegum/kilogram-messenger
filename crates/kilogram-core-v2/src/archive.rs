@@ -11,7 +11,7 @@ use redb::{ReadTransaction, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
-use crate::store::{Access, seal, unseal};
+use crate::store::{Access, FRAME_OVERHEAD, seal, unseal};
 use crate::{Delivery, Envelope, History, Id, Incoming, Receipt, Record, Request, decode};
 
 // Sealed index pages and outstanding envelopes have short lifetimes.
@@ -546,7 +546,10 @@ impl View<'_> {
                 })
             };
             let bytes = postcard::to_allocvec(&item)?.len();
-            if !block.is_empty() && size + bytes > BLOCK {
+            // Budget the final file, including postcard's variable-width
+            // sequence length. A single oversized row keeps its own block.
+            let prefix = postcard::to_slice(&(block.len() + 1), &mut [0; 10])?.len();
+            if !block.is_empty() && FRAME_OVERHEAD + prefix + size + bytes > BLOCK {
                 flush(&mut block)?;
                 size = 0;
             }

@@ -23,6 +23,8 @@ use zeroize::Zeroizing;
 
 const LEGACY_LIMIT: u64 = 16 * 1024 * 1024;
 const MAX_FRAME: usize = 512 * 1024;
+// Length, XChaCha20 nonce and authentication tag.
+pub(crate) const FRAME_OVERHEAD: usize = 4 + 24 + 16;
 const CUT_BYTES: u64 = 1024 * 1024;
 const CUT_COMMITS: u64 = 256;
 const TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("kilogram2.batches.1");
@@ -169,7 +171,7 @@ pub(crate) fn seal<T: Serialize>(
     value: &T,
 ) -> Result<Vec<u8>> {
     let payload = Zeroizing::new(postcard::to_allocvec(value)?);
-    let len = payload.len() + 44;
+    let len = payload.len() + FRAME_OVERHEAD;
     ensure!(len <= MAX_FRAME, "record too large");
     let mut frame = Vec::with_capacity(len);
     frame.extend_from_slice(&(len as u32).to_le_bytes());
@@ -190,7 +192,8 @@ pub(crate) fn unseal(
     data: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>> {
     ensure!(
-        (44..=MAX_FRAME).contains(&data.len()) && data[..4] == (data.len() as u32).to_le_bytes(),
+        (FRAME_OVERHEAD..=MAX_FRAME).contains(&data.len())
+            && data[..4] == (data.len() as u32).to_le_bytes(),
         "frame size"
     );
     Ok(Zeroizing::new(
@@ -339,7 +342,8 @@ impl Store {
                         file.read_exact(&mut len)?;
                         let size = u32::from_le_bytes(len) as usize;
                         ensure!(
-                            (44..=MAX_FRAME).contains(&size) && size as u64 <= remaining,
+                            (FRAME_OVERHEAD..=MAX_FRAME).contains(&size)
+                                && size as u64 <= remaining,
                             "incomplete frame"
                         );
                         let mut data = vec![0; size];
