@@ -6,6 +6,7 @@ members = [
     "apps/kilogram-ticket-store",
     "apps/kilogram-windows",
     "crates/kilogram-bootstrap-contract",
+    "crates/kilogram-core-v2",
     "crates/kilogram-crypto",
     "crates/kilogram-first-dialog",
     "crates/kilogram-identity",

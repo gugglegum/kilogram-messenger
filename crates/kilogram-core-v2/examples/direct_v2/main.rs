@@ -1,0 +1,287 @@
+//! Disposable two-party probe. Only run with a trusted framing and pairing
+//! controller via private stdin/stdout pipes, never as a public service.
+mod link;
+use anyhow::{Context, Result, bail, ensure};
+use kilogram_core_v2::{Engine, Id, Owner, Profile, Request};
+use kilogram_identity::{DeviceId, DeviceIdentity};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    io::{self, BufRead, Write},
+    path::PathBuf,
+    sync::mpsc::{self, RecvTimeoutError},
+    time::Instant,
+};
+use vodozemac::{
+    Curve25519PublicKey,
+    olm::{Account, OlmMessage, SessionConfig},
+};
+use zeroize::Zeroizing;
+
+const MAX_LINE: u64 = 512 * 1024;
+
+#[derive(Deserialize)]
+struct Start {
+    path: PathBuf,
+    engine: Engine,
+    device: Id,
+    storage: Id,
+    reopen: Option<(DeviceId, Id)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Offer {
+    device: DeviceId,
+    curve: Id,
+    prekey: Id,
+    proof: Vec<u8>,
+}
+
+impl Offer {
+    fn bytes(&self) -> Result<Vec<u8>> {
+        Ok(postcard::to_allocvec(&(
+            "kilogram2.test.offer.1",
+            self.device,
+            self.curve,
+            self.prekey,
+        ))?)
+    }
+}
+
+#[derive(Deserialize)]
+struct Pair {
+    expected: DeviceId,
+    peer: Offer,
+    hello: Option<Vec<u8>>,
+}
+
+fn input<T: for<'a> Deserialize<'a>>() -> Result<T> {
+    use io::Read;
+    let mut line = Zeroizing::new(Vec::new());
+    io::stdin()
+        .lock()
+        .take(MAX_LINE)
+        .read_until(b'\n', &mut line)?;
+    ensure!(line.last() == Some(&b'\n'), "missing or overlong command");
+    Ok(serde_json::from_slice(&line)?)
+}
+
+fn output(value: Value) -> Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, &value)?;
+    writeln!(out)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn attach() -> Result<Owner> {
+    let start: Start = input()?;
+    let signer = DeviceIdentity::from_secret_bytes(start.device);
+    let storage_key = Zeroizing::new(start.storage);
+    if let Some((peer, scope)) = start.reopen {
+        return Owner::open(
+            &start.path,
+            start.engine,
+            Profile {
+                signer,
+                peer,
+                storage_key,
+            },
+            scope,
+        );
+    }
+    let mut account = Account::new();
+    account.generate_one_time_keys(1);
+    let mut offer = Offer {
+        device: signer.device_id(),
+        curve: account.curve25519_key().to_bytes(),
+        prekey: account
+            .one_time_keys()
+            .values()
+            .next()
+            .context("missing pre-key")?
+            .to_bytes(),
+        proof: Vec::new(),
+    };
+    offer.proof = signer.sign(&offer.bytes()?).to_vec();
+    output(json!({"offer": offer}))?;
+
+    // The test controller pins both fresh participants out of band.
+    let pair: Pair = input()?;
+    ensure!(
+        pair.expected == pair.peer.device && offer.device != pair.expected,
+        "pairing"
+    );
+    pair.expected
+        .verify(&pair.peer.bytes()?, &pair.peer.proof)?;
+    let config = SessionConfig::version_1();
+    let peer = Curve25519PublicKey::from_bytes(pair.peer.curve);
+    let (session, initial) = if let Some(bytes) = pair.hello {
+        let OlmMessage::PreKey(first) = OlmMessage::from_parts(0, &bytes)? else {
+            bail!("hello")
+        };
+        let result = account.create_inbound_session(config, peer, &first)?;
+        let transcript = postcard::to_allocvec(&(
+            "kilogram2.test.init.1",
+            &pair.peer,
+            &offer,
+            result.session.session_id(),
+        ))?;
+        pair.expected.verify(&transcript, &result.plaintext)?;
+        (result.session, None)
+    } else {
+        let mut session = account.create_outbound_session(
+            config,
+            peer,
+            Curve25519PublicKey::from_bytes(pair.peer.prekey),
+        )?;
+        let transcript = postcard::to_allocvec(&(
+            "kilogram2.test.init.1",
+            &offer,
+            &pair.peer,
+            session.session_id(),
+        ))?;
+        let (kind, bytes) = session.encrypt(signer.sign(&transcript))?.to_parts();
+        ensure!(kind == 0, "pre-key required");
+        (session, Some(bytes))
+    };
+    let owner = Owner::create(
+        &start.path,
+        start.engine,
+        Profile {
+            signer,
+            peer: pair.expected,
+            storage_key,
+        },
+        session,
+    )?;
+    if let Some(bytes) = initial {
+        output(json!({"hello":bytes}))?;
+    }
+    Ok(owner)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Command {
+    Send { request: Request, text: String },
+    Lookup(Request),
+    Row { outgoing: bool, number: u64 },
+    Envelope(u64),
+    Buffered(u64),
+    Listen,
+    Dial { port: u16, certificate: Vec<u8> },
+    Accept(Vec<u8>),
+    SendOriginal(u64),
+    SendReceipt(u64),
+    SendFrontier,
+    Take,
+    Proof(u64),
+    Committed(u64),
+    Status,
+    Flush,
+    Close,
+    Crash,
+}
+
+fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<Value> {
+    Ok(match command {
+        Command::Send { request, text } => json!(owner.send(request, text)?),
+        Command::Lookup(request) => json!(owner.lookup(request)?),
+        Command::Row { outgoing, number } => json!(owner.row(outgoing, number)?),
+        Command::Envelope(n) => json!(owner.envelope(n)?),
+        Command::Buffered(n) => json!(owner.buffered(n)?),
+        Command::Listen => json!(link.listen()?),
+        Command::Dial { port, certificate } => {
+            link.connect(Some(port), certificate)?;
+            json!(true)
+        }
+        Command::Accept(cert) => {
+            link.connect(None, cert)?;
+            json!(true)
+        }
+        Command::SendOriginal(n) => {
+            let wire = owner.envelope(n)?.context("no envelope")?.clone();
+            json!(link.send(owner.scope(), link::Frame::Original(wire))?)
+        }
+        Command::SendReceipt(n) => {
+            let proof = owner.receipt(n)?.context("no receipt")?;
+            json!(link.send(owner.scope(), link::Frame::Stored(proof))?)
+        }
+        Command::SendFrontier => {
+            json!(link.send(owner.scope(), link::Frame::Resume(owner.frontier()?))?)
+        }
+        Command::Take => {
+            let (wire_id, frame) = link.take(owner.scope())?;
+            let value = match frame {
+                link::Frame::Original(wire) => json!(owner.receive(Instant::now(), wire)?),
+                link::Frame::Stored(ack) => {
+                    owner.acknowledge(ack)?;
+                    json!(owner.debt()?)
+                }
+                link::Frame::Resume(point) => {
+                    json!(owner.resume(point)?.take(256).collect::<Vec<_>>())
+                }
+            };
+            json!([wire_id, value])
+        }
+        Command::Proof(n) => json!(owner.receipt(n)?),
+        Command::Committed(n) => json!(owner.committed(n)?),
+        Command::Flush | Command::Close => {
+            owner.flush()?;
+            json!(owner.frontier()?)
+        }
+        Command::Status => json!({
+            "frontier":owner.frontier()?, "debt":owner.debt()?, "pending":owner.pending_count(),
+            "stats":owner.stats(),
+        }),
+        // Deliberately skip destructors and shutdown for the disposable fixture.
+        Command::Crash => std::process::exit(73),
+    })
+}
+
+fn main() -> Result<()> {
+    let mut owner = attach()?;
+    let mut link = link::Link::new()?;
+    output(
+        json!({"scope":owner.scope(), "pid":std::process::id(), "certificate":link.certificate()}),
+    )?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        loop {
+            let item = input::<Command>();
+            let stop = matches!(item, Ok(Command::Close | Command::Crash) | Err(_));
+            if tx.send(item).is_err() || stop {
+                break;
+            }
+        }
+    });
+    loop {
+        let input = match owner.deadline() {
+            None => rx.recv().context("reader closed")?,
+            Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(command) => command,
+                Err(RecvTimeoutError::Timeout) => {
+                    owner.advance(Instant::now())?;
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => bail!("reader closed"),
+            },
+        };
+        owner.advance(Instant::now())?;
+        let Ok(command) = input else {
+            owner.flush()?;
+            bail!("controller disconnected");
+        };
+        let close = matches!(command, Command::Close);
+        let value = handle(&mut owner, &mut link, command)?;
+        output(value)?;
+        if close {
+            break;
+        }
+    }
+    reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("reader panicked"))?;
+    Ok(())
+}
