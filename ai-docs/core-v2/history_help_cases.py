@@ -5,7 +5,10 @@ an exact current view of revisions and withdrawals. Model IDs are symbolic.
 """
 from dataclasses import dataclass, replace
 
-from assistance_cases import Budget, KIB, MIB, PC, PHONE
+from assistance_cases import Budget, Cache, Helper, KIB, MIB, PC, PHONE, Replica
+
+PC_CACHE = 2048 * MIB
+PHONE_CACHE = 128 * MIB
 
 
 @dataclass(frozen=True)
@@ -54,13 +57,14 @@ class Transit:
 
     def __init__(self, budget, cap=None, *, enabled=True, mobile=True):
         self.budget = budget
-        self.cap = (0 if mobile else 64 * MIB) if cap is None else cap
+        self.cap = (PHONE_CACHE if mobile else PC_CACHE) if cap is None else cap
+        self.helper = Helper("relay", mobile=mobile)
         self.enabled = enabled
         self.pending = None
 
     def stage(self, request, size, now, free):
         # free already excludes personal data, fresh reserve and promises.
-        if (request.audience != "public" or not self.enabled
+        if (request.audience != "public" or not self.enabled or not self.helper.eligible()
                 or self.pending is not None
                 or now >= request.expires or not 0 < size <= min(self.cap, free)):
             return False
@@ -77,7 +81,7 @@ class Transit:
         if not self.enabled or self.cap <= 0 or not permission or now >= request.expires:
             self.pending = None
             return False
-        if not self.budget.spend(now, 0, self.pending[1]):
+        if not self.helper.eligible() or not self.budget.spend(now, 0, self.pending[1]):
             return False
         self.pending = None
         return True
@@ -94,7 +98,6 @@ class Link:
     both_committed: bool
     current: bool
     sharing: bool = True
-    files: bool = True
 
 
 @dataclass(frozen=True)
@@ -124,7 +127,7 @@ def recover(r, link, view, row, now, budget, *, cleared=(), file=None, verified=
     if file is None:
         return row if budget.spend(now, 0, KIB) else None
     # One requested chunk, after rechecking the same row and recipient.
-    if link.files and row.file == file and (row, file) in verified:
+    if row.file == file and (row, file) in verified:
         return file if budget.spend(now, 0, 64 * KIB) else None
     return None
 
@@ -153,15 +156,138 @@ def direct_examples():
     assert budget.used == [0] * 3
 
     # Both original directions are retained. The card needs no local file.
-    assert recover(r, replace(link, files=False), view, row, 1, budget) == row
+    assert recover(r, link, view, row, 1, budget) == row
     assert recover(replace(r, event="2", version="v1"), link, view, other, 1, budget) == other
     for invalid in (dict(file="photo"), dict(file="other", verified=verified)):
         assert recover(r, link, view, row, 2, budget, **invalid) is None
-    for changed in (replace(link, current=False), replace(link, files=False)):
+    for changed in (replace(link, current=False), replace(link, sharing=False)):
         assert recover(r, changed, view, row, 2, budget, file="photo", verified=verified) is None
     assert budget.used == [2 * KIB] * 3
     assert recover(r, link, view, row, 3, budget, file="photo", verified=verified) == "photo"
     assert budget.used == [66 * KIB] * 3
+
+
+@dataclass(frozen=True)
+class Card:
+    row: Row
+    parts: int  # from the verified descriptor, each part costs 1 KiB in this example
+
+
+def plan(page, saved, active, *, all_files=False):
+    """One bounded page within a fixed selection. saved holds durable prefixes."""
+    if not all_files:
+        return []
+    return [(card, saved.get(card, 0)) for card in dict.fromkeys(page)
+            if card not in active and saved.get(card, 0) < card.parts]
+
+
+def accept(saved, expected, received, *, allowed, persisted, whole_valid):
+    # Symbolic outcomes of the current rights, per-part integrity, final file
+    # check and durable commit. A failed operation cannot advance the prefix.
+    card, pos = expected
+    if (not allowed or received != expected or not persisted
+            or not 0 <= pos < card.parts or saved.get(card, 0) != pos
+            or (pos + 1 == card.parts and not whole_valid)):
+        return False
+    saved[card] = pos + 1
+    return True
+
+
+def bulk_examples():
+    cards = [Card(Row("AB", 7, str(i), "B", "v1", "f" + str(i)), 1) for i in range(500)]
+    cards[0] = replace(cards[0], parts=2)
+    saved = {cards[-1]: 1}  # already downloaded individually
+    ok = dict(allowed=True, persisted=True, whole_valid=True)
+    assert not plan(cards[:16], saved, set())
+    first = plan(cards[:16], saved, set(), all_files=True)[0]
+    assert plan([cards[0], cards[0]], saved, set(), all_files=True) == [first]
+    assert first not in plan(cards[:16], saved, {cards[0]}, all_files=True)
+    assert not accept(saved, first, first, **dict(ok, persisted=False))
+    assert accept(saved, first, first, **ok)
+    saved = saved.copy()  # simulated restart with only the recorded prefix
+    assert not accept(saved, first, first, **ok)
+    second = plan(cards[:16], saved, set(), all_files=True)[0]
+    assert second == (cards[0], 1)
+    for wrong in (replace(cards[0].row, version="v2"), replace(cards[0].row, chat="AC"),
+                  replace(cards[0].row, generation=8), replace(cards[0].row, file="other")):
+        assert not accept(saved, second, (Card(wrong, 2), 1), **ok)
+    assert not accept(saved, second, second, **dict(ok, allowed=False))
+    assert not accept(saved, second, second, **dict(ok, whole_valid=False))
+    assert saved[cards[0]] == 1
+
+    # One action covers all pages. Three unavailable objects do not block
+    # others. A later source can supply just the remaining parts.
+    missing = {cards[0], cards[17], cards[455]}
+    budget = Budget(PC)
+
+    def pending():
+        for start in range(0, len(cards), 16):
+            yield from plan(cards[start:start + 16], saved, set(), all_files=True)
+
+    for request in pending():
+        if request[0] not in missing:
+            assert budget.spend(0, 0, KIB)
+            assert accept(saved, request, request, **ok)
+    assert sum(saved.get(c) == c.parts for c in cards) == 497
+    assert budget.used == [496 * KIB] * 3
+    retry = list(pending())
+    assert retry == [second, (cards[17], 0), (cards[455], 0)]
+    assert budget.spend(0, 0, budget.available(0))
+    assert not budget.spend(0, 0, KIB)
+    assert list(pending()) == retry
+    for request in retry:
+        assert budget.spend(30, 0, KIB)
+        assert accept(saved, request, request, **ok)
+    assert not list(pending())
+    assert all(saved[c] == c.parts for c in cards)
+    print("bulk restore: 497/500, resume 3 missing parts, 500/500, no duplicates")
+
+    # Idealized single helper at saturation, including all three windows.
+    # Sample once per virtual minute, plus the second before the lower bound.
+    limit = 10 * 3600 + 54 * 60
+    helper = Budget(PC)
+    remaining = 500 * MIB
+    for now in range(0, limit, 60):
+        quota = helper.available(now)
+        assert 0 < quota < remaining and helper.spend(now, 0, quota)
+        remaining -= quota
+    assert helper.available(limit - 1) < remaining
+    assert helper.spend(limit, 0, remaining)
+    print("single PC, 500 MiB: idealized traffic budget allows completion at", limit, "s")
+
+
+def cache_examples(public, private):
+    for mobile, budget, cap in ((False, PC, 2 * 1024**3), (True, PHONE, 128 * 1024**2)):
+        relay = Transit(Budget(budget), mobile=mobile)
+        assert relay.cap == cap
+        # Bytes are counted symbolically, including all reservations and metadata.
+        cache = Cache(relay.cap)
+        assert not cache.items
+        assert not cache.admit(0, Replica("too big", cap + 1, 60))
+        assert cache.admit(0, Replica("first", cap - 1, 60))
+        assert cache.admit(0, Replica("last", 1, 60))
+        assert sum(entry.size for entry in cache.items.values()) == cap
+        assert cache.admit(0, Replica("fresh", 2, 60))
+        assert set(cache.items) == {"last", "fresh"}
+        assert not Transit(Budget(budget), cap=0, mobile=mobile).stage(public, KIB, 0, KIB)
+        assert not relay.stage(private, KIB, 0, KIB)
+        # Disk capacity does not override the instantaneous traffic budget.
+        assert not relay.stage(public, budget.burst + 1, 0, cap)
+        assert relay.budget.used == [0] * 3
+
+    phone = Transit(Budget(PHONE))
+    ready = phone.helper
+    phone.helper = replace(ready, charging=False)
+    assert not phone.stage(public, KIB, 0, KIB)
+    phone.helper = ready
+    assert phone.stage(public, KIB, 1, KIB)
+    phone.helper = replace(ready, wifi=False)
+    assert not phone.release(public, True, 2) and phone.pending == (public, KIB)
+    assert phone.budget.used == [KIB] * 3
+    phone.helper = ready
+    assert phone.release(public, True, 3) and phone.budget.used == [2 * KIB] * 3
+    assert phone.stage(public, KIB, 4, KIB)
+    assert not phone.release(public, True, public.expires) and phone.pending is None
 
 
 def main():
@@ -196,7 +322,6 @@ def main():
     source_relay = Transit(source, size, enabled=False)
     assert offer(req, sharing, archive, 0, source, size)
     relay = Transit(Budget(PC), mobile=False)
-    assert relay.cap == 64 * MIB and Transit(Budget(PHONE)).cap == 0
     assert not relay.stage(req, size, 0, size)  # private = live only
     assert not authorized(req, replace(sharing, requester_active=False), 1)
     assert not authorized(req, replace(sharing, allowed=frozenset()), 1)
@@ -206,8 +331,7 @@ def main():
     assert not offer(replace(public, room="room"), replace(viewer, room="room"),
                      archive, 1, source, size)
     assert not source_relay.stage(public, size, 1, size)
-    assert not Transit(Budget(PHONE)).stage(public, size, 1, size)
-    assert not Transit(Budget(PC), cap=0, mobile=False).stage(public, size, 1, size)
+    cache_examples(public, req)
     assert offer(public, viewer, archive, 1, source, size)
     assert not relay.stage(public, size, 1, size - 1)
     assert relay.stage(public, size, 1, size)
@@ -229,6 +353,7 @@ def main():
     assert not offer(public, replace(viewer, sharing=False), archive, 1, source, size)
     assert not offer(public, viewer, archive, 60, source, size)
     direct_examples()
+    bulk_examples()
     print("history help: defaults, direct restore, file cards, scope, revocation and budgets passed")
 
 
