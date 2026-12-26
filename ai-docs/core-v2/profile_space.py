@@ -21,7 +21,8 @@ def check(row):
     assert meta["dialogs"] == 16 and len(meta["active"]) == 17
     journals = [v for k, v in files.items() if k.endswith((".kgj0", ".kgj1"))]
     blocks = [v for k, v in files.items() if k.endswith(".block")]
-    assert len(journals) == 32 and len(blocks) == 16 and len(files) == 52
+    queues = [v for k, v in files.items() if k.endswith(".kgw")]
+    assert len(journals) == 32 and len(blocks) == len(queues) == 16 and len(files) == 68
     counts = row["data_clusters"]
     assert counts.keys() == files.keys()
     for k, (_, allocated) in files.items():
@@ -32,10 +33,10 @@ def check(row):
 
     def aggregate(items):
         return [sum(col) for col in zip(*items, strict=True)]
-    return dict(journals=aggregate(journals), blocks=aggregate(blocks),
-                closed=aggregate(journals + blocks + [files["closed"]]),
-                control=aggregate(journals + blocks + [files["control"]]),
-                packed=aggregate(journals + blocks + [files["packed"]]))
+    return dict(journals=aggregate(journals), blocks=aggregate(blocks), queues=aggregate(queues),
+                closed=aggregate(journals + blocks + queues + [files["closed"]]),
+                control=aggregate(journals + blocks + queues + [files["control"]]),
+                packed=aggregate(journals + blocks + queues + [files["packed"]]))
 
 
 def run(exe, root):

@@ -66,6 +66,22 @@ fn shared_profile_separate_owners_promote_and_recover() -> Result<()> {
     let saved = wire(&left, 1)?;
     left.send([2; 16], "X".repeat(12_000))?;
     let wire2 = wire(&left, 2)?;
+    // A large unconfirmed envelope no longer fills the inline database.
+    // Drive promotion with real index entries and proofs while keeping two
+    // older envelopes live across both installation faults.
+    bob.receive(t, wire2.clone())?;
+    for first in (3u8..=98).step_by(16) {
+        left.send_ready(
+            (first..first + 16)
+                .map(|k| ([k; 16], k.to_string()))
+                .collect(),
+        )?;
+        for n in first..first + 16 {
+            bob.receive(t, wire(&left, u64::from(n))?)?;
+        }
+    }
+    bob.flush()?;
+    left.acknowledge_batch(&bob.receipts(3, 98)?)?;
     left.store.fault = Some(Fault::BeforeInstall);
     assert!(left.checkpoint().is_err());
     drop(left);
@@ -92,8 +108,7 @@ fn shared_profile_separate_owners_promote_and_recover() -> Result<()> {
             .is_some_and(|a| a.inline.is_none())
     );
     assert_eq!(wire(&left, 2)?, wire2);
-    bob.receive(t, wire2)?;
-    bob.flush()?;
+    assert_eq!(left.committed(98)?, bob.receipt(98)?);
     let receipts = bob.receipts(1, 2)?;
     left.acknowledge_batch(&receipts)?;
     left.checkpoint()?;
@@ -107,7 +122,7 @@ fn shared_profile_separate_owners_promote_and_recover() -> Result<()> {
     assert!(db.open_dialog(target(), y).is_err());
     assert!(db.open_dialog(sibling(), x).is_err());
     let preview = db.timeline(target(), x)?;
-    assert_eq!(preview.history_before(true, None, 5)?.len(), 1);
+    assert_eq!(preview.history_before(true, None, 100)?.len(), 97);
     assert!(db.open_dialog(target(), x).is_err());
     drop(preview);
     let mut left = db.open_dialog(target(), x)?;
@@ -150,6 +165,7 @@ fn shared_profile_many_dialogs_one_database() -> Result<()> {
     let mut bytes = 0;
     let mut journals = 0;
     let mut blocks = 0;
+    let mut segments = 0;
     for entry in std::fs::read_dir(path.with_added_extension("chats"))? {
         let object = entry?.path();
         if object.is_file() {
@@ -161,12 +177,17 @@ fn shared_profile_many_dialogs_one_database() -> Result<()> {
             journals += 1;
         } else {
             for block in std::fs::read_dir(object)? {
-                bytes += block?.metadata()?.len();
-                blocks += 1;
+                let block = block?;
+                bytes += block.metadata()?.len();
+                match block.path().extension().and_then(|s| s.to_str()) {
+                    Some("block") => blocks += 1,
+                    Some("kgw") => segments += 1,
+                    _ => anyhow::bail!("unexpected sidecar"),
+                }
             }
         }
     }
-    assert_eq!((journals, blocks), (32, 16));
+    assert_eq!((journals, blocks, segments), (32, 16, 16));
     let size = path.metadata()?.len();
     println!(
         "SHARED dialogs=16 database={size} sidecars={bytes} total={}",

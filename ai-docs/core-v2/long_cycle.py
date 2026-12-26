@@ -55,6 +55,8 @@ def audit(result):
     assert all(r["exit"] == 0 and not r["before_stop"]["debt"] for r in a+b)
     n = result["n"]
     group = result["group"]
+    send_group = result.get("send_group", 1)
+    assert send_group in (1, 16) and group % send_group == 0
     assert [s[:2] for s in a[0]["outgoing"]] == [["original", i] for i in range(1, n+1)]
     assert [s[:2] for s in b[0]["outgoing"]] == [
         ["receipts", [i, i+group-1]] for i in range(1, n+1, group)]
@@ -73,7 +75,7 @@ def audit(result):
     for pos, part in enumerate(rest, 1):
         assert part["position"] == pos * 256
         delta = change(prev["meters"], part["meters"])
-        assert delta[0][2]["syncs"] >= 256+256//group and delta[1][2]["syncs"] >= 256//group
+        assert delta[0][2]["syncs"] >= 256//send_group+256//group and delta[1][2]["syncs"] >= 256//group
         widths.append(dict(position=part["position"], application=total(delta),
                            os=difference(prev["sample"], part["sample"])))
         prev = part
@@ -87,7 +89,7 @@ def audit(result):
                 generations=[p[1]["storage"]["generation"] for p in (a, b)])
 
 
-def run(exe, root, disk, n, group, pauses):
+def run(exe, root, disk, n, group, pauses, send_group=1):
     assert len(TEXT.encode()) == 17 and n % 256 == 0 and 256 % group == 0
     steps, events = [], []
     with pair(exe, "Segmented", root=root, lifetime=900) as peers:
@@ -108,7 +110,13 @@ def run(exe, root, disk, n, group, pauses):
         before = idle()
         mark(0)
         for i in range(1, n+1):
-            event = a.call("send", dict(request=request(i), text=TEXT))
+            if (i-1) % send_group == 0:
+                if send_group == 1:
+                    ready = [a.call("send", dict(request=request(i), text=TEXT))]
+                else:
+                    ready = a.call("send_ready", [[request(j), TEXT] for j in range(i, i+send_group)])
+                assert len(ready) == send_group
+            event = ready[(i-1) % send_group]
             assert transport(a, b, "original", i) == event
             events.append(event)
             if i % group:
@@ -131,7 +139,7 @@ def run(exe, root, disk, n, group, pauses):
             assert p.ready() == p.init["reopen"][1] and p.call("status")["debt"] == 0
         verify_history(a, b, events)
 
-    result = dict(n=n, group=group, before=before, after=after, paths=disk.paths,
+    result = dict(n=n, group=group, send_group=send_group, before=before, after=after, paths=disk.paths,
                   cluster=cluster_size(root), steps=steps, files=lengths,
                   sessions=[p.sessions for p in peers], events=[bytes(e).hex() for e in events])
     return result
@@ -146,7 +154,10 @@ if __name__ == "__main__":
     cli.add_argument("instance", help="PhysicalDisk name, e.g. '1 E:'")
     cli.add_argument("--messages", type=int, default=4096)
     cli.add_argument("--group", type=int, choices=[1, 16, 256], default=256)
+    cli.add_argument("--send-group", type=int, choices=[1, 16], default=1)
     args = cli.parse_args()
+    if args.group % args.send_group:
+        cli.error("receipt group must be a multiple of the ready send group")
     if not 256 <= args.messages <= 16384 or args.messages % 256:
         cli.error("--messages must be a multiple of 256 from 256 to 16384")
     root = args.directory.resolve()
@@ -155,7 +166,7 @@ if __name__ == "__main__":
     checksum = sha256(exe.read_bytes()).hexdigest()
     disk = Disks(root, args.instance)
     try:
-        result = run(exe, root, disk, args.messages, args.group, 8)
+        result = run(exe, root, disk, args.messages, args.group, 8, args.send_group)
     finally:
         disk.close()
     assert sha256(exe.read_bytes()).hexdigest() == checksum

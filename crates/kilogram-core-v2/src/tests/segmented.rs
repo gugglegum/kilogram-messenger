@@ -15,9 +15,17 @@ fn blocks(path: &Path) -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
     let mut blocks = std::collections::BTreeMap::new();
     for entry in std::fs::read_dir(parts(path))? {
         let name = entry?.path();
-        blocks.insert(name.clone(), std::fs::read(name)?);
+        if matches!(
+            name.extension().and_then(|x| x.to_str()),
+            Some("block" | "pending")
+        ) {
+            blocks.insert(name.clone(), std::fs::read(name)?);
+        }
     }
     Ok(blocks)
+}
+fn spool(path: &Path, first: u64) -> PathBuf {
+    parts(path).join(format!("{first:016x}.kgw"))
 }
 fn key(n: u64) -> Request {
     (n as u128).to_be_bytes()
@@ -162,6 +170,7 @@ fn unknown_cut_uses_only_committed_root_and_keeps_old_prefix() -> Result<()> {
         let mut a = v.open()?;
         assert_eq!(a.generation(), if installed { 2 } else { 1 });
         assert_eq!(a.tail().commits, if installed { 0 } else { 1 });
+        assert_eq!(spool(&v.path, 2).try_exists()?, installed);
         assert_eq!(a.debt()?, 2);
         assert_eq!(wire(&a, 2)?, exact);
         assert_eq!(a.lookup(key(2))?, Some((2, id)));
@@ -232,20 +241,21 @@ fn automatic_cut_and_paged_outbox() -> Result<()> {
         a.send(key(n), n.to_string())?;
     }
     assert_eq!(a.generation(), 1);
-    assert_eq!(a.tail().commits, 69);
+    assert_eq!(a.tail().commits, 4);
     drop(a);
     let a = v.open()?;
-    assert_eq!(a.opening().replay.commits, 69);
+    assert_eq!(a.opening().replay.commits, 4);
     assert_eq!(a.archive_reads().bytes, 0);
     assert_eq!(a.debt()?, 260);
-    assert_eq!(a.history.sent.len(), 69);
+    assert_eq!(a.history.sent.len(), 4);
     assert!(a.resume(Frontier::default()).is_err());
     assert_eq!(a.archive_reads().bytes, 0);
     let rows = a.history_before(true, None, 50)?;
     assert_eq!(rows.len(), 50);
     assert_eq!(rows[0].0.number, 211);
     assert_eq!(rows[49].0.number, 260);
-    assert_eq!(a.archive_reads().blocks, 0);
+    assert!((1..=2).contains(&a.archive_reads().blocks));
+    let blocks = a.archive_reads().blocks;
     let mix = a.history_before(true, Some(221), 50)?;
     assert_eq!(
         (
@@ -254,7 +264,7 @@ fn automatic_cut_and_paged_outbox() -> Result<()> {
         ),
         (171, 220)
     );
-    assert!((1..=2).contains(&a.archive_reads().blocks));
+    assert!((1..=2).contains(&(a.archive_reads().blocks - blocks)));
     let earlier = a.history_before(true, Some(rows[0].0.number), 256)?;
     assert_eq!(earlier.len(), 210);
     assert_eq!(earlier[209].0.number, 210);
@@ -454,6 +464,9 @@ fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
         Ok(db.begin_read()?.open_table(OBJECTS)?.len()?)
     };
     let count_before = objects()?;
+    let queue = spool(&v.path, 1);
+    let extent = queue.metadata()?.len();
+    assert!(extent > 20 * 16384);
     let payload = blocks(&v.path)?;
     let size = || -> Result<u64> { Ok(std::fs::metadata(&v.path)?.len()) };
     let start = size()?;
@@ -468,12 +481,18 @@ fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
     a.checkpoint()?;
     let change = a.last_collection();
     assert_eq!(change.envelopes_retired, 20);
-    assert!(change.pages_retired > 0 && change.bytes_retired >= 20 * 16384);
+    assert!(change.pages_retired > 0 && change.bytes_retired < 16384);
+    assert_eq!(change.outbox_reclaimed, extent);
+    assert!(!queue.try_exists()?);
     assert_eq!(change.history_appended, 0);
     assert_eq!(a.archive_reads().blocks, reads);
     let pre_compact = size()?;
     drop(a);
     let mut a = v.open()?;
+    assert!(!a.maintenance_due());
+    // Retiring a spool file needs no redb vacuum. Exercise the independent
+    // idle/space gates with simulated metadata credit on this real database.
+    a.store.credit = 256 * 1024;
     assert!(a.maintenance_due());
     let before = blocks(&v.path)?;
     let skip = || Err(std::io::Error::other("unexpected probe"));
@@ -495,8 +514,8 @@ fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
     assert_eq!(a.archive_reads().blocks, 0);
     drop(a);
     let count_after = objects()?;
-    assert_eq!(count_after, 1);
-    assert_eq!(count_before, 21);
+    // One history index page plus the directory and its sorted run.
+    assert_eq!((count_before, count_after), (3, 3));
     let after = size()?;
     println!(
         "GC history={} before={} before_compact={} after={} written={} objects={}->{} change={}",
@@ -509,7 +528,7 @@ fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
         count_after,
         serde_json::to_string(&change)?
     );
-    assert!(after < start);
+    assert!(after < start + extent);
     assert_eq!(payload, blocks(&v.path)?);
     let a = v.open()?;
     assert!(!a.maintenance_due());
@@ -666,6 +685,7 @@ fn selective_retirement_is_atomic_across_index_branches() -> Result<()> {
         Ok(keys)
     };
     let original = objects()?;
+    let sealed = std::fs::read(spool(&v.path, 1))?;
     let bytes = std::fs::read(sidecar(&v.path))?;
     let mut a = v.open()?;
     let waiting = wire(&a, 2)?;
@@ -682,7 +702,7 @@ fn selective_retirement_is_atomic_across_index_branches() -> Result<()> {
     assert!(a.checkpoint().is_err());
     drop(a);
     let after = objects()?;
-    // One envelope and only the affected tree paths become unreachable.
+    // The bitmap and proof change together. Sibling envelopes stay in place.
     let retired = original.difference(&after).count();
     let reused = original.intersection(&after).count();
     println!(
@@ -690,7 +710,8 @@ fn selective_retirement_is_atomic_across_index_branches() -> Result<()> {
         original.len(),
         after.len()
     );
-    assert!(reused > 79 && retired >= 2);
+    assert_eq!((reused, retired), (2, 1));
+    assert_eq!(std::fs::read(spool(&v.path, 1))?, sealed);
     assert_eq!(bytes, std::fs::read(sidecar(&v.path))?);
     let a = v.open()?;
     assert_eq!(a.generation(), 2);
@@ -947,5 +968,167 @@ fn ack_group_preflight_overlap_cut_and_lost_result() -> Result<()> {
     for proof in all {
         assert_eq!(a.committed(proof.number)?, Some(proof));
     }
+    Ok(())
+}
+
+#[test]
+fn ready_group_preflight_lost_reply_and_mixed_retries() -> Result<()> {
+    for fault in [Fault::BeforeWrite, Fault::AfterSync] {
+        let dir = tempdir()?;
+        let [(v, mut a), (_, mut b)] = pair(dir.path(), Engine::Segmented)?;
+        let t = Instant::now();
+        b.send(key(1), "from B".into())?;
+        a.receive(t, wire(&b, 1)?)?;
+        let ready = || {
+            (1..=16)
+                .map(|k| (key(k), k.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let mut repeated = ready();
+        repeated[13].0 = key(1);
+        assert!(a.send_ready(repeated).is_err());
+        assert!(a.send_ready(vec![]).is_err());
+        assert!(
+            a.send_ready((1..=17).map(|n| (key(n), "z".into())).collect())
+                .is_err()
+        );
+        assert!(
+            a.send_ready((1..=3).map(|n| (key(n), "x".repeat(MAX_TEXT))).collect())
+                .is_err()
+        );
+        assert_eq!((a.pending_count(), a.debt()?), (1, 0));
+        let durable = matches!(fault, Fault::AfterSync);
+        let meter = a.write_meter()?;
+        let before = meter.snapshot()[2];
+        a.store.fault = Some(fault);
+        assert!(a.send_ready(ready()).is_err());
+        assert!(a.lookup(key(1)).is_err());
+        assert_eq!(meter.snapshot()[2].syncs - before.syncs, u64::from(durable));
+        drop(a);
+        let mut a = v.open()?;
+        assert_eq!(a.debt()?, if durable { 16 } else { 0 });
+        assert_eq!(a.receipt(1)?.is_some(), durable);
+        if !durable {
+            a.receive(t, wire(&b, 1)?)?;
+        }
+        let meter = a.write_meter()?;
+        let before = meter.snapshot()[2];
+        let ids = a.send_ready(ready())?;
+        assert_eq!(a.send_ready(ready())?, ids);
+        assert!(
+            a.send_ready(vec![(key(17), "new".into()), (key(4), "conflict".into())])
+                .is_err()
+        );
+        assert!(a.lookup(key(17))?.is_none());
+        assert_eq!(
+            meter.snapshot()[2].syncs - before.syncs,
+            u64::from(!durable)
+        );
+        let more = a.send_ready(vec![
+            (key(9), "9".into()),
+            (key(17), "new".into()),
+            (key(3), "3".into()),
+        ])?;
+        assert_eq!((more[0], more[2]), (ids[8], ids[2]));
+        assert_eq!(a.debt()?, 17);
+        for n in 1..=17 {
+            let got = b.receive(t, wire(&a, n)?)?;
+            assert_eq!(a.lookup(key(n))?, Some((n, got)));
+        }
+        b.flush()?;
+        a.acknowledge_batch(&b.receipts(1, 17)?)?;
+        assert_eq!(a.debt()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn spool_integrity_final_retirement_and_unrelated_files() -> Result<()> {
+    for installed in [false, true] {
+        let dir = tempdir()?;
+        let [(v, mut a), (_, mut b)] = pair(dir.path(), Engine::Segmented)?;
+        let t = Instant::now();
+        let other = v.path.with_added_extension("0000000000000001.kgw");
+        std::fs::write(&other, b"unrelated")?;
+        for n in 1..=2 {
+            a.send(key(n), n.to_string())?;
+            b.receive(t, wire(&a, n)?)?;
+            a.checkpoint()?;
+        }
+        b.flush()?;
+        let expected = wire(&a, 1)?;
+        let q = spool(&v.path, 1);
+        let bytes = std::fs::read(&q)?;
+        let mut bad = bytes.clone();
+        bad[44] ^= 1;
+        std::fs::write(&q, bad)?;
+        assert!(a.envelope(1).is_err());
+        std::fs::write(&q, std::fs::read(spool(&v.path, 2))?)?;
+        assert!(a.envelope(1).is_err());
+        std::fs::write(&q, bytes)?;
+        assert_eq!(wire(&a, 1)?, expected);
+        a.acknowledge_batch(&b.receipts(1, 2)?)?;
+        a.store.fault = Some(if installed {
+            Fault::AfterInstall
+        } else {
+            Fault::BeforeInstall
+        });
+        assert!(a.checkpoint().is_err());
+        drop(a);
+        assert!(q.try_exists()?);
+        let mut a = v.open()?;
+        assert_eq!(q.try_exists()?, !installed);
+        assert_eq!(a.debt()?, 0);
+        a.checkpoint()?;
+        assert!(!q.try_exists()? && !spool(&v.path, 2).try_exists()?);
+        assert_eq!(std::fs::read(&other)?, b"unrelated");
+        assert_eq!(a.committed(1)?, b.receipt(1)?);
+        assert_eq!(a.committed(2)?, b.receipt(2)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn immutable_runs_split_and_exact_retry_after_reopen() -> Result<()> {
+    let dir = tempdir()?;
+    let [(v, mut a), _] = pair(dir.path(), Engine::Segmented)?;
+    let mut ids = Vec::new();
+    let mut old = None;
+    for start in (1..=1280).step_by(16) {
+        ids.extend(
+            a.send_ready(
+                (start..start + 16)
+                    .map(|n| (key(n), n.to_string()))
+                    .collect(),
+            )?,
+        );
+        if (start + 15) % 256 == 0 {
+            a.checkpoint()?;
+            let change = a.last_collection();
+            if start == 241 {
+                old = Some(std::fs::read(sidecar(&v.path))?);
+            } else if start < 1024 {
+                assert_eq!(change.pages_retired, 2); // page + directory, no old sorted run
+                assert!(change.request_runs < 6000);
+            } else {
+                assert!(change.request_runs > 18000);
+            }
+        }
+    }
+    drop(a);
+    let mut a = v.open()?;
+    assert_eq!(a.archive_reads().bytes, 0);
+    assert_eq!(old, Some(std::fs::read(sidecar(&v.path))?));
+    let before = a.tail();
+    for (i, &id) in ids.iter().enumerate() {
+        let n = i as u64 + 1;
+        assert_eq!(a.lookup(key(n))?, Some((n, id)));
+    }
+    for n in [1, 2, 3, 4, 256, 257, 1024, 1280] {
+        assert_eq!(a.send(key(n), n.to_string())?, ids[n as usize - 1]);
+        assert!(a.send(key(n), "different".into()).is_err());
+    }
+    assert_eq!(a.tail(), before);
+    assert_eq!(a.debt()?, 1280);
     Ok(())
 }

@@ -3,8 +3,7 @@
 use super::*;
 use std::io::{Seek, SeekFrom};
 
-const FOOTER: u64 = FRAME_OVERHEAD as u64 + 8 + 8 + 32;
-type Header = ([u8; 8], [u8; 8], Id);
+const FOOTER: u64 = FRAME_OVERHEAD as u64;
 
 pub(super) struct Files {
     slots: [File; 2],
@@ -83,41 +82,16 @@ impl Files {
     }
 }
 
-fn aad(anchor: Id) -> Result<Id> {
-    crate::digest(&("kilogram.segmented.tail.1", anchor))
+// All three fields are already known at append/transfer and reconstructed
+// during bounded replay. Authenticate them without duplicating their bytes.
+fn aad(anchor: Id, stats: Stats, chain: Id) -> Result<Id> {
+    crate::digest(&("kilogram.segmented.tail.2", anchor, stats, chain))
 }
 
 fn footer(cipher: &XChaCha20Poly1305, anchor: Id, stats: Stats, chain: Id) -> Result<Vec<u8>> {
-    let data = seal(
-        cipher,
-        &aad(anchor)?,
-        &(
-            stats.commits.to_le_bytes(),
-            stats.sealed_bytes.to_le_bytes(),
-            chain,
-        ),
-    )?;
+    let data = seal(cipher, &aad(anchor, stats, chain)?, &())?;
     ensure!(data.len() as u64 == FOOTER, "journal footer");
     Ok(data)
-}
-
-fn split<'a>(
-    cipher: &XChaCha20Poly1305,
-    anchor: Id,
-    data: &'a [u8],
-    base: Stats,
-) -> Result<(Stats, Id, &'a [u8])> {
-    let (body, tag) = data.split_at(data.len() - FOOTER as usize);
-    let (commits, bytes, chain): Header = decode(&unseal(cipher, &aad(anchor)?, tag)?)?;
-    let stats = Stats {
-        commits: u64::from_le_bytes(commits),
-        sealed_bytes: u64::from_le_bytes(bytes),
-    };
-    ensure!(
-        stats.sealed_bytes.checked_sub(base.sealed_bytes) == Some(body.len() as u64),
-        "missing or mismatched journal suffix"
-    );
-    Ok((stats, chain, body))
 }
 
 fn frame(data: &[u8]) -> Result<(&[u8], &[u8])> {
@@ -156,22 +130,34 @@ impl Store {
         } else {
             let data = files.read(self.generation)?;
             self.opening.hot_read_bytes += data.len() as u64;
-            let (stats, chain, mut body) = split(&self.cipher, self.anchor, &data, self.base)?;
+            let (mut body, tag) = data.split_at(data.len() - FOOTER as usize);
             while !body.is_empty() {
                 let (data, rest) = frame(body)?;
                 self.read(data, history, true)?;
                 body = rest;
             }
-            ensure!(
-                (self.stats, self.chain) == (stats, chain),
-                "mismatched journal suffix"
-            );
+            self.check_tail(tag, data.len())?;
             if access != Access::Browse {
                 files.sync(self.generation)?;
                 files.clear(self.generation ^ 1)?;
             }
         }
         self.logs = Some(files);
+        Ok(())
+    }
+
+    fn check_tail(&self, tag: &[u8], len: usize) -> Result<()> {
+        ensure!(
+            self.tail().sealed_bytes + FOOTER == len as u64,
+            "journal suffix length"
+        );
+        let bytes = unseal(
+            &self.cipher,
+            &aad(self.anchor, self.stats, self.chain)?,
+            tag,
+        )
+        .context("mismatched journal suffix")?;
+        ensure!(bytes.is_empty(), "journal footer");
         Ok(())
     }
 
@@ -201,11 +187,9 @@ impl Store {
     pub(super) fn transfer(&self, cut: Stats, last: Id, anchor: Id) -> Result<()> {
         let files = self.logs.as_ref().context("missing journal")?;
         let data = files.read(self.generation)?;
-        let (stats, chain, body) = split(&self.cipher, self.anchor, &data, self.base)?;
-        ensure!(
-            (stats, chain) == (self.stats, self.chain),
-            "journal changed"
-        );
+        let (body, tag) = data.split_at(data.len() - FOOTER as usize);
+        self.check_tail(tag, data.len())?;
+        let (stats, chain) = (self.stats, self.chain);
         let suffix = body
             .get((cut.sealed_bytes - self.base.sealed_bytes) as usize..)
             .context("cut beyond log")?;

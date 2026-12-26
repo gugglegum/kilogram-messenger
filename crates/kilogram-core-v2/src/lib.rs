@@ -29,6 +29,7 @@ pub type Request = [u8; 16];
 pub const AGE: Duration = Duration::from_secs(300);
 const MAX_ITEMS: usize = 256;
 const MAX_BYTES: usize = 64 * 1024;
+const MAX_READY: usize = 16;
 const MAX_TEXT: usize = 32 * 1024;
 const EVENT: &str = "kilogram.experimental.direct.1.text";
 const STORED: &str = "kilogram.experimental.direct.1.stored";
@@ -129,8 +130,11 @@ struct Incoming {
 
 #[derive(Serialize, Deserialize)]
 struct Outgoing {
-    original: Original,
-    envelope: Envelope,
+    request: Request,
+    text: String,
+    signature: Vec<u8>,
+    kind: u8,
+    bytes: Vec<u8>,
 }
 
 // Only a commit changing the ratchet carries a session. No per-message
@@ -140,7 +144,7 @@ enum Batch {
     Start(Vec<u8>),
     Change {
         incoming: Vec<Incoming>,
-        outgoing: Option<Outgoing>,
+        outgoing: Vec<Outgoing>,
         session: store::SnapshotEdit,
     },
     Acks(Vec<SavedProof>),
@@ -299,20 +303,38 @@ impl History {
     }
 
     fn insert_sent(&mut self, data: Outgoing) -> Result<()> {
-        let row = &data.original.row;
+        // The authenticated predecessor already fixes the next sequence
+        // and link. Replaying a send never signs or encrypts it again.
         let prior = self.prefix().sent;
+        let number = prior.number.checked_add(1).context("outgoing exhausted")?;
+        let row = Row {
+            number,
+            previous: prior.event,
+            request: data.request,
+            text: data.text,
+        };
         ensure!(
-            prior.number.checked_add(1) == Some(row.number)
-                && row.number == data.envelope.number
-                && row.previous == prior.event
-                && !self.requests.contains_key(&row.request),
+            !self.requests.contains_key(&row.request)
+                && !row.text.is_empty()
+                && row.text.len() <= MAX_TEXT,
             "inconsistent outgoing"
         );
+        let envelope = Envelope {
+            number,
+            kind: data.kind,
+            bytes: data.bytes,
+        };
         self.requests.insert(row.request, self.sent.len());
         self.outstanding.insert(row.number);
         self.sent.push(Sent {
-            record: Record::new(data.original, digest(&data.envelope)?)?,
-            delivery: Delivery::Waiting(data.envelope),
+            record: Record::new(
+                Original {
+                    row,
+                    signature: data.signature,
+                },
+                digest(&envelope)?,
+            )?,
+            delivery: Delivery::Waiting(envelope),
         });
         Ok(())
     }
@@ -537,6 +559,12 @@ impl Owner {
                 .context("requires segmented profile")?
                 .counts(),
             journal: self.store.journal_counts.clone(),
+            spool: self
+                .store
+                .archive
+                .as_ref()
+                .context("missing archive")?
+                .outbox_counts(),
             catalog: self
                 .registration
                 .as_ref()
@@ -592,9 +620,6 @@ impl Owner {
         self.store.compact()
     }
 
-    fn rotate(&mut self) -> Result<()> {
-        self.store.rotate(&mut self.history)
-    }
     fn archive(&self) -> Result<archive::View<'_>> {
         self.store.view()
     }
@@ -745,38 +770,73 @@ impl Owner {
     }
 
     pub fn send(&mut self, request: Request, text: String) -> Result<Id> {
+        self.send_ready(vec![(request, text)])?
+            .pop()
+            .context("missing send result")
+    }
+
+    /// Atomically submit 1..=16 distinct ready requests, at most 64 KiB of text.
+    /// No delay to fill the batch. Retry an uncertain result with the same IDs.
+    pub fn send_ready(&mut self, messages: Vec<(Request, String)>) -> Result<Vec<Id>> {
         self.ready()?;
-        if let Some((n, event)) = self.lookup(request)? {
-            ensure!(self.row(true, n)?.0.text == text, "request conflict");
-            return Ok(event);
+        ensure!(
+            (1..=MAX_READY).contains(&messages.len()),
+            "invalid send batch"
+        );
+        let mut results = Vec::with_capacity(messages.len());
+        let mut seen = BTreeSet::new();
+        let mut size = 0;
+        let mut fresh = Vec::new();
+        for (request, text) in messages {
+            ensure!(seen.insert(request), "repeated request in batch");
+            ensure!(!text.is_empty() && text.len() <= MAX_TEXT, "text length");
+            size += text.len();
+            ensure!(size <= MAX_BYTES, "send batch too large");
+            if let Some((n, event)) = self.lookup(request)? {
+                ensure!(self.row(true, n)?.0.text == text, "request conflict");
+                results.push(event);
+            } else {
+                fresh.push((results.len(), request, text));
+                results.push([0; 32]);
+            }
         }
-        ensure!(!text.is_empty() && text.len() <= MAX_TEXT, "text length");
-        let prior = self.history.prefix().sent;
-        let number = prior.number.checked_add(1).context("outgoing exhausted")?;
-        let row = Row {
-            number,
-            request,
-            previous: prior.event,
-            text,
-        };
-        let signer = &self.profile.signer;
-        let signature = signer
-            .sign(&Original::unsigned(self.scope, signer.device_id(), &row)?)
-            .to_vec();
-        let original = Original { row, signature };
+        if fresh.is_empty() {
+            return Ok(results);
+        }
         let mut trial = Session::from_pickle(self.session.pickle());
-        let plaintext = Zeroizing::new(postcard::to_allocvec(&original)?);
-        let (kind, bytes) = trial.encrypt(&*plaintext)?.to_parts();
-        let outgoing = Outgoing {
-            original,
-            envelope: Envelope {
+        let signer = &self.profile.signer;
+        let mut prior = self.history.prefix().sent;
+        let mut outgoing = Vec::with_capacity(fresh.len());
+        for (i, request, text) in fresh {
+            let number = prior.number.checked_add(1).context("outgoing exhausted")?;
+            let row = Row {
                 number,
+                request,
+                previous: prior.event,
+                text,
+            };
+            let signature = signer
+                .sign(&Original::unsigned(self.scope, signer.device_id(), &row)?)
+                .to_vec();
+            let original = Original { row, signature };
+            let plaintext = Zeroizing::new(postcard::to_allocvec(&original)?);
+            let (kind, bytes) = trial.encrypt(&*plaintext)?.to_parts();
+            let event = *blake3::hash(&plaintext).as_bytes();
+            prior = Frontier {
+                number,
+                event: Some(event),
+            };
+            results[i] = event;
+            outgoing.push(Outgoing {
+                request,
+                text: original.row.text,
+                signature: original.signature,
                 kind: kind.try_into()?,
                 bytes,
-            },
-        };
-        self.commit(Some(outgoing), trial)?;
-        Ok(self.history.hot_sent(number)?.record.event)
+            });
+        }
+        self.commit(outgoing, trial)?;
+        Ok(results)
     }
 
     fn delivery(&self, n: u64) -> Result<Delivery> {
@@ -861,13 +921,13 @@ impl Owner {
     pub fn flush(&mut self) -> Result<()> {
         self.ready()?;
         if !self.pending.is_empty() {
-            self.commit(None, Session::from_pickle(self.session.pickle()))?;
+            self.commit(Vec::new(), Session::from_pickle(self.session.pickle()))?;
         }
         Ok(())
     }
 
-    fn commit(&mut self, outgoing: Option<Outgoing>, session: Session) -> Result<()> {
-        self.rotate()?;
+    fn commit(&mut self, outgoing: Vec<Outgoing>, session: Session) -> Result<()> {
+        self.store.rotate(&mut self.history, outgoing.len())?;
         self.invalidate_card()?;
         let snapshot = self
             .store
@@ -892,7 +952,7 @@ impl Owner {
         for data in incoming {
             self.history.insert_received(data)?;
         }
-        if let Some(data) = outgoing {
+        for data in outgoing {
             self.history.insert_sent(data)?;
         }
         self.session = session;
@@ -1059,7 +1119,7 @@ impl Owner {
         if fresh.is_empty() {
             return Ok(());
         }
-        self.rotate()?;
+        self.store.rotate(&mut self.history, 0)?;
         self.invalidate_card()?;
         let batch = self.store.proofs(fresh, self.history.base.sent.number);
         self.store.append(&batch)?;

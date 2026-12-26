@@ -40,12 +40,13 @@ pub struct WriteMeter {
     pub(crate) db: Arc<Counts>,
     pub(crate) archive: Arc<Counts>,
     pub(crate) journal: Arc<Counts>,
+    pub(crate) spool: Arc<Counts>,
     pub(crate) catalog: Option<Arc<Counts>>,
 }
 
 impl WriteMeter {
     /// Retain the meter across shutdown to include destructor writes.
-    pub fn snapshot(&self) -> [Writes; 4] {
+    pub fn snapshot(&self) -> [Writes; 5] {
         [
             self.db.snapshot(),
             self.archive.snapshot(),
@@ -54,6 +55,7 @@ impl WriteMeter {
                 .as_deref()
                 .map(Counts::snapshot)
                 .unwrap_or_default(),
+            self.spool.snapshot(),
         ]
     }
 }

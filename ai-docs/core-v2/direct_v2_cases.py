@@ -67,7 +67,7 @@ class Peer:
         if self.init["engine"] == "Segmented":
             storage = self.call("storage")
             assert storage["archive"]["bytes"] == storage["opening"]["archive_read_bytes"] == 0
-            assert storage["opening"]["replay"]["commits"] <= 256
+            assert storage["opening"]["replay"]["commits"] <= 258
             self.sessions[-1]["storage"] = storage
             prior, current = reply["prior_card"], reply["card"]
             status = self.call("status")
@@ -105,12 +105,15 @@ class Peer:
         if self.init["engine"] == "Segmented":
             directory = Path(str(self.path) + ".chats")
             archive, = directory.glob("*.kga")
-            blocks = sorted(archive.iterdir())
+            blocks = sorted(archive.glob("*.block"))
+            queues = sorted(archive.glob("*.kgw"))
+            assert set(blocks + queues) == set(archive.iterdir())
             journals = sorted(directory.glob("*.kgj[01]"))
             assert len(journals) == 2 and not self.path.with_suffix(".catalog").exists()
             assert all(f.stem == archive.stem for f in journals)
-            files = [self.path, *journals, *blocks]
+            files = [self.path, *journals, *blocks, *queues]
             self.sessions[-1].update(
+                queue_length=sum(f.stat().st_size for f in queues),
                 archive_length=sum(f.stat().st_size for f in blocks),
                 archive_sha256=sha256(b"".join(f.read_bytes() for f in blocks)).hexdigest(),
                 profile_files={str(f.relative_to(self.path.parent)): [f.stat().st_size, sha256(f.read_bytes()).hexdigest()] for f in files},
@@ -296,6 +299,7 @@ def recovery(exe, engine):
             assert a.call("checkpoint") == 2
             collection = a.call("storage")["collection"]
             assert collection["history_appended"] == 0 and collection["envelopes_retired"] == 10
+            assert collection["outbox_reclaimed"] == a.sessions[0]["queue_length"] > 0
             a.sessions[-1]["retired"] = collection
             a.sessions[-1]["compact_written"] = a.call("compact")
         last = a.call("send", dict(request=[11]*16, text="unknown last"))

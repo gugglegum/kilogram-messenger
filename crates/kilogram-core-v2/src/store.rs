@@ -26,7 +26,8 @@ const MAX_FRAME: usize = 512 * 1024;
 // Length, XChaCha20 nonce and authentication tag.
 pub(crate) const FRAME_OVERHEAD: usize = 4 + 24 + 16;
 const CUT_BYTES: u64 = 1024 * 1024;
-const CUT_COMMITS: u64 = 256;
+// One start record, a complete receive window and its proof batch.
+const CUT_COMMITS: u64 = crate::MAX_ITEMS as u64 + 2;
 const TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("kilogram2.batches.1");
 const HEAD: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kilogram2.head.2");
 const TIP: u8 = 0;
@@ -74,6 +75,7 @@ pub struct Opening {
 
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
+    cleanup: crate::archive::Cleanup,
     inline: crate::archive::Inline,
     credit: u64,
     generation: u64,
@@ -234,7 +236,7 @@ impl Store {
         // Even a not-yet-checkpointed journal must not be writable by the
         // replay-all engine. Its writer would omit the authenticated tip.
         let binding = if segmented {
-            crate::digest(&("kilogram.segmented.hot.4", binding, shared))?
+            crate::digest(&("kilogram.segmented.hot.5", binding, shared))?
         } else {
             binding
         };
@@ -330,6 +332,7 @@ impl Store {
             None
         };
         let mut inline = shared.then(std::collections::BTreeMap::new);
+        let mut cleanup = crate::archive::Cleanup::default();
         let mut root = Root::default();
         if !create {
             match &state.medium {
@@ -392,6 +395,7 @@ impl Store {
                             state.generation = cut.generation;
                             state.session = Zeroizing::new(cut.session);
                             history.reset(cut.prefix);
+                            cleanup = cut.cleanup;
                             root = cut.root;
                             inline = cut.inline;
                         }
@@ -433,6 +437,7 @@ impl Store {
         }
         if segmented {
             let mut archive = Archive::open(&sidecar, access, key, binding, root)?;
+            archive.recover_spool(history.base.sent.number, &cleanup, access != Access::Browse)?;
             archive.inline = inline;
             state.opening.archive_read_bytes = archive.reads().bytes;
             state.archive = Some(archive);
@@ -473,13 +478,14 @@ impl Store {
                 ensure!(
                     !self.session.is_empty()
                         && incoming.len() <= crate::MAX_ITEMS
-                        && (!incoming.is_empty() || outgoing.is_some()),
+                        && outgoing.len() <= crate::MAX_READY
+                        && (!incoming.is_empty() || !outgoing.is_empty()),
                     "bad change"
                 );
                 for row in incoming {
                     history.insert_received(row)?;
                 }
-                if let Some(sent) = outgoing {
+                for sent in outgoing {
                     history.insert_sent(sent)?;
                 }
                 self.session = session.apply(&self.session)?;
@@ -755,6 +761,7 @@ impl Store {
             .saturating_add(prepared.stats.bytes_retired)
             .saturating_sub(prepared.stats.metadata_inserted);
         let checkpoint = Checkpoint {
+            cleanup: prepared.cleanup,
             inline: prepared.inline.take(),
             credit,
             generation,
@@ -787,6 +794,7 @@ impl Store {
         }
         let archive = self.archive.as_mut().context("missing archive")?;
         archive.install(prepared.root)?;
+        archive.recover_spool(job.prefix.sent.number, &checkpoint.cleanup, true)?;
         archive.inline = checkpoint.inline;
         self.logs
             .as_ref()
@@ -810,7 +818,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn rotate(&mut self, history: &mut History) -> Result<()> {
+    pub fn rotate(&mut self, history: &mut History, sends: usize) -> Result<()> {
         if self.archive.is_none() {
             return Ok(());
         }
@@ -822,13 +830,20 @@ impl Store {
         {
             self.finish(history)?;
         }
-        if self.due() {
+        if history.sent.len() + sends > crate::MAX_ITEMS {
+            self.finish(history)?;
+        }
+        if self.due() || history.late.len() >= 4096 || history.sent.len() + sends > crate::MAX_ITEMS
+        {
             // A large frame can cross both watermarks in one step. The hard
             // replay bound takes precedence over hiding preparation latency.
             self.checkpoint(history)?;
         }
         if !self.running()
-            && (self.tail().commits >= CUT_COMMITS * 3 / 4
+            // Leave up to one receive window in the durable log. A proof
+            // can settle it in place. Offline sends still force a spill.
+            && ((history.outstanding.is_empty() && self.tail().commits >= 192)
+                || (history.outstanding.is_empty() && history.sent.len()>=192 && sends!=0)
                 || self.tail().sealed_bytes >= CUT_BYTES * 3 / 4)
         {
             self.begin(history)?;

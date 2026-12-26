@@ -4,9 +4,12 @@
 use std::{cell::Cell, collections::BTreeMap, fs::File, path::Path, sync::Arc};
 
 mod blocks;
+mod outbox;
+mod requests;
 use anyhow::{Context, Result, bail, ensure};
 use blocks::Sidecar;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
+pub(crate) use outbox::Cleanup;
 use redb::{ReadTransaction, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
@@ -14,7 +17,7 @@ use zeroize::Zeroizing;
 use crate::store::{Access, FRAME_OVERHEAD, seal, unseal};
 use crate::{Delivery, Envelope, History, Id, Incoming, Receipt, Record, Request, decode};
 
-// Sealed index pages and outstanding envelopes have short lifetimes.
+// Sealed pages and request runs are immutable until replaced.
 // Their keys are the hashes embedded in the authenticated parent.
 const OBJECTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kilogram2.objects.1");
 
@@ -38,6 +41,7 @@ struct Link {
 #[derive(Default, Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct Root {
     page: Option<Id>,
+    requests: Option<Id>,
     first_new: u64,
     end: u64,
     last: Option<Link>,
@@ -50,7 +54,6 @@ pub(crate) struct Root {
 enum Key {
     Sent(u64),
     Received(u64),
-    Request(Request),
     Pending(u64),
     Proof(u64),
 }
@@ -58,8 +61,7 @@ enum Key {
 #[derive(Clone, Serialize, Deserialize)]
 enum Value {
     Block(Link),
-    Pending(Id),
-    Number(u64),
+    Pending(Box<outbox::Segment>),
     // Number is the index key. Event and envelope IDs are already in the
     // immutable row, including its local deletion marker.
     Proof(Vec<u8>),
@@ -82,6 +84,8 @@ pub struct Reads {
 #[derive(Clone)]
 pub(crate) struct Archive {
     file: Arc<Sidecar>,
+    spool: Arc<outbox::Spool>,
+    cache: requests::Cache,
     pub inline: Inline,
     cipher: XChaCha20Poly1305,
     binding: Id,
@@ -99,6 +103,9 @@ pub struct Collection {
     pub history_appended: u64,
     pub history_retired: u64,
     pub metadata_inserted: u64,
+    pub request_runs: u64,
+    pub outbox_written: u64,
+    pub outbox_reclaimed: u64,
     pub inline_bytes: u64,
     pub pages_retired: u64,
     pub envelopes_retired: u64,
@@ -106,10 +113,11 @@ pub struct Collection {
 }
 
 pub(crate) struct Prepared {
+    pub cleanup: Cleanup,
     pub root: Root,
     pub inline: Inline,
     insert: Vec<(Id, Vec<u8>)>,
-    retire: Vec<(Id, bool)>,
+    retire: Vec<Id>,
     pub stats: Collection,
 }
 
@@ -120,7 +128,7 @@ impl Prepared {
         } else {
             None
         };
-        for (hash, envelope) in &self.retire {
+        for hash in &self.retire {
             let removed = match &mut self.inline {
                 Some(index) => index.remove(hash).context("missing inline object")?,
                 None => paged
@@ -136,11 +144,7 @@ impl Prepared {
                 "corrupt retired object"
             );
             self.stats.bytes_retired += removed.len() as u64;
-            if *envelope {
-                self.stats.envelopes_retired += 1;
-            } else {
-                self.stats.pages_retired += 1;
-            }
+            self.stats.pages_retired += 1;
         }
         self.stats.metadata_inserted = self.insert.iter().map(|(_, b)| b.len() as u64).sum();
         if let Some(index) = &mut self.inline {
@@ -169,12 +173,16 @@ impl Prepared {
 }
 
 struct Append {
+    run_bytes: u64,
+    spooled: u64,
+    reclaimed: u64,
+    acked: u64,
     end: u64,
     replace: Option<Link>,
     written: u64,
     last: Option<Link>,
     insert: Vec<(Id, Vec<u8>)>,
-    retire: Vec<(Id, bool)>,
+    retire: Vec<Id>,
 }
 
 pub(crate) struct Deletion {
@@ -240,12 +248,21 @@ impl Archive {
         let key = Zeroizing::new(blake3::derive_key("kilogram.direct.archive.1", key));
         Ok(Self {
             file: Arc::new(file),
+            spool: Arc::new(outbox::Spool::new(path)),
+            cache: requests::Cache::default(),
             inline: None,
             cipher: XChaCha20Poly1305::new((&*key).into()),
             binding,
             root,
             reads: Cell::new(Reads::default()),
         })
+    }
+
+    pub fn outbox_counts(&self) -> Arc<crate::store_io::Counts> {
+        self.spool.counts.clone()
+    }
+    pub fn recover_spool(&self, sent: u64, cleanup: &Cleanup, writable: bool) -> Result<()> {
+        self.spool.recover(sent, cleanup, writable)
     }
 
     pub fn counts(&self) -> Arc<crate::store_io::Counts> {
@@ -282,7 +299,7 @@ impl Archive {
     }
 }
 impl View<'_> {
-    fn object<T: DeserializeOwned>(&self, hash: Id, page: bool) -> Result<T> {
+    fn object<T: DeserializeOwned>(&self, hash: Id) -> Result<T> {
         let table;
         let guard;
         let bytes = if let Some(index) = &self.archive.inline {
@@ -302,11 +319,7 @@ impl View<'_> {
             "wrong archive object"
         );
         let mut reads = self.archive.reads.get();
-        if page {
-            reads.pages += 1;
-        } else {
-            reads.envelopes += 1;
-        }
+        reads.pages += 1;
         reads.bytes += bytes.len() as u64;
         self.archive.reads.set(reads);
         decode(&unseal(&self.archive.cipher, &self.archive.binding, bytes)?)
@@ -325,7 +338,7 @@ impl View<'_> {
             return Ok(None);
         };
         for _ in 0..MAX_DEPTH {
-            match self.object(page, true)? {
+            match self.object(page)? {
                 Page::Leaf(entries) => {
                     let i = entries.partition_point(|(k, _)| *k < key);
                     return Ok(entries.get(i).cloned());
@@ -340,22 +353,6 @@ impl View<'_> {
             }
         }
         bail!("invalid archive depth")
-    }
-
-    pub fn request(&self, id: Request) -> Result<Option<u64>> {
-        match self.lower_bound(Key::Request(id))? {
-            Some((Key::Request(r), Value::Number(n))) if id == r => Ok(Some(n)),
-            Some((k, _)) if k == Key::Request(id) => bail!("invalid request reference"),
-            _ => Ok(None),
-        }
-    }
-
-    pub fn next_pending(&self, first: u64) -> Result<Option<u64>> {
-        Ok(match self.lower_bound(Key::Pending(first))? {
-            Some((Key::Pending(n), Value::Pending(_))) => Some(n),
-            Some((Key::Pending(_), _)) => bail!("invalid pending reference"),
-            _ => None,
-        })
     }
 
     pub fn delivery(&self, n: u64, loaded: Option<&Record>) -> Result<Delivery> {
@@ -379,17 +376,7 @@ impl View<'_> {
                 signature,
             }));
         }
-        let Some((Key::Pending(number), Value::Pending(link))) =
-            self.lower_bound(Key::Pending(n))?
-        else {
-            bail!("missing delivery state");
-        };
-        let envelope: Envelope = self.object(link, false)?;
-        ensure!(
-            number == n && envelope.number == n,
-            "wrong pending envelope"
-        );
-        Ok(Delivery::Waiting(envelope))
+        Ok(Delivery::Waiting(self.waiting(n)?))
     }
 
     fn locate(&self, sent: bool, n: u64) -> Result<(Key, Link, Vec<Archived>)> {
@@ -427,8 +414,8 @@ impl View<'_> {
         ensure!(depth < MAX_DEPTH, "archive index depth");
         let node = match page {
             Some(link) => {
-                let page = self.object(link, true)?;
-                out.retire.push((link, false));
+                let page = self.object(link)?;
+                out.retire.push(link);
                 page
             }
             None => Page::Leaf(Vec::new()),
@@ -451,15 +438,21 @@ impl View<'_> {
                                 "wrong replacement"
                             );
                         }
+                        Some(Value::Pending(segment)) => {
+                            let old = leaf.insert(*key, Value::Pending(segment.clone()));
+                            ensure!(
+                                matches!(old, None | Some(Value::Pending(_))),
+                                "bad outbox reference"
+                            );
+                        }
                         Some(value) => ensure!(
                             leaf.insert(*key, value.clone()).is_none(),
                             "duplicate archive key"
                         ),
                         None => {
-                            let Some(Value::Pending(hash)) = leaf.remove(key) else {
+                            let Some(Value::Pending(_)) = leaf.remove(key) else {
                                 bail!("missing pending entry");
                             };
-                            out.retire.push((hash, true));
                         }
                     }
                 }
@@ -565,7 +558,12 @@ impl View<'_> {
     pub fn prepare(&self, history: &History, mut delete: Option<Deletion>) -> Result<Prepared> {
         let archive = self.archive;
         archive.file.rollback(archive.root.end)?;
+        archive.recover_spool(history.base.sent.number, &Cleanup::default(), true)?;
         let mut out = Append {
+            spooled: 0,
+            reclaimed: 0,
+            acked: 0,
+            run_bytes: 0,
             end: archive.root.end,
             last: archive.root.last,
             replace: None,
@@ -589,22 +587,8 @@ impl View<'_> {
             &mut edits,
             &mut out,
         )?;
-        for sent in &history.sent {
-            let row = &sent.record.original.row;
-            let n = row.number;
-            edits.insert(Key::Request(row.request), Some(Value::Number(n)));
-            let (key, value) = match &sent.delivery {
-                Delivery::Done(ack) => (Key::Proof(n), Value::Proof(ack.signature.clone())),
-                Delivery::Waiting(wire) => {
-                    (Key::Pending(n), Value::Pending(self.stage(&mut out, wire)?))
-                }
-            };
-            edits.insert(key, Some(value));
-        }
-        for (&n, proof) in &history.late {
-            edits.insert(Key::Pending(n), None);
-            edits.insert(Key::Proof(n), Some(Value::Proof(proof.signature.clone())));
-        }
+        let requests = self.requests(history, &mut out)?;
+        let cleanup = self.deliveries(history, &mut edits, &mut out)?;
         if let Some(Deletion {
             sent,
             number,
@@ -637,9 +621,11 @@ impl View<'_> {
         }
         let page = children.pop().context("missing root")?.1;
         Ok(Prepared {
+            cleanup,
             inline: archive.inline.clone(),
             root: Root {
                 page: Some(page),
+                requests,
                 first_new: archive.root.end,
                 end: out.end,
                 last: out.last,
@@ -649,6 +635,10 @@ impl View<'_> {
             retire: out.retire,
             stats: Collection {
                 history_appended: out.written,
+                request_runs: out.run_bytes,
+                envelopes_retired: out.acked,
+                outbox_written: out.spooled,
+                outbox_reclaimed: out.reclaimed,
                 history_retired: out.replace.map_or(0, |r| u64::from(r.size)),
                 ..Collection::default()
             },

@@ -165,6 +165,7 @@ enum Command {
         request: Request,
         text: String,
     },
+    SendReady(Vec<(Request, String)>),
     Lookup(Request),
     Row {
         outgoing: bool,
@@ -204,6 +205,7 @@ enum Command {
 
 fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<Value> {
     Ok(match command {
+        Command::SendReady(messages) => json!(owner.send_ready(messages)?),
         Command::Send { request, text } => json!(owner.send(request, text)?),
         Command::Lookup(request) => json!(owner.lookup(request)?),
         Command::Row { outgoing, number } => json!(owner.row(outgoing, number)?),

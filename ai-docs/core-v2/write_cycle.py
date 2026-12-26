@@ -6,7 +6,7 @@ import json
 
 from contract_cases import CASES, Observation, verify
 
-CATEGORIES = ("database", "archive", "journal", "catalog")
+CATEGORIES = ("database", "archive", "journal", "catalog", "outbox")
 
 
 def audit(path):
@@ -33,12 +33,14 @@ def audit(path):
         assert [item["sender"], item["receiver"]] == [side[0]["pid"] for side in sides]
     samples = raw["writes"]
     assert [s[0] for s in samples] == ["setup"] + ["send", "receive", "ack"] * 40
+    assert len(samples[0][1]) in (4, 5)
+    categories = CATEGORIES[:len(samples[0][1])]
     phases = defaultdict(Counter)
     files = defaultdict(Counter)
 
     def delta(phase, now, prior):
         for role, (side, old) in enumerate(zip(now, prior, strict=True)):
-            for kind, a, b in zip(CATEGORIES, side, old, strict=True):
+            for kind, a, b in zip(categories, side, old, strict=True):
                 for key in ("bytes", "syncs", "calls", "resizes"):
                     diff = a[key] - b[key]
                     assert diff >= 0
@@ -47,7 +49,7 @@ def audit(path):
                         files[phase][kind + "_" + key] += diff
                     phases[phase][key] += diff
 
-    zero = [[dict(bytes=0, syncs=0, calls=0, resizes=0) for _ in CATEGORIES]] * 2
+    zero = [[dict(bytes=0, syncs=0, calls=0, resizes=0) for _ in categories]] * 2
     delta("setup", samples[0][1:], zero)
     for i, (phase, *values) in enumerate(samples[1:]):
         delta(phase if i >= 6 else "warmup", values, samples[i][1:])
