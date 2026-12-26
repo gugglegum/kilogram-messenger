@@ -30,24 +30,62 @@ def stream(n, authors, per_min, size):
     return events, average * 8 / 1e6, average * 86400 / GIB, total * 8 / 1e9
 
 
-def pack(arrivals, due=250, max_items=256, max_bytes=65536):
-    # One stream, arrivals below one page in the example. No disk latency.
-    # A deadline before an arrival is handled even without another packet.
-    pending = 0
-    first = None
+MAX_AGE_MS = 5 * 60 * 1000
+
+
+class Buffer:
+    """One replayable line, with a monotonic first-arrival deadline.
+
+    Sizes here count compact records. Profile/session memory admission is separate.
+    The caller invokes advance at deadline even without new input. A returned
+    batch requests a write. It never means the write has succeeded.
+    """
+
+    def __init__(self, due=MAX_AGE_MS, max_items=256, max_bytes=65536):
+        assert min(due, max_items, max_bytes) > 0
+        self.due, self.max_items, self.max_bytes = due, max_items, max_bytes
+        self.now = self.count = self.size = 0
+        self.deadline = None
+
+    def _take(self, at):
+        batch = [(at, self.count)] if self.count else []
+        self.count = self.size = 0
+        self.deadline = None
+        return batch
+
+    def advance(self, t):
+        assert t >= self.now
+        self.now = t
+        if self.deadline is not None and t >= self.deadline:
+            return self._take(self.deadline)
+        return []
+
+    def flush(self, t):
+        return self.advance(t) + self._take(t)
+
+    def receive(self, t, size=ITEM, urgent=False):
+        assert 0 < size <= self.max_bytes  # larger objects use a dedicated path
+        ready = self.advance(t)
+        if self.size + size > self.max_bytes:
+            ready += self._take(t)
+        if not self.count:
+            self.deadline = t + self.due
+        self.size += size
+        self.count += 1
+        if urgent or self.count == self.max_items or self.size == self.max_bytes:
+            ready += self._take(t)
+        return ready
+
+
+def pack(arrivals, due=MAX_AGE_MS, close=None):
+    line = Buffer(due)
     batches = []
     for t, urgent in arrivals:
-        if first is not None and t >= first + due:
-            batches.append((first + due, pending))
-            first, pending = None, 0
-        if not pending:
-            first = t
-        pending += 1
-        if urgent or pending >= max_items or pending * ITEM >= max_bytes:
-            batches.append((t, pending))
-            first, pending = None, 0
-    if pending:
-        batches.append((first + due, pending))
+        batches += line.receive(t, urgent=urgent)
+    if close is not None:
+        batches += line.flush(close)
+    elif line.deadline is not None:
+        batches += line.advance(line.deadline)
     return batches
 
 
@@ -137,11 +175,29 @@ def main():
     assert ten == 1726 and ten + NATIVE_EXAMPLE == 4712
     print("item/index/rest/ten/ten+state", ITEM, INDEX, AT_REST, ten, ten + NATIVE_EXAMPLE)
     print("example blocks if aligned", ceil(ten / 4096), ceil((ten + NATIVE_EXAMPLE) / 4096))
+    due = MAX_AGE_MS
     assert pack([]) == []
-    assert pack([(0, False)]) == [(250, 1)]
-    assert pack([(t, False) for t in range(0, 100, 10)]) == [(250, 10)]
+    assert pack([(0, False)]) == [(due, 1)]
+    assert pack([(t, False) for t in range(0, 100, 10)]) == [(due, 10)]
     assert pack([(0, False), (50, True)]) == [(50, 2)]
-    assert pack([(0, False), (249, False), (251, False)]) == [(250, 2), (501, 1)]
+    assert pack([(0, False), (due - 1, False), (due, False)]) == [(due, 2), (2 * due, 1)]
+    line = Buffer(max_bytes=500)
+    assert not line.receive(1, 340)
+    assert line.receive(2, 200) == [(2, 1)] and line.deadline == 2 + due
+    assert line.receive(3, 300) == [(3, 2)] and line.deadline is None
+    assert not line.flush(4)
+    arrivals = [(t, False) for t in range(0, due, 256)]
+    old = pack(arrivals, due=250, close=due)
+    new = pack(arrivals, close=due)
+    assert len(arrivals) == len(old) == 1172
+    assert [n for _, n in new] == [256] * 4 + [148]
+    assert new[-1][0] == due and sum(n for _, n in new) == len(arrivals)
+    print("256ms arrivals / old / new incl. close", len(arrivals), len(old), len(new))
+    for rate in (2, 5):
+        arrivals = [(t, False) for t in range(0, due, 60000 // rate)]
+        assert pack(arrivals) == [(due, rate * 5)]
+        print("whole chat per minute / batch / MiB per full reader-day",
+              rate, len(arrivals), rate * 1440 * 512 / 1024**2)
     print("N events/s down-Mbit/s down-GiB/day aggregate-Gbit/s")
     for n in (1000, 10000, 100000, 300000):
         print(n, *(round(x, 4) for x in stream(n, n, 2, 512)))
