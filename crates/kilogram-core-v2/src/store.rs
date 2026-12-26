@@ -1,5 +1,6 @@
-//! Segmented uses a bounded redb log plus a lazy immutable archive.
+//! Segmented uses a bounded journal plus a lazy immutable archive.
 //! Journal and Redb retain the original replay-all layout as controls.
+mod tail;
 use crate::{
     Batch, History, Id, Prefix,
     archive::{Archive, Collection, Prepared, Root, View},
@@ -28,6 +29,7 @@ const TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("kilogram2.batch
 const HEAD: TableDefinition<u8, &[u8]> = TableDefinition::new("kilogram2.head.1");
 const TIP: u8 = 0;
 const SNAPSHOT: u8 = 1;
+const SERVICED: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum Engine {
@@ -65,12 +67,47 @@ pub struct Opening {
 
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
+    credit: u64,
     generation: u64,
     prefix: Prefix,
     root: Root,
     chain: Id,
     stats: Stats,
     session: Vec<u8>,
+}
+
+// The session library owns the pickle format. Keep it opaque and save
+// just one exact splice relative to the preceding authenticated state.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SnapshotEdit {
+    prefix: usize,
+    suffix: usize,
+    change: Vec<u8>,
+}
+
+impl SnapshotEdit {
+    fn apply(&self, base: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        ensure!(
+            self.prefix
+                .checked_add(self.suffix)
+                .is_some_and(|n| n <= base.len()),
+            "bad snapshot edit"
+        );
+        let mut next = Zeroizing::new(base[..self.prefix].to_vec());
+        next.extend_from_slice(&self.change);
+        next.extend_from_slice(&base[base.len() - self.suffix..]);
+        ensure!(
+            !next.is_empty() && next.len() <= MAX_FRAME,
+            "invalid session"
+        );
+        Ok(next)
+    }
+}
+
+impl Drop for SnapshotEdit {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.change);
+    }
 }
 
 struct Packing {
@@ -83,10 +120,14 @@ struct Packing {
 }
 
 pub(crate) struct Store {
-    counts: Arc<store_io::Counts>,
+    pub(crate) counts: Arc<store_io::Counts>,
+    pub(crate) journal_counts: Arc<store_io::Counts>,
+    logs: Option<tail::Files>,
     anchor: Id,
     packing: Option<Packing>,
     pub collection: Collection,
+    pub credit: u64,
+    path: std::path::PathBuf,
     #[cfg(test)]
     pub(crate) hold: Option<std::sync::mpsc::Receiver<()>>,
     medium: Medium,
@@ -176,7 +217,7 @@ impl Store {
         // Even a not-yet-checkpointed journal must not be writable by the
         // replay-all engine. Its writer would omit the authenticated tip.
         let binding = if segmented {
-            crate::digest(&("kilogram.segmented.hot.2", binding))?
+            crate::digest(&("kilogram.segmented.hot.3", binding))?
         } else {
             binding
         };
@@ -209,9 +250,13 @@ impl Store {
             medium,
             packing: None,
             collection: Collection::default(),
+            credit: 0,
+            path: path.to_owned(),
             #[cfg(test)]
             hold: None,
             counts,
+            journal_counts: Arc::default(),
+            logs: None,
             anchor: binding,
             chain: binding,
             snapshot_aad: crate::digest(&("kilogram.segmented.snapshot.1", binding))?,
@@ -268,6 +313,18 @@ impl Store {
                                 "invalid checkpoint"
                             );
                             state.anchor = *blake3::hash(record.value()).as_bytes();
+                            state.credit = if let Some(tag) = head.get(SERVICED)? {
+                                let aad =
+                                    crate::digest(&("kilogram.segmented.service.1", state.anchor))?;
+                                ensure!(
+                                    decode::<u64>(&unseal(&state.cipher, &aad, tag.value())?)?
+                                        == cut.generation,
+                                    "invalid service record"
+                                );
+                                0
+                            } else {
+                                cut.credit
+                            };
                             state.chain = cut.chain;
                             state.base = cut.stats;
                             state.stats = cut.stats;
@@ -285,21 +342,27 @@ impl Store {
                     } else {
                         None
                     };
-                    let table = tx.open_table(TABLE)?;
-                    for pair in table.iter()? {
-                        let (key, value) = pair?;
-                        ensure!(key.value() == state.stats.commits, "batch sequence");
-                        state.read(value.value(), history, segmented)?;
-                    }
                     if let Some(expected) = tip {
                         ensure!(
                             expected == (state.stats, state.chain, state.anchor),
-                            "missing or mismatched journal suffix"
+                            "missing or mismatched checkpoint"
                         );
+                    } else {
+                        let table = tx.open_table(TABLE)?;
+                        for pair in table.iter()? {
+                            let (key, value) = pair?;
+                            ensure!(key.value() == state.stats.commits, "batch sequence");
+                            state.read(value.value(), history, false)?;
+                        }
                     }
                     state.opening.hot_read_bytes = state.counts.read.load(Ordering::Relaxed);
                 }
             }
+        }
+        if segmented {
+            state.open_tail(path, access, history)?;
+        }
+        if !create {
             ensure!(!state.session.is_empty(), "missing profile");
             state.opening.replay = state.tail();
         }
@@ -336,7 +399,6 @@ impl Store {
             } => {
                 ensure!(
                     !self.session.is_empty()
-                        && !session.is_empty()
                         && incoming.len() <= crate::MAX_ITEMS
                         && (!incoming.is_empty() || outgoing.is_some()),
                     "bad change"
@@ -347,7 +409,7 @@ impl Store {
                 if let Some(sent) = outgoing {
                     history.insert_sent(sent)?;
                 }
-                self.session = Zeroizing::new(session);
+                self.session = session.apply(&self.session)?;
             }
             Batch::Ack(ack) => history.finish(ack)?,
         }
@@ -371,6 +433,30 @@ impl Store {
             },
             *blake3::hash(data).as_bytes(),
         ))
+    }
+
+    pub fn snapshot_edit(&self, next: &[u8]) -> Result<SnapshotEdit> {
+        ensure!(
+            !next.is_empty() && next.len() <= MAX_FRAME,
+            "invalid session"
+        );
+        let old = if self.logs.is_some() {
+            self.session.as_slice()
+        } else {
+            &[]
+        };
+        let prefix = old.iter().zip(next).take_while(|(a, b)| a == b).count();
+        let suffix = old[prefix..]
+            .iter()
+            .rev()
+            .zip(next[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        Ok(SnapshotEdit {
+            prefix,
+            suffix,
+            change: next[prefix..next.len() - suffix].to_vec(),
+        })
     }
 
     pub fn append(&mut self, batch: &Batch) -> Result<()> {
@@ -400,6 +486,7 @@ impl Store {
                 }
                 file.sync_all()?;
             }
+            Medium::Table(_) if self.logs.is_some() => self.journal_append(&frame, next)?,
             Medium::Table(db) => {
                 let mut tx = db.begin_write()?;
                 tx.set_durability(Durability::Immediate)?;
@@ -412,10 +499,7 @@ impl Store {
                         "existing commit"
                     );
                 }
-                if self.archive.is_some() {
-                    let tag = seal(&self.cipher, &self.tip_aad, &(next.0, next.1, self.anchor))?;
-                    tx.open_table(HEAD)?.insert(TIP, tag.as_slice())?;
-                }
+
                 tx.commit()?;
             }
         }
@@ -430,8 +514,10 @@ impl Store {
         {
             job.late.insert(ack.number, ack.clone());
         }
-        if let Batch::Start(session) | Batch::Change { session, .. } = batch {
-            self.session = Zeroizing::new(session.clone());
+        match batch {
+            Batch::Start(session) => self.session = Zeroizing::new(session.clone()),
+            Batch::Change { session, .. } => self.session = session.apply(&self.session)?,
+            Batch::Ack(_) => {}
         }
         self.uncertain = false;
         Ok(())
@@ -485,10 +571,21 @@ impl Store {
     }
 
     pub fn begin(&mut self, history: &History) -> Result<bool> {
+        self.begin_edit(history, None)
+    }
+
+    pub fn begin_edit(
+        &mut self,
+        history: &History,
+        delete: Option<crate::archive::Deletion>,
+    ) -> Result<bool> {
         ensure!(!self.uncertain, "reopen required");
         let archive = self.archive.as_ref().context("segmented layout required")?;
         if self.running()
-            || (history.sent.is_empty() && history.received.is_empty() && history.late.is_empty())
+            || (delete.is_none()
+                && history.sent.is_empty()
+                && history.received.is_empty()
+                && history.late.is_empty())
         {
             return Ok(false);
         }
@@ -509,7 +606,7 @@ impl Store {
                 if let Some(rx) = hold {
                     rx.recv()?;
                 }
-                archive.view(tx).prepare(&snapshot)
+                archive.view(tx).prepare(&snapshot, delete)
             })?;
         self.packing = Some(Packing {
             worker,
@@ -540,7 +637,17 @@ impl Store {
             .generation
             .checked_add(1)
             .context("checkpoint counter exhausted")?;
+        let mut tx = db.begin_write()?;
+        tx.set_durability(Durability::Immediate)?;
+        prepared.apply(&tx)?;
+        // New objects can reuse old space. Count only the net loss of
+        // live object bytes, never cumulative churn of the same pages.
+        let credit = self
+            .credit
+            .saturating_add(prepared.stats.bytes_retired)
+            .saturating_sub(prepared.stats.metadata_inserted);
         let checkpoint = Checkpoint {
+            credit,
             generation,
             prefix: job.prefix,
             root: prepared.root,
@@ -550,21 +657,13 @@ impl Store {
         };
         let data = seal(&self.cipher, &self.snapshot_aad, &checkpoint)?;
         let anchor = *blake3::hash(&data).as_bytes();
-        let tip = seal(
-            &self.cipher,
-            &self.tip_aad,
-            &(self.stats, self.chain, anchor),
-        )?;
+        let tip = seal(&self.cipher, &self.tip_aad, &(job.stats, job.chain, anchor))?;
         self.uncertain = true;
-        let mut tx = db.begin_write()?;
-        tx.set_durability(Durability::Immediate)?;
-        // Newer batches are still chained to the last frozen frame. Keep
-        // their exact bytes and anchor the new checkpoint separately.
-        tx.open_table(TABLE)?
-            .retain(|n, _| n >= job.stats.commits)?;
-        prepared.apply(&tx)?;
+        self.transfer(job.stats, job.chain, anchor)?;
+
         {
             let mut head = tx.open_table(HEAD)?;
+            head.remove(SERVICED)?;
             head.insert(SNAPSHOT, data.as_slice())?;
             head.insert(TIP, tip.as_slice())?;
         }
@@ -580,7 +679,12 @@ impl Store {
         self.archive
             .as_mut()
             .context("missing archive")?
-            .install(prepared.root);
+            .install(prepared.root)?;
+        self.logs
+            .as_ref()
+            .context("missing journal")?
+            .clear(self.generation)?;
+        self.credit = credit;
         self.collection = prepared.stats;
         self.base = job.stats;
         self.generation = generation;
@@ -624,6 +728,10 @@ impl Store {
         Ok(())
     }
 
+    pub fn metadata_len(&self) -> Result<u64> {
+        Ok(self.path.metadata()?.len())
+    }
+
     pub fn compact(&mut self) -> Result<u64> {
         ensure!(
             !self.uncertain && !self.running() && self.archive.is_some(),
@@ -635,6 +743,16 @@ impl Store {
         // Explicit idle maintenance only. Never opens or copies the sidecar.
         let before = self.counts.written.load(Ordering::Relaxed);
         self.uncertain = true;
+        if self.credit > 0 {
+            // Reserve this generation's single attempt. A crash during
+            // compaction may defer savings but must never trigger a loop.
+            let aad = crate::digest(&("kilogram.segmented.service.1", self.anchor))?;
+            let tag = seal(&self.cipher, &aad, &self.generation)?;
+            let tx = db.begin_write()?;
+            tx.open_table(HEAD)?.insert(SERVICED, tag.as_slice())?;
+            tx.commit()?;
+            self.credit = 0;
+        }
         db.compact()?;
         self.uncertain = false;
         Ok(self.counts.written.load(Ordering::Relaxed) - before)

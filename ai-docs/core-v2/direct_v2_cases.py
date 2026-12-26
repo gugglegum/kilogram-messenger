@@ -89,6 +89,8 @@ class Peer:
         else:
             end = self.call("close")
             assert end["number"] == state["frontier"]["number"] + state["pending"]
+            if self.init["engine"] == "Segmented":
+                self.sessions[-1]["close_writes"] = end["writes"]
         code = self.proc.wait(timeout=10)
         assert code == (73 if crash else 0)
         self.guard.cancel()
@@ -101,8 +103,14 @@ class Peer:
                                  file_sha256=sha256(self.path.read_bytes()).hexdigest())
         if self.init["engine"] == "Segmented":
             archive = Path(str(self.path) + ".kga")
-            self.sessions[-1].update(archive_length=archive.stat().st_size,
-                                     archive_sha256=sha256(archive.read_bytes()).hexdigest())
+            blocks = sorted(archive.iterdir())
+            journals = [Path(str(self.path) + suffix) for suffix in (".kgj0", ".kgj1")]
+            files = [self.path, self.path.with_suffix(".catalog"), *journals, *blocks]
+            self.sessions[-1].update(
+                archive_length=sum(f.stat().st_size for f in blocks),
+                archive_sha256=sha256(b"".join(f.read_bytes() for f in blocks)).hexdigest(),
+                profile_files={f.name: [f.stat().st_size, sha256(f.read_bytes()).hexdigest()] for f in files},
+            )
 
     def restart(self, crash=False):
         self.stop(crash)
@@ -162,13 +170,21 @@ def transport(source, target, kind, number=None):
 
 def exact(exe, engine, case):
     rows, trace = [], []
+    checkpoints = []
+
+    def sample(stage):
+        if engine == "Segmented" and case == "one_way":
+            checkpoints.append([stage, *[p.call("writes") for p in peers]])
+
     with pair(exe, engine) as peers:
+        sample("setup")
         for command in CASES[case]:
             a, b = peers[command.role], peers[1-command.role]
             req = list(bytes.fromhex(command.request))
             event = a.call("send", dict(request=req, text=command.body))
             n, sent = a.call("lookup", req)
             assert event == sent and a.call("status")["debt"] == 1
+            sample("send")
             wire = a.call("envelope", n)
             assert transport(a, b, "original", n) == sent
             assert b.call("proof", n) is None
@@ -179,9 +195,11 @@ def exact(exe, engine, case):
             assert outgoing == sent and orig["number"] == n
             proof = b.call("proof", n)
             assert proof["number"] == n
+            sample("receive")
             assert transport(b, a, "receipt", n) == 0
             committed = a.call("committed", n)
             assert proof == committed and a.call("envelope", n) is None
+            sample("ack")
             debt = a.call("status")["debt"]
             rows.append(dict(role=command.role, ordinal=copy["number"],
                              request=bytes(orig["request"]).hex(), sent=bytes(sent).hex(),
@@ -194,6 +212,7 @@ def exact(exe, engine, case):
         for peer in peers:
             if engine == "Segmented":
                 assert peer.call("checkpoint") == 1
+                peer.sessions[-1]["cut_writes"] = peer.call("writes")
             peer.restart()
             assert peer.call("status")["debt"] == 0
             if engine == "Segmented":
@@ -217,7 +236,7 @@ def exact(exe, engine, case):
                 if cmd.role == role
             ]
             sender.sessions[-1]["page_events"] = [ev for _, ev in sent]
-    return dict(rows=rows, cursor=cursor), dict(trace=trace, sessions=[p.sessions for p in peers])
+    return dict(rows=rows, cursor=cursor), dict(trace=trace, writes=checkpoints, sessions=[p.sessions for p in peers])
 
 
 def recovery(exe, engine):
@@ -305,10 +324,19 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("exe", type=Path)
     cli.add_argument("output", type=Path)
+    cli.add_argument("--writes-only", action="store_true")
     args = cli.parse_args()
     args.output.mkdir(exist_ok=False)
     exe = args.exe.resolve(strict=True)
     checksum = sha256(exe.read_bytes()).hexdigest()
+    if args.writes_only:
+        observations, raw = exact(exe, "Segmented", "one_way")
+        write(args.output / "Segmented-one_way.json", raw)
+        write(args.output / "Segmented.json", {"one_way": observations})
+        assert sha256(exe.read_bytes()).hexdigest() == checksum
+        write(args.output / "image.json", dict(sha256=checksum))
+        print("Segmented 40 durable deliveries and reopen passed")
+        return
     for engine in ("Journal", "Redb", "Segmented"):
         receipts = {}
         for case in CASES:

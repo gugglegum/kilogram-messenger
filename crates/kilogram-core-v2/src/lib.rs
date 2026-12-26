@@ -16,10 +16,13 @@ use zeroize::Zeroizing;
 mod archive;
 mod catalog;
 pub use catalog::{Card, Cards, Catalog};
+mod maintenance;
 mod store;
 mod store_io;
 pub use archive::{Collection, Reads};
+pub use maintenance::{Maintenance, QUIET};
 pub use store::{Engine, Opening, Stats};
+pub use store_io::{WriteMeter, Writes};
 
 pub type Id = [u8; 32];
 pub type Request = [u8; 16];
@@ -138,7 +141,7 @@ enum Batch {
     Change {
         incoming: Vec<Incoming>,
         outgoing: Option<Outgoing>,
-        session: Vec<u8>,
+        session: store::SnapshotEdit,
     },
     Ack(Receipt),
 }
@@ -480,6 +483,25 @@ impl Owner {
         Ok(self.history.prefix().outstanding)
     }
 
+    /// Segmented profile only. The optional fourth counter covers all writers
+    /// of the attached catalog, not just this dialog.
+    pub fn write_meter(&self) -> Result<WriteMeter> {
+        Ok(WriteMeter {
+            db: self.store.counts.clone(),
+            archive: self
+                .store
+                .archive
+                .as_ref()
+                .context("requires segmented profile")?
+                .counts(),
+            journal: self.store.journal_counts.clone(),
+            catalog: self
+                .registration
+                .as_ref()
+                .map(catalog::Registration::counts),
+        })
+    }
+
     pub fn opening(&self) -> Opening {
         self.store.opening
     }
@@ -576,7 +598,31 @@ impl Owner {
 
     pub fn row(&self, outgoing: bool, number: u64) -> Result<(Row, Id)> {
         let r = self.record(outgoing, number)?;
+        ensure!(!r.original.row.text.is_empty(), "locally deleted");
         Ok((r.original.row, r.event))
+    }
+
+    /// Remove one local body. An outstanding delivery remains an outstanding
+    /// delivery, and duplicate wire messages cannot recreate the body.
+    pub fn delete_local(&mut self, outgoing: bool, number: u64, event: Id) -> Result<bool> {
+        self.ready()?;
+        ensure!(self.store.archive.is_some(), "segmented layout required");
+        let row = self.record(outgoing, number)?;
+        ensure!(row.event == event, "wrong deletion target");
+        if row.original.row.text.is_empty() {
+            return Ok(false);
+        }
+        self.finish_checkpoint()?;
+        let edit = archive::Deletion {
+            sent: outgoing,
+            number,
+            event,
+        };
+        ensure!(
+            self.store.begin_edit(&self.history, Some(edit))?,
+            "archive busy"
+        );
+        self.finish_checkpoint()
     }
 
     /// Durable rows in one direction, in ascending order. Pass None for
@@ -617,10 +663,14 @@ impl Owner {
             } else {
                 if block.is_empty() {
                     block = self.archive()?.block(outgoing, n)?;
-                    block.truncate(block.partition_point(|r| r.original.row.number <= n));
+                    block.truncate(block.partition_point(|r| r.number() <= n));
                 }
                 let item = block.pop().context("missing archived row")?;
-                ensure!(item.original.row.number == n, "discontinuous page");
+                ensure!(item.number() == n, "discontinuous page");
+                let archive::Archived::Live(item) = item else {
+                    n -= 1;
+                    continue;
+                };
                 let event = digest(&item.original)?;
                 (item.original.row, event)
             };
@@ -772,7 +822,9 @@ impl Owner {
     fn commit(&mut self, outgoing: Option<Outgoing>, session: Session) -> Result<()> {
         self.rotate()?;
         self.invalidate_card()?;
-        let snapshot = serde_json::to_vec(&session.pickle())?;
+        let snapshot = self
+            .store
+            .snapshot_edit(&Zeroizing::new(serde_json::to_vec(&session.pickle())?))?;
         let batch = Batch::Change {
             incoming: std::mem::take(&mut self.pending),
             outgoing,

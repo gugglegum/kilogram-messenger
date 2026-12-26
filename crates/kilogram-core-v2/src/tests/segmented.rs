@@ -2,12 +2,23 @@ use super::*;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
-fn sidecar(path: &Path) -> PathBuf {
+fn parts(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".kga");
     PathBuf::from(name)
 }
 
+fn sidecar(path: &Path) -> PathBuf {
+    parts(path).join("0000000000000000.block")
+}
+fn blocks(path: &Path) -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+    let mut blocks = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(parts(path))? {
+        let name = entry?.path();
+        blocks.insert(name.clone(), std::fs::read(name)?);
+    }
+    Ok(blocks)
+}
 fn key(n: u64) -> Request {
     (n as u128).to_be_bytes()
 }
@@ -117,7 +128,8 @@ fn unknown_cut_uses_only_committed_root_and_keeps_old_prefix() -> Result<()> {
         assert!(a.envelope(2).is_err());
         drop(a);
         let staged = std::fs::read(sidecar(&v.path))?;
-        assert!(staged.len() > old.len() && staged.starts_with(&old));
+        assert_eq!(staged, old);
+        assert_eq!(blocks(&v.path)?.len(), 2);
         let mut a = v.open()?;
         assert_eq!(a.generation(), if installed { 2 } else { 1 });
         assert_eq!(a.tail().commits, if installed { 0 } else { 1 });
@@ -250,18 +262,13 @@ fn segmented_store_rejects_mixed_writer_and_lost_tail() -> Result<()> {
     let mut a = v.open()?;
     a.checkpoint()?;
     a.send(key(2), "second".into())?;
-    let number = a.stats().commits - 1;
+    let lost = a.tail().sealed_bytes;
     drop(a);
-    {
-        // Simulate loss of a *complete* authenticated suffix, leaving the
-        // remaining prefix and the storage engine itself internally intact.
-        let db = redb::Database::open(&v.path)?;
-        let table: redb::TableDefinition<u64, &[u8]> =
-            redb::TableDefinition::new("kilogram2.batches.1");
-        let tx = db.begin_write()?;
-        assert!(tx.open_table(table)?.remove(number)?.is_some());
-        tx.commit()?;
-    }
+    // Drop a complete frame but retain the authenticated journal tip.
+    let mut name = v.path.as_os_str().to_owned();
+    name.push(".kgj1");
+    let data = std::fs::read(&name)?;
+    std::fs::write(&name, &data[lost as usize..])?;
     assert!(matches!(v.open(), Err(e) if e.to_string().contains("journal suffix")));
     Ok(())
 }
@@ -324,7 +331,7 @@ fn startup_reads_only_checkpoint_and_fixed_suffix() -> Result<()> {
             }
         }
         let hot = std::fs::metadata(&v.path)?.len();
-        let cold = std::fs::metadata(sidecar(&v.path))?.len();
+        let cold = blocks(&v.path)?.values().map(Vec::len).sum::<usize>();
         drop(a);
         let view = Timeline::open(&v.path, v.profile(), v.scope)?;
         assert_eq!(view.archive_reads().bytes, 0);
@@ -418,7 +425,7 @@ fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
         Ok(db.begin_read()?.open_table(OBJECTS)?.len()?)
     };
     let count_before = objects()?;
-    let payload = std::fs::read(sidecar(&v.path))?;
+    let payload = blocks(&v.path)?;
     let size = || -> Result<u64> { Ok(std::fs::metadata(&v.path)?.len()) };
     let start = size()?;
     let mut a = v.open()?;
@@ -434,9 +441,29 @@ fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
     assert_eq!(change.envelopes_retired, 20);
     assert!(change.pages_retired > 0 && change.bytes_retired >= 20 * 16384);
     assert_eq!(change.history_appended, 0);
-    let pre_compact = size()?;
-    let written = a.compact_metadata()?;
     assert_eq!(a.archive_reads().blocks, reads);
+    let pre_compact = size()?;
+    drop(a);
+    let mut a = v.open()?;
+    assert!(a.maintenance_due());
+    let before = blocks(&v.path)?;
+    let skip = || Err(std::io::Error::other("unexpected probe"));
+    assert_eq!(a.on_idle(Duration::ZERO, false, skip)?, Maintenance::Busy);
+    assert_eq!(a.on_idle(QUIET, true, skip)?, Maintenance::Busy);
+    assert_eq!(
+        a.on_idle(QUIET, false, || Ok(1))?,
+        Maintenance::InsufficientSpace
+    );
+    assert!(a.on_idle(QUIET, false, skip).is_err());
+    let Maintenance::Completed {
+        bytes_written: written,
+    } = a.on_idle(QUIET, false, || fs4::available_space(dir.path()))?
+    else {
+        bail!("maintenance not performed")
+    };
+    assert_eq!(blocks(&v.path)?, before);
+    assert_eq!(a.on_idle(QUIET, false, skip)?, Maintenance::NotWorthwhile);
+    assert_eq!(a.archive_reads().blocks, 0);
     drop(a);
     let count_after = objects()?;
     assert_eq!(count_after, 1);
@@ -444,7 +471,7 @@ fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
     let after = size()?;
     println!(
         "GC history={} before={} before_compact={} after={} written={} objects={}->{} change={}",
-        payload.len(),
+        payload.values().map(Vec::len).sum::<usize>(),
         start,
         pre_compact,
         after,
@@ -454,8 +481,9 @@ fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
         serde_json::to_string(&change)?
     );
     assert!(after < start);
-    assert_eq!(payload, std::fs::read(sidecar(&v.path))?);
+    assert_eq!(payload, blocks(&v.path)?);
     let a = v.open()?;
+    assert!(!a.maintenance_due());
     assert_eq!(a.debt()?, 0);
     for proof in proofs {
         let n = proof.number;
@@ -650,5 +678,157 @@ fn selective_retirement_is_atomic_across_index_branches() -> Result<()> {
         assert_eq!(a.lookup(key(n))?, Some((n, row.1)));
         assert_eq!(row, b.row(false, n)?);
     }
+    Ok(())
+}
+#[test]
+fn local_body_removal_replaces_only_the_affected_block() -> Result<()> {
+    let dir = tempdir()?;
+    let [(va, mut a), (vb, mut b)] = pair(dir.path(), Engine::Segmented)?;
+    let t = Instant::now();
+    for n in 1..=12 {
+        a.send(key(n), format!("{n:04}-{}", "x".repeat(9995)))?;
+        b.receive(t, wire(&a, n)?)?;
+    }
+    let old_wire = wire(&a, 5)?;
+    let event = a.row(true, 5)?.1;
+    b.flush()?;
+    b.checkpoint()?;
+    let before = blocks(&vb.path)?;
+    assert_eq!(before.len(), 4);
+    let bytes = |data: &std::collections::BTreeMap<PathBuf, Vec<u8>>| {
+        data.values().map(Vec::len).sum::<usize>()
+    };
+    let stats = b.write_meter()?;
+    let written = stats.snapshot()[1].bytes;
+    assert!(b.delete_local(false, 5, [0; 32]).is_err());
+    assert_eq!(stats.snapshot()[1].bytes, written);
+    assert!(b.delete_local(false, 5, event)?);
+    let change = b.last_collection();
+    assert_eq!(stats.snapshot()[1].bytes - written, change.history_appended);
+    let after = blocks(&vb.path)?;
+    assert_eq!(after.len(), 4);
+    let unchanged = before
+        .iter()
+        .filter(|(p, body)| after.get(*p) == Some(*body))
+        .count();
+    assert_eq!(unchanged, 3);
+    assert_eq!(
+        (bytes(&before) - bytes(&after)) as u64,
+        change.history_retired - change.history_appended
+    );
+    assert!(bytes(&before) - bytes(&after) >= 10_000);
+    println!(
+        "DELETE before={} after={} unchanged={unchanged} retired={} appended={}",
+        bytes(&before),
+        bytes(&after),
+        change.history_retired,
+        change.history_appended
+    );
+    assert!(!b.delete_local(false, 5, event)?);
+    drop(b);
+    let mut b = vb.open()?;
+    let last = b.frontier()?;
+    assert_eq!(b.receive(t, old_wire.clone())?, event);
+    assert!(b.row(false, 5).is_err());
+    let visible = b.history_before(false, None, 12)?;
+    assert_eq!(
+        visible.iter().map(|r| r.0.number).collect::<Vec<_>>(),
+        (1..=12).filter(|n| *n != 5).collect::<Vec<_>>()
+    );
+    assert_eq!(b.frontier()?, last);
+    // A local delete while delivery is pending must preserve the exact send.
+    assert!(a.delete_local(true, 5, event)?);
+    drop(a);
+    let mut a = va.open()?;
+    assert_eq!(wire(&a, 5)?, old_wire);
+    assert_eq!(a.lookup(key(5))?, Some((5, event)));
+    assert!(a.send(key(5), "again".into()).is_err());
+    let proof = b.receipt(5)?.context("missing proof")?;
+    a.acknowledge(proof.clone())?;
+    assert_eq!(a.committed(5)?, Some(proof));
+    assert_eq!(a.debt()?, 11);
+    assert!(b.delete_local(false, 12, last.event.context("missing last")?)?);
+    let successor = a.send(key(13), "next".into())?;
+    assert_eq!(b.receive(t, wire(&a, 13)?)?, successor);
+    b.flush()?;
+    assert_eq!(b.row(false, 13)?.0.previous, last.event);
+    Ok(())
+}
+
+#[test]
+fn local_body_removal_crash_resolves_from_the_installed_root() -> Result<()> {
+    for installed in [false, true] {
+        let dir = tempdir()?;
+        let [(v, mut a), _] = pair(dir.path(), Engine::Segmented)?;
+        let id = a.send(key(1), "do not resurrect".into())?;
+        a.checkpoint()?;
+        a.store.fault = Some(if installed {
+            Fault::AfterInstall
+        } else {
+            Fault::BeforeInstall
+        });
+        assert!(a.delete_local(true, 1, id).is_err());
+        assert!(a.lookup(key(1)).is_err());
+        drop(a);
+        assert_eq!(blocks(&v.path)?.len(), 2);
+        let view = Timeline::open(&v.path, v.profile(), v.scope)?;
+        assert_eq!(view.history_before(true, None, 5)?.is_empty(), installed);
+        drop(view);
+        assert_eq!(blocks(&v.path)?.len(), 2);
+        let mut a = v.open()?;
+        assert_eq!(blocks(&v.path)?.len(), 1);
+        assert_eq!(a.row(true, 1).is_err(), installed);
+        assert_eq!(a.lookup(key(1))?, Some((1, id)));
+        assert_eq!(a.delete_local(true, 1, id)?, !installed);
+        assert_eq!(blocks(&v.path)?.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn segmented_footer_and_growing_suffix_fail_closed() -> Result<()> {
+    let dir = tempdir()?;
+    let [(v, mut a), (vb, mut b)] = pair(dir.path(), Engine::Segmented)?;
+    let t = Instant::now();
+    a.send(key(1), "first private message".into())?;
+    b.receive(t, wire(&a, 1)?)?;
+    b.store.fault = Some(Fault::BeforeSync);
+    assert!(b.flush().is_err());
+    assert!(b.receipt(1).is_err());
+    drop(b);
+    let b = vb.open()?;
+    a.acknowledge(b.receipt(1)?.context("missing durable proof")?)?;
+    a.checkpoint()?;
+    let id = a.send(key(2), "a private message in the active journal".into())?;
+    drop(a);
+    let mut name = v.path.as_os_str().to_owned();
+    name.push(".kgj1");
+    let file = PathBuf::from(name);
+    let data = std::fs::read(&file)?;
+    let text = b"a private message in the active journal";
+    assert!(!data.windows(text.len()).any(|x| x == text));
+    let mut bad_frame = data.clone();
+    bad_frame[28] ^= 1;
+    let mut bad_tip = data.clone();
+    let last = data.len() - 1;
+    bad_tip[last] ^= 1;
+    for invalid in [&data[..3], &data[..last], &bad_frame[..], &bad_tip[..]] {
+        std::fs::write(&file, invalid)?;
+        assert!(v.open().is_err());
+        assert_eq!(std::fs::read(&file)?, invalid);
+    }
+    std::fs::write(&file, &data)?;
+    let mut a = v.open()?;
+    assert_eq!(a.lookup(key(2))?, Some((2, id)));
+    // A valid concurrent suffix survives transfer with the same event.
+    let (release, hold) = std::sync::mpsc::channel();
+    a.store.hold = Some(hold);
+    assert!(a.begin_checkpoint()?);
+    let next = a.send(key(3), "suffix".into())?;
+    release.send(())?;
+    a.finish_checkpoint()?;
+    drop(a);
+    let a = v.open()?;
+    assert_eq!(a.lookup(key(3))?, Some((3, next)));
     Ok(())
 }

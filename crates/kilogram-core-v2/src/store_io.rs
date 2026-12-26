@@ -22,6 +22,61 @@ struct Meter {
 pub(crate) struct Counts {
     pub read: AtomicU64,
     pub written: AtomicU64,
+    calls: AtomicU64,
+    syncs: AtomicU64,
+    resizes: AtomicU64,
+}
+
+#[derive(Default, Debug, Clone, Copy, serde::Serialize)]
+pub struct Writes {
+    pub bytes: u64,
+    pub calls: u64,
+    pub syncs: u64,
+    pub resizes: u64,
+}
+
+#[derive(Clone)]
+pub struct WriteMeter {
+    pub(crate) db: Arc<Counts>,
+    pub(crate) archive: Arc<Counts>,
+    pub(crate) journal: Arc<Counts>,
+    pub(crate) catalog: Option<Arc<Counts>>,
+}
+
+impl WriteMeter {
+    /// Retain the meter across shutdown to include destructor writes.
+    pub fn snapshot(&self) -> [Writes; 4] {
+        [
+            self.db.snapshot(),
+            self.archive.snapshot(),
+            self.journal.snapshot(),
+            self.catalog
+                .as_deref()
+                .map(Counts::snapshot)
+                .unwrap_or_default(),
+        ]
+    }
+}
+
+impl Counts {
+    pub fn write(&self, n: usize) {
+        self.written.fetch_add(n as u64, Ordering::Relaxed);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn sync(&self) {
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn resize(&self) {
+        self.resizes.fetch_add(1, Ordering::Relaxed);
+    }
+    fn snapshot(&self) -> Writes {
+        Writes {
+            bytes: self.written.load(Ordering::Relaxed),
+            calls: self.calls.load(Ordering::Relaxed),
+            syncs: self.syncs.load(Ordering::Relaxed),
+            resizes: self.resizes.load(Ordering::Relaxed),
+        }
+    }
 }
 
 impl StorageBackend for Meter {
@@ -36,16 +91,18 @@ impl StorageBackend for Meter {
         Ok(())
     }
     fn set_len(&self, len: u64) -> io::Result<()> {
-        self.file.set_len(len)
+        self.file.set_len(len)?;
+        self.counts.resize();
+        Ok(())
     }
     fn sync_data(&self) -> io::Result<()> {
-        self.file.sync_data()
+        self.file.sync_data()?;
+        self.counts.sync();
+        Ok(())
     }
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.file.write(offset, data)?;
-        self.counts
-            .written
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        self.counts.write(data.len());
         Ok(())
     }
     fn close(&self) -> io::Result<()> {

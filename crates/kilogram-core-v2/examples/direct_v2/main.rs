@@ -192,6 +192,7 @@ enum Command {
     Proof(u64),
     Committed(u64),
     Status,
+    Writes,
     Checkpoint,
     Prepare,
     Finish,
@@ -269,6 +270,7 @@ fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<
             "generation": owner.generation(), "opening": owner.opening(),
             "archive": owner.archive_reads(), "tail": owner.tail(), "collection":owner.last_collection(),
         }),
+        Command::Writes => json!(owner.write_meter()?.snapshot()),
         Command::Status => json!({
             "frontier":owner.frontier()?, "debt":owner.debt()?, "pending":owner.pending_count(),
             "stats":owner.stats(),
@@ -302,6 +304,10 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let volume = std::path::absolute(&start.path)?
+        .parent()
+        .context("missing volume")?
+        .to_path_buf();
     let mut owner = attach(start)?;
     let mut current = None;
     if let Some(list) = catalog {
@@ -324,13 +330,29 @@ fn main() -> Result<()> {
             }
         }
     });
+    let mut last_activity = Instant::now();
+    let mut serviced = false;
     loop {
-        let input = match owner.deadline() {
+        let idle = (!serviced && owner.maintenance_due())
+            .then_some(last_activity + kilogram_core_v2::QUIET);
+        let deadline = owner.deadline().into_iter().chain(idle).min();
+        let input = match deadline {
             None => rx.recv().context("reader closed")?,
             Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                 Ok(command) => command,
                 Err(RecvTimeoutError::Timeout) => {
-                    owner.advance(Instant::now())?;
+                    let now = Instant::now();
+                    owner.advance(now)?;
+                    if idle.is_some_and(|at| at <= now) {
+                        serviced = true;
+                        if let Err(error) =
+                            owner.on_idle(now.duration_since(last_activity), false, || {
+                                fs4::available_space(&volume)
+                            })
+                        {
+                            eprintln!("idle maintenance deferred: {error}");
+                        }
+                    }
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => bail!("reader closed"),
@@ -343,10 +365,19 @@ fn main() -> Result<()> {
         };
         let close = matches!(command, Command::Close);
         let value = handle(&mut owner, &mut link, command)?;
-        output(value)?;
         if close {
+            let meter = owner.write_meter().ok();
+            drop(owner);
+            let mut end = value;
+            if let Some(meter) = meter {
+                end["writes"] = json!(meter.snapshot());
+            }
+            output(end)?;
             break;
         }
+        output(value)?;
+        last_activity = Instant::now();
+        serviced = false;
     }
     reader
         .join()

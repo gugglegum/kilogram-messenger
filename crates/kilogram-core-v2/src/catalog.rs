@@ -391,6 +391,9 @@ pub(crate) struct Registration {
 }
 
 impl Registration {
+    pub(crate) fn counts(&self) -> Arc<store_io::Counts> {
+        self.catalog.counts.clone()
+    }
     fn save(&mut self, next: Card) -> Result<()> {
         self.uncertain = true;
         self.card = self.catalog.save(next, false)?;

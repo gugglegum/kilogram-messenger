@@ -1,16 +1,11 @@
 //! Immutable, encrypted blocks and path-copied ordered pages. The authenticated
 //! root and committed byte boundary live together in the hot transaction.
 //! No archive scan, per-generation directory or unbounded in-memory manifest.
-use std::{
-    cell::Cell,
-    collections::BTreeMap,
-    fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{cell::Cell, collections::BTreeMap, fs::File, path::Path, sync::Arc};
 
+mod blocks;
 use anyhow::{Context, Result, bail, ensure};
+use blocks::Sidecar;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use redb::{ReadTransaction, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -38,7 +33,10 @@ struct Link {
 #[derive(Default, Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct Root {
     page: Option<Id>,
-    pub end: u64,
+    first_new: u64,
+    end: u64,
+    last: Option<Link>,
+    retired: Option<Link>,
 }
 
 // A child key is the maximum key in that subtree. Text blocks are indexed
@@ -83,25 +81,6 @@ pub(crate) struct Archive {
     reads: Cell<Reads>,
 }
 
-struct Sidecar {
-    file: File,
-    cursor: Mutex<()>,
-}
-
-impl Sidecar {
-    // Limit cursor sharing to individual reads or buffered appends. In
-    // particular, syncing the worker's writes never holds the cursor.
-    fn at<T>(&self, offset: u64, op: impl FnOnce(&mut &File) -> std::io::Result<T>) -> Result<T> {
-        let _guard = self
-            .cursor
-            .lock()
-            .map_err(|_| anyhow::anyhow!("archive cursor poisoned"))?;
-        let mut f = &self.file;
-        f.seek(SeekFrom::Start(offset))?;
-        Ok(op(&mut f)?)
-    }
-}
-
 pub(crate) struct View<'a> {
     archive: &'a Archive,
     tx: ReadTransaction,
@@ -110,6 +89,7 @@ pub(crate) struct View<'a> {
 #[derive(Default, Debug, Clone, Copy, Serialize)]
 pub struct Collection {
     pub history_appended: u64,
+    pub history_retired: u64,
     pub metadata_inserted: u64,
     pub pages_retired: u64,
     pub envelopes_retired: u64,
@@ -154,20 +134,60 @@ impl Prepared {
 
 struct Append {
     end: u64,
-    buffer: Vec<u8>,
+    replace: Option<Link>,
+    written: u64,
+    last: Option<Link>,
     insert: Vec<(Id, Vec<u8>)>,
     retire: Vec<(Id, bool)>,
 }
 
-impl Append {
-    fn drain(&mut self, file: &Sidecar) -> Result<()> {
-        if !self.buffer.is_empty() {
-            file.at(self.end - self.buffer.len() as u64, |f| {
-                f.write_all(&self.buffer)
-            })?;
-            self.buffer.clear();
+pub(crate) struct Deletion {
+    pub sent: bool,
+    pub number: u64,
+    pub event: Id,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Archived {
+    Live(Incoming),
+    Deleted {
+        number: u64,
+        request: Request,
+        event: Id,
+        wire: Id,
+    },
+}
+
+impl Archived {
+    pub fn number(&self) -> u64 {
+        match self {
+            Self::Live(i) => i.original.row.number,
+            Self::Deleted { number, .. } => *number,
         }
-        Ok(())
+    }
+    fn record(self) -> Result<Record> {
+        match self {
+            Self::Live(i) => Record::new(i.original, i.wire),
+            // Internal identity only. Empty text is never a valid original.
+            Self::Deleted {
+                number,
+                request,
+                event,
+                wire,
+            } => Ok(Record {
+                original: crate::Original {
+                    row: crate::Row {
+                        number,
+                        request,
+                        previous: None,
+                        text: String::new(),
+                    },
+                    signature: vec![],
+                },
+                event,
+                wire,
+            }),
+        }
     }
 }
 
@@ -176,30 +196,14 @@ type Children = Vec<(Key, Id)>;
 
 impl Archive {
     pub fn open(path: &Path, access: Access, key: &Id, binding: Id, root: Root) -> Result<Self> {
-        let mut name = path.as_os_str().to_owned();
-        name.push(".kga");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(access != Access::Browse)
-            .create_new(access == Access::Create)
-            .open(name)?;
-        if access == Access::Browse {
-            file.try_lock_shared()
-        } else {
-            file.try_lock()
-        }
-        .context("archive already open")?;
-        ensure!(file.metadata()?.len() >= root.end, "missing archive suffix");
+        let file = Sidecar::open(path, access, root)?;
         ensure!(
             root.page.is_some() == (root.end != 0),
             "invalid archive boundary"
         );
         let key = Zeroizing::new(blake3::derive_key("kilogram.direct.archive.1", key));
         Ok(Self {
-            file: Arc::new(Sidecar {
-                file,
-                cursor: Mutex::new(()),
-            }),
+            file: Arc::new(file),
             cipher: XChaCha20Poly1305::new((&*key).into()),
             binding,
             root,
@@ -207,56 +211,37 @@ impl Archive {
         })
     }
 
+    pub fn counts(&self) -> Arc<crate::store_io::Counts> {
+        self.file.counts.clone()
+    }
     pub fn reads(&self) -> Reads {
         self.reads.get()
     }
-    pub fn install(&mut self, root: Root) {
+    pub fn install(&mut self, root: Root) -> Result<()> {
+        self.file.publish(root)?;
         self.root = root;
+        Ok(())
     }
 
     pub fn view(&self, tx: ReadTransaction) -> View<'_> {
         View { archive: self, tx }
     }
 
-    fn load_block(&self, link: Link) -> Result<Vec<Incoming>> {
-        let len = link.size as usize;
-        ensure!(
-            (44..=MAX_RECORD).contains(&len)
-                && link
-                    .at
-                    .checked_add(len as u64)
-                    .is_some_and(|end| end <= self.root.end),
-            "invalid archive link"
-        );
-        let mut bytes = vec![0; len];
-        self.file.at(link.at, |f| f.read_exact(&mut bytes))?;
+    fn load_block(&self, link: Link) -> Result<Vec<Archived>> {
+        ensure!(link.at < self.root.end, "invalid archive link");
+        let bytes = self.file.read(link)?;
+        let len = bytes.len();
         let mut reads = self.reads.get();
         reads.bytes += len as u64;
         reads.blocks += 1;
         self.reads.set(reads);
-        ensure!(
-            blake3::hash(&bytes).as_bytes() == &link.hash,
-            "wrong archive block"
-        );
         decode(&unseal(&self.cipher, &self.binding, &bytes)?)
     }
 
     fn put<T: Serialize>(&self, out: &mut Append, data: &T) -> Result<Link> {
         let bytes = seal(&self.cipher, &self.binding, data)?;
         ensure!(bytes.len() <= MAX_RECORD, "archive block too large");
-        let at = out.end;
-        out.end = at
-            .checked_add(bytes.len() as u64)
-            .context("archive overflow")?;
-        out.buffer.extend_from_slice(&bytes);
-        if out.buffer.len() >= MAX_RECORD {
-            out.drain(&self.file)?;
-        }
-        Ok(Link {
-            at,
-            size: bytes.len() as u32,
-            hash: *blake3::hash(&bytes).as_bytes(),
-        })
+        self.file.put(self.root.end, out, &bytes)
     }
 }
 impl View<'_> {
@@ -347,24 +332,27 @@ impl View<'_> {
         Ok(Delivery::Waiting(envelope))
     }
 
-    pub fn block(&self, sent: bool, n: u64) -> Result<Vec<Incoming>> {
+    fn locate(&self, sent: bool, n: u64) -> Result<(Key, Link, Vec<Archived>)> {
         let key = if sent { Key::Sent } else { Key::Received };
         let Some((bound, Value::Block(link))) = self.lower_bound(key(n))? else {
-            bail!("missing history block");
+            bail!("missing history block")
         };
-        let rows: Vec<Incoming> = self.archive.load_block(link)?;
-        let last = rows.last().context("empty block")?.original.row.number;
+        let rows = self.archive.load_block(link)?;
+        let last = rows.last().context("empty block")?.number();
         ensure!(key(last) == bound, "wrong history block");
-        Ok(rows)
+        Ok((bound, link, rows))
+    }
+
+    pub fn block(&self, sent: bool, n: u64) -> Result<Vec<Archived>> {
+        Ok(self.locate(sent, n)?.2)
     }
 
     pub fn record(&self, sent: bool, n: u64) -> Result<Record> {
-        let row = self
-            .block(sent, n)?
+        self.block(sent, n)?
             .into_iter()
-            .find(|row| row.original.row.number == n)
-            .context("missing archived original")?;
-        Record::new(row.original, row.wire)
+            .find(|row| row.number() == n)
+            .context("missing archived original")?
+            .record()
     }
 
     // Distribute a sorted batch over just the changed paths. Unaffected links
@@ -390,6 +378,19 @@ impl View<'_> {
                 let mut leaf: BTreeMap<_, _> = old.into_iter().collect();
                 for (key, value) in edits {
                     match value {
+                        Some(Value::Block(new))
+                            if matches!(leaf.get(key), Some(Value::Block(_)))
+                                && out.replace.is_some() =>
+                        {
+                            let Some(Value::Block(old)) = leaf.insert(*key, Value::Block(*new))
+                            else {
+                                bail!("missing original block")
+                            };
+                            ensure!(
+                                Some(old.hash) == out.replace.map(|r| r.hash),
+                                "wrong replacement"
+                            );
+                        }
                         Some(value) => ensure!(
                             leaf.insert(*key, value.clone()).is_none(),
                             "duplicate archive key"
@@ -453,22 +454,36 @@ impl View<'_> {
         &self,
         sent: bool,
         rows: impl Iterator<Item = &'a Record>,
+        delete: &mut Option<Deletion>,
         edits: &mut Edits,
         out: &mut Append,
     ) -> Result<()> {
-        let mut block: Vec<Incoming> = Vec::new();
+        let mut block: Vec<Archived> = Vec::new();
         let mut size = 0;
-        let mut flush = |block: &mut Vec<Incoming>| -> Result<()> {
-            let n = block.last().context("empty block")?.original.row.number;
+        let mut flush = |block: &mut Vec<Archived>| -> Result<()> {
+            let n = block.last().context("empty block")?.number();
             let key = if sent { Key::Sent(n) } else { Key::Received(n) };
             edits.insert(key, Some(Value::Block(self.archive.put(out, block)?)));
             block.clear();
             Ok(())
         };
         for row in rows {
-            let item = Incoming {
-                original: row.original.clone(),
-                wire: row.wire,
+            let item = if delete.as_ref().is_some_and(|target| {
+                target.sent == sent && target.number == row.original.row.number
+            }) {
+                let target = delete.take().context("missing hot target")?;
+                ensure!(target.event == row.event, "wrong hot target");
+                Archived::Deleted {
+                    number: target.number,
+                    request: row.original.row.request,
+                    event: row.event,
+                    wire: row.wire,
+                }
+            } else {
+                Archived::Live(Incoming {
+                    original: row.original.clone(),
+                    wire: row.wire,
+                })
             };
             let bytes = postcard::to_allocvec(&item)?.len();
             if !block.is_empty() && size + bytes > BLOCK {
@@ -484,15 +499,14 @@ impl View<'_> {
         Ok(())
     }
 
-    pub fn prepare(&self, history: &History) -> Result<Prepared> {
+    pub fn prepare(&self, history: &History, mut delete: Option<Deletion>) -> Result<Prepared> {
         let archive = self.archive;
-        ensure!(
-            archive.file.file.metadata()?.len() >= archive.root.end,
-            "truncated archive"
-        );
+        archive.file.rollback(archive.root.end)?;
         let mut out = Append {
             end: archive.root.end,
-            buffer: Vec::new(),
+            last: archive.root.last,
+            replace: None,
+            written: 0,
             insert: vec![],
             retire: vec![],
         };
@@ -501,10 +515,17 @@ impl View<'_> {
         self.pack(
             true,
             history.sent.iter().map(|s| &s.record),
+            &mut delete,
             &mut edits,
             &mut out,
         )?;
-        self.pack(false, history.received.iter(), &mut edits, &mut out)?;
+        self.pack(
+            false,
+            history.received.iter(),
+            &mut delete,
+            &mut edits,
+            &mut out,
+        )?;
         for sent in &history.sent {
             let row = &sent.record.original.row;
             let n = row.number;
@@ -521,6 +542,30 @@ impl View<'_> {
             edits.insert(Key::Pending(n), None);
             edits.insert(Key::Proof(n), Some(Value::Proof(proof.clone())));
         }
+        if let Some(Deletion {
+            sent,
+            number,
+            event,
+        }) = delete
+        {
+            let (key, old, mut rows) = self.locate(sent, number)?;
+            let target = rows
+                .iter_mut()
+                .find(|r| r.number() == number)
+                .context("missing target")?;
+            let Archived::Live(item) = target else {
+                bail!("already deleted")
+            };
+            ensure!(crate::digest(&item.original)? == event, "wrong target");
+            *target = Archived::Deleted {
+                number,
+                request: item.original.row.request,
+                event,
+                wire: item.wire,
+            };
+            out.replace = Some(old);
+            edits.insert(key, Some(Value::Block(archive.put(&mut out, &rows)?)));
+        }
         ensure!(!edits.is_empty(), "empty cut");
         let sorted: Vec<_> = edits.into_iter().collect();
         let mut children = self.rewrite(archive.root.page, &sorted, &mut out, 0)?;
@@ -528,25 +573,19 @@ impl View<'_> {
             children = self.split(children, Page::Branch, &mut out)?;
         }
         let page = children.pop().context("missing root")?.1;
-        let file = &archive.file.file;
-        out.drain(&archive.file)?;
-        let end = out.end;
-        let excess = file.metadata()?.len() > end;
-        if excess {
-            file.set_len(end)?;
-        }
-        if excess || end > archive.root.end {
-            file.sync_all()?;
-        }
         Ok(Prepared {
             root: Root {
                 page: Some(page),
-                end,
+                first_new: archive.root.end,
+                end: out.end,
+                last: out.last,
+                retired: out.replace,
             },
             insert: out.insert,
             retire: out.retire,
             stats: Collection {
-                history_appended: end - archive.root.end,
+                history_appended: out.written,
+                history_retired: out.replace.map_or(0, |r| u64::from(r.size)),
                 ..Collection::default()
             },
         })
