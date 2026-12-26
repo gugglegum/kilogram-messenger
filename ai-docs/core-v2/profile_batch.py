@@ -20,7 +20,10 @@ def verify(report):
     result = []
     for chats, series in zip([2, 4, 8, 16], report["series"], strict=True):
         assert series["chats"] == chats and series["verified"] and series["exit"] == 0
-        if "fold" in series:
+        native = series.get("fold", {}).get("native", False)
+        if native:
+            assert series["fold"]["syncs"] == 2 and series["fold"]["bytes"] > 0
+        elif "fold" in series:
             assert series["fold"]["syncs"] >= 3 and series["fold"]["bytes"] > 0
         for expected, interval in zip([False, True, True, False], series["runs"], strict=True):
             counts = interval["application"]
@@ -30,11 +33,16 @@ def verify(report):
             for key in ("bytes", "syncs"):
                 assert sum(step[key] for step in steps) == counts[key]
             for step in steps:
-                if "fold" in series:
+                if native:
+                    assert (step["to"] - step["from"] == (step["bytes"] - 44 if expected else 0)) and not step["resizes"]
+                elif "fold" in series:
                     assert step["from"] == step["to"] and not step["resizes"]
                 grown = step["to"] > step["from"]
-                assert step["resizes"] == int(step["to"] != step["from"])
-                assert step["syncs"] == (1 + int(grown) if expected else chats)
+                # Redb explicitly resizes its mapping. The native append extends
+                # the file by writing the body after the preceding 44-byte tag.
+                if not native:
+                    assert step["resizes"] == int(step["to"] != step["from"])
+                assert step["syncs"] == (1 + int(grown and not native) if expected else chats)
             assert counts["bytes"] > 12 * chats * 17
             os = difference(interval["start"], interval["finish"])
             result.append(dict(dialogs=chats, **counts, disk=os["disk_bytes"],

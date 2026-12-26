@@ -17,13 +17,24 @@ def check(row):
     assert files["profile"][0] == meta["verified"]
     for name in ("control", "packed"):
         assert files[name][0] == meta[name]["length"]
-    assert meta["control"]["stored"] == meta["packed"]["stored"]
+    native = meta["control"].get("native", False)
+    if not native:
+        assert meta["control"]["stored"] == meta["packed"]["stored"]
     assert meta["dialogs"] == 16 and len(meta["active"]) == 17
     journals = [v for k, v in files.items() if k.endswith((".kgj0", ".kgj1"))]
     blocks = [v for k, v in files.items() if k.endswith(".block")]
     queues = [v for k, v in files.items() if k.endswith(".kgw")]
     logs = [v for k, v in files.items() if k.endswith((".kgp0", ".kgp1"))]
-    assert len(logs) == 2 and len(journals) == 32 and len(blocks) == len(queues) == 16 and len(files) == 70
+    assert len(journals) == 32 and len(blocks) == len(queues) == 16
+    if native:
+        assert not logs and len(files) == 117
+        indexes = [v for k, v in files.items() if k.endswith((".kgi0", ".kgi1"))]
+        roots = [v for k, v in files.items() if len(Path(k).name) == 64]
+        assert len(indexes) == 32 and len(roots) == 16 and files["profile.lock"][0] == 0
+        live = journals + blocks + queues + indexes + roots + [files["profile.lock"]]
+        assert len(live) + 4 == len(files)
+    else:
+        assert len(logs) == 2 and len(files) == 70
     counts = row["data_clusters"]
     assert counts.keys() == files.keys()
     for k, (_, allocated) in files.items():
@@ -34,6 +45,9 @@ def check(row):
 
     def aggregate(items):
         return [sum(col) for col in zip(*items, strict=True)]
+    if native:
+        return dict(indexes=aggregate(indexes), roots=aggregate(roots), blocks=aggregate(blocks),
+                    closed=aggregate(live + [files["closed"]]), packed=aggregate(live + [files["packed"]]))
     return dict(logs=aggregate(logs), journals=aggregate(journals), blocks=aggregate(blocks), queues=aggregate(queues),
                 closed=aggregate(journals + blocks + queues + logs + [files["closed"]]),
                 control=aggregate(journals + blocks + queues + logs + [files["control"]]),

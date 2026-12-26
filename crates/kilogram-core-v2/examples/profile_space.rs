@@ -27,6 +27,11 @@ fn session() -> Result<Session> {
     Ok(left)
 }
 
+#[cfg(not(feature = "redb-control"))]
+fn inspect(path: &Path, _compact: bool) -> Result<Value> {
+    Ok(json!({"length":path.metadata()?.len(),"native":true}))
+}
+#[cfg(feature = "redb-control")]
 fn inspect(path: &Path, compact: bool) -> Result<Value> {
     let mut db = redb::Database::builder()
         .set_cache_size(4 * 1024 * 1024)
@@ -87,7 +92,16 @@ fn main() -> Result<()> {
     fs::copy(&path, &control)?;
     ensure!(fs::read(&path)? == fs::read(&control)? && fs::read(&path)? == fs::read(&original)?);
     let normal = inspect(&control, false)?;
+    #[cfg(not(feature = "redb-control"))]
+    {
+        let catalog = Catalog::open(&path, device.device_id(), &key)?;
+        let (peer, scope, _, _) = expected.first().context("missing sample")?;
+        catalog
+            .open_dialog(profile(*peer), *scope)?
+            .consolidate_profile()?;
+    }
     let packed = inspect(&path, true)?;
+    #[cfg(feature = "redb-control")]
     ensure!(normal["stored"] == packed["stored"]);
     fs::copy(&path, dir.join("packed"))?;
     let catalog = Catalog::open(&path, device.device_id(), &key)?;
@@ -201,7 +215,7 @@ fn groups(path: &Path, count: usize) -> Result<()> {
     ensure!(after == measure(&chats)?);
     println!(
         "{}",
-        json!({"bytes":after.0-before.0,"syncs":after.1-before.1})
+        json!({"native":!cfg!(feature="redb-control"),"bytes":after.0-before.0,"syncs":after.1-before.1})
     );
     drop((chats, catalog));
     let catalog = Catalog::open(path, device.device_id(), &key)?;

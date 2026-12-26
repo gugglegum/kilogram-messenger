@@ -14,6 +14,10 @@ use vodozemac::olm::{OlmMessage, Session};
 use zeroize::Zeroizing;
 
 mod archive;
+#[cfg(feature = "redb-control")]
+mod catalog;
+#[cfg(not(feature = "redb-control"))]
+#[path = "native_catalog.rs"]
 mod catalog;
 pub use catalog::{Card, Cards, Catalog, Ready};
 type SendPlan = (Vec<Id>, Option<(Vec<Outgoing>, Session)>);
@@ -696,7 +700,14 @@ impl Owner {
     /// written by the database backend, excluding filesystem metadata.
     pub fn compact_metadata(&mut self) -> Result<u64> {
         ensure!(self.pending.is_empty(), "flush pending messages first");
-        self.store.compact()
+        #[cfg(feature = "redb-control")]
+        {
+            self.store.compact()
+        }
+        #[cfg(not(feature = "redb-control"))]
+        {
+            self.store.compact_native(&mut self.history)
+        }
     }
 
     fn archive(&self) -> Result<archive::View<'_>> {

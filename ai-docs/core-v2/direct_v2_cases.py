@@ -78,7 +78,8 @@ class Peer:
                 assert prior["needs_refresh"] or prior == current
             else:
                 assert prior is None
-            expected_repair = len(self.sessions) > 1 and self.sessions[-2]["exit"] == 73
+            self.native = reply.get("native", False)
+            expected_repair = not self.native and len(self.sessions) > 1 and self.sessions[-2]["exit"] == 73
             assert reply["catalog_repair"] == expected_repair
             self.sessions[-1].update(prior_card=prior, card=current, repaired=expected_repair)
         return reply["scope"]
@@ -112,8 +113,16 @@ class Peer:
             assert len(journals) == 2 and not self.path.with_suffix(".catalog").exists()
             assert all(f.stem == archive.stem for f in journals)
             logs = sorted(directory.glob("active.kgp[01]"))
-            assert len(logs) == 2
-            files = [self.path, *journals, *blocks, *queues, *logs]
+            files = [self.path, *journals, *blocks, *queues]
+            if self.native:
+                assert not logs
+                files.append(Path(str(self.path) + ".lock"))
+                base = directory / archive.stem
+                logs = [base, base.with_suffix(".kgi0"), base.with_suffix(".kgi1")]
+                self.sessions[-1]["native"] = True
+            else:
+                assert len(logs) == 2
+            files.extend(logs)
             assert set(directory.iterdir()) == set([archive, *journals, *logs])
             self.sessions[-1].update(
                 queue_length=sum(f.stat().st_size for f in queues),
@@ -336,6 +345,7 @@ def main():
     cli.add_argument("exe", type=Path)
     cli.add_argument("output", type=Path)
     cli.add_argument("--writes-only", action="store_true")
+    cli.add_argument("--redb-control", action="store_true")
     args = cli.parse_args()
     args.output.mkdir(exist_ok=False)
     exe = args.exe.resolve(strict=True)
@@ -348,7 +358,7 @@ def main():
         write(args.output / "image.json", dict(sha256=checksum))
         print("Segmented 40 durable deliveries and reopen passed")
         return
-    for engine in ("Journal", "Redb", "Segmented"):
+    for engine in (("Journal", "Redb", "Segmented") if args.redb_control else ("Journal", "Segmented")):
         receipts = {}
         for case in CASES:
             receipts[case], raw = exact(exe, engine, case)

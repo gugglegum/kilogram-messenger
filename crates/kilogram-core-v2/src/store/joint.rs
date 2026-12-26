@@ -5,15 +5,15 @@ use super::*;
 use std::collections::VecDeque;
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(super) struct Joint {
+pub(crate) struct Joint {
     pub(super) slots: Vec<u16>,
     pub(super) bytes: u64,
     hash: Id,
 }
-pub(super) type Pieces = VecDeque<(u16, Vec<u8>)>;
+pub(crate) type Pieces = VecDeque<(u16, Vec<u8>)>;
 
 impl Joint {
-    pub(super) fn push(&mut self, pos: u16, data: &[u8]) -> Result<()> {
+    pub(crate) fn push(&mut self, pos: u16, data: &[u8]) -> Result<()> {
         ensure!(
             u64::from(pos) < CUT_COMMITS && self.slots.last().is_none_or(|last| *last < pos),
             "bad shared position"
@@ -35,10 +35,12 @@ pub(crate) struct Staged {
 }
 
 impl Store {
+    #[cfg(feature = "redb-control")]
     fn piece_key(&self, n: u16) -> [u8; 35] {
         append::piece_key(self.namespace, n)
     }
 
+    #[cfg(feature = "redb-control")]
     pub(super) fn pieces(&self) -> Result<Pieces> {
         let mut frames = Pieces::new();
         if self.joint.slots.is_empty() {
@@ -62,6 +64,7 @@ impl Store {
         Ok(frames)
     }
 
+    #[cfg(feature = "redb-control")]
     pub(crate) fn stage_joint(&self, batch: &Batch) -> Result<(Staged, append::Part)> {
         ensure!(
             self.shared && !self.uncertain && !self.due(),
@@ -106,6 +109,35 @@ impl Store {
         ))
     }
 
+    #[cfg(not(feature = "redb-control"))]
+    pub(crate) fn stage_joint(&self, batch: &Batch) -> Result<(Staged, crate::catalog::Part)> {
+        ensure!(
+            self.shared && !self.uncertain && !self.due(),
+            "shared append unavailable"
+        );
+        let Batch::Change { session, .. } = batch else {
+            anyhow::bail!("expected change")
+        };
+        let frame = seal(&self.cipher, &self.chain, batch)?;
+        let next = self.next(&frame)?;
+        let pos = u16::try_from(self.tail().commits)?;
+        let mut joint = self.joint.clone();
+        joint.push(pos, &frame)?;
+        Ok((
+            Staged {
+                joint,
+                next,
+                session: session.apply(&self.session)?,
+            },
+            crate::catalog::Part {
+                scope: self.namespace,
+                generation: self.generation,
+                anchor: self.anchor,
+                pos,
+                frame,
+            },
+        ))
+    }
     pub(crate) fn install_joint(&mut self, staged: Staged) {
         (self.stats, self.chain) = staged.next;
         self.joint = staged.joint;
@@ -113,7 +145,7 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "redb-control"))]
 mod tests {
     use super::*;
     use crate::{Catalog, DeviceIdentity, Profile, Ready};

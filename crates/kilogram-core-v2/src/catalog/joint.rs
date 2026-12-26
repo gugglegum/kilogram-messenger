@@ -88,6 +88,9 @@ impl Catalog {
         {
             anyhow::bail!("before joint commit")
         }
+        #[cfg(not(feature = "redb-control"))]
+        self.0.commit(parts, dirty)?;
+        #[cfg(feature = "redb-control")]
         {
             let mut log = self.0.log.lock()?;
             let group = crate::store::append::Record::Group(parts);

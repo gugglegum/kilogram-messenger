@@ -124,22 +124,27 @@ impl Store {
         history: &mut History,
     ) -> Result<()> {
         if access == Access::Create {
-            let Medium::Table(db) = &self.medium else {
-                anyhow::bail!("missing database")
-            };
-            let tip = seal(
-                &self.cipher,
-                &self.tip_aad,
-                &(self.stats, self.chain, self.anchor, &self.joint),
-            )?;
-            let tx = db.begin_write()?;
-            ensure!(
-                tx.open_table(HEAD)?
-                    .insert(self.head_key(TIP).as_slice(), tip.as_slice())?
-                    .is_none(),
-                "profile already exists"
-            );
-            tx.commit()?;
+            #[cfg(not(feature = "redb-control"))]
+            self.create_root()?;
+            #[cfg(feature = "redb-control")]
+            {
+                let Medium::Table(db) = &self.medium else {
+                    anyhow::bail!("missing database")
+                };
+                let tip = seal(
+                    &self.cipher,
+                    &self.tip_aad,
+                    &(self.stats, self.chain, self.anchor, &self.joint),
+                )?;
+                let tx = db.begin_write()?;
+                ensure!(
+                    tx.open_table(HEAD)?
+                        .insert(self.head_key(TIP).as_slice(), tip.as_slice())?
+                        .is_none(),
+                    "profile already exists"
+                );
+                tx.commit()?;
+            }
         } else {
             let data = files.read(self.generation)?;
             self.opening.hot_read_bytes += data.len() as u64 + self.joint.bytes;

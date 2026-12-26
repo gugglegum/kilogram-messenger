@@ -44,7 +44,10 @@ fn shared_profile_separate_owners_promote_and_recover() -> Result<()> {
     assert!(db.timeline(sibling(), y).is_err());
     assert!(db.open_dialog(dialog(&a, b.device_id(), 8), x).is_err());
     assert!(db.open_dialog(dialog(&c, b.device_id(), 7), x).is_err());
+    #[cfg(feature = "redb-control")]
     assert!(left.compact_metadata().is_err());
+    #[cfg(not(feature = "redb-control"))]
+    left.compact_metadata()?;
     let t = Instant::now();
     let ex = left.send([1; 16], "same request, Bob".into())?;
     let ey = right.send([1; 16], "same request, Charlie".into())?;
@@ -60,10 +63,16 @@ fn shared_profile_separate_owners_promote_and_recover() -> Result<()> {
     assert!(left.acknowledge_batch(&wrong).is_err());
     right.acknowledge_batch(&wrong)?;
     right.checkpoint()?;
+    #[cfg(feature = "redb-control")]
     assert!(right.last_collection().inline_bytes > 0);
+    #[cfg(not(feature = "redb-control"))]
+    assert!(right.last_collection().paged_values > 0);
     release.send(())?;
     left.finish_checkpoint()?;
+    #[cfg(feature = "redb-control")]
     assert!(left.last_collection().inline_bytes > 0);
+    #[cfg(not(feature = "redb-control"))]
+    assert!(left.last_collection().paged_values > 0);
     let saved = wire(&left, 1)?;
     left.send([2; 16], "X".repeat(12_000))?;
     let wire2 = wire(&left, 2)?;
@@ -93,7 +102,7 @@ fn shared_profile_separate_owners_promote_and_recover() -> Result<()> {
         left.store
             .archive
             .as_ref()
-            .is_some_and(|a| a.inline.is_some())
+            .is_some_and(|a| a.inline.is_some() == cfg!(feature = "redb-control"))
     );
     assert_eq!(wire(&left, 1)?, saved);
     assert_eq!(wire(&left, 2)?, wire2);
@@ -128,7 +137,10 @@ fn shared_profile_separate_owners_promote_and_recover() -> Result<()> {
     drop(preview);
     let mut left = db.open_dialog(target(), x)?;
     let snapshot = db.snapshot()?;
+    #[cfg(feature = "redb-control")]
     assert!(left.compact_metadata().is_err());
+    #[cfg(not(feature = "redb-control"))]
+    left.compact_metadata()?;
     drop(snapshot);
     left.compact_metadata()?;
     let right = db.open_dialog(sibling(), y)?;
@@ -162,7 +174,14 @@ fn shared_profile_many_dialogs_one_database() -> Result<()> {
     }
     drop(db);
     let top = std::fs::read_dir(dir.path())?.collect::<std::io::Result<Vec<_>>>()?;
-    assert_eq!(top.len(), 2);
+    assert_eq!(
+        top.len(),
+        if cfg!(feature = "redb-control") { 2 } else { 3 }
+    );
+    #[cfg(feature = "redb-control")]
+    let native_files = 0;
+    #[cfg(not(feature = "redb-control"))]
+    let mut native_files = 0;
     let mut bytes = 0;
     let mut journals = 0;
     let mut profile_logs = 0;
@@ -177,6 +196,15 @@ fn shared_profile_many_dialogs_one_database() -> Result<()> {
             ) {
                 bytes += object.metadata()?.len();
                 profile_logs += 1;
+                continue;
+            }
+            #[cfg(not(feature = "redb-control"))]
+            if matches!(
+                object.extension().and_then(|x| x.to_str()),
+                Some("kgi0" | "kgi1") | None
+            ) {
+                bytes += object.metadata()?.len();
+                native_files += 1;
                 continue;
             }
             assert!(matches!(
@@ -197,7 +225,15 @@ fn shared_profile_many_dialogs_one_database() -> Result<()> {
             }
         }
     }
-    assert_eq!((profile_logs, journals, blocks, segments), (2, 32, 16, 16));
+    assert_eq!((journals, blocks, segments), (32, 16, 16));
+    assert_eq!(
+        (profile_logs, native_files),
+        if cfg!(feature = "redb-control") {
+            (2, 0)
+        } else {
+            (0, 48)
+        }
+    );
     let size = path.metadata()?.len();
     println!(
         "SHARED dialogs=16 database={size} sidecars={bytes} total={}",

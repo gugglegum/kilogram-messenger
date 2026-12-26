@@ -344,7 +344,7 @@ fn main() -> Result<()> {
     }
     let mut link = link::Link::new()?;
     output(
-        json!({"catalog_repair":repaired,"prior_card":opening,"card":current,"scope":owner.scope(), "pid":std::process::id(), "certificate":link.certificate()}),
+        json!({"native":!cfg!(feature="redb-control"),"catalog_repair":repaired,"prior_card":opening,"card":current,"scope":owner.scope(), "pid":std::process::id(), "certificate":link.certificate()}),
     )?;
     let (tx, rx) = mpsc::sync_channel(1);
     let reader = std::thread::spawn(move || {

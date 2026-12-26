@@ -170,7 +170,7 @@ fn shared_ready_profile_sync_budgets() -> Result<()> {
             solo.0 - joint.0,
             solo.1 - joint.1
         );
-        let growth = if db_path.metadata()?.len() > length {
+        let growth = if cfg!(feature = "redb-control") && db_path.metadata()?.len() > length {
             set[0].write_meter()?.snapshot()[0].resizes - resizes
         } else {
             0
@@ -178,12 +178,22 @@ fn shared_ready_profile_sync_budgets() -> Result<()> {
         assert_eq!(joint.1 - before.1, 1 + growth);
         assert_eq!(solo.1 - joint.1, len as u64);
         if i > 0 {
-            assert!(joint.0 - before.0 <= solo.0 - joint.0 + 128);
+            assert!(
+                joint.0 - before.0
+                    <= solo.0 - joint.0
+                        + 128
+                        + if cfg!(feature = "redb-control") {
+                            0
+                        } else {
+                            128 * len as u64
+                        }
+            );
         }
     }
     Ok(())
 }
 
+#[cfg(feature = "redb-control")]
 #[test]
 fn shared_append_crashes_and_slot_selection() -> Result<()> {
     use crate::store::append::Crash;
@@ -258,6 +268,7 @@ fn shared_append_crashes_and_slot_selection() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "redb-control")]
 #[test]
 fn shared_append_record_limit_damage_and_independent_packing() -> Result<()> {
     let dir = tempdir()?;
@@ -316,6 +327,7 @@ fn shared_append_record_limit_damage_and_independent_packing() -> Result<()> {
 
 // A single group may be larger than the entire profile replay budget.
 // It must either publish with the old overlay, or preserve both old streams.
+#[cfg(feature = "redb-control")]
 #[test]
 fn shared_oversize_group_is_one_atomic_fold() -> Result<()> {
     use crate::store::append::Crash;
@@ -370,6 +382,71 @@ fn shared_oversize_group_is_one_atomic_fold() -> Result<()> {
         assert_eq!(c.lookup([3; 16])?, Some((4, ids[i][0])));
         assert_eq!(c.lookup([4; 16])?, Some((5, ids[i][1])));
         assert_eq!(c.row(true, 5)?.0.text, "y".repeat(32768));
+    }
+    Ok(())
+}
+
+// Recreate a stop after writing the entire group extension but before
+// replacing its first 44 bytes. Neither member may skip the missing record.
+#[cfg(not(feature = "redb-control"))]
+#[test]
+fn native_large_joint_extension_publishes_all_or_none() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("account");
+    let signer = DeviceIdentity::generate()?;
+    let peers = [
+        DeviceIdentity::generate()?.device_id(),
+        DeviceIdentity::generate()?.device_id(),
+    ];
+    let db = Catalog::create(&path, signer.device_id(), &[7; 32])?;
+    let open = || Catalog::open(&path, signer.device_id(), &[7; 32]);
+    let [al, _] = sessions()?;
+    let [ar, _] = sessions()?;
+    let mut a = db.create_dialog(dialog(&signer, peers[0], 7), al)?;
+    let mut b = db.create_dialog(dialog(&signer, peers[1], 7), ar)?;
+    let scopes = [a.scope(), b.scope()];
+    let first = db.commit_ready(vec![send(&mut a, 1), send(&mut b, 1)])?;
+    let prior = std::fs::read(&path)?;
+    fn large(owner: &mut Owner) -> Ready<'_> {
+        Ready {
+            owner,
+            outgoing: vec![([2; 16], "x".repeat(32768)), ([3; 16], "y".repeat(32768))],
+        }
+    }
+    let ids = db.commit_ready(vec![large(&mut a), large(&mut b)])?;
+    let wires = [wire(&a, 3)?, wire(&b, 3)?];
+    drop((a, b, db));
+    let full = std::fs::read(&path)?;
+    assert!(full.len() > prior.len() + 256 * 1024);
+    let mut interrupted = full.clone();
+    interrupted[..prior.len()].copy_from_slice(&prior);
+    std::fs::write(&path, interrupted)?;
+    {
+        let db = open()?;
+        assert_eq!(std::fs::read(&path)?, prior);
+        for i in 0..2 {
+            let chat = db.open_dialog(dialog(&signer, peers[i], 7), scopes[i])?;
+            assert_eq!(chat.lookup([1; 16])?, Some((1, first[i][0])));
+            assert_eq!(chat.debt()?, 1);
+            assert!(chat.lookup([2; 16])?.is_none() && chat.lookup([3; 16])?.is_none());
+        }
+    }
+    // Replay the complete image as a second independent recovery case.
+    std::fs::write(&path, full)?;
+    let db = open()?;
+    let mut a = db.open_dialog(dialog(&signer, peers[0], 7), scopes[0])?;
+    let mut b = db.open_dialog(dialog(&signer, peers[1], 7), scopes[1])?;
+    let before = a.write_meter()?.snapshot()[0];
+    assert_eq!(db.commit_ready(vec![large(&mut a), large(&mut b)])?, ids);
+    assert_eq!(a.write_meter()?.snapshot()[0].bytes, before.bytes);
+    a.consolidate_profile()?;
+    drop((a, b, db));
+    let db = open()?;
+    for i in 0..2 {
+        let chat = db.open_dialog(dialog(&signer, peers[i], 7), scopes[i])?;
+        assert_eq!(chat.debt()?, 3);
+        assert_eq!(chat.lookup([3; 16])?, Some((3, ids[i][1])));
+        assert_eq!(wire(&chat, 3)?, wires[i]);
     }
     Ok(())
 }

@@ -87,7 +87,13 @@ def audit(result):
             assert sessions[2]["card"] == sessions[1]["card"]
             slots = [value[0] for k, value in sessions[1]["profile_files"].items()
                      if k.endswith((".kgp0", ".kgp1"))]
-            assert sorted(slots) == [0, 44]
+            if sessions[1].get("native"):
+                assert not slots
+                indexes = sorted(v[0] for k, v in sessions[1]["profile_files"].items()
+                                 if k.endswith((".kgi0", ".kgi1")))
+                assert len(indexes) == 2 and indexes[0] == 0 < indexes[1]
+            else:
+                assert sorted(slots) == [0, 44]
     assert len(result["steps"]) == n//256+1
     first, *rest = result["steps"]
     last = rest[-1]

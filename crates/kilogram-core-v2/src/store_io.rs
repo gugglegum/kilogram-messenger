@@ -1,17 +1,22 @@
-//! Count calls into redb's file adapter, including its own metadata and repair.
+//! Count native writes and calls into redb's file adapter, including its own metadata and repair.
 //! These are bytes requested of the OS, not physical device measurements.
+#[cfg(feature = "redb-control")]
 use anyhow::{Result, ensure};
+#[cfg(feature = "redb-control")]
 use redb::{Database, ReadableDatabase, StorageBackend, backends::FileBackend};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+#[cfg(feature = "redb-control")]
 use std::{
     fs::OpenOptions,
     io,
     path::Path,
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Mutex, MutexGuard},
 };
 
+#[cfg(feature = "redb-control")]
 #[derive(Debug)]
 struct Meter {
     file: FileBackend,
@@ -82,91 +87,97 @@ impl Counts {
     }
 }
 
-impl StorageBackend for Meter {
-    fn len(&self) -> io::Result<u64> {
-        self.file.len()
-    }
-    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.file.read(offset, buf)?;
-        self.counts
-            .read
-            .fetch_add(buf.len() as u64, Ordering::Relaxed);
-        Ok(())
-    }
-    fn set_len(&self, len: u64) -> io::Result<()> {
-        self.file.set_len(len)?;
-        self.counts.resize();
-        Ok(())
-    }
-    fn sync_data(&self) -> io::Result<()> {
-        self.file.sync_data()?;
-        self.counts.sync();
-        Ok(())
-    }
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.file.write(offset, data)?;
-        self.counts.write(data.len());
-        if data.len().is_multiple_of(4096) {
-            self.counts
-                .pages
-                .fetch_add(data.len() as u64, Ordering::Relaxed);
+#[cfg(feature = "redb-control")]
+pub(crate) use control::{Shared, open};
+#[cfg(feature = "redb-control")]
+mod control {
+    use super::*;
+    impl StorageBackend for Meter {
+        fn len(&self) -> io::Result<u64> {
+            self.file.len()
         }
-        Ok(())
-    }
-    fn close(&self) -> io::Result<()> {
-        self.file.close()
-    }
-}
-
-// A single database/cache per profile. No lock is held during work on
-// immutable reads or sidecars. Only maintenance needs exclusive DB access.
-#[derive(Clone)]
-pub(crate) struct Shared(Arc<Mutex<Database>>);
-
-impl Shared {
-    pub fn new(db: Database) -> Self {
-        Self(Arc::new(Mutex::new(db)))
-    }
-
-    fn lock(&self) -> Result<MutexGuard<'_, Database>> {
-        self.0
-            .lock()
-            .map_err(|_| anyhow::anyhow!("database lock poisoned"))
-    }
-
-    pub fn begin_read(&self) -> Result<redb::ReadTransaction> {
-        Ok(self.lock()?.begin_read()?)
-    }
-
-    pub fn begin_write(&self) -> Result<redb::WriteTransaction> {
-        Ok(self.lock()?.begin_write()?)
-    }
-
-    pub fn alone(&self, shared: bool) -> bool {
-        Arc::strong_count(&self.0) == 1 + usize::from(shared)
+        fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            self.file.read(offset, buf)?;
+            self.counts
+                .read
+                .fetch_add(buf.len() as u64, Ordering::Relaxed);
+            Ok(())
+        }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.file.set_len(len)?;
+            self.counts.resize();
+            Ok(())
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.file.sync_data()?;
+            self.counts.sync();
+            Ok(())
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.file.write(offset, data)?;
+            self.counts.write(data.len());
+            if data.len().is_multiple_of(4096) {
+                self.counts
+                    .pages
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+        fn close(&self) -> io::Result<()> {
+            self.file.close()
+        }
     }
 
-    pub fn exclusive(&self, shared: bool) -> Result<MutexGuard<'_, Database>> {
-        let db = self.lock()?;
-        // Besides this conversation the catalog can own one handle.
-        // Other conversations and catalog cursors must release theirs.
-        ensure!(self.alone(shared), "profile is busy");
-        Ok(db)
-    }
-}
+    // A single database/cache per profile. No lock is held during work on
+    // immutable reads or sidecars. Only maintenance needs exclusive DB access.
+    #[derive(Clone)]
+    pub(crate) struct Shared(Arc<Mutex<Database>>);
 
-pub(crate) fn open(path: &Path, create: bool, counts: Arc<Counts>) -> Result<Database> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(create)
-        .open(path)?;
-    ensure!(create || file.metadata()?.len() > 0, "missing hot store");
-    let backend = Meter {
-        file: FileBackend::new(file)?,
-        counts,
-    };
-    Ok(Database::builder()
-        .set_cache_size(4 * 1024 * 1024)
-        .create_with_backend(backend)?)
+    impl Shared {
+        pub fn new(db: Database) -> Self {
+            Self(Arc::new(Mutex::new(db)))
+        }
+
+        fn lock(&self) -> Result<MutexGuard<'_, Database>> {
+            self.0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("database lock poisoned"))
+        }
+
+        pub fn begin_read(&self) -> Result<redb::ReadTransaction> {
+            Ok(self.lock()?.begin_read()?)
+        }
+
+        pub fn begin_write(&self) -> Result<redb::WriteTransaction> {
+            Ok(self.lock()?.begin_write()?)
+        }
+
+        pub fn alone(&self, shared: bool) -> bool {
+            Arc::strong_count(&self.0) == 1 + usize::from(shared)
+        }
+
+        pub fn exclusive(&self, shared: bool) -> Result<MutexGuard<'_, Database>> {
+            let db = self.lock()?;
+            // Besides this conversation the catalog can own one handle.
+            // Other conversations and catalog cursors must release theirs.
+            ensure!(self.alone(shared), "profile is busy");
+            Ok(db)
+        }
+    }
+
+    pub(crate) fn open(path: &Path, create: bool, counts: Arc<Counts>) -> Result<Database> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(create)
+            .open(path)?;
+        ensure!(create || file.metadata()?.len() > 0, "missing hot store");
+        let backend = Meter {
+            file: FileBackend::new(file)?,
+            counts,
+        };
+        Ok(Database::builder()
+            .set_cache_size(4 * 1024 * 1024)
+            .create_with_backend(backend)?)
+    }
 }

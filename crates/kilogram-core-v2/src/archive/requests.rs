@@ -15,9 +15,9 @@ const LEVELS: usize = size_of::<Request>() * 4;
 const CACHE: usize = 32;
 
 #[derive(Default, Serialize, Deserialize)]
-struct Directory {
-    segments: Vec<Id>,
-    children: [Option<Id>; WIDTH],
+pub(super) struct Directory {
+    pub(super) segments: Vec<Addr>,
+    pub(super) children: [Option<Addr>; WIDTH],
 }
 
 struct Loaded {
@@ -28,7 +28,7 @@ struct Loaded {
 // One bounded cache per dialog. A directory hash covers all its immutable
 // segments. Neither a different generation nor another chat can alias it.
 #[derive(Clone, Default)]
-pub(super) struct Cache(RefCell<VecDeque<(Id, Arc<Loaded>)>>);
+pub(super) struct Cache(RefCell<VecDeque<(Addr, Arc<Loaded>)>>);
 
 fn branch(request: Request, depth: usize) -> usize {
     // All 128 bits participate, low bits first for sequential big-endian IDs.
@@ -36,7 +36,7 @@ fn branch(request: Request, depth: usize) -> usize {
 }
 
 impl View<'_> {
-    fn directory(&self, id: Id) -> Result<Arc<Loaded>> {
+    fn directory(&self, id: Addr) -> Result<Arc<Loaded>> {
         let mut cache = self.archive.cache.0.borrow_mut();
         if let Some(pos) = cache.iter().position(|(key, _)| *key == id) {
             let item = cache.remove(pos).context("cache position")?;
@@ -93,7 +93,7 @@ impl View<'_> {
         bail!("invalid request directory")
     }
 
-    pub(super) fn requests(&self, history: &History, out: &mut Append) -> Result<Option<Id>> {
+    pub(super) fn requests(&self, history: &History, out: &mut Append) -> Result<Option<Addr>> {
         let old = self.archive.root.requests;
         if history.sent.is_empty() {
             return Ok(old);
@@ -117,11 +117,11 @@ impl View<'_> {
 
     fn add_run(
         &self,
-        mut old: Option<Id>,
+        mut old: Option<Addr>,
         mut added: Vec<Entry>,
         out: &mut Append,
         start: usize,
-    ) -> Result<Id> {
+    ) -> Result<Addr> {
         let mut parents: Vec<(Directory, usize)> = vec![];
         for depth in start..=LEVELS {
             let prior = old.map(|id| self.directory(id)).transpose()?;

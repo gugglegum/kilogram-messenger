@@ -215,6 +215,13 @@ fn archived_corruption_is_never_an_absent_request() -> Result<()> {
     file.write_all(&[last])?;
     file.sync_all()?;
     drop(file);
+    #[cfg(not(feature = "redb-control"))]
+    {
+        let path = v.path.with_added_extension("kgi0");
+        let bytes = std::fs::read(&path)?;
+        std::fs::write(&path, vec![0; bytes.len()])?;
+    }
+    #[cfg(feature = "redb-control")]
     {
         let db = redb::Database::open(&v.path)?;
         let tx = db.begin_write()?;
@@ -301,6 +308,7 @@ fn segmented_store_rejects_mixed_writer_and_lost_tail() -> Result<()> {
     let [(v, mut a), _] = pair(dir.path(), Engine::Segmented)?;
     a.send(key(1), "one".into())?;
     drop(a);
+    #[cfg(feature = "redb-control")]
     assert!(Owner::open(&v.path, Engine::Redb, v.profile(), v.scope).is_err());
     let mut a = v.open()?;
     a.checkpoint()?;
@@ -378,10 +386,13 @@ fn startup_reads_only_checkpoint_and_fixed_suffix() -> Result<()> {
         drop(a);
         let view = Timeline::open(&v.path, v.profile(), v.scope)?;
         assert_eq!(view.archive_reads().bytes, 0);
+        #[cfg(feature = "redb-control")]
         let (misses, cached) = view.cache().context("missing read-only cache")?;
+        #[cfg(feature = "redb-control")]
         assert!(misses < 32 && cached <= 128 * 1024);
         let screen = view.history_before(false, None, 50)?;
         assert!(view.archive_reads().blocks <= 2);
+        #[cfg(feature = "redb-control")]
         println!(
             "TIMELINE n={n} misses={misses} cached={cached} page_bytes={}",
             view.archive_reads().bytes
@@ -444,11 +455,13 @@ fn startup_reads_only_checkpoint_and_fixed_suffix() -> Result<()> {
     }
     Ok(())
 }
+#[cfg(feature = "redb-control")]
 const OBJECTS: redb::TableDefinition<&[u8], &[u8]> =
     redb::TableDefinition::new("kilogram2.objects.1");
 
 #[test]
 fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
+    #[cfg(feature = "redb-control")]
     use redb::{ReadableDatabase, ReadableTableMetadata};
     let dir = tempdir()?;
     let [(v, mut a), (_, mut b)] = pair(dir.path(), Engine::Segmented)?;
@@ -463,16 +476,25 @@ fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
     // transient redb growth while staging the 20 sends.
     a.compact_metadata()?;
     drop(a);
+    #[cfg(feature = "redb-control")]
     let objects = || -> Result<u64> {
         let db = redb::Database::open(&v.path)?;
         Ok(db.begin_read()?.open_table(OBJECTS)?.len()?)
     };
+    #[cfg(not(feature = "redb-control"))]
+    let objects = || -> Result<u64> { Ok(v.open()?.store.view()?.native_hashes()?.len() as u64) };
     let count_before = objects()?;
     let queue = spool(&v.path, 1);
     let extent = queue.metadata()?.len();
     assert!(extent > 20 * 16384);
     let payload = blocks(&v.path)?;
+    #[cfg(feature = "redb-control")]
     let size = || -> Result<u64> { Ok(std::fs::metadata(&v.path)?.len()) };
+    #[cfg(not(feature = "redb-control"))]
+    let size = || -> Result<u64> {
+        Ok(v.path.with_added_extension("kgi0").metadata()?.len()
+            + v.path.with_added_extension("kgi1").metadata()?.len())
+    };
     let start = size()?;
     let mut a = v.open()?;
     let mut proofs = Vec::new();
@@ -532,6 +554,8 @@ fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
         count_after,
         serde_json::to_string(&change)?
     );
+    #[cfg(not(feature = "redb-control"))]
+    assert!(after < pre_compact);
     assert!(after < start + extent);
     assert_eq!(payload, blocks(&v.path)?);
     let a = v.open()?;
@@ -661,6 +685,7 @@ fn catalog_tracks_committed_frontiers_and_repairs_only_selected_chat() -> Result
 
 #[test]
 fn selective_retirement_is_atomic_across_index_branches() -> Result<()> {
+    #[cfg(feature = "redb-control")]
     use redb::{ReadableDatabase, ReadableTable};
     use std::collections::BTreeSet;
     let dir = tempdir()?;
@@ -673,6 +698,7 @@ fn selective_retirement_is_atomic_across_index_branches() -> Result<()> {
     b.flush()?;
     a.checkpoint()?;
     drop(a);
+    #[cfg(feature = "redb-control")]
     let objects = || -> Result<BTreeSet<Vec<u8>>> {
         let db = redb::Database::open(&v.path)?;
         let tx = db.begin_read()?;
@@ -688,6 +714,8 @@ fn selective_retirement_is_atomic_across_index_branches() -> Result<()> {
         }
         Ok(keys)
     };
+    #[cfg(not(feature = "redb-control"))]
+    let objects = || -> Result<BTreeSet<Vec<u8>>> { v.open()?.store.view()?.native_hashes() };
     let original = objects()?;
     let sealed = std::fs::read(spool(&v.path, 1))?;
     let bytes = std::fs::read(sidecar(&v.path))?;

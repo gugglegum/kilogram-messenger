@@ -3,7 +3,7 @@
 // Use precisely the file adapter and cache of the owner, without
 // exposing database handles or diagnostic functions in the public API.
 #[path = "../src/store_io.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 mod store_io;
 use anyhow::{Result, ensure};
 use redb::TableDefinition;

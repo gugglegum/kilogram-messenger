@@ -54,6 +54,19 @@ def database_cost(data, summary):
     assert all(c["proof_entries"] == expected for c in cuts)
     assert all(c["install_page_bytes"] % 4096 == 0 for c in cuts)
     assert all(c["proof_bytes"] <= c["proof_leaf_bytes"] <= c["tree_bytes"] for c in cuts)
+    if "native_index" in totals:
+        db = summary["meters"][0][0]["bytes"]
+        activation = samples[1]["meters"][0][0]["bytes"] - samples[0]["meters"][0][0]["bytes"]
+        for left, right, cut in zip(samples[1:-1], samples[2:], cuts, strict=True):
+            actual = right["meters"][0][0]["bytes"] - left["meters"][0][0]["bytes"]
+            assert actual == cut["install_writes"] == cut["native_index"] + cut["head_bytes"]
+            assert cut["native_index"] >= cut["tree_bytes"] + cut["request_runs"]
+            assert cut["log_bytes"] == cut["folded_bytes"] == cut["object_keys"] == 0
+        assert db == activation + totals["install_writes"]
+        return dict(total=db, first_dirty=activation, index=totals["native_index"],
+                    checkpoints=totals["head_bytes"], proof_entries=totals["proof_entries"],
+                    tree=totals["tree_bytes"], runs=totals["request_runs"],
+                    directories=totals["native_index"]-totals["tree_bytes"]-totals["request_runs"])
     if "log_bytes" in totals:
         db = summary["meters"][0][0]["bytes"]
         activation = samples[1]["meters"][0][0]["bytes"] - samples[0]["meters"][0][0]["bytes"]

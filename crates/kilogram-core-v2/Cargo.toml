@@ -7,6 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+redb-control = ["dep:redb"]
+
+[[example]]
+name = "redb_cost"
+required-features = ["redb-control"]
+
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
@@ -14,7 +21,7 @@ chacha20poly1305 = "0.10"
 getrandom.workspace = true
 kilogram-identity = { path = "../kilogram-identity" }
 postcard.workspace = true
-redb.workspace = true
+redb = { workspace = true, optional = true, features = ["cache_metrics"] }
 serde.workspace = true
 serde_json.workspace = true
 vodozemac.workspace = true
@@ -22,7 +29,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 fs4 = { version = "=1.1.0", default-features = false }
-redb = { workspace = true, features = ["cache_metrics"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 tempfile.workspace = true

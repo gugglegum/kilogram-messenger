@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use blocks::Sidecar;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 pub(crate) use outbox::Cleanup;
+#[cfg(feature = "redb-control")]
 use redb::{ReadTransaction, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
@@ -19,11 +20,13 @@ use crate::{Delivery, Envelope, History, Id, Receipt, Record, Request, StoredInc
 
 // Sealed pages and request runs are immutable until replaced.
 // Their keys are the hashes embedded in the authenticated parent.
+#[cfg(feature = "redb-control")]
 pub(crate) const OBJECTS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("kilogram2.objects.1");
 
 // Very small indices fit beside the checkpoint. Promotion is one-way,
 // bounded and atomic. Once paged, only touched paths are rewritten.
+#[cfg(feature = "redb-control")]
 const INLINE_BUDGET: usize = 6 * 1024;
 pub(crate) type Inline = Option<BTreeMap<Id, Vec<u8>>>;
 
@@ -32,7 +35,13 @@ const BLOCK: usize = 32 * 1024;
 const MAX_RECORD: usize = 128 * 1024;
 const MAX_DEPTH: u8 = 32;
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[cfg(not(feature = "redb-control"))]
+mod native;
+#[cfg(not(feature = "redb-control"))]
+type Addr = Link;
+#[cfg(feature = "redb-control")]
+type Addr = Id;
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Link {
     at: u64,
     size: u32,
@@ -41,8 +50,12 @@ struct Link {
 
 #[derive(Default, Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct Root {
-    page: Option<Id>,
-    requests: Option<Id>,
+    page: Option<Addr>,
+    #[cfg(not(feature = "redb-control"))]
+    index_end: u64,
+    #[cfg(not(feature = "redb-control"))]
+    slot: u8,
+    requests: Option<Addr>,
     first_new: u64,
     end: u64,
     last: Option<Link>,
@@ -71,7 +84,7 @@ enum Value {
 
 #[derive(Serialize, Deserialize)]
 enum Page {
-    Branch(Vec<(Key, Id)>),
+    Branch(Vec<(Key, Addr)>),
     Leaf(Vec<(Key, Value)>),
 }
 
@@ -86,6 +99,8 @@ pub struct Reads {
 
 #[derive(Clone)]
 pub(crate) struct Archive {
+    #[cfg(not(feature = "redb-control"))]
+    index: Arc<native::Index>,
     file: Arc<Sidecar>,
     spool: Arc<outbox::Spool>,
     cache: requests::Cache,
@@ -99,7 +114,9 @@ pub(crate) struct Archive {
 
 pub(crate) struct View<'a> {
     archive: &'a Archive,
+    #[cfg(feature = "redb-control")]
     tx: ReadTransaction,
+    #[cfg(feature = "redb-control")]
     live: Arc<Objects>,
 }
 
@@ -116,6 +133,8 @@ pub struct Collection {
     pub install_writes: u64,
     pub install_page_bytes: u64,
     pub log_bytes: u64,
+    #[cfg(not(feature = "redb-control"))]
+    pub native_index: u64,
     pub folded_bytes: u64,
     pub proof_leaf_bytes: u64,
     pub tree_bytes: u64,
@@ -135,126 +154,134 @@ pub(crate) struct Prepared {
     pub root: Root,
     pub inline: Inline,
     insert: Vec<(Id, Vec<u8>)>,
-    retire: Vec<Id>,
+    retire: Vec<Addr>,
     pub stats: Collection,
 }
 
 // Index objects are already sealed. Their content addresses are recoverable
 // from the frames, so only removals need explicit keys in the append log.
-pub(crate) type Objects = BTreeMap<Id, Option<Arc<Vec<u8>>>>;
+#[cfg(feature = "redb-control")]
+pub(crate) use control::*;
+#[cfg(feature = "redb-control")]
+mod control {
+    use super::*;
+    pub(crate) type Objects = BTreeMap<Id, Option<Arc<Vec<u8>>>>;
 
-#[derive(Default, Serialize, Deserialize)]
-pub(crate) struct Patch {
-    pub added: Vec<Vec<u8>>,
-    pub removed: Vec<Id>,
-}
+    #[derive(Default, Serialize, Deserialize)]
+    pub(crate) struct Patch {
+        pub added: Vec<Vec<u8>>,
+        pub removed: Vec<Id>,
+    }
 
-impl Prepared {
-    pub fn stage(&mut self, live: &Objects, tx: &ReadTransaction) -> Result<Patch> {
-        for hash in &self.retire {
-            let removed = match &mut self.inline {
-                Some(index) => index.remove(hash).context("missing inline object")?,
-                None => bytes(live, tx, hash)?,
+    impl Prepared {
+        pub fn stage(&mut self, live: &Objects, tx: &ReadTransaction) -> Result<Patch> {
+            for hash in &self.retire {
+                let removed = match &mut self.inline {
+                    Some(index) => index.remove(hash).context("missing inline object")?,
+                    None => bytes(live, tx, hash)?,
+                };
+                ensure!(
+                    blake3::hash(&removed).as_bytes() == hash,
+                    "corrupt retired object"
+                );
+                self.stats.bytes_retired += removed.len() as u64;
+                self.stats.pages_retired += 1;
+            }
+            let removed = if self.inline.is_none() {
+                std::mem::take(&mut self.retire)
+            } else {
+                Vec::new()
             };
-            ensure!(
-                blake3::hash(&removed).as_bytes() == hash,
-                "corrupt retired object"
-            );
-            self.stats.bytes_retired += removed.len() as u64;
-            self.stats.pages_retired += 1;
-        }
-        let removed = if self.inline.is_none() {
-            std::mem::take(&mut self.retire)
-        } else {
-            Vec::new()
-        };
-        self.stats.metadata_inserted = self.insert.iter().map(|(_, b)| b.len() as u64).sum();
-        if let Some(index) = &mut self.inline {
-            let size = index.values().map(|b| b.len() + 36).sum::<usize>()
-                + self.insert.iter().map(|(_, b)| b.len() + 36).sum::<usize>();
-            if size <= INLINE_BUDGET {
-                for (id, bytes) in self.insert.drain(..) {
-                    ensure!(index.insert(id, bytes).is_none(), "duplicate inline object");
+            self.stats.metadata_inserted = self.insert.iter().map(|(_, b)| b.len() as u64).sum();
+            if let Some(index) = &mut self.inline {
+                let size = index.values().map(|b| b.len() + 36).sum::<usize>()
+                    + self.insert.iter().map(|(_, b)| b.len() + 36).sum::<usize>();
+                if size <= INLINE_BUDGET {
+                    for (id, bytes) in self.insert.drain(..) {
+                        ensure!(index.insert(id, bytes).is_none(), "duplicate inline object");
+                    }
+                    self.stats.inline_bytes = size as u64;
+                    return Ok(Patch::default());
                 }
-                self.stats.inline_bytes = size as u64;
-                return Ok(Patch::default());
+                self.insert
+                    .extend(self.inline.take().context("missing inline metadata")?);
             }
-            self.insert
-                .extend(self.inline.take().context("missing inline metadata")?);
-        }
-        self.stats.paged_values = self.insert.iter().map(|(_, b)| b.len() as u64).sum();
-        self.stats.object_keys = 32 * self.insert.len() as u64;
-        Ok(Patch {
-            added: self.insert.drain(..).map(|(_, b)| b).collect(),
-            removed,
-        })
-    }
-}
-
-fn bytes(live: &Objects, tx: &ReadTransaction, hash: &Id) -> Result<Vec<u8>> {
-    if let Some(entry) = live.get(hash) {
-        return Ok(entry
-            .as_ref()
-            .context("retired archive object")?
-            .as_ref()
-            .clone());
-    }
-    let table = tx.open_table(OBJECTS)?;
-    Ok(table
-        .get(hash.as_slice())?
-        .context("missing archive object")?
-        .value()
-        .to_vec())
-}
-
-pub(crate) fn publish(tx: &WriteTransaction, live: &Objects) -> Result<()> {
-    if live.is_empty() {
-        return Ok(());
-    }
-    let mut objects = tx.open_table(OBJECTS)?;
-    for (hash, value) in live {
-        if let Some(bytes) = value {
-            ensure!(
-                objects.insert(hash.as_slice(), bytes.as_slice())?.is_none(),
-                "duplicate object"
-            );
-        } else {
-            let old = objects
-                .remove(hash.as_slice())?
-                .context("missing retired object")?;
-            ensure!(
-                blake3::hash(old.value()).as_bytes() == hash,
-                "corrupt retired object"
-            );
+            self.stats.paged_values = self.insert.iter().map(|(_, b)| b.len() as u64).sum();
+            self.stats.object_keys = 32 * self.insert.len() as u64;
+            Ok(Patch {
+                added: self.insert.drain(..).map(|(_, b)| b).collect(),
+                removed,
+            })
         }
     }
-    Ok(())
-}
 
-impl Patch {
-    pub fn merge(self, live: &mut Objects) -> Result<()> {
-        for hash in self.removed {
-            match live.remove(&hash) {
-                Some(Some(_)) => {}
-                Some(None) => bail!("already retired"),
-                None => {
-                    live.insert(hash, None);
-                }
+    pub(super) fn bytes(live: &Objects, tx: &ReadTransaction, hash: &Id) -> Result<Vec<u8>> {
+        if let Some(entry) = live.get(hash) {
+            return Ok(entry
+                .as_ref()
+                .context("retired archive object")?
+                .as_ref()
+                .clone());
+        }
+        let table = tx.open_table(OBJECTS)?;
+        Ok(table
+            .get(hash.as_slice())?
+            .context("missing archive object")?
+            .value()
+            .to_vec())
+    }
+
+    pub(crate) fn publish(tx: &WriteTransaction, live: &Objects) -> Result<()> {
+        if live.is_empty() {
+            return Ok(());
+        }
+        let mut objects = tx.open_table(OBJECTS)?;
+        for (hash, value) in live {
+            if let Some(bytes) = value {
+                ensure!(
+                    objects.insert(hash.as_slice(), bytes.as_slice())?.is_none(),
+                    "duplicate object"
+                );
+            } else {
+                let old = objects
+                    .remove(hash.as_slice())?
+                    .context("missing retired object")?;
+                ensure!(
+                    blake3::hash(old.value()).as_bytes() == hash,
+                    "corrupt retired object"
+                );
             }
-        }
-        for bytes in self.added {
-            ensure!(bytes.len() <= MAX_RECORD, "large index object");
-            let hash = *blake3::hash(&bytes).as_bytes();
-            ensure!(
-                live.insert(hash, Some(Arc::new(bytes))).is_none(),
-                "duplicate index object"
-            );
         }
         Ok(())
     }
-}
 
+    impl Patch {
+        pub fn merge(self, live: &mut Objects) -> Result<()> {
+            for hash in self.removed {
+                match live.remove(&hash) {
+                    Some(Some(_)) => {}
+                    Some(None) => bail!("already retired"),
+                    None => {
+                        live.insert(hash, None);
+                    }
+                }
+            }
+            for bytes in self.added {
+                ensure!(bytes.len() <= MAX_RECORD, "large index object");
+                let hash = *blake3::hash(&bytes).as_bytes();
+                ensure!(
+                    live.insert(hash, Some(Arc::new(bytes))).is_none(),
+                    "duplicate index object"
+                );
+            }
+            Ok(())
+        }
+    }
+}
+#[derive(Default)]
 struct Append {
+    #[cfg(not(feature = "redb-control"))]
+    index_end: u64,
     run_bytes: u64,
     proof_leaf_bytes: u64,
     tree_bytes: u64,
@@ -268,7 +295,7 @@ struct Append {
     written: u64,
     last: Option<Link>,
     insert: Vec<(Id, Vec<u8>)>,
-    retire: Vec<Id>,
+    retire: Vec<Addr>,
 }
 
 pub(crate) struct Deletion {
@@ -396,7 +423,7 @@ impl Block {
 }
 
 type Edits = BTreeMap<Key, Option<Value>>;
-type Children = Vec<(Key, Id)>;
+type Children = Vec<(Key, Addr)>;
 
 impl Archive {
     pub fn open(path: &Path, access: Access, key: &Id, binding: Id, root: Root) -> Result<Self> {
@@ -407,6 +434,8 @@ impl Archive {
         );
         let key = Zeroizing::new(blake3::derive_key("kilogram.direct.archive.1", key));
         Ok(Self {
+            #[cfg(not(feature = "redb-control"))]
+            index: Arc::new(native::Index::open(path, access, root)?),
             file: Arc::new(file),
             spool: Arc::new(outbox::Spool::new(path)),
             cache: requests::Cache::default(),
@@ -439,6 +468,7 @@ impl Archive {
         Ok(())
     }
 
+    #[cfg(feature = "redb-control")]
     pub fn view(&self, (tx, live): (ReadTransaction, Arc<Objects>)) -> View<'_> {
         View {
             archive: self,
@@ -478,6 +508,7 @@ impl Archive {
     }
 }
 impl View<'_> {
+    #[cfg(feature = "redb-control")]
     fn object<T: DeserializeOwned>(&self, hash: Id) -> Result<T> {
         let stored;
         let bytes = if let Some(index) = &self.archive.inline {
@@ -486,7 +517,7 @@ impl View<'_> {
                 .context("missing inline object")?
                 .as_slice()
         } else {
-            stored = bytes(&self.live, &self.tx, &hash)?;
+            stored = control::bytes(&self.live, &self.tx, &hash)?;
             &stored
         };
         ensure!(
@@ -500,12 +531,21 @@ impl View<'_> {
         decode(&unseal(&self.archive.cipher, &self.archive.binding, bytes)?)
     }
 
-    fn stage<T: Serialize>(&self, out: &mut Append, value: &T) -> Result<Id> {
+    fn stage<T: Serialize>(&self, out: &mut Append, value: &T) -> Result<Addr> {
         let bytes = seal(&self.archive.cipher, &self.archive.binding, value)?;
         ensure!(bytes.len() <= MAX_RECORD, "oversize object");
         let hash = *blake3::hash(&bytes).as_bytes();
+        #[cfg(not(feature = "redb-control"))]
+        let link = {
+            let at = out.index_end;
+            let size = u32::try_from(bytes.len())?;
+            out.index_end = at.checked_add(u64::from(size)).context("index end")?;
+            Link { at, size, hash }
+        };
+        #[cfg(feature = "redb-control")]
+        let link = hash;
         out.insert.push((hash, bytes));
-        Ok(hash)
+        Ok(link)
     }
 
     fn lower_bound(&self, key: Key) -> Result<Option<(Key, Value)>> {
@@ -591,7 +631,7 @@ impl View<'_> {
     // are reused verbatim. Each touched leaf is rewritten at most once per cut.
     fn rewrite(
         &self,
-        page: Option<Id>,
+        page: Option<Addr>,
         edits: &[(Key, Option<Value>)],
         out: &mut Append,
         depth: u8,
@@ -762,20 +802,11 @@ impl View<'_> {
         archive.file.rollback(archive.root.end)?;
         archive.recover_spool(history.base.sent.number, &Cleanup::default(), true)?;
         let mut out = Append {
-            spooled: 0,
-            reclaimed: 0,
-            acked: 0,
-            run_bytes: 0,
-            proof_leaf_bytes: 0,
-            tree_bytes: 0,
-            root_merges: 0,
-            merges: 0,
+            #[cfg(not(feature = "redb-control"))]
+            index_end: archive.root.index_end,
             end: archive.root.end,
             last: archive.root.last,
-            replace: None,
-            written: 0,
-            insert: vec![],
-            retire: vec![],
+            ..Append::default()
         };
         // An interrupted earlier cut can only leave an unreferenced suffix.
         let mut edits = Edits::new();
@@ -867,6 +898,10 @@ impl View<'_> {
             cleanup,
             inline: archive.inline.clone(),
             root: Root {
+                #[cfg(not(feature = "redb-control"))]
+                index_end: out.index_end,
+                #[cfg(not(feature = "redb-control"))]
+                slot: archive.root.slot,
                 page: Some(page),
                 requests,
                 first_new: archive.root.end,
