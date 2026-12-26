@@ -121,6 +121,8 @@ class Reference:
 
     def __init__(self):
         self.sent = {}
+        self.event_ids = []
+        self.highest_acked = 0
         self.outbox = {}
         self.saved = {}
         self.pending = {}
@@ -136,6 +138,7 @@ class Reference:
         n = len(self.sent) + 1
         item = Original(command, n, f"event-{command.role}-{n}")
         self.sent[command.request] = self.outbox[item.event] = item
+        self.event_ids.append(item.event)
         return item
 
     def _commit(self, batches):
@@ -164,6 +167,25 @@ class Reference:
         self.pending.clear()
         self.timer = Buffer()
 
+    def resume_from(self):
+        # The receiver knows nothing about a lost tail, not even its length.
+        return len(self.saved), next(reversed(self.saved), None)
+
+    def plan_resume(self, number, event):
+        # Sender side, one fixed direction and generation. This toy model uses
+        # exact ordered records in place of authenticated prefix verification.
+        if (type(number) is not int or not 0 <= number <= len(self.sent)
+                or (number == 0 and event is not None)
+                or (number and self.event_ids[number - 1] != event)):
+            raise ValueError("unrecognized frontier")
+        if self.highest_acked > number:
+            raise ValueError("receiver behind a proven durable receipt")
+        # A frontier alone never releases an envelope. Request missing proofs
+        # for the saved prefix and offer only the unseen suffix for replay.
+        proofs = [item.event for item in self.outbox.values() if item.number <= number]
+        missing = [item for item in self.outbox.values() if item.number > number]
+        return proofs, missing
+
     def receipt(self, event):
         return "stored-" + event if event in self.saved else None
 
@@ -171,7 +193,7 @@ class Reference:
         if not receipt or receipt != self.receipt(event):
             raise ValueError("unconfirmed or mismatched receipt")
         if event not in self.acked:
-            self.outbox.pop(event)
+            self.highest_acked = max(self.highest_acked, self.outbox.pop(event).number)
             self.acked[event] = receipt
 
 
@@ -220,13 +242,19 @@ def recovery_cases():
     line.crash()
     assert not line.pending and not line.saved and len(line.outbox) == 10
     # Recovery starts at the durable frontier, with the original envelopes.
-    for i, item in enumerate(line.outbox.values()):
+    assert line.resume_from() == (0, None)
+    proofs, missing = line.plan_resume(*line.resume_from())
+    assert not proofs and missing == items
+    for i, item in enumerate(missing):
         line.receive(i, item)
     line.advance(MAX_AGE_MS)
     assert list(line.saved.values()) == items and not line.pending
     previous = line.receipt(last)
     assert previous
     line.crash()  # after stable storage but before sender gets the answer
+    proofs, missing = line.plan_resume(*line.resume_from())
+    assert proofs == list(line.outbox) and len(proofs) == 10 and not missing
+    # Even an already in-flight duplicate must be safe.
     line.receive(MAX_AGE_MS + 1, items[-1])
     assert line.receipt(last) == previous and len(line.saved) == 10
     must_reject(lambda: line.acknowledge(first, previous), ValueError)
@@ -235,13 +263,25 @@ def recovery_cases():
         line.acknowledge(item.event, line.receipt(item.event))
     line.acknowledge(last, previous)
     assert not line.outbox and len(line.acked) == 10
-    # Normal shutdown before deadline and no new traffic after reopen.
+    # Recover the unknown tail, then close normally before the deadline.
     item = line.send(CASES["one_way"][10])
     line.receive(MAX_AGE_MS + 2, item)
+    line.crash()  # the only unsaved message was also the last one
+    assert line.resume_from() == (10, last)
+    must_reject(lambda: line.plan_resume(10, first), ValueError)
+    must_reject(lambda: line.plan_resume(0, None), ValueError)
+    must_reject(lambda: line.plan_resume(12, item.event), ValueError)
+    proofs, missing = line.plan_resume(*line.resume_from())
+    assert not proofs and missing == [item] and list(line.outbox.values()) == [item]
+    line.receive(MAX_AGE_MS + 3, missing[0])
     assert not line.receipt(item.event)
-    line.flush(MAX_AGE_MS + 3)
+    line.flush(MAX_AGE_MS + 4)
     line.crash()
     assert line.saved[item.event] == item and line.receipt(item.event)
+    assert line.plan_resume(*line.resume_from()) == ([item.event], [])
+    assert item.event in line.outbox
+    line.acknowledge(item.event, line.receipt(item.event))
+    assert line.plan_resume(*line.resume_from()) == ([], [])
 
 
 def main():
@@ -256,7 +296,7 @@ def main():
         candidate = json.loads(args.candidate.read_text(encoding="utf-8"))
         assert set(candidate) == set(CASES)
     recovery_cases()
-    print("reference only: retry, conflict, buffering, crash, replay, lost ACK, shutdown passed")
+    print("reference only: retry, conflict, buffering, crash, unknown tail, replay, lost ACK, shutdown passed")
     for case in CASES:
         rows, cursor = reference(case)
         expected = verify(case, rows, cursor)
