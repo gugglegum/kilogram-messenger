@@ -117,7 +117,7 @@ impl Store {
             let tip = seal(
                 &self.cipher,
                 &self.tip_aad,
-                &(self.stats, self.chain, self.anchor),
+                &(self.stats, self.chain, self.anchor, &self.joint),
             )?;
             let tx = db.begin_write()?;
             ensure!(
@@ -129,20 +129,15 @@ impl Store {
             tx.commit()?;
         } else {
             let data = files.read(self.generation)?;
-            self.opening.hot_read_bytes += data.len() as u64;
-            // A live authenticated end marker has exactly zero payload.
-            // Never scan past a bad record looking for a plausible marker.
-            let mut rest = data.as_slice();
-            let tag = loop {
-                let (record, following) = frame(rest)?;
-                rest = following;
-                if record.len() == FRAME_OVERHEAD {
-                    break record;
-                }
+            self.opening.hot_read_bytes += data.len() as u64 + self.joint.bytes;
+            let (body, committed) = self.assemble(&data, self.pieces()?)?;
+            let rest = &data[committed..];
+            let mut rows = body.as_slice();
+            while !rows.is_empty() {
+                let (record, following) = frame(rows)?;
                 self.read(record, history, true)?;
-            };
-            let committed = data.len() - rest.len();
-            self.check_tail(tag, committed)?;
+                rows = following;
+            }
             ensure!(self.stats.commits > 0, "empty journal");
             // Only a prefix of one unpublished extension can follow a
             // verified current marker. A preview never alters either slot.
@@ -167,25 +162,59 @@ impl Store {
         Ok(())
     }
 
-    fn check_tail(&self, tag: &[u8], len: usize) -> Result<()> {
-        ensure!(
-            self.tail().sealed_bytes + FOOTER == len as u64,
-            "journal suffix length"
-        );
-        let bytes = unseal(
-            &self.cipher,
-            &aad(self.anchor, self.stats, self.chain)?,
-            tag,
-        )
-        .context("mismatched journal suffix")?;
-        ensure!(bytes.is_empty(), "journal footer");
-        Ok(())
+    // A group commit may fall between two ordinary records, or after
+    // the last physical footer. Verify that footer at its exact old
+    // position before accepting any trailing profile records.
+    fn assemble(&self, data: &[u8], mut pieces: joint::Pieces) -> Result<(Vec<u8>, usize)> {
+        let mut rest = data;
+        let mut body = Vec::with_capacity(data.len());
+        let mut count = 0u16;
+        let mut chain = self.base_chain;
+        loop {
+            let (record, next) = frame(rest)?;
+            let marker = record.len() == FRAME_OVERHEAD;
+            if marker {
+                let stats = Stats {
+                    commits: self
+                        .base
+                        .commits
+                        .checked_add(count.into())
+                        .context("ordinal")?,
+                    sealed_bytes: self
+                        .base
+                        .sealed_bytes
+                        .checked_add(body.len() as u64)
+                        .context("offset")?,
+                };
+                let bytes = unseal(&self.cipher, &aad(self.anchor, stats, chain)?, record)
+                    .context("mismatched journal suffix")?;
+                ensure!(bytes.is_empty(), "journal footer");
+            }
+            while pieces.front().is_some_and(|(pos, _)| *pos == count) {
+                let (_, bytes) = pieces.pop_front().context("missing piece")?;
+                ensure!(frame(&bytes)?.1.is_empty(), "trailing profile data");
+                body.extend_from_slice(&bytes);
+                count += 1;
+            }
+            if marker {
+                ensure!(pieces.is_empty(), "shared journal gap");
+                return Ok((body, data.len() - next.len()));
+            }
+            ensure!(u64::from(count) < CUT_COMMITS, "too many frames");
+            // Only the final physical record supplies the footer binding.
+            if frame(next)?.0.len() == FRAME_OVERHEAD {
+                chain = *blake3::hash(record).as_bytes();
+            }
+            body.extend_from_slice(record);
+            count += 1;
+            rest = next;
+        }
     }
 
     pub(super) fn journal_append(&self, frame: &[u8], next: (Stats, Id)) -> Result<()> {
         let files = self.logs.as_ref().context("missing journal")?;
         let file = files.file(self.generation);
-        let end = FOOTER + self.tail().sealed_bytes;
+        let end = FOOTER + self.tail().sealed_bytes - self.joint.bytes;
         ensure!(
             file.metadata()?.len() == if self.stats.commits == 0 { 0 } else { end },
             "journal changed"
@@ -223,11 +252,20 @@ impl Store {
 
     // Only the suffix appended concurrently with the packing job survives.
     // Verify every transferred frame before discarding the old generation.
-    pub(super) fn transfer(&self, cut: Stats, last: Id, anchor: Id) -> Result<()> {
+    pub(super) fn transfer(
+        &self,
+        cut: Stats,
+        last: Id,
+        anchor: Id,
+        pieces: joint::Pieces,
+    ) -> Result<()> {
         let files = self.logs.as_ref().context("missing journal")?;
         let data = files.read(self.generation)?;
-        let (body, tag) = data.split_at(data.len() - FOOTER as usize);
-        self.check_tail(tag, data.len())?;
+        let (body, committed) = self.assemble(&data, pieces)?;
+        ensure!(
+            committed == data.len() && body.len() as u64 == self.tail().sealed_bytes,
+            "journal suffix length"
+        );
         let (stats, chain) = (self.stats, self.chain);
         let suffix = body
             .get((cut.sealed_bytes - self.base.sealed_bytes) as usize..)

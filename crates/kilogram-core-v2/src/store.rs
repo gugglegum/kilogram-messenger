@@ -1,5 +1,6 @@
 //! Segmented uses a bounded journal plus a lazy immutable archive.
 //! Journal and Redb retain the original replay-all layout as controls.
+mod joint;
 mod splice;
 mod tail;
 use crate::{
@@ -98,7 +99,7 @@ impl JournalCost {
         let body = (frame - FRAME_OVERHEAD) as u64;
         match batch {
             Batch::Start(_) => return,
-            Batch::Acks(_) => self.receipts += body,
+            Batch::Acks(_) | Batch::Range(_) => self.receipts += body,
             Batch::Change {
                 incoming,
                 outgoing,
@@ -193,6 +194,8 @@ pub(crate) struct Store {
     pub(crate) journal_counts: Arc<store_io::Counts>,
     logs: Option<tail::Files>,
     anchor: Id,
+    joint: joint::Joint,
+    base_chain: Id,
     packing: Option<Packing>,
     pub collection: Collection,
     pub journal_cost: JournalCost,
@@ -297,7 +300,7 @@ impl Store {
         // Even a not-yet-checkpointed journal must not be writable by the
         // replay-all engine. Its writer would omit the authenticated tip.
         let binding = if segmented {
-            crate::digest(&("kilogram.segmented.hot.6", binding, shared))?
+            crate::digest(&("kilogram.segmented.hot.7", binding, shared))?
         } else {
             binding
         };
@@ -367,6 +370,8 @@ impl Store {
             journal_counts: Arc::default(),
             logs: None,
             anchor: binding,
+            base_chain: binding,
+            joint: Default::default(),
             chain: binding,
             snapshot_aad: crate::digest(&("kilogram.segmented.snapshot.1", binding))?,
             tip_aad: crate::digest(&("kilogram.segmented.tip.1", binding))?,
@@ -452,6 +457,7 @@ impl Store {
                                 cut.credit
                             };
                             state.chain = cut.chain;
+                            state.base_chain = cut.chain;
                             state.base = cut.stats;
                             state.stats = cut.stats;
                             state.generation = cut.generation;
@@ -469,7 +475,7 @@ impl Store {
                         let tag = head
                             .get(state.head_key(TIP).as_slice())?
                             .context("missing hot tip")?;
-                        Some(decode::<(Stats, Id, Id)>(&unseal(
+                        Some(decode::<(Stats, Id, Id, joint::Joint)>(&unseal(
                             &state.cipher,
                             &state.tip_aad,
                             tag.value(),
@@ -477,9 +483,10 @@ impl Store {
                     } else {
                         None
                     };
-                    if let Some(expected) = tip {
+                    if let Some((base, chain, anchor, pieces)) = tip {
+                        state.joint = pieces;
                         ensure!(
-                            expected == (state.stats, state.chain, state.anchor),
+                            (base, chain, anchor) == (state.stats, state.chain, state.anchor),
                             "missing or mismatched checkpoint"
                         );
                     } else {
@@ -566,6 +573,7 @@ impl Store {
                 }
                 self.session = session.apply(&self.session)?;
             }
+            Batch::Range(saved) => saved.apply(history)?,
             Batch::Acks(acks) => {
                 ensure!(
                     (1..=crate::MAX_ITEMS).contains(&acks.len()),
@@ -627,13 +635,16 @@ impl Store {
         Ok(edit)
     }
 
+    pub fn frozen(&self, base: u64) -> u64 {
+        self.packing
+            .as_ref()
+            .map_or(base, |job| job.prefix.sent.number)
+    }
+
     pub fn proofs(&self, proofs: Vec<crate::Receipt>, base: u64) -> Batch {
         // During archive preparation the next installed checkpoint can
         // advance the base while leaving this batch in the journal.
-        let frozen = self
-            .packing
-            .as_ref()
-            .map_or(base, |job| job.prefix.sent.number);
+        let frozen = self.frozen(base);
         Batch::Acks(
             proofs
                 .into_iter()
@@ -700,6 +711,13 @@ impl Store {
             anyhow::bail!("injected unknown outcome");
         }
         (self.stats, self.chain) = next;
+        if let Batch::Range(saved) = batch
+            && let Some(job) = &mut self.packing
+        {
+            for proof in saved.late()? {
+                job.late.insert(proof.number, proof);
+            }
+        }
         if let Batch::Acks(acks) = batch
             && let Some(job) = &mut self.packing
         {
@@ -712,7 +730,7 @@ impl Store {
         match batch {
             Batch::Start(session) => self.session = Zeroizing::new(session.clone()),
             Batch::Change { session, .. } => self.session = session.apply(&self.session)?,
-            Batch::Acks(_) => {}
+            Batch::Acks(_) | Batch::Range(_) => {}
         }
         if self.logs.is_some() {
             self.journal_cost
@@ -837,8 +855,11 @@ impl Store {
             .generation
             .checked_add(1)
             .context("checkpoint counter exhausted")?;
+        let pieces = self.pieces()?;
         let mut tx = db.begin_write()?;
         tx.set_durability(Durability::Immediate)?;
+        let begin_bytes = self.counts.written.load(Ordering::Relaxed);
+        let begin_pages = self.counts.pages.load(Ordering::Relaxed);
         prepared.apply(&tx)?;
         // New objects can reuse old space. Count only the net loss of
         // live object bytes, never cumulative churn of the same pages.
@@ -860,12 +881,19 @@ impl Store {
         };
         let data = seal(&self.cipher, &self.snapshot_aad, &checkpoint)?;
         let anchor = *blake3::hash(&data).as_bytes();
-        let tip = seal(&self.cipher, &self.tip_aad, &(job.stats, job.chain, anchor))?;
+        let tip = seal(
+            &self.cipher,
+            &self.tip_aad,
+            &(job.stats, job.chain, anchor, joint::Joint::default()),
+        )?;
         self.uncertain = true;
-        self.transfer(job.stats, job.chain, anchor)?;
+        self.transfer(job.stats, job.chain, anchor, pieces)?;
+        self.retire_pieces(&tx)?;
 
         {
             let mut head = tx.open_table(HEAD)?;
+            prepared.stats.head_bytes =
+                (data.len() + tip.len() + 2 * self.head_key(TIP).len()) as u64;
             head.remove(self.head_key(SERVICED).as_slice())?;
             head.insert(self.head_key(SNAPSHOT).as_slice(), data.as_slice())?;
             head.insert(self.head_key(TIP).as_slice(), tip.as_slice())?;
@@ -888,8 +916,13 @@ impl Store {
             .context("missing journal")?
             .clear(self.generation)?;
         self.credit = credit;
+        // Profile-wide counter. Isolate other writers in the accounting probe.
+        prepared.stats.install_writes = self.counts.written.load(Ordering::Relaxed) - begin_bytes;
+        prepared.stats.install_page_bytes = self.counts.pages.load(Ordering::Relaxed) - begin_pages;
         self.collection = prepared.stats;
         self.base = job.stats;
+        self.base_chain = job.chain;
+        self.joint = Default::default();
         self.generation = generation;
         self.anchor = anchor;
         history.rebase(job.prefix, job.late)?;

@@ -22,6 +22,7 @@ struct Meter {
 pub(crate) struct Counts {
     pub read: AtomicU64,
     pub written: AtomicU64,
+    pub pages: AtomicU64,
     calls: AtomicU64,
     syncs: AtomicU64,
     resizes: AtomicU64,
@@ -105,6 +106,11 @@ impl StorageBackend for Meter {
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.file.write(offset, data)?;
         self.counts.write(data.len());
+        if data.len().is_multiple_of(4096) {
+            self.counts
+                .pages
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
         Ok(())
     }
     fn close(&self) -> io::Result<()> {

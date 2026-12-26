@@ -187,6 +187,9 @@ enum Command {
     SendOriginal(u64),
     SendReceipt(u64),
     SendReceipts([u64; 2]),
+    SendRange([u64; 2]),
+    RangeProof([u64; 2]),
+    Covered(u64),
     SendFrontier,
     Take,
     Proof(u64),
@@ -229,6 +232,12 @@ fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<
             let wire = owner.envelope(n)?.context("no envelope")?;
             json!(link.send(owner.scope(), link::Frame::Original(wire))?)
         }
+        Command::SendRange([first, last]) => {
+            let proof = owner.range_receipt(first, last)?;
+            json!(link.send(owner.scope(), link::Frame::Range(proof))?)
+        }
+        Command::RangeProof([first, last]) => json!(owner.range_receipt(first, last)?),
+        Command::Covered(n) => json!(owner.committed(n)?.and_then(|r| r.range())),
         Command::SendReceipts([first, last]) => {
             let proofs = owner.receipts(first, last)?;
             json!(link.send(owner.scope(), link::Frame::StoredBatch(proofs))?)
@@ -244,6 +253,10 @@ fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<
             let (wire_id, frame) = link.take(owner.scope())?;
             let value = match frame {
                 link::Frame::Original(wire) => json!(owner.receive(Instant::now(), wire)?),
+                link::Frame::Range(ack) => {
+                    owner.acknowledge_range(ack)?;
+                    json!(owner.debt()?)
+                }
                 link::Frame::StoredBatch(acks) => {
                     owner.acknowledge_batch(&acks)?;
                     json!(owner.debt()?)

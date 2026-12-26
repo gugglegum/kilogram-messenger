@@ -65,6 +65,7 @@ enum Value {
     // Number is the index key. Event and envelope IDs are already in the
     // immutable row, including its local deletion marker.
     Proof(Vec<u8>),
+    Span(u64, crate::RangeReceipt),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,6 +106,15 @@ pub struct Collection {
     pub history_appended: u64,
     pub history_retired: u64,
     pub metadata_inserted: u64,
+    pub proof_entries: u64,
+    pub proof_bytes: u64,
+    pub paged_values: u64,
+    pub object_keys: u64,
+    pub head_bytes: u64,
+    pub install_writes: u64,
+    pub install_page_bytes: u64,
+    pub proof_leaf_bytes: u64,
+    pub tree_bytes: u64,
     pub request_runs: u64,
     pub root_merges: u64,
     pub run_merges: u64,
@@ -166,6 +176,8 @@ impl Prepared {
             paged = Some(tx.open_table(OBJECTS)?);
         }
         let mut objects = paged.context("missing object store")?;
+        self.stats.paged_values = self.insert.iter().map(|(_, b)| b.len() as u64).sum();
+        self.stats.object_keys = 32 * self.insert.len() as u64;
         for (hash, bytes) in &self.insert {
             ensure!(
                 objects.insert(hash.as_slice(), bytes.as_slice())?.is_none(),
@@ -178,6 +190,8 @@ impl Prepared {
 
 struct Append {
     run_bytes: u64,
+    proof_leaf_bytes: u64,
+    tree_bytes: u64,
     merges: u64,
     root_merges: u64,
     spooled: u64,
@@ -451,10 +465,18 @@ impl View<'_> {
     }
 
     pub fn delivery(&self, n: u64, loaded: Option<&Record>) -> Result<Delivery> {
-        if let Some((Key::Proof(number), Value::Proof(signature))) =
-            self.lower_bound(Key::Proof(n))?
-            && number == n
-        {
+        if let Some((Key::Proof(last), value)) = self.lower_bound(Key::Proof(n))? {
+            let (signature, range) = match value {
+                Value::Proof(sig) if last == n => (sig, None),
+                Value::Span(first, proof) if first <= n => {
+                    ensure!(
+                        proof.bounds.first <= first && last <= proof.bounds.last,
+                        "wrong proof bounds"
+                    );
+                    (proof.signature, Some(proof.bounds))
+                }
+                _ => return Ok(Delivery::Waiting(self.waiting(n)?)),
+            };
             let cold;
             let row = if let Some(row) = loaded {
                 ensure!(row.original.row.number == n, "wrong receipt row");
@@ -465,10 +487,11 @@ impl View<'_> {
             };
             ensure!(signature.len() == 64, "invalid receipt signature size");
             return Ok(Delivery::Done(Receipt {
-                number,
+                number: n,
                 event: row.event,
                 envelope: row.wire,
                 signature,
+                range,
             }));
         }
         Ok(Delivery::Waiting(self.waiting(n)?))
@@ -593,7 +616,17 @@ impl View<'_> {
             let width = entries.len().div_ceil(entries.len().div_ceil(ORDER));
             for chunk in entries.chunks(width) {
                 let max = chunk.last().context("empty page")?.0;
-                links.push((max, self.stage(out, &make(chunk.to_vec()))?));
+                let page = make(chunk.to_vec());
+                if let Page::Leaf(leaf) = &page {
+                    for (key, value) in leaf {
+                        if matches!(key, Key::Proof(_)) {
+                            out.proof_leaf_bytes +=
+                                postcard::to_slice(&(key, value), &mut [0u8; 256])?.len() as u64;
+                        }
+                    }
+                }
+                links.push((max, self.stage(out, &page)?));
+                out.tree_bytes += out.insert.last().context("missing index page")?.1.len() as u64;
             }
         }
         Ok(links)
@@ -667,6 +700,8 @@ impl View<'_> {
             reclaimed: 0,
             acked: 0,
             run_bytes: 0,
+            proof_leaf_bytes: 0,
+            tree_bytes: 0,
             root_merges: 0,
             merges: 0,
             end: archive.root.end,
@@ -747,6 +782,15 @@ impl View<'_> {
             );
         }
         ensure!(!edits.is_empty(), "empty cut");
+        let mut proof_entries = 0;
+        let mut proof_bytes = 0;
+        for (key, value) in &edits {
+            if let (Key::Proof(_), Some(v)) = (key, value) {
+                proof_entries += 1;
+                // Same key and value as in Page::Leaf, excluding page framing.
+                proof_bytes += postcard::to_slice(&(key, v), &mut [0u8; 256])?.len() as u64;
+            }
+        }
         let sorted: Vec<_> = edits.into_iter().collect();
         let mut children = self.rewrite(archive.root.page, &sorted, &mut out, 0)?;
         while children.len() > 1 {
@@ -768,7 +812,11 @@ impl View<'_> {
             retire: out.retire,
             stats: Collection {
                 history_appended: out.written,
+                proof_entries,
+                proof_bytes,
                 request_runs: out.run_bytes,
+                tree_bytes: out.tree_bytes,
+                proof_leaf_bytes: out.proof_leaf_bytes,
                 root_merges: out.root_merges,
                 run_merges: out.merges,
                 envelopes_retired: out.acked,

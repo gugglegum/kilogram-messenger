@@ -52,6 +52,9 @@ fn main() -> Result<()> {
     let dir = Path::new(&root);
     fs::create_dir(dir)?;
     let path = dir.join("profile");
+    if let Some(count) = std::env::args().nth(2) {
+        return groups(&path, count.parse()?);
+    }
     let device = DeviceIdentity::generate()?;
     let mut key = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *key).map_err(|_| anyhow::anyhow!("random"))?;
@@ -100,5 +103,104 @@ fn main() -> Result<()> {
         json!({"dialogs":COUNT, "active":lengths, "closed":initial,
                          "control":normal, "packed":packed, "verified":path.metadata()?.len()})
     );
+    Ok(())
+}
+
+// Controlled isolated intervals. Publish a boundary, then wait on stdin.
+// The driver neither sees keys nor measures profile creation as a send.
+fn groups(path: &Path, count: usize) -> Result<()> {
+    use kilogram_core_v2::{Owner, Ready};
+    use std::io::{self, Write};
+    ensure!([2, 4, 8, 16].contains(&count), "group size");
+    let device = DeviceIdentity::generate()?;
+    let mut key = Zeroizing::new([0; 32]);
+    getrandom::fill(&mut *key).map_err(|_| anyhow::anyhow!("random"))?;
+    let profile = |peer| Profile {
+        signer: DeviceIdentity::from_secret_bytes(device.secret_bytes()),
+        peer,
+        storage_key: key.clone(),
+    };
+    let catalog = Catalog::create(path, device.device_id(), &key)?;
+    let mut chats = Vec::new();
+    let mut expected = Vec::new();
+    for _ in 0..count {
+        let peer = DeviceIdentity::generate()?.device_id();
+        let mut chat = catalog.create_dialog(profile(peer), session()?)?;
+        // Same initial state for both paths, including dirty catalog.
+        chat.send([0; 16], "warm".to_string())?;
+        expected.push((peer, chat.scope(), Vec::new()));
+        chats.push(chat);
+    }
+    let measure = |chats: &[Owner]| -> Result<(u64, u64)> {
+        let db = chats[0].write_meter()?.snapshot()[0];
+        let mut total = (db.bytes, db.syncs);
+        for chat in chats {
+            let item = chat.write_meter()?.snapshot()[2];
+            total.0 += item.bytes;
+            total.1 += item.syncs;
+        }
+        Ok(total)
+    };
+    let mut n = 0u8;
+    println!("ready");
+    io::stdout().flush()?;
+    for together in [false, true, true, false] {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        ensure!(line.trim() == "run", "missing start");
+        let before = measure(&chats)?;
+        let mut steps = Vec::new();
+        for _ in 0..12 {
+            let from = path.metadata()?.len();
+            let start = chats[0].write_meter()?.snapshot()[0];
+            let meter = measure(&chats)?;
+            n += 1;
+            let make = || ([n; 16], "one local message".to_string());
+            let ids = if together {
+                catalog.commit_ready(
+                    chats
+                        .iter_mut()
+                        .map(|owner| Ready {
+                            owner,
+                            outgoing: vec![make()],
+                        })
+                        .collect(),
+                )?
+            } else {
+                chats
+                    .iter_mut()
+                    .map(|chat| chat.send_ready(vec![make()]))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            let to = path.metadata()?.len();
+            let end = chats[0].write_meter()?.snapshot()[0];
+            let now = measure(&chats)?;
+            steps.push(
+                json!({"from":from,"to":to,"resizes":end.resizes-start.resizes,
+                "syncs":now.1-meter.1,"bytes":now.0-meter.0}),
+            );
+            ensure!(ids.len() == count);
+            for (row, events) in expected.iter_mut().zip(ids) {
+                ensure!(events.len() == 1);
+                row.2.push(events[0]);
+            }
+        }
+        let after = measure(&chats)?;
+        println!(
+            "{}",
+            json!({"joint":together,"bytes":after.0-before.0,"syncs":after.1-before.1,"steps":steps})
+        );
+        io::stdout().flush()?;
+    }
+    drop((chats, catalog));
+    let catalog = Catalog::open(path, device.device_id(), &key)?;
+    for (peer, scope, rows) in expected {
+        let chat = catalog.open_dialog(profile(peer), scope)?;
+        ensure!(chat.debt()? == 49);
+        for (i, event) in rows.into_iter().enumerate() {
+            ensure!(chat.lookup([i as u8 + 1; 16])? == Some((i as u64 + 2, event)));
+        }
+    }
+    println!("reopened");
     Ok(())
 }

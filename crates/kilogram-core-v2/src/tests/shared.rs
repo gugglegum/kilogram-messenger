@@ -1,4 +1,5 @@
 use super::*;
+mod joint;
 use std::sync::Arc;
 
 fn dialog(signer: &DeviceIdentity, peer: DeviceId, key: u8) -> Profile {

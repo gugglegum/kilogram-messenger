@@ -27,7 +27,7 @@ impl Vault {
     }
 }
 
-fn sessions() -> Result<[Session; 2]> {
+pub(crate) fn sessions() -> Result<[Session; 2]> {
     let a = Account::new();
     let mut b = Account::new();
     b.generate_one_time_keys(1);
@@ -323,5 +323,6 @@ fn journal_rejects_torn_frames_and_wrong_binding_without_repair() -> Result<()> 
     Ok(())
 }
 
+mod ranges;
 mod segmented;
 mod shared;

@@ -38,6 +38,57 @@ def index_cost(data):
                 all_merges=sum(c["run_merges"] for c in cuts) if cuts and "run_merges" in cuts[0] else None)
 
 
+def database_cost(data, summary):
+    """Split only comparable 256-message sender windows. Logical records
+    inserted into the database and underlying page writes are different
+    levels. Attribution by subtraction never adds the two together."""
+    if data["steps"][0]["states"][0]["collection"].get("install_writes") is None:
+        return None
+    samples = data["steps"]
+    if data["n"] < 512 or data["group"] != 256:
+        return None
+    assert [s["states"][0]["generation"] for s in samples] == [0] + list(range(data["n"]//256))
+    cuts = [s["states"][0]["collection"] for s in samples[2:]]
+    totals = {k: sum(c[k] for c in cuts) for k in cuts[0]}
+    expected = 1 if data.get("ack") == "range" else 256
+    assert all(c["proof_entries"] == expected for c in cuts)
+    assert all(c["install_page_bytes"] % 4096 == 0 for c in cuts)
+    assert all(c["proof_bytes"] <= c["proof_leaf_bytes"] <= c["tree_bytes"] for c in cuts)
+    # With one proof the first cut can remain inside the checkpoint.
+    # Its surviving objects move to the table on promotion at the next
+    # cut. Count the move, but never charge embedded values twice.
+    embedded = 0
+    promoted = 0
+    for i, cut in enumerate(cuts):
+        if cut["inline_bytes"]:
+            assert i == 0 and not cut["paged_values"] and not cut["object_keys"]
+            embedded += cut["metadata_inserted"]
+        else:
+            extra = cut["paged_values"] - cut["metadata_inserted"]
+            if extra:
+                assert i == 1 and extra == embedded - cut["bytes_retired"] > 0
+                promoted += extra
+    db = summary["meters"][0][0]["bytes"]
+    activation = samples[1]["meters"][0][0]["bytes"] - samples[0]["meters"][0][0]["bytes"]
+    assert db == activation + totals["install_writes"]
+    for left, right, cut in zip(samples[1:-1], samples[2:], cuts, strict=True):
+        assert right["meters"][0][0]["bytes"] - left["meters"][0][0]["bytes"] == cut["install_writes"]
+    fields = dict(
+        first_dirty=activation, requests=totals["request_runs"],
+        directories=totals["metadata_inserted"] - totals["request_runs"] - totals["tree_bytes"],
+        new_proofs=totals["proof_bytes"],
+        repeated_proofs=totals["proof_leaf_bytes"] - totals["proof_bytes"],
+        other_tree=totals["tree_bytes"] - totals["proof_leaf_bytes"],
+        object_keys=totals["object_keys"], heads=totals["head_bytes"]-embedded,
+        promotion=promoted)
+    assert sum(fields.values()) == activation + totals["head_bytes"] + totals["object_keys"] + totals["paged_values"]
+    fields["backend_remainder"] = db - sum(fields.values())
+    assert min(fields.values()) >= 0
+    return dict(by_purpose=fields, total=db, page_units=totals["install_page_bytes"]//4096,
+                other_writes=totals["install_writes"]-totals["install_page_bytes"],
+                proof_entries=totals["proof_entries"])
+
+
 def final_pack(data, summary):
     cuts = data.get("settlement")
     if cuts is None:
@@ -92,7 +143,8 @@ def measure(directory):
         savings.append({k: end[k] for k in ("prefix_saved", "session_saved", "prekey_messages")})
     assert sum(sum(p.values()) for p in parts) == summary["flow"]["bytes"]
     return dict(image=data["image"], count=n, parts=parts, saved=savings, index=index_cost(data),
-                first_4096=first_4096(data, summary), final_pack=final_pack(data, summary))
+                first_4096=first_4096(data, summary), final_pack=final_pack(data, summary),
+                database=database_cost(data, summary))
 
 
 def compare(old_directory, current):

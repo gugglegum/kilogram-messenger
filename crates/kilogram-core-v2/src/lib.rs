@@ -15,8 +15,11 @@ use zeroize::Zeroizing;
 
 mod archive;
 mod catalog;
-pub use catalog::{Card, Cards, Catalog};
+pub use catalog::{Card, Cards, Catalog, Ready};
+type SendPlan = (Vec<Id>, Option<(Vec<Outgoing>, Session)>);
 mod maintenance;
+mod ranges;
+pub use ranges::RangeReceipt;
 mod store;
 mod store_io;
 pub use archive::{Collection, Reads};
@@ -85,6 +88,7 @@ pub struct Receipt {
     pub number: u64,
     pub event: Id,
     pub envelope: Id,
+    range: Option<ranges::Bounds>,
     signature: Vec<u8>,
 }
 
@@ -106,7 +110,8 @@ impl Receipt {
 
     fn check(&self, scope: Id, receiver: DeviceId, row: &Record) -> Result<()> {
         ensure!(
-            self.event == row.event
+            self.range.is_none()
+                && self.event == row.event
                 && self.envelope == row.wire
                 && self.number == row.original.row.number,
             "receipt does not match"
@@ -194,6 +199,7 @@ enum Batch {
         session: store::SnapshotEdit,
     },
     Acks(Vec<SavedProof>),
+    Range(ranges::Applied),
 }
 
 // For an original that must precede the proof in every possible replay,
@@ -216,6 +222,7 @@ impl SavedProof {
                     signature,
                     event: sent.event,
                     envelope: sent.wire,
+                    range: None,
                 }
             }
         };
@@ -842,6 +849,14 @@ impl Owner {
     /// Atomically submit 1..=16 distinct ready requests, at most 64 KiB of text.
     /// No delay to fill the batch. Retry an uncertain result with the same IDs.
     pub fn send_ready(&mut self, messages: Vec<(Request, String)>) -> Result<Vec<Id>> {
+        let (results, plan) = self.plan_send(messages)?;
+        if let Some((send, trial)) = plan {
+            self.commit(send, trial)?;
+        }
+        Ok(results)
+    }
+
+    fn plan_send(&self, messages: Vec<(Request, String)>) -> Result<SendPlan> {
         self.ready()?;
         ensure!(
             (1..=MAX_READY).contains(&messages.len()),
@@ -865,7 +880,7 @@ impl Owner {
             }
         }
         if fresh.is_empty() {
-            return Ok(results);
+            return Ok((results, None));
         }
         let mut trial = Session::from_pickle(self.session.pickle());
         let signer = &self.profile.signer;
@@ -909,8 +924,7 @@ impl Owner {
                 bytes: bytes[copied..].to_vec(),
             });
         }
-        self.commit(outgoing, trial)?;
-        Ok(results)
+        Ok((results, Some((outgoing, trial))))
     }
 
     fn delivery(&self, n: u64) -> Result<Delivery> {
@@ -1003,6 +1017,16 @@ impl Owner {
     fn commit(&mut self, outgoing: Vec<Outgoing>, session: Session) -> Result<()> {
         self.store.rotate(&mut self.history, outgoing.len())?;
         self.invalidate_card()?;
+        let mut batch = self.change_batch(outgoing, &session)?;
+        self.store.append(&batch)?;
+        self.store.uncertain = true;
+        self.apply_change(&mut batch)?;
+        self.session = session;
+        self.store.uncertain = false;
+        Ok(())
+    }
+
+    fn change_batch(&self, outgoing: Vec<Outgoing>, session: &Session) -> Result<Batch> {
         let snapshot = self
             .store
             .snapshot_edit(&Zeroizing::new(serde_json::to_vec(&session.pickle())?))?;
@@ -1011,21 +1035,21 @@ impl Owner {
             outgoing,
             session: snapshot,
         };
-        self.store.append(&batch)?;
-        self.store.uncertain = true;
+        Ok(batch)
+    }
+
+    fn apply_change(&mut self, batch: &mut Batch) -> Result<()> {
         let Batch::Change { outgoing, .. } = batch else {
             unreachable!()
         };
         for data in self.pending.drain(..) {
             self.history.insert_received(data)?;
         }
-        for data in outgoing {
+        for data in outgoing.drain(..) {
             self.history.insert_sent(data)?;
         }
-        self.session = session;
         self.pending_bytes = 0;
         self.due = None;
-        self.store.uncertain = false;
         Ok(())
     }
 
@@ -1126,6 +1150,7 @@ impl Owner {
             number,
             event: row.event,
             envelope: row.wire,
+            range: None,
             signature: vec![],
         };
         let signer = &self.profile.signer;
@@ -1177,7 +1202,11 @@ impl Owner {
         for ack in unique.into_values().rev() {
             let row = self.proof_record(true, ack.number, &mut block)?;
             if let Delivery::Done(prior) = self.delivery_with(ack.number, Some(&row))? {
-                ensure!(&prior == ack, "different proof");
+                if prior.range.is_some() {
+                    ack.check(self.scope, self.profile.peer, &row)?;
+                } else {
+                    ensure!(&prior == ack, "different proof");
+                }
                 continue;
             }
             ack.check(self.scope, self.profile.peer, &row)?;

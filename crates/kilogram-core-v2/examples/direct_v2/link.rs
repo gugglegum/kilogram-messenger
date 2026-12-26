@@ -1,7 +1,7 @@
 //! Test-only TLS adapter. Each launch generates a fresh certificate. The
 //! trusted controller pairs these out of band and never handles data frames.
 use anyhow::{Context, Result, ensure};
-use kilogram_core_v2::{Envelope, Frontier, Id, Receipt};
+use kilogram_core_v2::{Envelope, Frontier, Id, RangeReceipt, Receipt};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
     pki_types::{CertificateDer, PrivatePkcs8KeyDer},
@@ -23,6 +23,7 @@ pub enum Frame {
     Original(Envelope),
     Stored(Receipt),
     StoredBatch(Vec<Receipt>),
+    Range(RangeReceipt),
     Resume(Frontier),
 }
 

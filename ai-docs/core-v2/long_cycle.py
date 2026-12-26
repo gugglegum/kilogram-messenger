@@ -42,11 +42,22 @@ def verify_history(a, b, events):
                                text=TEXT)
             assert event == events[n-1]
     # Check endpoints of every group including both sides of the archive boundary.
-    for n in sorted({i for _, (first, last), _ in b.sessions[0]["outgoing"] for i in [first, last]}):
-        proof = a.call("committed", n)
-        assert proof == b.call("proof", n) and proof["event"] == events[n-1]
-        assert a.call("lookup", request(n)) == [n, events[n-1]]
-        assert a.call("envelope", n) is None
+    for kind, (first, last), _ in b.sessions[0]["outgoing"]:
+        if kind == "range":
+            proof = b.call("range_proof", [first, last])
+            assert proof["bounds"]["first"] == first and proof["bounds"]["last"] == last
+            assert len(proof["signature"]) == 64
+            for n in {first, (first+last)//2, last}:
+                assert a.call("covered", n) == proof
+                assert a.call("lookup", request(n)) == [n, events[n-1]]
+                assert a.call("envelope", n) is None
+            continue
+        assert kind == "receipts"
+        for n in {first, last}:
+            proof = a.call("committed", n)
+            assert proof == b.call("proof", n) and proof["event"] == events[n-1]
+            assert a.call("lookup", request(n)) == [n, events[n-1]]
+            assert a.call("envelope", n) is None
 
 
 def audit(result):
@@ -58,8 +69,10 @@ def audit(result):
     send_group = result.get("send_group", 1)
     assert send_group in (1, 16) and group % send_group == 0
     assert [s[:2] for s in a[0]["outgoing"]] == [["original", i] for i in range(1, n+1)]
+    ack = result.get("ack", "receipts")
+    assert ack in ("receipts", "range")
     assert [s[:2] for s in b[0]["outgoing"]] == [
-        ["receipts", [i, i+group-1]] for i in range(1, n+1, group)]
+        [ack, [i, i+group-1]] for i in range(1, n+1, group)]
     assert len(result["events"]) == len(set(result["events"])) == n
     assert b[1]["card"]["incoming"]["number"] == a[1]["card"]["outgoing"]["number"] == n
     assert all(x[1]["storage"]["opening"]["archive_read_bytes"] == 0 for x in (a, b))
@@ -89,7 +102,7 @@ def audit(result):
                 generations=[p[1]["storage"]["generation"] for p in (a, b)])
 
 
-def run(exe, root, disk, n, group, pauses, send_group=1, settle=False):
+def run(exe, root, disk, n, group, pauses, send_group=1, settle=False, ack="range"):
     assert len(TEXT.encode()) == 17 and n % 256 == 0 and 256 % group == 0
     steps, events = [], []
     with pair(exe, "Segmented", root=root, lifetime=900) as peers:
@@ -126,7 +139,7 @@ def run(exe, root, disk, n, group, pauses, send_group=1, settle=False):
             if group != 256:
                 assert b.call("flush") == dict(number=i, event=event)
             assert b.call("status")["frontier"] == dict(number=i, event=event)
-            assert transport(b, a, "receipts", [i-group+1, i]) == 0
+            assert transport(b, a, ack, [i-group+1, i]) == 0
             if i % 256 == 0:
                 mark(i)
         time.sleep(4)
@@ -150,7 +163,7 @@ def run(exe, root, disk, n, group, pauses, send_group=1, settle=False):
                 settlement.append(dict(generation=generation, meters=delta, storage=state))
             verify_history(a, b, events)
 
-    result = dict(settlement=settlement, n=n, group=group, send_group=send_group, before=before, after=after, paths=disk.paths,
+    result = dict(settlement=settlement, ack=ack, n=n, group=group, send_group=send_group, before=before, after=after, paths=disk.paths,
                   cluster=cluster_size(root), steps=steps, files=lengths,
                   sessions=[p.sessions for p in peers], events=[bytes(e).hex() for e in events])
     return result
@@ -167,6 +180,7 @@ if __name__ == "__main__":
     cli.add_argument("--group", type=int, choices=[1, 16, 256], default=256)
     cli.add_argument("--send-group", type=int, choices=[1, 16], default=1)
     cli.add_argument("--settle", action="store_true", help="pack both remaining journals after reopen")
+    cli.add_argument("--ack", choices=["receipts", "range"], default="range")
     args = cli.parse_args()
     if args.group % args.send_group:
         cli.error("receipt group must be a multiple of the ready send group")
@@ -178,7 +192,7 @@ if __name__ == "__main__":
     checksum = sha256(exe.read_bytes()).hexdigest()
     disk = Disks(root, args.instance)
     try:
-        result = run(exe, root, disk, args.messages, args.group, 8, args.send_group, args.settle)
+        result = run(exe, root, disk, args.messages, args.group, 8, args.send_group, args.settle, args.ack)
     finally:
         disk.close()
     assert sha256(exe.read_bytes()).hexdigest() == checksum

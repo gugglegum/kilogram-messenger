@@ -143,6 +143,26 @@ impl View<'_> {
         Ok(item)
     }
 
+    // Key by the last covered number. Merge only adjacent rows of
+    // this cut with the same statement. Never fill gaps on overlap.
+    fn stage_proof(edits: &mut Edits, proof: &Receipt) {
+        let n = proof.number;
+        let value = if let Some(range) = proof.range() {
+            let mut first = n;
+            let prev = Key::Proof(n - 1);
+            if let Some(Some(Value::Span(start, other))) = edits.get(&prev)
+                && *other == range
+            {
+                first = *start;
+                edits.remove(&prev);
+            }
+            Value::Span(first, range)
+        } else {
+            Value::Proof(proof.signature.clone())
+        };
+        edits.insert(Key::Proof(n), Some(value));
+    }
+
     pub(super) fn deliveries(
         &self,
         history: &History,
@@ -166,10 +186,7 @@ impl View<'_> {
                 ensure!(segment.contains(i), "already retired");
                 segment.live[i / 64] &= !(1u64 << (i % 64));
                 out.acked += 1;
-                edits.insert(
-                    Key::Proof(number),
-                    Some(Value::Proof(proof.signature.clone())),
-                );
+                Self::stage_proof(edits, proof);
             }
             groups = &groups[count..];
             let updated = if segment.live == [0; 4] {
@@ -200,7 +217,7 @@ impl View<'_> {
             let n = sent.record.original.row.number;
             match &sent.delivery {
                 Delivery::Done(ack) => {
-                    edits.insert(Key::Proof(n), Some(Value::Proof(ack.signature.clone())));
+                    Self::stage_proof(edits, ack);
                 }
                 Delivery::Waiting(wire) => {
                     if bytes.is_empty() {

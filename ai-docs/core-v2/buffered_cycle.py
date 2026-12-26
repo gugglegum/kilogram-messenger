@@ -7,7 +7,19 @@ from pathlib import Path
 from direct_v2_cases import CASES, inspect, pair, transport, write
 
 
-def run(exe, batched, grouped=False):
+def checked_member(a, b, n, interval):
+    saved = a.call("committed", n)
+    if interval is None:
+        assert saved == b.call("proof", n)
+    else:
+        single = b.call("proof", n)
+        assert all(saved[k] == single[k] for k in ("number", "event", "envelope"))
+        assert a.call("covered", n) == interval
+        assert saved["signature"] == interval["signature"] and saved["range"] == interval["bounds"]
+    return saved
+
+
+def run(exe, batched, grouped=False, signed=False):
     commands = CASES["one_way"]
     assert len(commands) == 40 and all(len(c.body.encode()) == 17 for c in commands)
     events, samples, proofs = [], [], []
@@ -37,15 +49,15 @@ def run(exe, batched, grouped=False):
                 meter("receive")
             together = grouped and last > 2
             if together:
-                assert transport(b, a, "receipts", [first, last]) == 0
+                assert transport(b, a, "range" if signed else "receipts", [first, last]) == 0
                 meter("ack")
+            interval = b.call("range_proof", [first, last]) if signed and together else None
             for n in range(first, last + 1):
                 proof = b.call("proof", n)
                 assert proof["event"] == events[n - 1]
                 if not together:
                     assert transport(b, a, "receipt", n) == last - n
-                assert a.call("committed", n) == proof
-                proofs.append(proof)
+                proofs.append(checked_member(a, b, n, interval))
                 if n > 2 and not together:
                     meter("ack")
 
@@ -71,8 +83,9 @@ def run(exe, batched, grouped=False):
             sent = inspect(a, n, True)
             assert sent == inspect(b, n, False)
             assert sent[0]["text"] == commands[n - 1].body and sent[1] == event
-            assert a.call("committed", n) == b.call("proof", n) == proofs[n - 1]
-    result = dict(batched=batched, grouped=grouped, sessions=[p.sessions for p in peers],
+            interval = b.call("range_proof", [3, 40]) if signed and n > 2 else None
+            assert checked_member(a, b, n, interval) == proofs[n - 1]
+    result = dict(batched=batched, grouped=grouped, signed=signed, sessions=[p.sessions for p in peers],
                   events=events, proofs=proofs, samples=samples)
     result["cost"] = check(result)
     return result
@@ -86,7 +99,12 @@ def check(result):
     assert len(a[0]["outgoing"]) == 40
     if grouped:
         assert [x[:2] for x in b[0]["outgoing"]] == [
-            ["receipt", 1], ["receipt", 2], ["receipts", [3, 40]]]
+            ["receipt", 1], ["receipt", 2], ["range" if result.get("signed") else "receipts", [3, 40]]]
+        if result.get("signed"):
+            proofs = result["proofs"][2:]
+            assert all(p["signature"] == proofs[0]["signature"] and p["range"] == proofs[0]["range"]
+                       for p in proofs)
+            assert (proofs[0]["range"]["first"], proofs[0]["range"]["last"]) == (3, 40)
     else:
         assert len(b[0]["outgoing"]) == 40
     assert [p["event"] for p in result["proofs"]] == result["events"]
@@ -108,7 +126,7 @@ def check(result):
     return costs
 
 
-def replay(exe):
+def replay(exe, signed=False):
     """Crash after a hot grouped ACK, then deliver the same proofs again."""
     with pair(exe, "Segmented") as (a, b):
         for n in range(1, 11):
@@ -117,15 +135,17 @@ def replay(exe):
             assert transport(a, b, "original", n) == event
         assert b.call("status")["pending"] == 10
         b.call("flush")
-        proofs = [b.call("proof", n) for n in range(1, 11)]
-        assert transport(b, a, "receipts", [1, 10]) == 0
+        kind = "range" if signed else "receipts"
+        interval = b.call("range_proof", [1, 10]) if signed else None
+        assert transport(b, a, kind, [1, 10]) == 0
         a.restart(crash=True)
         assert a.call("status")["debt"] == 0
         before = a.call("writes")
-        assert transport(b, a, "receipts", [1, 10]) == 0
+        assert transport(b, a, kind, [1, 10]) == 0
         assert a.call("writes") == before
-        for n, proof in enumerate(proofs, 1):
-            assert a.call("committed", n) == proof
+        proofs = []
+        for n in range(1, 11):
+            proofs.append(checked_member(a, b, n, interval))
             assert a.call("envelope", n) is None
             assert inspect(a, n, True) == inspect(b, n, False)
     assert a.sessions[0]["exit"] == 73 and a.sessions[1]["exit"] == b.sessions[0]["exit"] == 0
@@ -139,16 +159,17 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("exe", type=Path)
     cli.add_argument("directory", type=Path)
+    cli.add_argument("--range-only", action="store_true")
     args = cli.parse_args()
     args.directory.mkdir(exist_ok=False)
     exe = args.exe.resolve(strict=True)
     checksum = sha256(exe.read_bytes()).hexdigest()
-    for name in ("serial", "batch", "grouped"):
-        result = run(exe, name != "serial", name == "grouped")
+    for name in (("range",) if args.range_only else ("serial", "batch", "grouped")):
+        result = run(exe, name != "serial", name in ("grouped", "range"), args.range_only)
         assert checksum == sha256(exe.read_bytes()).hexdigest()
         write(args.directory / (name + ".json"), dict(image=checksum, **result))
         print(name, result["cost"])
-    result = replay(exe)
+    result = replay(exe, args.range_only)
     assert checksum == sha256(exe.read_bytes()).hexdigest()
     write(args.directory / "replay.json", dict(image=checksum, **result))
     print("Hot grouped receipt survived crash and duplicate delivery")

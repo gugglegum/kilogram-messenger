@@ -1,6 +1,7 @@
 //! An account's paged projection. The catalog never walks conversation files.
 //! Only a bound Owner may update a card. Dirty cards are hints after a crash,
 //! never a delivery cursor, source of proofs, or permission to mark a row read.
+mod joint;
 use crate::{
     DeviceId, Frontier, Id, Owner, Prefix, decode, digest,
     store::{seal, unseal},
@@ -8,6 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
+pub use joint::Ready;
 use redb::{
     Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
     TableDefinition,
@@ -372,12 +374,18 @@ impl Keys {
 }
 
 impl Inner {
-    fn save(&self, mut card: Card, attaching: bool) -> Result<Card> {
-        let key = blake3::keyed_hash(&self.lookup_key, &card.scope);
+    fn save(&self, card: Card, attaching: bool) -> Result<Card> {
         let mut tx = self.db.begin_write()?;
         tx.set_durability(Durability::Immediate)?;
         // Persist allocator state to shorten writable recovery.
         tx.set_quick_repair(true);
+        let card = self.update(&tx, card, attaching)?;
+        tx.commit()?;
+        Ok(card)
+    }
+
+    fn update(&self, tx: &redb::WriteTransaction, mut card: Card, attaching: bool) -> Result<Card> {
+        let key = blake3::keyed_hash(&self.lookup_key, &card.scope);
         {
             let mut rows = tx.open_table(ROWS)?;
             let mut index = tx.open_table(INDEX)?;
@@ -450,7 +458,6 @@ impl Inner {
                 "rank collision"
             );
         }
-        tx.commit()?;
         Ok(card)
     }
 }
