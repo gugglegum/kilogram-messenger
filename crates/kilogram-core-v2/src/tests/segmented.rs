@@ -832,3 +832,91 @@ fn segmented_footer_and_growing_suffix_fail_closed() -> Result<()> {
     assert_eq!(a.lookup(key(3))?, Some((3, next)));
     Ok(())
 }
+
+#[test]
+fn ack_group_preflight_overlap_cut_and_lost_result() -> Result<()> {
+    let dir = tempdir()?;
+    let [(v, mut a), (_, mut b)] = pair(dir.path(), Engine::Segmented)?;
+    let t = Instant::now();
+    for n in 1..=8 {
+        a.send(key(n), format!("note {n}"))?;
+        b.receive(t, wire(&a, n)?)?;
+        if n == 3 {
+            a.checkpoint()?;
+            b.flush()?;
+        }
+    }
+    assert!(b.receipts(1, 4).is_err());
+    b.flush()?;
+    b.checkpoint()?;
+    let reads = b.archive_reads().blocks;
+    let all = b.receipts(1, 8)?;
+    assert_eq!(b.archive_reads().blocks - reads, 1);
+    assert!(b.receipts(0, 8).is_err() && b.receipts(2, 1).is_err());
+    let stats = a.stats();
+    let meter = a.write_meter()?;
+    let before = meter.snapshot()[2];
+    for pos in [0, 7] {
+        let mut bad = all.clone();
+        bad[pos].signature[0] ^= 1;
+        assert!(a.acknowledge_batch(&bad).is_err());
+    }
+    assert!(
+        a.acknowledge_batch(&[
+            all[0].clone(),
+            Receipt {
+                number: 1,
+                ..all[1].clone()
+            }
+        ])
+        .is_err()
+    );
+    assert!(a.acknowledge_batch(&[]).is_err());
+    assert!(
+        a.acknowledge_batch(&vec![all[0].clone(); MAX_ITEMS + 1])
+            .is_err()
+    );
+    assert_eq!(a.stats(), stats);
+    assert_eq!(a.debt()?, 8);
+    assert_eq!(meter.snapshot()[2].bytes, before.bytes);
+    let (release, hold) = std::sync::mpsc::channel();
+    a.store.hold = Some(hold);
+    assert!(a.begin_checkpoint()?);
+    let next = a.send(key(9), "after freeze".into())?;
+    b.receive(t, wire(&a, 9)?)?;
+    b.flush()?;
+    let nine = b.receipt(9)?.context("missing receipt")?;
+    assert_eq!(nine.event, next);
+    a.acknowledge_batch(&[all[3].clone(), all[0].clone(), nine.clone(), all[3].clone()])?;
+    assert_eq!(a.debt()?, 6);
+    assert_eq!(meter.snapshot()[2].syncs, before.syncs + 2);
+    release.send(())?;
+    a.finish_checkpoint()?;
+    drop(a);
+    let mut a = v.open()?;
+    assert_eq!(a.debt()?, 6);
+    assert_eq!(a.tail().commits, 2);
+    assert_eq!(a.archive_reads().blocks, 0);
+    assert_eq!(a.committed(9)?, Some(nine));
+    a.store.fault = Some(Fault::AfterSync);
+    assert!(a.acknowledge_batch(&all).is_err());
+    assert!(a.debt().is_err());
+    drop(a);
+    let mut a = v.open()?;
+    assert_eq!(a.tail().commits, 3);
+    assert_eq!(a.debt()?, 0);
+    a.checkpoint()?;
+    let e = all[3].event;
+    assert!(a.delete_local(true, 4, e)?);
+    drop(a);
+    let mut a = v.open()?;
+    let before = a.stats();
+    let reads = a.archive_reads().blocks;
+    a.acknowledge_batch(&all)?;
+    assert_eq!(a.archive_reads().blocks - reads, 2);
+    assert_eq!(a.stats(), before);
+    for proof in all {
+        assert_eq!(a.committed(proof.number)?, Some(proof));
+    }
+    Ok(())
+}

@@ -12,7 +12,7 @@ pub(super) struct Files {
 }
 
 impl Files {
-    fn open(path: &Path, access: Access, counts: Arc<store_io::Counts>) -> Result<Self> {
+    pub(super) fn open(path: &Path, access: Access, counts: Arc<store_io::Counts>) -> Result<Self> {
         let open = |suffix: &str| -> Result<File> {
             let mut name = path.as_os_str().to_owned();
             name.push(suffix);
@@ -132,11 +132,10 @@ fn frame(data: &[u8]) -> Result<(&[u8], &[u8])> {
 impl Store {
     pub(super) fn open_tail(
         &mut self,
-        path: &Path,
+        files: Files,
         access: Access,
         history: &mut History,
     ) -> Result<()> {
-        let files = Files::open(path, access, self.journal_counts.clone())?;
         if access == Access::Create {
             let Medium::Table(db) = &self.medium else {
                 anyhow::bail!("missing database")
@@ -147,7 +146,12 @@ impl Store {
                 &(self.stats, self.chain, self.anchor),
             )?;
             let tx = db.begin_write()?;
-            tx.open_table(HEAD)?.insert(TIP, tip.as_slice())?;
+            ensure!(
+                tx.open_table(HEAD)?
+                    .insert(self.head_key(TIP).as_slice(), tip.as_slice())?
+                    .is_none(),
+                "profile already exists"
+            );
             tx.commit()?;
         } else {
             let data = files.read(self.generation)?;

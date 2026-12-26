@@ -22,6 +22,7 @@ const LIMIT: usize = 128 * 1024;
 pub enum Frame {
     Original(Envelope),
     Stored(Receipt),
+    StoredBatch(Vec<Receipt>),
     Resume(Frontier),
 }
 

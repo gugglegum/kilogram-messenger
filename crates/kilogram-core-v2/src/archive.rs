@@ -18,6 +18,11 @@ use crate::{Delivery, Envelope, History, Id, Incoming, Receipt, Record, Request,
 // Their keys are the hashes embedded in the authenticated parent.
 const OBJECTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kilogram2.objects.1");
 
+// Very small indices fit beside the checkpoint. Promotion is one-way,
+// bounded and atomic. Once paged, only touched paths are rewritten.
+const INLINE_BUDGET: usize = 6 * 1024;
+pub(crate) type Inline = Option<BTreeMap<Id, Vec<u8>>>;
+
 const ORDER: usize = 64;
 const BLOCK: usize = 32 * 1024;
 const MAX_RECORD: usize = 128 * 1024;
@@ -55,7 +60,9 @@ enum Value {
     Block(Link),
     Pending(Id),
     Number(u64),
-    Proof(Receipt),
+    // Number is the index key. Event and envelope IDs are already in the
+    // immutable row, including its local deletion marker.
+    Proof(Vec<u8>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,6 +82,7 @@ pub struct Reads {
 #[derive(Clone)]
 pub(crate) struct Archive {
     file: Arc<Sidecar>,
+    pub inline: Inline,
     cipher: XChaCha20Poly1305,
     binding: Id,
     root: Root,
@@ -91,6 +99,7 @@ pub struct Collection {
     pub history_appended: u64,
     pub history_retired: u64,
     pub metadata_inserted: u64,
+    pub inline_bytes: u64,
     pub pages_retired: u64,
     pub envelopes_retired: u64,
     pub bytes_retired: u64,
@@ -98,6 +107,7 @@ pub struct Collection {
 
 pub(crate) struct Prepared {
     pub root: Root,
+    pub inline: Inline,
     insert: Vec<(Id, Vec<u8>)>,
     retire: Vec<(Id, bool)>,
     pub stats: Collection,
@@ -105,28 +115,54 @@ pub(crate) struct Prepared {
 
 impl Prepared {
     pub fn apply(&mut self, tx: &WriteTransaction) -> Result<()> {
-        let mut objects = tx.open_table(OBJECTS)?;
+        let mut paged = if self.inline.is_none() {
+            Some(tx.open_table(OBJECTS)?)
+        } else {
+            None
+        };
         for (hash, envelope) in &self.retire {
-            let removed = objects
-                .remove(hash.as_slice())?
-                .context("missing retired object")?;
+            let removed = match &mut self.inline {
+                Some(index) => index.remove(hash).context("missing inline object")?,
+                None => paged
+                    .as_mut()
+                    .context("missing object store")?
+                    .remove(hash.as_slice())?
+                    .context("missing retired object")?
+                    .value()
+                    .to_vec(),
+            };
             ensure!(
-                blake3::hash(removed.value()).as_bytes() == hash,
+                blake3::hash(&removed).as_bytes() == hash,
                 "corrupt retired object"
             );
-            self.stats.bytes_retired += removed.value().len() as u64;
+            self.stats.bytes_retired += removed.len() as u64;
             if *envelope {
                 self.stats.envelopes_retired += 1;
             } else {
                 self.stats.pages_retired += 1;
             }
         }
+        self.stats.metadata_inserted = self.insert.iter().map(|(_, b)| b.len() as u64).sum();
+        if let Some(index) = &mut self.inline {
+            let size = index.values().map(|b| b.len() + 36).sum::<usize>()
+                + self.insert.iter().map(|(_, b)| b.len() + 36).sum::<usize>();
+            if size <= INLINE_BUDGET {
+                for (id, bytes) in self.insert.drain(..) {
+                    ensure!(index.insert(id, bytes).is_none(), "duplicate inline object");
+                }
+                self.stats.inline_bytes = size as u64;
+                return Ok(());
+            }
+            self.insert
+                .extend(self.inline.take().context("missing inline metadata")?);
+            paged = Some(tx.open_table(OBJECTS)?);
+        }
+        let mut objects = paged.context("missing object store")?;
         for (hash, bytes) in &self.insert {
             ensure!(
                 objects.insert(hash.as_slice(), bytes.as_slice())?.is_none(),
                 "duplicate object"
             );
-            self.stats.metadata_inserted += bytes.len() as u64;
         }
         Ok(())
     }
@@ -165,7 +201,7 @@ impl Archived {
             Self::Deleted { number, .. } => *number,
         }
     }
-    fn record(self) -> Result<Record> {
+    pub fn record(self) -> Result<Record> {
         match self {
             Self::Live(i) => Record::new(i.original, i.wire),
             // Internal identity only. Empty text is never a valid original.
@@ -204,6 +240,7 @@ impl Archive {
         let key = Zeroizing::new(blake3::derive_key("kilogram.direct.archive.1", key));
         Ok(Self {
             file: Arc::new(file),
+            inline: None,
             cipher: XChaCha20Poly1305::new((&*key).into()),
             binding,
             root,
@@ -246,11 +283,20 @@ impl Archive {
 }
 impl View<'_> {
     fn object<T: DeserializeOwned>(&self, hash: Id, page: bool) -> Result<T> {
-        let table = self.tx.open_table(OBJECTS)?;
-        let value = table
-            .get(hash.as_slice())?
-            .context("missing archive object")?;
-        let bytes = value.value();
+        let table;
+        let guard;
+        let bytes = if let Some(index) = &self.archive.inline {
+            index
+                .get(&hash)
+                .context("missing inline object")?
+                .as_slice()
+        } else {
+            table = self.tx.open_table(OBJECTS)?;
+            guard = table
+                .get(hash.as_slice())?
+                .context("missing archive object")?;
+            guard.value()
+        };
         ensure!(
             bytes.len() <= MAX_RECORD && blake3::hash(bytes).as_bytes() == &hash,
             "wrong archive object"
@@ -312,12 +358,26 @@ impl View<'_> {
         })
     }
 
-    pub fn delivery(&self, n: u64) -> Result<Delivery> {
-        if let Some((Key::Proof(number), Value::Proof(proof))) = self.lower_bound(Key::Proof(n))?
+    pub fn delivery(&self, n: u64, loaded: Option<&Record>) -> Result<Delivery> {
+        if let Some((Key::Proof(number), Value::Proof(signature))) =
+            self.lower_bound(Key::Proof(n))?
             && number == n
         {
-            ensure!(proof.number == n, "wrong proof");
-            return Ok(Delivery::Done(proof));
+            let cold;
+            let row = if let Some(row) = loaded {
+                ensure!(row.original.row.number == n, "wrong receipt row");
+                row
+            } else {
+                cold = self.record(true, n)?;
+                &cold
+            };
+            ensure!(signature.len() == 64, "invalid receipt signature size");
+            return Ok(Delivery::Done(Receipt {
+                number,
+                event: row.event,
+                envelope: row.wire,
+                signature,
+            }));
         }
         let Some((Key::Pending(number), Value::Pending(link))) =
             self.lower_bound(Key::Pending(n))?
@@ -531,7 +591,7 @@ impl View<'_> {
             let n = row.number;
             edits.insert(Key::Request(row.request), Some(Value::Number(n)));
             let (key, value) = match &sent.delivery {
-                Delivery::Done(ack) => (Key::Proof(n), Value::Proof(ack.clone())),
+                Delivery::Done(ack) => (Key::Proof(n), Value::Proof(ack.signature.clone())),
                 Delivery::Waiting(wire) => {
                     (Key::Pending(n), Value::Pending(self.stage(&mut out, wire)?))
                 }
@@ -540,7 +600,7 @@ impl View<'_> {
         }
         for (&n, proof) in &history.late {
             edits.insert(Key::Pending(n), None);
-            edits.insert(Key::Proof(n), Some(Value::Proof(proof.clone())));
+            edits.insert(Key::Proof(n), Some(Value::Proof(proof.signature.clone())));
         }
         if let Some(Deletion {
             sent,
@@ -574,6 +634,7 @@ impl View<'_> {
         }
         let page = children.pop().context("missing root")?.1;
         Ok(Prepared {
+            inline: archive.inline.clone(),
             root: Root {
                 page: Some(page),
                 first_new: archive.root.end,

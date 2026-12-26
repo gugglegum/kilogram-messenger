@@ -1,13 +1,13 @@
 //! Count calls into redb's file adapter, including its own metadata and repair.
 //! These are bytes requested of the OS, not physical device measurements.
 use anyhow::{Result, ensure};
-use redb::{Database, StorageBackend, backends::FileBackend};
+use redb::{Database, ReadableDatabase, StorageBackend, backends::FileBackend};
 use std::{
     fs::OpenOptions,
     io,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -107,6 +107,43 @@ impl StorageBackend for Meter {
     }
     fn close(&self) -> io::Result<()> {
         self.file.close()
+    }
+}
+
+// A single database/cache per profile. No lock is held during work on
+// immutable reads or sidecars. Only maintenance needs exclusive DB access.
+#[derive(Clone)]
+pub(crate) struct Shared(Arc<Mutex<Database>>);
+
+impl Shared {
+    pub fn new(db: Database) -> Self {
+        Self(Arc::new(Mutex::new(db)))
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Database>> {
+        self.0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database lock poisoned"))
+    }
+
+    pub fn begin_read(&self) -> Result<redb::ReadTransaction> {
+        Ok(self.lock()?.begin_read()?)
+    }
+
+    pub fn begin_write(&self) -> Result<redb::WriteTransaction> {
+        Ok(self.lock()?.begin_write()?)
+    }
+
+    pub fn alone(&self, shared: bool) -> bool {
+        Arc::strong_count(&self.0) == 1 + usize::from(shared)
+    }
+
+    pub fn exclusive(&self, shared: bool) -> Result<MutexGuard<'_, Database>> {
+        let db = self.lock()?;
+        // Besides this conversation the catalog can own one handle.
+        // Other conversations and catalog cursors must release theirs.
+        ensure!(self.alone(shared), "profile is busy");
+        Ok(db)
     }
 }
 

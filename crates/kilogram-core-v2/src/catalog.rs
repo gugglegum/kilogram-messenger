@@ -66,7 +66,8 @@ struct Keys {
 }
 
 struct Inner {
-    db: Database,
+    db: store_io::Shared,
+    path: std::path::PathBuf,
     local: DeviceId,
     keys: Keys,
     lookup_key: Zeroizing<Id>,
@@ -80,8 +81,9 @@ pub struct Catalog(Arc<Inner>);
 /// let redb release old pages, then acquire a fresh view for new activity.
 pub struct Cards {
     source: Keys,
-    reader: Option<redb::ReadOnlyDatabase>,
     tx: ReadTransaction,
+    reader: Option<redb::ReadOnlyDatabase>,
+    _lease: Option<store_io::Shared>,
     before: Option<u64>,
     remaining: u64,
     decoded: u64,
@@ -174,6 +176,7 @@ impl Catalog {
         Ok(Cards {
             source,
             tx,
+            _lease: None,
             reader: Some(db),
             remaining,
             before: None,
@@ -191,7 +194,8 @@ impl Catalog {
         let counts = Arc::new(store_io::Counts::default());
         let db = store_io::open(path, create, counts.clone())?;
         let inner = Inner {
-            db,
+            db: store_io::Shared::new(db),
+            path: std::path::absolute(path)?,
             local,
             counts,
             lookup_key: Zeroizing::new(blake3::derive_key("kilogram2.catalog.index.1", key)),
@@ -219,16 +223,83 @@ impl Catalog {
     }
 
     pub fn snapshot(&self) -> Result<Cards> {
-        let tx = self.0.db.begin_read()?;
+        let lease = self.0.db.clone();
+        let tx = lease.begin_read()?;
         let remaining = self.0.keys.header(&tx)?.count;
         Ok(Cards {
             source: self.0.keys.clone(),
+            _lease: Some(lease),
             reader: None,
             tx,
             before: None,
             remaining,
             decoded: 0,
         })
+    }
+
+    fn check(&self, profile: &crate::Profile) -> Result<()> {
+        ensure!(
+            profile.signer.device_id() == self.0.local,
+            "wrong profile device"
+        );
+        let index_key = Zeroizing::new(blake3::derive_key(
+            "kilogram2.catalog.index.1",
+            &*profile.storage_key,
+        ));
+        ensure!(*self.0.lookup_key == *index_key, "wrong profile key");
+        Ok(())
+    }
+
+    /// All dialogs use the profile database. A keyed name chooses only
+    /// the two small journal files and the immutable block directory.
+    pub fn create_dialog(
+        &self,
+        profile: crate::Profile,
+        session: vodozemac::olm::Session,
+    ) -> Result<Owner> {
+        self.check(&profile)?;
+        let mut owner = Owner::create_in(
+            &self.0.path,
+            crate::Engine::Segmented,
+            profile,
+            session,
+            Some(self.database()),
+        )?;
+        self.attach(&mut owner)?;
+        Ok(owner)
+    }
+
+    pub fn open_dialog(&self, profile: crate::Profile, scope: Id) -> Result<Owner> {
+        self.check(&profile)?;
+        let mut owner = Owner::restore(
+            &self.0.path,
+            crate::Engine::Segmented,
+            profile,
+            scope,
+            crate::store::Access::Resume,
+            Some(self.database()),
+        )?;
+        self.attach(&mut owner)?;
+        Ok(owner)
+    }
+
+    pub fn timeline(&self, profile: crate::Profile, scope: Id) -> Result<crate::Timeline> {
+        self.check(&profile)?;
+        Ok(crate::Timeline(Owner::restore(
+            &self.0.path,
+            crate::Engine::Segmented,
+            profile,
+            scope,
+            crate::store::Access::Browse,
+            Some(self.database()),
+        )?))
+    }
+
+    fn database(&self) -> crate::store::ProfileDb {
+        crate::store::ProfileDb {
+            db: self.0.db.clone(),
+            counts: self.0.counts.clone(),
+        }
     }
 
     pub fn attach(&self, owner: &mut Owner) -> Result<()> {

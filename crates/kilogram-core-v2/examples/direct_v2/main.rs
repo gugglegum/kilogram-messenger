@@ -74,20 +74,19 @@ fn output(value: Value) -> Result<()> {
     Ok(())
 }
 
-fn attach(start: Start) -> Result<Owner> {
+fn attach(start: Start, catalog: Option<&Catalog>) -> Result<Owner> {
     let signer = DeviceIdentity::from_secret_bytes(start.device);
     let storage_key = Zeroizing::new(start.storage);
     if let Some((peer, scope)) = start.reopen {
-        return Owner::open(
-            &start.path,
-            start.engine,
-            Profile {
-                signer,
-                peer,
-                storage_key,
-            },
-            scope,
-        );
+        let profile = Profile {
+            signer,
+            peer,
+            storage_key,
+        };
+        return match catalog {
+            Some(list) => list.open_dialog(profile, scope),
+            None => Owner::open(&start.path, start.engine, profile, scope),
+        };
     }
     let mut account = Account::new();
     account.generate_one_time_keys(1);
@@ -144,16 +143,15 @@ fn attach(start: Start) -> Result<Owner> {
         ensure!(kind == 0, "pre-key required");
         (session, Some(bytes))
     };
-    let owner = Owner::create(
-        &start.path,
-        start.engine,
-        Profile {
-            signer,
-            peer: pair.expected,
-            storage_key,
-        },
-        session,
-    )?;
+    let profile = Profile {
+        signer,
+        peer: pair.expected,
+        storage_key,
+    };
+    let owner = match catalog {
+        Some(list) => list.create_dialog(profile, session)?,
+        None => Owner::create(&start.path, start.engine, profile, session)?,
+    };
     if let Some(bytes) = initial {
         output(json!({"hello":bytes}))?;
     }
@@ -187,6 +185,7 @@ enum Command {
     Accept(Vec<u8>),
     SendOriginal(u64),
     SendReceipt(u64),
+    SendReceipts([u64; 2]),
     SendFrontier,
     Take,
     Proof(u64),
@@ -228,6 +227,10 @@ fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<
             let wire = owner.envelope(n)?.context("no envelope")?;
             json!(link.send(owner.scope(), link::Frame::Original(wire))?)
         }
+        Command::SendReceipts([first, last]) => {
+            let proofs = owner.receipts(first, last)?;
+            json!(link.send(owner.scope(), link::Frame::StoredBatch(proofs))?)
+        }
         Command::SendReceipt(n) => {
             let proof = owner.receipt(n)?.context("no receipt")?;
             json!(link.send(owner.scope(), link::Frame::Stored(proof))?)
@@ -239,6 +242,10 @@ fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<
             let (wire_id, frame) = link.take(owner.scope())?;
             let value = match frame {
                 link::Frame::Original(wire) => json!(owner.receive(Instant::now(), wire)?),
+                link::Frame::StoredBatch(acks) => {
+                    owner.acknowledge_batch(&acks)?;
+                    json!(owner.debt()?)
+                }
                 link::Frame::Stored(ack) => {
                     owner.acknowledge(ack)?;
                     json!(owner.debt()?)
@@ -287,7 +294,7 @@ fn main() -> Result<()> {
     let mut opening = None;
     let mut repaired = false;
     let catalog = if start.engine == Engine::Segmented {
-        let path = start.path.with_extension("catalog");
+        let path = start.path.clone();
         let local = DeviceIdentity::from_secret_bytes(start.device).device_id();
         if start.reopen.is_some() {
             let (cards, writer) = Catalog::first_page(&path, local, &start.storage, 20)?;
@@ -308,10 +315,9 @@ fn main() -> Result<()> {
         .parent()
         .context("missing volume")?
         .to_path_buf();
-    let mut owner = attach(start)?;
+    let mut owner = attach(start, catalog.as_ref())?;
     let mut current = None;
     if let Some(list) = catalog {
-        list.attach(&mut owner)?;
         let cards = list.snapshot()?.page(20)?;
         ensure!(cards.len() == 1, "expected one current card");
         current = Some(cards[0]);

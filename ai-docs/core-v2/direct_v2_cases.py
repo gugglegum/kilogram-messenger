@@ -102,14 +102,17 @@ class Peer:
         self.sessions[-1].update(exit=code, before_stop=state, length=self.path.stat().st_size,
                                  file_sha256=sha256(self.path.read_bytes()).hexdigest())
         if self.init["engine"] == "Segmented":
-            archive = Path(str(self.path) + ".kga")
+            directory = Path(str(self.path) + ".chats")
+            archive, = directory.glob("*.kga")
             blocks = sorted(archive.iterdir())
-            journals = [Path(str(self.path) + suffix) for suffix in (".kgj0", ".kgj1")]
-            files = [self.path, self.path.with_suffix(".catalog"), *journals, *blocks]
+            journals = sorted(directory.glob("*.kgj[01]"))
+            assert len(journals) == 2 and not self.path.with_suffix(".catalog").exists()
+            assert all(f.stem == archive.stem for f in journals)
+            files = [self.path, *journals, *blocks]
             self.sessions[-1].update(
                 archive_length=sum(f.stat().st_size for f in blocks),
                 archive_sha256=sha256(b"".join(f.read_bytes() for f in blocks)).hexdigest(),
-                profile_files={f.name: [f.stat().st_size, sha256(f.read_bytes()).hexdigest()] for f in files},
+                profile_files={str(f.relative_to(self.path.parent)): [f.stat().st_size, sha256(f.read_bytes()).hexdigest()] for f in files},
             )
 
     def restart(self, crash=False):

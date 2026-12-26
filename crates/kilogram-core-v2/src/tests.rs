@@ -27,7 +27,7 @@ impl Vault {
     }
 }
 
-fn pair(dir: &Path, engine: Engine) -> Result<[(Vault, Owner); 2]> {
+fn sessions() -> Result<[Session; 2]> {
     let a = Account::new();
     let mut b = Account::new();
     b.generate_one_time_keys(1);
@@ -41,6 +41,11 @@ fn pair(dir: &Path, engine: Engine) -> Result<[(Vault, Owner); 2]> {
         .create_inbound_session(cfg, a.curve25519_key(), &first)?
         .session;
     ensure!(left.decrypt(&right.encrypt(b"pair-ok")?)? == b"pair-ok");
+    Ok([left, right])
+}
+
+fn pair(dir: &Path, engine: Engine) -> Result<[(Vault, Owner); 2]> {
+    let [left, right] = sessions()?;
     let signers = [DeviceIdentity::generate()?, DeviceIdentity::generate()?];
     let create = |i: usize, session| -> Result<_> {
         let mut key = Zeroizing::new([0; 32]);
@@ -319,3 +324,4 @@ fn journal_rejects_torn_frames_and_wrong_binding_without_repair() -> Result<()> 
 }
 
 mod segmented;
+mod shared;

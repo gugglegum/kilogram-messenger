@@ -143,7 +143,35 @@ enum Batch {
         outgoing: Option<Outgoing>,
         session: store::SnapshotEdit,
     },
-    Ack(Receipt),
+    Acks(Vec<SavedProof>),
+}
+
+// For an original that must precede the proof in every possible replay,
+// both IDs are already authenticated by the preceding journal frame.
+// Keep the full receipt for older rows so startup never reads the archive.
+#[derive(Serialize, Deserialize)]
+enum SavedProof {
+    Hot { number: u64, signature: Vec<u8> },
+    Full(Receipt),
+}
+
+impl SavedProof {
+    fn apply(self, history: &mut History) -> Result<()> {
+        let ack = match self {
+            Self::Full(proof) => proof,
+            Self::Hot { number, signature } => {
+                let sent = &history.hot_sent(number)?.record;
+                Receipt {
+                    number,
+                    signature,
+                    event: sent.event,
+                    envelope: sent.wire,
+                }
+            }
+        };
+        ensure!(ack.signature.len() == 64, "invalid receipt signature size");
+        history.finish(ack)
+    }
 }
 
 #[derive(Clone)]
@@ -367,6 +395,7 @@ impl Timeline {
             profile,
             scope,
             store::Access::Browse,
+            None,
         )?))
     }
 
@@ -402,6 +431,16 @@ pub struct Owner {
 
 impl Owner {
     pub fn create(path: &Path, engine: Engine, profile: Profile, session: Session) -> Result<Self> {
+        Self::create_in(path, engine, profile, session, None)
+    }
+
+    fn create_in(
+        path: &Path,
+        engine: Engine,
+        profile: Profile,
+        session: Session,
+        shared: Option<store::ProfileDb>,
+    ) -> Result<Self> {
         let scope = profile.scope(&session)?;
         let mut history = History::default();
         let mut store = store::Store::open(
@@ -411,13 +450,14 @@ impl Owner {
             profile.chain(scope)?,
             store::Access::Create,
             &mut history,
+            shared,
         )?;
         store.append(&Batch::Start(serde_json::to_vec(&session.pickle())?))?;
         Ok(Self::new(profile, scope, store, history, session))
     }
 
     pub fn open(path: &Path, engine: Engine, profile: Profile, scope: Id) -> Result<Self> {
-        Self::restore(path, engine, profile, scope, store::Access::Resume)
+        Self::restore(path, engine, profile, scope, store::Access::Resume, None)
     }
 
     fn restore(
@@ -426,6 +466,7 @@ impl Owner {
         profile: Profile,
         scope: Id,
         access: store::Access,
+        shared: Option<store::ProfileDb>,
     ) -> Result<Self> {
         let mut history = History::default();
         let store = store::Store::open(
@@ -435,6 +476,7 @@ impl Owner {
             profile.chain(scope)?,
             access,
             &mut history,
+            shared,
         )?;
         let session = Session::from_pickle(serde_json::from_slice(&store.session)?);
         ensure!(profile.scope(&session)? == scope, "wrong generation");
@@ -483,8 +525,8 @@ impl Owner {
         Ok(self.history.prefix().outstanding)
     }
 
-    /// Segmented profile only. The optional fourth counter covers all writers
-    /// of the attached catalog, not just this dialog.
+    /// In a shared profile the first counter includes the catalog and all
+    /// conversation metadata, once. Sidecar counters are per conversation.
     pub fn write_meter(&self) -> Result<WriteMeter> {
         Ok(WriteMeter {
             db: self.store.counts.clone(),
@@ -498,7 +540,8 @@ impl Owner {
             catalog: self
                 .registration
                 .as_ref()
-                .map(catalog::Registration::counts),
+                .map(catalog::Registration::counts)
+                .filter(|counts| !std::sync::Arc::ptr_eq(counts, &self.store.counts)),
         })
     }
 
@@ -737,13 +780,17 @@ impl Owner {
     }
 
     fn delivery(&self, n: u64) -> Result<Delivery> {
+        self.delivery_with(n, None)
+    }
+
+    fn delivery_with(&self, n: u64, loaded: Option<&Record>) -> Result<Delivery> {
         self.ready()?;
         ensure!(n != 0, "zero ordinal");
         if let Some(ack) = self.history.late.get(&n) {
             return Ok(Delivery::Done(ack.clone()));
         }
         if n <= self.history.base.sent.number {
-            return self.archive()?.delivery(n);
+            return self.archive()?.delivery(n, loaded);
         }
         Ok(self.history.hot_sent(n)?.delivery.clone())
     }
@@ -917,7 +964,37 @@ impl Owner {
         if number > self.frontier()?.number {
             return Ok(None);
         }
-        let row = self.record(false, number)?;
+        Ok(Some(self.sign_receipt(self.record(false, number)?)?))
+    }
+
+    // Visit descending ordinals, decoding each immutable block at most once.
+    // The local scratch cannot survive an edit, cut or change of scope.
+    fn proof_record(
+        &self,
+        sent: bool,
+        n: u64,
+        block: &mut Vec<archive::Archived>,
+    ) -> Result<Record> {
+        let base = if sent {
+            self.history.base.sent
+        } else {
+            self.history.base.received
+        };
+        ensure!(n > 0, "zero receipt number");
+        if n > base.number {
+            return self.record(sent, n);
+        }
+        if block.first().is_none_or(|item| item.number() > n) {
+            *block = self.archive()?.block(sent, n)?;
+        }
+        block.truncate(block.partition_point(|item| item.number() <= n));
+        let item = block.pop().context("missing receipt row")?;
+        ensure!(item.number() == n, "discontinuous receipt range");
+        item.record()
+    }
+
+    fn sign_receipt(&self, row: Record) -> Result<Receipt> {
+        let number = row.original.row.number;
         let mut ack = Receipt {
             number,
             event: row.event,
@@ -928,23 +1005,73 @@ impl Owner {
         ack.signature = signer
             .sign(&ack.statement(self.scope, signer.device_id())?)
             .to_vec();
-        Ok(Some(ack))
+        Ok(ack)
+    }
+
+    /// One inclusive contiguous range of durable messages. Buffered text
+    /// never authorizes a receipt, even if part of the range is durable.
+    pub fn receipts(&self, first: u64, last: u64) -> Result<Vec<Receipt>> {
+        ensure!(
+            first > 0
+                && first <= last
+                && last - first < MAX_ITEMS as u64
+                && last <= self.frontier()?.number,
+            "invalid receipt range"
+        );
+        let mut block = Vec::new();
+        let mut results = Vec::with_capacity((last - first + 1) as usize);
+        for n in (first..=last).rev() {
+            results.push(self.sign_receipt(self.proof_record(false, n, &mut block)?)?);
+        }
+        results.reverse();
+        Ok(results)
     }
 
     pub fn acknowledge(&mut self, ack: Receipt) -> Result<()> {
-        if let Delivery::Done(prior) = self.delivery(ack.number)? {
-            ensure!(prior == ack, "different proof");
+        self.acknowledge_batch(std::slice::from_ref(&ack))
+    }
+
+    /// Check every proof before making any change. Retries can overlap
+    /// older groups. Commit only previously outstanding numbers, once.
+    pub fn acknowledge_batch(&mut self, proofs: &[Receipt]) -> Result<()> {
+        self.ready()?;
+        ensure!(
+            (1..=MAX_ITEMS).contains(&proofs.len()),
+            "invalid receipt batch"
+        );
+        let mut unique = std::collections::BTreeMap::<u64, &Receipt>::new();
+        let mut fresh = Vec::with_capacity(proofs.len());
+        for ack in proofs {
+            if let Some(other) = unique.insert(ack.number, ack) {
+                ensure!(other == ack, "conflicting repeated proof");
+            }
+        }
+        let mut block = Vec::new();
+        for ack in unique.into_values().rev() {
+            let row = self.proof_record(true, ack.number, &mut block)?;
+            if let Delivery::Done(prior) = self.delivery_with(ack.number, Some(&row))? {
+                ensure!(&prior == ack, "different proof");
+                continue;
+            }
+            ack.check(self.scope, self.profile.peer, &row)?;
+            fresh.push(ack.clone());
+        }
+        if fresh.is_empty() {
             return Ok(());
         }
-        ack.check(
-            self.scope,
-            self.profile.peer,
-            &self.record(true, ack.number)?,
-        )?;
         self.rotate()?;
         self.invalidate_card()?;
-        self.store.append(&Batch::Ack(ack.clone()))?;
-        self.history.finish(ack)
+        let batch = self.store.proofs(fresh, self.history.base.sent.number);
+        self.store.append(&batch)?;
+        let Batch::Acks(proofs) = batch else {
+            unreachable!()
+        };
+        self.store.uncertain = true;
+        for ack in proofs {
+            ack.apply(&mut self.history)?;
+        }
+        self.store.uncertain = false;
+        Ok(())
     }
 
     pub fn committed(&self, number: u64) -> Result<Option<Receipt>> {

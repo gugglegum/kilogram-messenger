@@ -2,7 +2,7 @@
 //! Journal and Redb retain the original replay-all layout as controls.
 mod tail;
 use crate::{
-    Batch, History, Id, Prefix,
+    Batch, History, Id, Prefix, SavedProof,
     archive::{Archive, Collection, Prepared, Root, View},
     decode, store_io,
 };
@@ -26,7 +26,7 @@ const MAX_FRAME: usize = 512 * 1024;
 const CUT_BYTES: u64 = 1024 * 1024;
 const CUT_COMMITS: u64 = 256;
 const TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("kilogram2.batches.1");
-const HEAD: TableDefinition<u8, &[u8]> = TableDefinition::new("kilogram2.head.1");
+const HEAD: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kilogram2.head.2");
 const TIP: u8 = 0;
 const SNAPSHOT: u8 = 1;
 const SERVICED: u8 = 2;
@@ -45,10 +45,15 @@ pub(crate) enum Access {
     Browse,
 }
 
+pub(crate) struct ProfileDb {
+    pub db: store_io::Shared,
+    pub counts: Arc<store_io::Counts>,
+}
+
 enum Medium {
     Preview(redb::ReadOnlyDatabase),
     File(File),
-    Table(Database),
+    Table(store_io::Shared),
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +72,7 @@ pub struct Opening {
 
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
+    inline: crate::archive::Inline,
     credit: u64,
     generation: u64,
     prefix: Prefix,
@@ -128,6 +134,8 @@ pub(crate) struct Store {
     pub collection: Collection,
     pub credit: u64,
     path: std::path::PathBuf,
+    namespace: Id,
+    shared: bool,
     #[cfg(test)]
     pub(crate) hold: Option<std::sync::mpsc::Receiver<()>>,
     medium: Medium,
@@ -206,8 +214,14 @@ impl Store {
         binding: Id,
         access: Access,
         history: &mut History,
+        shared_db: Option<ProfileDb>,
     ) -> Result<Self> {
-        let counts = Arc::new(store_io::Counts::default());
+        let shared = shared_db.is_some();
+        let counts = shared_db
+            .as_ref()
+            .map(|p| p.counts.clone())
+            .unwrap_or_default();
+        let read_start = counts.read.load(Ordering::Relaxed);
         let segmented = engine == Engine::Segmented;
         let create = access == Access::Create;
         ensure!(
@@ -217,9 +231,28 @@ impl Store {
         // Even a not-yet-checkpointed journal must not be writable by the
         // replay-all engine. Its writer would omit the authenticated tip.
         let binding = if segmented {
-            crate::digest(&("kilogram.segmented.hot.3", binding))?
+            crate::digest(&("kilogram.segmented.hot.4", binding, shared))?
         } else {
             binding
+        };
+        let locator = Zeroizing::new(blake3::derive_key("kilogram.segmented.locator.1", key));
+        let slot = blake3::keyed_hash(&locator, &binding);
+        let sidecar = if shared {
+            let dir = path.with_added_extension("chats");
+            if create {
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            ensure!(
+                dir.symlink_metadata()?.is_dir(),
+                "missing conversation directory"
+            );
+            dir.join(slot.to_hex().as_str())
+        } else {
+            path.to_owned()
         };
         let medium = match engine {
             Engine::Journal => {
@@ -235,16 +268,23 @@ impl Store {
                 );
                 Medium::File(file)
             }
+            Engine::Segmented if shared => {
+                Medium::Table(shared_db.context("missing profile database")?.db)
+            }
             Engine::Segmented if access == Access::Browse => Medium::Preview(
                 Database::builder()
                     .set_cache_size(4 * 1024 * 1024)
                     .open_read_only(path)?,
             ),
-            Engine::Segmented => Medium::Table(store_io::open(path, create, counts.clone())?),
-            Engine::Redb if create => {
-                Medium::Table(Database::builder().create_file(File::create_new(path)?)?)
-            }
-            Engine::Redb => Medium::Table(Database::open(path)?),
+            Engine::Segmented => Medium::Table(store_io::Shared::new(store_io::open(
+                path,
+                create,
+                counts.clone(),
+            )?)),
+            Engine::Redb if create => Medium::Table(store_io::Shared::new(
+                Database::builder().create_file(File::create_new(path)?)?,
+            )),
+            Engine::Redb => Medium::Table(store_io::Shared::new(Database::open(path)?)),
         };
         let mut state = Self {
             medium,
@@ -252,6 +292,8 @@ impl Store {
             collection: Collection::default(),
             credit: 0,
             path: path.to_owned(),
+            namespace: *slot.as_bytes(),
+            shared,
             #[cfg(test)]
             hold: None,
             counts,
@@ -272,6 +314,19 @@ impl Store {
             #[cfg(test)]
             fault: None,
         };
+        // Take the journal lease before obtaining a read transaction. This
+        // prevents an overlapping writer from installing a different root
+        // between the snapshot read and selecting a journal slot.
+        let files = if segmented {
+            Some(tail::Files::open(
+                &sidecar,
+                access,
+                state.journal_counts.clone(),
+            )?)
+        } else {
+            None
+        };
+        let mut inline = shared.then(std::collections::BTreeMap::new);
         let mut root = Root::default();
         if !create {
             match &state.medium {
@@ -299,7 +354,7 @@ impl Store {
                     let tx = state.read_tx()?;
                     let tip = if segmented {
                         let head = tx.open_table(HEAD)?;
-                        if let Some(record) = head.get(SNAPSHOT)? {
+                        if let Some(record) = head.get(state.head_key(SNAPSHOT).as_slice())? {
                             state.opening.checkpoint_bytes = record.value().len() as u64;
                             let cut: Checkpoint = decode(&unseal(
                                 &state.cipher,
@@ -313,7 +368,9 @@ impl Store {
                                 "invalid checkpoint"
                             );
                             state.anchor = *blake3::hash(record.value()).as_bytes();
-                            state.credit = if let Some(tag) = head.get(SERVICED)? {
+                            state.credit = if let Some(tag) =
+                                head.get(state.head_key(SERVICED).as_slice())?
+                            {
                                 let aad =
                                     crate::digest(&("kilogram.segmented.service.1", state.anchor))?;
                                 ensure!(
@@ -332,8 +389,11 @@ impl Store {
                             state.session = Zeroizing::new(cut.session);
                             history.reset(cut.prefix);
                             root = cut.root;
+                            inline = cut.inline;
                         }
-                        let tag = head.get(TIP)?.context("missing hot tip")?;
+                        let tag = head
+                            .get(state.head_key(TIP).as_slice())?
+                            .context("missing hot tip")?;
                         Some(decode::<(Stats, Id, Id)>(&unseal(
                             &state.cipher,
                             &state.tip_aad,
@@ -355,23 +415,32 @@ impl Store {
                             state.read(value.value(), history, false)?;
                         }
                     }
-                    state.opening.hot_read_bytes = state.counts.read.load(Ordering::Relaxed);
+                    state.opening.hot_read_bytes =
+                        state.counts.read.load(Ordering::Relaxed) - read_start;
                 }
             }
         }
         if segmented {
-            state.open_tail(path, access, history)?;
+            state.open_tail(files.context("missing journal")?, access, history)?;
         }
         if !create {
             ensure!(!state.session.is_empty(), "missing profile");
             state.opening.replay = state.tail();
         }
         if segmented {
-            let archive = Archive::open(path, access, key, binding, root)?;
+            let mut archive = Archive::open(&sidecar, access, key, binding, root)?;
+            archive.inline = inline;
             state.opening.archive_read_bytes = archive.reads().bytes;
             state.archive = Some(archive);
         }
         Ok(state)
+    }
+
+    fn head_key(&self, tag: u8) -> [u8; 33] {
+        let mut key = [0; 33];
+        key[..32].copy_from_slice(&self.namespace);
+        key[32] = tag;
+        key
     }
 
     fn read(&mut self, data: &[u8], history: &mut History, segmented: bool) -> Result<()> {
@@ -411,7 +480,15 @@ impl Store {
                 }
                 self.session = session.apply(&self.session)?;
             }
-            Batch::Ack(ack) => history.finish(ack)?,
+            Batch::Acks(acks) => {
+                ensure!(
+                    (1..=crate::MAX_ITEMS).contains(&acks.len()),
+                    "bad receipt batch"
+                );
+                for ack in acks {
+                    ack.apply(history)?;
+                }
+            }
         }
         (self.stats, self.chain) = self.next(data)?;
         Ok(())
@@ -457,6 +534,30 @@ impl Store {
             suffix,
             change: next[prefix..next.len() - suffix].to_vec(),
         })
+    }
+
+    pub fn proofs(&self, proofs: Vec<crate::Receipt>, base: u64) -> Batch {
+        // During archive preparation the next installed checkpoint can
+        // advance the base while leaving this batch in the journal.
+        let frozen = self
+            .packing
+            .as_ref()
+            .map_or(base, |job| job.prefix.sent.number);
+        Batch::Acks(
+            proofs
+                .into_iter()
+                .map(|ack| {
+                    if ack.number > frozen {
+                        SavedProof::Hot {
+                            number: ack.number,
+                            signature: ack.signature,
+                        }
+                    } else {
+                        SavedProof::Full(ack)
+                    }
+                })
+                .collect(),
+        )
     }
 
     pub fn append(&mut self, batch: &Batch) -> Result<()> {
@@ -508,16 +609,19 @@ impl Store {
             anyhow::bail!("injected unknown outcome");
         }
         (self.stats, self.chain) = next;
-        if let Batch::Ack(ack) = batch
+        if let Batch::Acks(acks) = batch
             && let Some(job) = &mut self.packing
-            && ack.number <= job.prefix.sent.number
         {
-            job.late.insert(ack.number, ack.clone());
+            for proof in acks {
+                if let SavedProof::Full(ack) = proof {
+                    job.late.insert(ack.number, ack.clone());
+                }
+            }
         }
         match batch {
             Batch::Start(session) => self.session = Zeroizing::new(session.clone()),
             Batch::Change { session, .. } => self.session = session.apply(&self.session)?,
-            Batch::Ack(_) => {}
+            Batch::Acks(_) => {}
         }
         self.uncertain = false;
         Ok(())
@@ -544,7 +648,7 @@ impl Store {
 
     fn read_tx(&self) -> Result<redb::ReadTransaction> {
         match &self.medium {
-            Medium::Table(db) => Ok(db.begin_read()?),
+            Medium::Table(db) => db.begin_read(),
             Medium::Preview(db) => Ok(db.begin_read()?),
             _ => anyhow::bail!("missing transactional store"),
         }
@@ -647,6 +751,7 @@ impl Store {
             .saturating_add(prepared.stats.bytes_retired)
             .saturating_sub(prepared.stats.metadata_inserted);
         let checkpoint = Checkpoint {
+            inline: prepared.inline.take(),
             credit,
             generation,
             prefix: job.prefix,
@@ -663,9 +768,9 @@ impl Store {
 
         {
             let mut head = tx.open_table(HEAD)?;
-            head.remove(SERVICED)?;
-            head.insert(SNAPSHOT, data.as_slice())?;
-            head.insert(TIP, tip.as_slice())?;
+            head.remove(self.head_key(SERVICED).as_slice())?;
+            head.insert(self.head_key(SNAPSHOT).as_slice(), data.as_slice())?;
+            head.insert(self.head_key(TIP).as_slice(), tip.as_slice())?;
         }
         #[cfg(test)]
         if matches!(self.fault, Some(Fault::BeforeInstall)) {
@@ -676,10 +781,9 @@ impl Store {
         if matches!(self.fault, Some(Fault::AfterInstall)) {
             anyhow::bail!("after install");
         }
-        self.archive
-            .as_mut()
-            .context("missing archive")?
-            .install(prepared.root)?;
+        let archive = self.archive.as_mut().context("missing archive")?;
+        archive.install(prepared.root)?;
+        archive.inline = checkpoint.inline;
         self.logs
             .as_ref()
             .context("missing journal")?
@@ -728,6 +832,10 @@ impl Store {
         Ok(())
     }
 
+    pub fn alone(&self) -> bool {
+        matches!(&self.medium,Medium::Table(db) if db.alone(self.shared))
+    }
+
     pub fn metadata_len(&self) -> Result<u64> {
         Ok(self.path.metadata()?.len())
     }
@@ -737,9 +845,10 @@ impl Store {
             !self.uncertain && !self.running() && self.archive.is_some(),
             "store not idle"
         );
-        let Medium::Table(db) = &mut self.medium else {
+        let Medium::Table(db) = &self.medium else {
             anyhow::bail!("missing database")
         };
+        let mut db = db.exclusive(self.shared)?;
         // Explicit idle maintenance only. Never opens or copies the sidecar.
         let before = self.counts.written.load(Ordering::Relaxed);
         self.uncertain = true;
@@ -749,7 +858,8 @@ impl Store {
             let aad = crate::digest(&("kilogram.segmented.service.1", self.anchor))?;
             let tag = seal(&self.cipher, &aad, &self.generation)?;
             let tx = db.begin_write()?;
-            tx.open_table(HEAD)?.insert(SERVICED, tag.as_slice())?;
+            tx.open_table(HEAD)?
+                .insert(self.head_key(SERVICED).as_slice(), tag.as_slice())?;
             tx.commit()?;
             self.credit = 0;
         }

@@ -18,6 +18,7 @@ impl Owner {
     pub fn maintenance_due(&self) -> bool {
         self.store.credit >= MIN_DROP
             && !self.store.uncertain
+            && self.store.alone()
             && self.pending.is_empty()
             && !self.checkpoint_pending()
     }
