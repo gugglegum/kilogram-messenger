@@ -1,4 +1,4 @@
-//! Two bounded generations. The redb root selects exactly one, never
+//! Two bounded generations. The published root selects exactly one, never
 //! whichever file happens to be longer or has the newest timestamp.
 use super::*;
 use std::io::{Seek, SeekFrom};
@@ -12,6 +12,14 @@ pub(super) struct Files {
 
 impl Files {
     pub(super) fn open(path: &Path, access: Access, counts: Arc<store_io::Counts>) -> Result<Self> {
+        Self::pair(path, access, counts, [".kgj0", ".kgj1"])
+    }
+    pub(super) fn pair(
+        path: &Path,
+        access: Access,
+        counts: Arc<store_io::Counts>,
+        names: [&str; 2],
+    ) -> Result<Self> {
         let open = |suffix: &str| -> Result<File> {
             let mut name = path.as_os_str().to_owned();
             name.push(suffix);
@@ -29,12 +37,12 @@ impl Files {
             Ok(f)
         };
         Ok(Self {
-            slots: [open(".kgj0")?, open(".kgj1")?],
+            slots: [open(names[0])?, open(names[1])?],
             counts,
         })
     }
 
-    fn file(&self, generation: u64) -> &File {
+    pub(super) fn file(&self, generation: u64) -> &File {
         &self.slots[(generation & 1) as usize]
     }
 
@@ -49,7 +57,7 @@ impl Files {
         Ok(())
     }
 
-    fn write(&self, mut file: &File, pos: u64, bytes: &[u8]) -> Result<()> {
+    pub(super) fn write(&self, mut file: &File, pos: u64, bytes: &[u8]) -> Result<()> {
         file.seek(SeekFrom::Start(pos))?;
 
         let mut rest = bytes;
@@ -62,7 +70,7 @@ impl Files {
         Ok(())
     }
 
-    fn read(&self, generation: u64) -> Result<Vec<u8>> {
+    pub(super) fn read(&self, generation: u64) -> Result<Vec<u8>> {
         let mut f = self.file(generation);
         let len = f.metadata()?.len();
         ensure!(
@@ -75,7 +83,7 @@ impl Files {
         Ok(data)
     }
 
-    fn sync(&self, generation: u64) -> Result<()> {
+    pub(super) fn sync(&self, generation: u64) -> Result<()> {
         self.file(generation).sync_all()?;
         self.counts.sync();
         Ok(())
@@ -84,17 +92,22 @@ impl Files {
 
 // All three fields are already known at append/transfer and reconstructed
 // during bounded replay. Authenticate them without duplicating their bytes.
-fn aad(anchor: Id, stats: Stats, chain: Id) -> Result<Id> {
+pub(super) fn aad(anchor: Id, stats: Stats, chain: Id) -> Result<Id> {
     crate::digest(&("kilogram.segmented.tail.2", anchor, stats, chain))
 }
 
-fn footer(cipher: &XChaCha20Poly1305, anchor: Id, stats: Stats, chain: Id) -> Result<Vec<u8>> {
+pub(super) fn footer(
+    cipher: &XChaCha20Poly1305,
+    anchor: Id,
+    stats: Stats,
+    chain: Id,
+) -> Result<Vec<u8>> {
     let data = seal(cipher, &aad(anchor, stats, chain)?, &())?;
     ensure!(data.len() as u64 == FOOTER, "journal footer");
     Ok(data)
 }
 
-fn frame(data: &[u8]) -> Result<(&[u8], &[u8])> {
+pub(super) fn frame(data: &[u8]) -> Result<(&[u8], &[u8])> {
     let size = u32::from_le_bytes(data.get(..4).context("incomplete frame")?.try_into()?) as usize;
     ensure!(
         (FRAME_OVERHEAD..=MAX_FRAME).contains(&size) && size <= data.len(),

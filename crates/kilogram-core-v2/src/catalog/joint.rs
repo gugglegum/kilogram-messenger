@@ -64,17 +64,19 @@ impl Catalog {
                 session,
             });
         }
-        let mut tx = self.0.db.begin_write()?;
-        tx.set_durability(Durability::Immediate)?;
         let mut staged = Vec::new();
+        let mut parts = Vec::new();
+        let mut dirty = Vec::new();
         for job in &jobs {
             let reg = job.owner.registration.as_ref().context("missing catalog")?;
             if !reg.card.needs_refresh {
                 let mut card = reg.card;
                 card.needs_refresh = true;
-                self.0.update(&tx, card, false)?;
+                dirty.push(card);
             }
-            staged.push(job.owner.store.stage_joint(&tx, &job.batch)?);
+            let (stage, part) = job.owner.store.stage_joint(&job.batch)?;
+            staged.push(stage);
+            parts.push(part);
         }
         for job in &mut jobs {
             job.owner.store.uncertain = true;
@@ -86,7 +88,22 @@ impl Catalog {
         {
             anyhow::bail!("before joint commit")
         }
-        tx.commit()?;
+        {
+            let mut log = self.0.log.lock()?;
+            let group = crate::store::append::Record::Group(parts);
+            if dirty.is_empty() {
+                log.append(&self.0.db, group)?;
+            } else {
+                // A cold catalog reader cannot infer dirty cards from a
+                // dialog. Make first use visible atomically in the catalog.
+                log.direct(&self.0.db, group, |tx| {
+                    for card in dirty {
+                        self.0.update(tx, card, false)?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         #[cfg(test)]
         if jobs
             .iter()

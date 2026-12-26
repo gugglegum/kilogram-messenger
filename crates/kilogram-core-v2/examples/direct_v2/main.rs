@@ -201,6 +201,7 @@ enum Command {
     Finish,
     Compact,
     Storage,
+    Consolidate,
     Flush,
     Close,
     Crash,
@@ -287,6 +288,10 @@ fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<
         Command::Checkpoint => {
             owner.checkpoint()?;
             json!(owner.generation())
+        }
+        Command::Consolidate => {
+            owner.consolidate_profile()?;
+            json!(true)
         }
         Command::Storage => json!({
             "generation": owner.generation(), "opening": owner.opening(), "journal_cost":owner.journal_cost(),

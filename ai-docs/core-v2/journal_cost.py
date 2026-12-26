@@ -54,6 +54,17 @@ def database_cost(data, summary):
     assert all(c["proof_entries"] == expected for c in cuts)
     assert all(c["install_page_bytes"] % 4096 == 0 for c in cuts)
     assert all(c["proof_bytes"] <= c["proof_leaf_bytes"] <= c["tree_bytes"] for c in cuts)
+    if "log_bytes" in totals:
+        db = summary["meters"][0][0]["bytes"]
+        activation = samples[1]["meters"][0][0]["bytes"] - samples[0]["meters"][0][0]["bytes"]
+        for left, right, cut in zip(samples[1:-1], samples[2:], cuts, strict=True):
+            actual = right["meters"][0][0]["bytes"] - left["meters"][0][0]["bytes"]
+            assert actual == cut["install_writes"] == cut["log_bytes"] + cut["folded_bytes"]
+            assert bool(cut["log_bytes"]) != bool(cut["folded_bytes"])
+        assert db == activation + totals["install_writes"]
+        return dict(total=db, first_dirty=activation, sequential=totals["log_bytes"],
+                    consolidated=totals["folded_bytes"], proof_entries=totals["proof_entries"],
+                    folds=[i+1 for i,c in enumerate(cuts) if c["folded_bytes"]])
     # With one proof the first cut can remain inside the checkpoint.
     # Its surviving objects move to the table on promotion at the next
     # cut. Count the move, but never charge embedded values twice.
@@ -103,7 +114,16 @@ def final_pack(data, summary):
         for inc, end in zip(cut["meters"], side[1]["close_writes"], strict=True):
             assert all(value <= end[k] for k, value in inc.items())
         sizes.append(sum(m["bytes"] for m in cut["meters"]))
-    return dict(by_peer=sizes, bytes_including_flow=summary["flow"]["bytes"] + sum(sizes))
+    total = summary["flow"]["bytes"] + sum(sizes)
+    result = dict(by_peer=sizes, bytes_including_flow=total)
+    if "fold" in cuts[0]:
+        costs = []
+        for cut in cuts:
+            db, *others = cut["fold"]
+            assert not any(m["bytes"] or m["syncs"] for m in others)
+            costs.append(db["bytes"])
+        result.update(fold=costs, with_consolidation=total+sum(costs))
+    return result
 
 
 def first_4096(data, summary):

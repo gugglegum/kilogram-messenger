@@ -22,7 +22,8 @@ def check(row):
     journals = [v for k, v in files.items() if k.endswith((".kgj0", ".kgj1"))]
     blocks = [v for k, v in files.items() if k.endswith(".block")]
     queues = [v for k, v in files.items() if k.endswith(".kgw")]
-    assert len(journals) == 32 and len(blocks) == len(queues) == 16 and len(files) == 68
+    logs = [v for k, v in files.items() if k.endswith((".kgp0", ".kgp1"))]
+    assert len(logs) == 2 and len(journals) == 32 and len(blocks) == len(queues) == 16 and len(files) == 70
     counts = row["data_clusters"]
     assert counts.keys() == files.keys()
     for k, (_, allocated) in files.items():
@@ -33,10 +34,10 @@ def check(row):
 
     def aggregate(items):
         return [sum(col) for col in zip(*items, strict=True)]
-    return dict(journals=aggregate(journals), blocks=aggregate(blocks), queues=aggregate(queues),
-                closed=aggregate(journals + blocks + queues + [files["closed"]]),
-                control=aggregate(journals + blocks + queues + [files["control"]]),
-                packed=aggregate(journals + blocks + queues + [files["packed"]]))
+    return dict(logs=aggregate(logs), journals=aggregate(journals), blocks=aggregate(blocks), queues=aggregate(queues),
+                closed=aggregate(journals + blocks + queues + logs + [files["closed"]]),
+                control=aggregate(journals + blocks + queues + logs + [files["control"]]),
+                packed=aggregate(journals + blocks + queues + logs + [files["packed"]]))
 
 
 def run(exe, root):

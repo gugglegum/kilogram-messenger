@@ -192,6 +192,17 @@ fn groups(path: &Path, count: usize) -> Result<()> {
         );
         io::stdout().flush()?;
     }
+    // Worst case, force the entire remaining shared journal into redb
+    // while no chat has cut its unacknowledged sends yet.
+    let before = measure(&chats)?;
+    chats[0].consolidate_profile()?;
+    let after = measure(&chats)?;
+    chats[0].consolidate_profile()?;
+    ensure!(after == measure(&chats)?);
+    println!(
+        "{}",
+        json!({"bytes":after.0-before.0,"syncs":after.1-before.1})
+    );
     drop((chats, catalog));
     let catalog = Catalog::open(path, device.device_id(), &key)?;
     for (peer, scope, rows) in expected {

@@ -177,6 +177,199 @@ fn shared_ready_profile_sync_budgets() -> Result<()> {
         };
         assert_eq!(joint.1 - before.1, 1 + growth);
         assert_eq!(solo.1 - joint.1, len as u64);
+        if i > 0 {
+            assert!(joint.0 - before.0 <= solo.0 - joint.0 + 128);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_append_crashes_and_slot_selection() -> Result<()> {
+    use crate::store::append::Crash;
+    let dir = tempdir()?;
+    let path = dir.path().join("account");
+    let a = DeviceIdentity::generate()?;
+    let b = DeviceIdentity::generate()?.device_id();
+    let c = DeviceIdentity::generate()?.device_id();
+    let open = || Catalog::open(&path, a.device_id(), &[7; 32]);
+    let db = Catalog::create(&path, a.device_id(), &[7; 32])?;
+    let [al, _] = sessions()?;
+    let [ar, _] = sessions()?;
+    let mut x = db.create_dialog(dialog(&a, b, 7), al)?;
+    let mut y = db.create_dialog(dialog(&a, c, 7), ar)?;
+    let (left, right) = (x.scope(), y.scope());
+    let warm = db.commit_ready(vec![send(&mut x, 1), send(&mut y, 1)])?;
+    let ids = db.commit_ready(vec![send(&mut x, 2), send(&mut y, 2)])?;
+    let file = path.with_added_extension("chats").join("active.kgp0");
+    let prior = x.store.profile_bytes()?;
+    x.store.interrupt_profile(Crash::Extension)?;
+    assert!(
+        db.commit_ready(vec![send(&mut x, 3), send(&mut y, 3)])
+            .is_err()
+    );
+    drop((x, y, db));
+    assert!(std::fs::read(&file)?.starts_with(&prior));
+    assert!(file.metadata()?.len() > prior.len() as u64);
+    let db = open()?;
+    let mut x = db.open_dialog(dialog(&a, b, 7), left)?;
+    assert_eq!(x.store.profile_bytes()?, prior);
+    let y = db.open_dialog(dialog(&a, c, 7), right)?;
+    assert!(x.lookup([3; 16])?.is_none() && y.lookup([3; 16])?.is_none());
+    assert_eq!(x.lookup([2; 16])?, Some((2, ids[0][0])));
+    assert_eq!(y.lookup([2; 16])?, Some((2, ids[1][0])));
+    let expected = (wire(&x, 2)?, wire(&y, 2)?);
+    x.checkpoint()?;
+    x.store.interrupt_profile(Crash::BeforeFold)?;
+    assert!(x.consolidate_profile().is_err());
+    assert!(y.consolidate_profile().is_err());
+    drop((x, y, db));
+    let db = open()?;
+    let x = db.open_dialog(dialog(&a, b, 7), left)?;
+    let y = db.open_dialog(dialog(&a, c, 7), right)?;
+    assert_eq!((x.generation(), y.generation()), (1, 0));
+    assert_eq!((wire(&x, 2)?, wire(&y, 2)?), expected);
+    x.store.interrupt_profile(Crash::AfterFold)?;
+    assert!(x.consolidate_profile().is_err());
+    drop((x, y, db));
+    assert!(file.metadata()?.len() > 44);
+    let db = open()?;
+    assert_eq!(file.metadata()?.len(), 0);
+    let mut x = db.open_dialog(dialog(&a, b, 7), left)?;
+    let mut y = db.open_dialog(dialog(&a, c, 7), right)?;
+    assert_eq!((wire(&x, 2)?, wire(&y, 2)?), expected);
+    let before = x.write_meter()?.snapshot()[0].bytes;
+    assert_eq!(
+        db.commit_ready(vec![send(&mut x, 1), send(&mut y, 1)])?,
+        warm
+    );
+    x.consolidate_profile()?;
+    assert_eq!(x.write_meter()?.snapshot()[0].bytes, before);
+    drop((db, x, y));
+    // A valid record from the previous generation cannot select an old slot.
+    let live = file.with_extension("kgp1");
+    let current = std::fs::read(&live)?;
+    std::fs::write(&live, &prior)?;
+    assert!(open().is_err());
+    assert_eq!(std::fs::read(&live)?, prior);
+    std::fs::write(&live, current)?;
+    let db = open()?;
+    assert_eq!(db.open_dialog(dialog(&a, b, 7), left)?.debt()?, 2);
+    Ok(())
+}
+
+#[test]
+fn shared_append_record_limit_damage_and_independent_packing() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("account");
+    let signer = DeviceIdentity::generate()?;
+    let db = Catalog::create(&path, signer.device_id(), &[7; 32])?;
+    let (p, q) = (
+        DeviceIdentity::generate()?.device_id(),
+        DeviceIdentity::generate()?.device_id(),
+    );
+    let [al, _] = sessions()?;
+    let [ar, _] = sessions()?;
+    let mut a = db.create_dialog(dialog(&signer, p, 7), al)?;
+    let mut b = db.create_dialog(dialog(&signer, q, 7), ar)?;
+    let (x, y) = (a.scope(), b.scope());
+    let mut ids = Vec::new();
+    let log = path.with_added_extension("chats").join("active.kgp0");
+    let (release, hold) = std::sync::mpsc::channel();
+    let mut hold = Some(hold);
+    for i in 1..=68 {
+        ids.push(db.commit_ready(vec![send(&mut a, i), send(&mut b, i)])?);
+        if i == 2 {
+            a.store.hold = hold.take();
+            assert!(a.begin_checkpoint()?);
+        }
+        if i == 65 {
+            assert!(log.metadata()?.len() > 44);
+        }
+        if i == 66 {
+            assert_eq!(log.metadata()?.len(), 0);
+        }
+    }
+    release.send(())?;
+    a.finish_checkpoint()?;
+    assert_eq!(a.generation(), 1);
+    assert_eq!(b.generation(), 0);
+    drop((a, b, db));
+    let live = log.with_extension("kgp1");
+    let good = std::fs::read(&live)?;
+    let mut corrupt = good.clone();
+    corrupt[42] ^= 1;
+    std::fs::write(&live, &corrupt)?;
+    assert!(Catalog::open(&path, signer.device_id(), &[7; 32]).is_err());
+    assert_eq!(std::fs::read(&live)?, corrupt);
+    std::fs::write(&live, good)?;
+    let db = Catalog::open(&path, signer.device_id(), &[7; 32])?;
+    let a = db.open_dialog(dialog(&signer, p, 7), x)?;
+    let b = db.open_dialog(dialog(&signer, q, 7), y)?;
+    for (i, pair) in ids.into_iter().enumerate() {
+        let n = i as u64 + 1;
+        assert_eq!(a.lookup([n as u8; 16])?, Some((n, pair[0][0])));
+        assert_eq!(b.lookup([n as u8; 16])?, Some((n, pair[1][0])));
+    }
+    Ok(())
+}
+
+// A single group may be larger than the entire profile replay budget.
+// It must either publish with the old overlay, or preserve both old streams.
+#[test]
+fn shared_oversize_group_is_one_atomic_fold() -> Result<()> {
+    use crate::store::append::Crash;
+    let dir = tempdir()?;
+    let path = dir.path().join("account");
+    let signer = DeviceIdentity::generate()?;
+    let peers = [
+        DeviceIdentity::generate()?.device_id(),
+        DeviceIdentity::generate()?.device_id(),
+    ];
+    let db = Catalog::create(&path, signer.device_id(), &[7; 32])?;
+    let [al, _] = sessions()?;
+    let [ar, _] = sessions()?;
+    let mut a = db.create_dialog(dialog(&signer, peers[0], 7), al)?;
+    let mut b = db.create_dialog(dialog(&signer, peers[1], 7), ar)?;
+    let scope = [a.scope(), b.scope()];
+    db.commit_ready(vec![send(&mut a, 1), send(&mut b, 1)])?;
+    let second = db.commit_ready(vec![send(&mut a, 2), send(&mut b, 2)])?;
+    fn large(chat: &mut Owner) -> Ready<'_> {
+        Ready {
+            owner: chat,
+            outgoing: vec![([3; 16], "x".repeat(32768)), ([4; 16], "y".repeat(32768))],
+        }
+    }
+    a.store.interrupt_profile(Crash::BeforeFold)?;
+    let fail = db.commit_ready(vec![large(&mut a), large(&mut b)]);
+    assert!(matches!(fail,Err(ref e) if e.to_string()=="before profile fold"));
+    drop((a, b, db));
+    let db = Catalog::open(&path, signer.device_id(), &[7; 32])?;
+    let mut a = db.open_dialog(dialog(&signer, peers[0], 7), scope[0])?;
+    let mut b = db.open_dialog(dialog(&signer, peers[1], 7), scope[1])?;
+    for (i, c) in [&a, &b].into_iter().enumerate() {
+        assert_eq!(c.lookup([2; 16])?, Some((2, second[i][0])));
+        assert!(c.lookup([3; 16])?.is_none());
+    }
+    // Warm the catalog cards after attach without touching the old pieces.
+    a.send([5; 16], "solo".into())?;
+    b.send([5; 16], "solo".into())?;
+    a.store.interrupt_profile(Crash::AfterFold)?;
+    let fail = db.commit_ready(vec![large(&mut a), large(&mut b)]);
+    assert!(matches!(fail,Err(ref e) if e.to_string()=="after profile fold"));
+    drop((a, b, db));
+    let db = Catalog::open(&path, signer.device_id(), &[7; 32])?;
+    let mut a = db.open_dialog(dialog(&signer, peers[0], 7), scope[0])?;
+    let mut b = db.open_dialog(dialog(&signer, peers[1], 7), scope[1])?;
+    assert_eq!(a.store.profile_bytes()?.len(), 44);
+    let before = a.write_meter()?.snapshot()[0].bytes;
+    let ids = db.commit_ready(vec![large(&mut a), large(&mut b)])?;
+    assert_eq!(before, a.write_meter()?.snapshot()[0].bytes);
+    for (i, c) in [&a, &b].into_iter().enumerate() {
+        assert_eq!(c.debt()?, 5);
+        assert_eq!(c.lookup([3; 16])?, Some((4, ids[i][0])));
+        assert_eq!(c.lookup([4; 16])?, Some((5, ids[i][1])));
+        assert_eq!(c.row(true, 5)?.0.text, "y".repeat(32768));
     }
     Ok(())
 }

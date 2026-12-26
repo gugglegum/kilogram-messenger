@@ -69,6 +69,7 @@ struct Keys {
 
 struct Inner {
     db: store_io::Shared,
+    log: crate::store::append::Log,
     path: std::path::PathBuf,
     local: DeviceId,
     keys: Keys,
@@ -195,13 +196,18 @@ impl Catalog {
     fn access(path: &Path, local: DeviceId, key: &Id, create: bool) -> Result<Self> {
         let counts = Arc::new(store_io::Counts::default());
         let db = store_io::open(path, create, counts.clone())?;
+        let db = store_io::Shared::new(db);
+        let keys = Keys::new(local, key)?;
+        let log =
+            crate::store::append::Log::open(path, &db, counts.clone(), key, keys.binding, create)?;
         let inner = Inner {
-            db: store_io::Shared::new(db),
+            db,
+            log,
             path: std::path::absolute(path)?,
             local,
             counts,
             lookup_key: Zeroizing::new(blake3::derive_key("kilogram2.catalog.index.1", key)),
-            keys: Keys::new(local, key)?,
+            keys,
             active: Mutex::new(BTreeSet::new()),
         };
         if create {
@@ -300,6 +306,7 @@ impl Catalog {
     fn database(&self) -> crate::store::ProfileDb {
         crate::store::ProfileDb {
             db: self.0.db.clone(),
+            log: self.0.log.clone(),
             counts: self.0.counts.clone(),
         }
     }

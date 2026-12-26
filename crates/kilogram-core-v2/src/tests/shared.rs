@@ -165,11 +165,20 @@ fn shared_profile_many_dialogs_one_database() -> Result<()> {
     assert_eq!(top.len(), 2);
     let mut bytes = 0;
     let mut journals = 0;
+    let mut profile_logs = 0;
     let mut blocks = 0;
     let mut segments = 0;
     for entry in std::fs::read_dir(path.with_added_extension("chats"))? {
         let object = entry?.path();
         if object.is_file() {
+            if matches!(
+                object.file_name().and_then(|n| n.to_str()),
+                Some("active.kgp0" | "active.kgp1")
+            ) {
+                bytes += object.metadata()?.len();
+                profile_logs += 1;
+                continue;
+            }
             assert!(matches!(
                 object.extension().and_then(|x| x.to_str()),
                 Some("kgj0" | "kgj1")
@@ -188,7 +197,7 @@ fn shared_profile_many_dialogs_one_database() -> Result<()> {
             }
         }
     }
-    assert_eq!((journals, blocks, segments), (32, 16, 16));
+    assert_eq!((profile_logs, journals, blocks, segments), (2, 32, 16, 16));
     let size = path.metadata()?.len();
     println!(
         "SHARED dialogs=16 database={size} sidecars={bytes} total={}",

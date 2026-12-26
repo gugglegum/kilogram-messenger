@@ -80,6 +80,14 @@ def audit(result):
         sizes = result["files"][role]
         assert {k: v[0] for k, v in sizes.items()} == {
             k: v[0] for k, v in sessions[0]["profile_files"].items()}
+    if result.get("settlement") and "fold" in result["settlement"][0]:
+        for sessions in [a, b]:
+            assert len(sessions) == 3 and sessions[2]["storage"]["opening"]["archive_read_bytes"] == 0
+            assert sessions[2]["storage"]["tail"] == dict(commits=0, sealed_bytes=0)
+            assert sessions[2]["card"] == sessions[1]["card"]
+            slots = [value[0] for k, value in sessions[1]["profile_files"].items()
+                     if k.endswith((".kgp0", ".kgp1"))]
+            assert sorted(slots) == [0, 44]
     assert len(result["steps"]) == n//256+1
     first, *rest = result["steps"]
     last = rest[-1]
@@ -161,6 +169,18 @@ def run(exe, root, disk, n, group, pauses, send_group=1, settle=False, ack="rang
                 delta = [difference(x, y) for x, y in zip(before_cut, p.call("writes"), strict=True)]
                 assert state["tail"]["commits"] == 0 and state["generation"] == generation
                 settlement.append(dict(generation=generation, meters=delta, storage=state))
+            verify_history(a, b, events)
+            # Charge even the last partial profile generation. Do not mix
+            # this with the price of packing the last dialog tail.
+            for p, cut in zip(peers, settlement, strict=True):
+                prior = p.call("writes")
+                assert p.call("consolidate")
+                folded = p.call("writes")
+                cut["fold"] = [difference(x, y) for x, y in zip(prior, folded, strict=True)]
+                assert p.call("consolidate") and p.call("writes") == folded
+            for p in peers:
+                p.restart()
+                assert p.call("status")["debt"] == 0
             verify_history(a, b, events)
 
     result = dict(settlement=settlement, ack=ack, n=n, group=group, send_group=send_group, before=before, after=after, paths=disk.paths,

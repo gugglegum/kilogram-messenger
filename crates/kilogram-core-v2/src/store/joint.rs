@@ -6,14 +6,14 @@ use std::collections::VecDeque;
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Joint {
-    slots: Vec<u16>,
+    pub(super) slots: Vec<u16>,
     pub(super) bytes: u64,
     hash: Id,
 }
 pub(super) type Pieces = VecDeque<(u16, Vec<u8>)>;
 
 impl Joint {
-    fn push(&mut self, pos: u16, data: &[u8]) -> Result<()> {
+    pub(super) fn push(&mut self, pos: u16, data: &[u8]) -> Result<()> {
         ensure!(
             u64::from(pos) < CUT_COMMITS && self.slots.last().is_none_or(|last| *last < pos),
             "bad shared position"
@@ -36,10 +36,7 @@ pub(crate) struct Staged {
 
 impl Store {
     fn piece_key(&self, n: u16) -> [u8; 35] {
-        let mut key = [0; 35];
-        key[..33].copy_from_slice(&self.head_key(3));
-        key[33..].copy_from_slice(&n.to_be_bytes());
-        key
+        append::piece_key(self.namespace, n)
     }
 
     pub(super) fn pieces(&self) -> Result<Pieces> {
@@ -52,34 +49,20 @@ impl Store {
             self.shared && self.joint.slots.len() <= CUT_COMMITS as usize,
             "shared tail limit"
         );
-        let tx = self.read_tx()?;
-        let head = tx.open_table(HEAD)?;
+        let snapshot = self.snapshot()?;
         let mut check = Joint::default();
         for &pos in &self.joint.slots {
-            let frame = head
-                .get(self.piece_key(pos).as_slice())?
+            let frame = snapshot
+                .lookup(&self.piece_key(pos))?
                 .context("missing shared frame")?;
-            check.push(pos, frame.value())?;
-            frames.push_back((pos, frame.value().to_vec()));
+            check.push(pos, &frame)?;
+            frames.push_back((pos, frame));
         }
         ensure!(check == self.joint, "inconsistent shared journal");
         Ok(frames)
     }
 
-    pub(super) fn retire_pieces(&self, tx: &redb::WriteTransaction) -> Result<()> {
-        if !self.joint.slots.is_empty() {
-            let mut head = tx.open_table(HEAD)?;
-            for &pos in &self.joint.slots {
-                ensure!(
-                    head.remove(self.piece_key(pos).as_slice())?.is_some(),
-                    "lost shared frame"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn stage_joint(&self, tx: &redb::WriteTransaction, batch: &Batch) -> Result<Staged> {
+    pub(crate) fn stage_joint(&self, batch: &Batch) -> Result<(Staged, append::Part)> {
         ensure!(
             self.shared && !self.uncertain && !self.due(),
             "shared append unavailable"
@@ -92,11 +75,11 @@ impl Store {
         let pos = u16::try_from(self.tail().commits)?;
         let mut joint = self.joint.clone();
         joint.push(pos, &frame)?;
-        let mut head = tx.open_table(HEAD)?;
+        let snapshot = self.snapshot()?;
         let key = self.head_key(TIP);
-        let tag = head.get(key.as_slice())?.context("missing tip")?;
+        let tag = snapshot.lookup(&key)?.context("missing tip")?;
         let (base, chain, anchor, previous): (Stats, Id, Id, Joint) =
-            decode(&unseal(&self.cipher, &self.tip_aad, tag.value())?)?;
+            decode(&unseal(&self.cipher, &self.tip_aad, &tag)?)?;
         ensure!(
             base == self.base
                 && chain == self.base_chain
@@ -104,19 +87,23 @@ impl Store {
                 && previous == self.joint,
             "stale joint append"
         );
-        drop(tag);
-        let tip = seal(&self.cipher, &self.tip_aad, &(base, chain, anchor, &joint))?;
+
         ensure!(
-            head.insert(self.piece_key(pos).as_slice(), frame.as_slice())?
-                .is_none(),
+            snapshot.lookup(&self.piece_key(pos))?.is_none(),
             "occupied frame"
         );
-        head.insert(key.as_slice(), tip.as_slice())?;
-        Ok(Staged {
-            joint,
-            next,
-            session: session.apply(&self.session)?,
-        })
+        Ok((
+            Staged {
+                joint,
+                next,
+                session: session.apply(&self.session)?,
+            },
+            append::Part {
+                scope: self.namespace,
+                position: pos,
+                frame,
+            },
+        ))
     }
 
     pub(crate) fn install_joint(&mut self, staged: Staged) {

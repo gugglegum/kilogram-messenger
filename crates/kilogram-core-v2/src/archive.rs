@@ -19,7 +19,8 @@ use crate::{Delivery, Envelope, History, Id, Receipt, Record, Request, StoredInc
 
 // Sealed pages and request runs are immutable until replaced.
 // Their keys are the hashes embedded in the authenticated parent.
-const OBJECTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kilogram2.objects.1");
+pub(crate) const OBJECTS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("kilogram2.objects.1");
 
 // Very small indices fit beside the checkpoint. Promotion is one-way,
 // bounded and atomic. Once paged, only touched paths are rewritten.
@@ -99,6 +100,7 @@ pub(crate) struct Archive {
 pub(crate) struct View<'a> {
     archive: &'a Archive,
     tx: ReadTransaction,
+    live: Arc<Objects>,
 }
 
 #[derive(Default, Debug, Clone, Copy, Serialize)]
@@ -113,6 +115,8 @@ pub struct Collection {
     pub head_bytes: u64,
     pub install_writes: u64,
     pub install_page_bytes: u64,
+    pub log_bytes: u64,
+    pub folded_bytes: u64,
     pub proof_leaf_bytes: u64,
     pub tree_bytes: u64,
     pub request_runs: u64,
@@ -135,23 +139,22 @@ pub(crate) struct Prepared {
     pub stats: Collection,
 }
 
+// Index objects are already sealed. Their content addresses are recoverable
+// from the frames, so only removals need explicit keys in the append log.
+pub(crate) type Objects = BTreeMap<Id, Option<Arc<Vec<u8>>>>;
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Patch {
+    pub added: Vec<Vec<u8>>,
+    pub removed: Vec<Id>,
+}
+
 impl Prepared {
-    pub fn apply(&mut self, tx: &WriteTransaction) -> Result<()> {
-        let mut paged = if self.inline.is_none() {
-            Some(tx.open_table(OBJECTS)?)
-        } else {
-            None
-        };
+    pub fn stage(&mut self, live: &Objects, tx: &ReadTransaction) -> Result<Patch> {
         for hash in &self.retire {
             let removed = match &mut self.inline {
                 Some(index) => index.remove(hash).context("missing inline object")?,
-                None => paged
-                    .as_mut()
-                    .context("missing object store")?
-                    .remove(hash.as_slice())?
-                    .context("missing retired object")?
-                    .value()
-                    .to_vec(),
+                None => bytes(live, tx, hash)?,
             };
             ensure!(
                 blake3::hash(&removed).as_bytes() == hash,
@@ -160,6 +163,11 @@ impl Prepared {
             self.stats.bytes_retired += removed.len() as u64;
             self.stats.pages_retired += 1;
         }
+        let removed = if self.inline.is_none() {
+            std::mem::take(&mut self.retire)
+        } else {
+            Vec::new()
+        };
         self.stats.metadata_inserted = self.insert.iter().map(|(_, b)| b.len() as u64).sum();
         if let Some(index) = &mut self.inline {
             let size = index.values().map(|b| b.len() + 36).sum::<usize>()
@@ -169,19 +177,77 @@ impl Prepared {
                     ensure!(index.insert(id, bytes).is_none(), "duplicate inline object");
                 }
                 self.stats.inline_bytes = size as u64;
-                return Ok(());
+                return Ok(Patch::default());
             }
             self.insert
                 .extend(self.inline.take().context("missing inline metadata")?);
-            paged = Some(tx.open_table(OBJECTS)?);
         }
-        let mut objects = paged.context("missing object store")?;
         self.stats.paged_values = self.insert.iter().map(|(_, b)| b.len() as u64).sum();
         self.stats.object_keys = 32 * self.insert.len() as u64;
-        for (hash, bytes) in &self.insert {
+        Ok(Patch {
+            added: self.insert.drain(..).map(|(_, b)| b).collect(),
+            removed,
+        })
+    }
+}
+
+fn bytes(live: &Objects, tx: &ReadTransaction, hash: &Id) -> Result<Vec<u8>> {
+    if let Some(entry) = live.get(hash) {
+        return Ok(entry
+            .as_ref()
+            .context("retired archive object")?
+            .as_ref()
+            .clone());
+    }
+    let table = tx.open_table(OBJECTS)?;
+    Ok(table
+        .get(hash.as_slice())?
+        .context("missing archive object")?
+        .value()
+        .to_vec())
+}
+
+pub(crate) fn publish(tx: &WriteTransaction, live: &Objects) -> Result<()> {
+    if live.is_empty() {
+        return Ok(());
+    }
+    let mut objects = tx.open_table(OBJECTS)?;
+    for (hash, value) in live {
+        if let Some(bytes) = value {
             ensure!(
                 objects.insert(hash.as_slice(), bytes.as_slice())?.is_none(),
                 "duplicate object"
+            );
+        } else {
+            let old = objects
+                .remove(hash.as_slice())?
+                .context("missing retired object")?;
+            ensure!(
+                blake3::hash(old.value()).as_bytes() == hash,
+                "corrupt retired object"
+            );
+        }
+    }
+    Ok(())
+}
+
+impl Patch {
+    pub fn merge(self, live: &mut Objects) -> Result<()> {
+        for hash in self.removed {
+            match live.remove(&hash) {
+                Some(Some(_)) => {}
+                Some(None) => bail!("already retired"),
+                None => {
+                    live.insert(hash, None);
+                }
+            }
+        }
+        for bytes in self.added {
+            ensure!(bytes.len() <= MAX_RECORD, "large index object");
+            let hash = *blake3::hash(&bytes).as_bytes();
+            ensure!(
+                live.insert(hash, Some(Arc::new(bytes))).is_none(),
+                "duplicate index object"
             );
         }
         Ok(())
@@ -373,8 +439,12 @@ impl Archive {
         Ok(())
     }
 
-    pub fn view(&self, tx: ReadTransaction) -> View<'_> {
-        View { archive: self, tx }
+    pub fn view(&self, (tx, live): (ReadTransaction, Arc<Objects>)) -> View<'_> {
+        View {
+            archive: self,
+            tx,
+            live,
+        }
     }
 
     fn load_block(&self, link: Link) -> Result<Arc<[Archived]>> {
@@ -409,19 +479,15 @@ impl Archive {
 }
 impl View<'_> {
     fn object<T: DeserializeOwned>(&self, hash: Id) -> Result<T> {
-        let table;
-        let guard;
+        let stored;
         let bytes = if let Some(index) = &self.archive.inline {
             index
                 .get(&hash)
                 .context("missing inline object")?
                 .as_slice()
         } else {
-            table = self.tx.open_table(OBJECTS)?;
-            guard = table
-                .get(hash.as_slice())?
-                .context("missing archive object")?;
-            guard.value()
+            stored = bytes(&self.live, &self.tx, &hash)?;
+            &stored
         };
         ensure!(
             bytes.len() <= MAX_RECORD && blake3::hash(bytes).as_bytes() == &hash,

@@ -20,6 +20,8 @@ def verify(report):
     result = []
     for chats, series in zip([2, 4, 8, 16], report["series"], strict=True):
         assert series["chats"] == chats and series["verified"] and series["exit"] == 0
+        if "fold" in series:
+            assert series["fold"]["syncs"] >= 3 and series["fold"]["bytes"] > 0
         for expected, interval in zip([False, True, True, False], series["runs"], strict=True):
             counts = interval["application"]
             assert counts["joint"] == expected
@@ -28,6 +30,8 @@ def verify(report):
             for key in ("bytes", "syncs"):
                 assert sum(step[key] for step in steps) == counts[key]
             for step in steps:
+                if "fold" in series:
+                    assert step["from"] == step["to"] and not step["resizes"]
                 grown = step["to"] > step["from"]
                 assert step["resizes"] == int(step["to"] != step["from"])
                 assert step["syncs"] == (1 + int(grown) if expected else chats)
@@ -53,8 +57,9 @@ def probe(exe, path, count, disk):
             result = process.stdout.readline()
             finish = disk.snapshot()
             runs.append(dict(start=start, finish=finish, application=json.loads(result)))
+        fold = json.loads(process.stdout.readline())
         verified = process.stdout.readline() == b"reopened\n"
-        return dict(chats=count, runs=runs, verified=verified, exit=process.wait(timeout=10))
+        return dict(chats=count, runs=runs, verified=verified, fold=fold, exit=process.wait(timeout=10))
     finally:
         timer.cancel()
         if process.poll() is None:

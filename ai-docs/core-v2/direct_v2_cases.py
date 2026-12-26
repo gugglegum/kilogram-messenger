@@ -111,7 +111,10 @@ class Peer:
             journals = sorted(directory.glob("*.kgj[01]"))
             assert len(journals) == 2 and not self.path.with_suffix(".catalog").exists()
             assert all(f.stem == archive.stem for f in journals)
-            files = [self.path, *journals, *blocks, *queues]
+            logs = sorted(directory.glob("active.kgp[01]"))
+            assert len(logs) == 2
+            files = [self.path, *journals, *blocks, *queues, *logs]
+            assert set(directory.iterdir()) == set([archive, *journals, *logs])
             self.sessions[-1].update(
                 queue_length=sum(f.stat().st_size for f in queues),
                 archive_length=sum(f.stat().st_size for f in blocks),

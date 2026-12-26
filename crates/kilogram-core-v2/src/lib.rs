@@ -641,6 +641,13 @@ impl Owner {
         })
     }
 
+    /// Optional explicit fold for accounting and maintenance. Confirmation
+    /// does not wait for this step: journal commits are already durable.
+    pub fn consolidate_profile(&self) -> Result<()> {
+        self.ready()?;
+        self.store.consolidate()
+    }
+
     pub fn opening(&self) -> Opening {
         self.store.opening
     }
