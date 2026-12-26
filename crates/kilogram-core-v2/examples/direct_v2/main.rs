@@ -164,13 +164,27 @@ fn attach() -> Result<Owner> {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Command {
-    Send { request: Request, text: String },
+    Send {
+        request: Request,
+        text: String,
+    },
     Lookup(Request),
-    Row { outgoing: bool, number: u64 },
+    Row {
+        outgoing: bool,
+        number: u64,
+    },
+    Page {
+        outgoing: bool,
+        before: Option<u64>,
+        limit: usize,
+    },
     Envelope(u64),
     Buffered(u64),
     Listen,
-    Dial { port: u16, certificate: Vec<u8> },
+    Dial {
+        port: u16,
+        certificate: Vec<u8>,
+    },
     Accept(Vec<u8>),
     SendOriginal(u64),
     SendReceipt(u64),
@@ -179,6 +193,8 @@ enum Command {
     Proof(u64),
     Committed(u64),
     Status,
+    Checkpoint,
+    Storage,
     Flush,
     Close,
     Crash,
@@ -189,6 +205,11 @@ fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<
         Command::Send { request, text } => json!(owner.send(request, text)?),
         Command::Lookup(request) => json!(owner.lookup(request)?),
         Command::Row { outgoing, number } => json!(owner.row(outgoing, number)?),
+        Command::Page {
+            outgoing,
+            before,
+            limit,
+        } => json!(owner.history_before(outgoing, before, limit)?),
         Command::Envelope(n) => json!(owner.envelope(n)?),
         Command::Buffered(n) => json!(owner.buffered(n)?),
         Command::Listen => json!(link.listen()?),
@@ -201,7 +222,7 @@ fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<
             json!(true)
         }
         Command::SendOriginal(n) => {
-            let wire = owner.envelope(n)?.context("no envelope")?.clone();
+            let wire = owner.envelope(n)?.context("no envelope")?;
             json!(link.send(owner.scope(), link::Frame::Original(wire))?)
         }
         Command::SendReceipt(n) => {
@@ -220,7 +241,7 @@ fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<
                     json!(owner.debt()?)
                 }
                 link::Frame::Resume(point) => {
-                    json!(owner.resume(point)?.take(256).collect::<Vec<_>>())
+                    json!(owner.resume_after(point, 0)?)
                 }
             };
             json!([wire_id, value])
@@ -231,6 +252,14 @@ fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<
             owner.flush()?;
             json!(owner.frontier()?)
         }
+        Command::Checkpoint => {
+            owner.checkpoint()?;
+            json!(owner.generation())
+        }
+        Command::Storage => json!({
+            "generation": owner.generation(), "opening": owner.opening(),
+            "archive": owner.archive_reads(), "tail": owner.tail(),
+        }),
         Command::Status => json!({
             "frontier":owner.frontier()?, "debt":owner.debt()?, "pending":owner.pending_count(),
             "stats":owner.stats(),

@@ -63,6 +63,11 @@ class Peer:
         self.certificate = reply["certificate"]
         self.connected = None
         self.sessions.append(dict(pid=reply["pid"], outgoing=[], incoming=[]))
+        if self.init["engine"] == "Segmented":
+            storage = self.call("storage")
+            assert storage["archive"]["bytes"] == storage["opening"]["archive_read_bytes"] == 0
+            assert storage["opening"]["replay"]["commits"] <= 256
+            self.sessions[-1]["storage"] = storage
         return reply["scope"]
 
     def stop(self, crash=False):
@@ -82,6 +87,10 @@ class Peer:
         self.proc = None
         self.sessions[-1].update(exit=code, before_stop=state, length=self.path.stat().st_size,
                                  file_sha256=sha256(self.path.read_bytes()).hexdigest())
+        if self.init["engine"] == "Segmented":
+            archive = Path(str(self.path) + ".kga")
+            self.sessions[-1].update(archive_length=archive.stat().st_size,
+                                     archive_sha256=sha256(archive.read_bytes()).hexdigest())
 
     def restart(self, crash=False):
         self.stop(crash)
@@ -171,8 +180,13 @@ def exact(exe, engine, case):
                               send_id=sent, receiver_id=readable, wire_hash=digest(wire),
                               proof=proof, committed=committed, debt=debt))
         for peer in peers:
+            if engine == "Segmented":
+                assert peer.call("checkpoint") == 1
             peer.restart()
             assert peer.call("status")["debt"] == 0
+            if engine == "Segmented":
+                opened = peer.sessions[-1]["storage"]
+                assert opened["generation"] == 1 and opened["opening"]["replay"]["commits"] == 0
         for cmd, record in zip(CASES[case], trace, strict=True):
             n = record["proof"]["number"]
             a, b = peers[cmd.role], peers[1-cmd.role]
@@ -182,6 +196,15 @@ def exact(exe, engine, case):
             assert event == record["send_id"] and orig["text"] == cmd.body
             assert inspect(b, n, False) == [orig, event]
         cursor = [p.call("status")["frontier"]["number"] + 1 for p in reversed(peers)]
+        for role, sender in enumerate(peers):
+            sent = sender.call("page", dict(outgoing=True, limit=50))
+            received = peers[1-role].call("page", dict(outgoing=False, limit=50))
+            assert sent == received and len(sent) == cursor[role] - 1
+            assert [event for _, event in sent] == [
+                item["send_id"] for cmd, item in zip(CASES[case], trace, strict=True)
+                if cmd.role == role
+            ]
+            sender.sessions[-1]["page_events"] = [ev for _, ev in sent]
     return dict(rows=rows, cursor=cursor), dict(trace=trace, sessions=[p.sessions for p in peers])
 
 
@@ -192,6 +215,8 @@ def recovery(exe, engine):
         for i in range(1, 11):
             events.append(a.call("send", dict(request=[i]*16, text=f"offline-{i}")))
             envelopes.append(a.call("envelope", i))
+        if engine == "Segmented":
+            assert a.call("checkpoint") == 1
         a.restart(crash=True)
         assert a.call("status")["debt"] == 10
         b.start()
@@ -217,6 +242,8 @@ def recovery(exe, engine):
         batch = b.call("status")
         assert batch["stats"]["commits"] == before["stats"]["commits"] + 1
         lost = b.call("proof", 10)
+        if engine == "Segmented":
+            assert b.call("checkpoint") == 1
         b.restart(crash=True)
         proof_plan = transport(b, a, "frontier")
         assert proof_plan == [[i, True] for i in range(1, 11)]
@@ -226,6 +253,8 @@ def recovery(exe, engine):
             assert transport(b, a, "receipt", n) == 10-n
             assert inspect(a, n, True) == inspect(b, n, False)
         assert transport(b, a, "receipt", 10) == 0
+        if engine == "Segmented":
+            assert a.call("checkpoint") == 2
         last = a.call("send", dict(request=[11]*16, text="unknown last"))
         tail = a.call("envelope", 11)
         assert transport(a, b, "original", 11) == last
@@ -260,7 +289,7 @@ def main():
     args.output.mkdir(exist_ok=False)
     exe = args.exe.resolve(strict=True)
     checksum = sha256(exe.read_bytes()).hexdigest()
-    for engine in ("Journal", "Redb"):
+    for engine in ("Journal", "Redb", "Segmented"):
         receipts = {}
         for case in CASES:
             receipts[case], raw = exact(exe, engine, case)

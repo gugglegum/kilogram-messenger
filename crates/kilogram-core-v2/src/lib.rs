@@ -13,8 +13,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use vodozemac::olm::{OlmMessage, Session};
 use zeroize::Zeroizing;
 
+mod archive;
 mod store;
-pub use store::{Engine, Stats};
+mod store_io;
+pub use archive::Reads;
+pub use store::{Engine, Opening, Stats};
 
 pub type Id = [u8; 32];
 pub type Request = [u8; 16];
@@ -107,7 +110,7 @@ impl Receipt {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 pub struct Frontier {
     pub number: u64,
     pub event: Option<Id>,
@@ -138,6 +141,7 @@ enum Batch {
     Ack(Receipt),
 }
 
+#[derive(Clone)]
 struct Record {
     original: Original,
     event: Id,
@@ -159,18 +163,30 @@ struct Sent {
     delivery: Delivery,
 }
 
+#[derive(Clone)]
 enum Delivery {
     Waiting(Envelope),
     Done(Receipt),
 }
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct Prefix {
+    sent: Frontier,
+    received: Frontier,
+    highest_proven: u64,
+    outstanding: usize,
+}
+
 #[derive(Default)]
 struct History {
+    base: Prefix,
     sent: Vec<Sent>,
     received: Vec<Record>,
     requests: HashMap<Request, usize>,
     highest_proven: u64,
     outstanding: BTreeSet<u64>,
+    // Authenticated, already accepted ACKs for envelopes in the archive.
+    late: HashMap<u64, Receipt>,
 }
 
 fn index(n: u64) -> Result<usize> {
@@ -178,16 +194,46 @@ fn index(n: u64) -> Result<usize> {
 }
 
 impl History {
-    fn outgoing(&self, n: u64) -> Result<&Sent> {
-        self.sent.get(index(n)?).context("unknown outgoing")
+    fn reset(&mut self, base: Prefix) {
+        *self = Self {
+            base,
+            highest_proven: base.highest_proven,
+            ..Self::default()
+        };
+    }
+
+    fn prefix(&self) -> Prefix {
+        let tip = |last: &Record| Frontier {
+            number: last.original.row.number,
+            event: Some(last.event),
+        };
+        Prefix {
+            sent: self
+                .sent
+                .last()
+                .map(|s| tip(&s.record))
+                .unwrap_or(self.base.sent),
+            received: self.received.last().map(tip).unwrap_or(self.base.received),
+            highest_proven: self.highest_proven,
+            outstanding: self.base.outstanding - self.late.len() + self.outstanding.len(),
+        }
+    }
+
+    fn hot_sent(&self, n: u64) -> Result<&Sent> {
+        self.sent
+            .get(index(
+                n.checked_sub(self.base.sent.number).context("archived")?,
+            )?)
+            .context("unknown outgoing")
     }
 
     fn insert_sent(&mut self, data: Outgoing) -> Result<()> {
         let row = &data.original.row;
+        let prior = self.prefix().sent;
         ensure!(
-            index(row.number)? == self.sent.len()
+            prior.number.checked_add(1) == Some(row.number)
                 && row.number == data.envelope.number
-                && row.previous == self.sent.last().map(|s| s.record.event)
+                && row.previous == prior.event
                 && !self.requests.contains_key(&row.request),
             "inconsistent outgoing"
         );
@@ -201,9 +247,10 @@ impl History {
     }
 
     fn insert_received(&mut self, data: Incoming) -> Result<()> {
+        let prior = self.prefix().received;
         ensure!(
-            index(data.original.row.number)? == self.received.len()
-                && data.original.row.previous == self.received.last().map(|r| r.event),
+            prior.number.checked_add(1) == Some(data.original.row.number)
+                && data.original.row.previous == prior.event,
             "inconsistent incoming"
         );
         self.received.push(Record::new(data.original, data.wire)?);
@@ -211,15 +258,31 @@ impl History {
     }
 
     fn finish(&mut self, ack: Receipt) -> Result<()> {
-        let pos = index(ack.number)?;
-        let sent = self.sent.get_mut(pos).context("missing message")?;
-        ensure!(
-            matches!(sent.delivery, Delivery::Waiting(_)),
-            "duplicate durable ack"
-        );
-        self.highest_proven = self.highest_proven.max(ack.number);
-        self.outstanding.remove(&ack.number);
-        sent.delivery = Delivery::Done(ack);
+        let n = ack.number;
+        ensure!(n > 0, "invalid ACK");
+        if n <= self.base.sent.number {
+            // Live acceptance checked the signed ACK against the exact row.
+            // Replaying the sealed change never needs to fetch that row.
+            ensure!(
+                self.late.len() < self.base.outstanding && !self.late.contains_key(&n),
+                "invalid late ACK"
+            );
+            self.late.insert(n, ack);
+        } else {
+            let sent = self
+                .sent
+                .get_mut(index(n - self.base.sent.number)?)
+                .context("missing message")?;
+            ensure!(
+                matches!(sent.delivery, Delivery::Waiting(_))
+                    && ack.event == sent.record.event
+                    && ack.envelope == sent.record.wire,
+                "invalid durable ack"
+            );
+            self.outstanding.remove(&n);
+            sent.delivery = Delivery::Done(ack);
+        }
+        self.highest_proven = self.highest_proven.max(n);
         Ok(())
     }
 }
@@ -262,73 +325,30 @@ pub struct Owner {
 impl Owner {
     pub fn create(path: &Path, engine: Engine, profile: Profile, session: Session) -> Result<Self> {
         let scope = profile.scope(&session)?;
+        let mut history = History::default();
         let mut store = store::Store::open(
             path,
             engine,
             &profile.storage_key,
             profile.chain(scope)?,
             true,
-            |_| anyhow::bail!("unexpected prior data"),
+            &mut history,
         )?;
         store.append(&Batch::Start(serde_json::to_vec(&session.pickle())?))?;
-        Ok(Self::new(
-            profile,
-            scope,
-            store,
-            History::default(),
-            session,
-        ))
+        Ok(Self::new(profile, scope, store, history, session))
     }
 
     pub fn open(path: &Path, engine: Engine, profile: Profile, scope: Id) -> Result<Self> {
         let mut history = History::default();
-        let mut latest = None;
         let store = store::Store::open(
             path,
             engine,
             &profile.storage_key,
             profile.chain(scope)?,
             false,
-            |batch| {
-                match batch {
-                    Batch::Start(bytes) => {
-                        ensure!(latest.is_none(), "duplicate start");
-                        latest = Some(Zeroizing::new(bytes));
-                    }
-                    Batch::Change {
-                        incoming,
-                        outgoing,
-                        session,
-                    } => {
-                        ensure!(
-                            latest.is_some()
-                                && incoming.len() <= MAX_ITEMS
-                                && (!incoming.is_empty() || outgoing.is_some()),
-                            "bad change"
-                        );
-                        for row in incoming {
-                            history.insert_received(row)?;
-                        }
-                        if let Some(sent) = outgoing {
-                            history.insert_sent(sent)?;
-                        }
-                        latest = Some(Zeroizing::new(session));
-                    }
-                    Batch::Ack(ack) => {
-                        let prior = &history.outgoing(ack.number)?.record;
-                        ensure!(
-                            ack.event == prior.event && ack.envelope == prior.wire,
-                            "ack binding"
-                        );
-                        history.finish(ack)?;
-                    }
-                }
-                Ok(())
-            },
+            &mut history,
         )?;
-        // Replay trusts locally authenticated commits, not external transcripts.
-        let session =
-            Session::from_pickle(serde_json::from_slice(&latest.context("missing session")?)?);
+        let session = Session::from_pickle(serde_json::from_slice(&store.session)?);
         ensure!(profile.scope(&session)? == scope, "wrong generation");
         Ok(Self::new(profile, scope, store, history, session))
     }
@@ -371,37 +391,156 @@ impl Owner {
     }
     pub fn debt(&self) -> Result<usize> {
         self.ready()?;
-        Ok(self.history.outstanding.len())
+        Ok(self.history.prefix().outstanding)
+    }
+
+    pub fn opening(&self) -> Opening {
+        self.store.opening
+    }
+    pub fn generation(&self) -> u64 {
+        self.store.generation()
+    }
+    pub fn tail(&self) -> Stats {
+        self.store.tail()
+    }
+    pub fn archive_reads(&self) -> Reads {
+        self.store
+            .archive
+            .as_ref()
+            .map(archive::Archive::reads)
+            .unwrap_or_default()
+    }
+
+    /// Compact only the durable prefix. Does not publish volatile incoming data.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        self.store.checkpoint(&mut self.history)
+    }
+
+    fn rotate(&mut self) -> Result<()> {
+        if self.store.due() {
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+    fn archive(&self) -> Result<&archive::Archive> {
+        self.store.archive.as_ref().context("missing archive")
     }
 
     pub fn lookup(&self, request: Request) -> Result<Option<(u64, Id)>> {
         self.ready()?;
-        Ok(self.history.requests.get(&request).map(|&i| {
-            let r = &self.history.sent[i].record;
-            (r.original.row.number, r.event)
-        }))
+        if let Some(&i) = self.history.requests.get(&request) {
+            let record = &self.history.sent[i].record;
+            return Ok(Some((record.original.row.number, record.event)));
+        }
+        if self.history.base.sent.number != 0
+            && let Some(n) = self.archive()?.request(request)?
+        {
+            let row = self.record(true, n)?;
+            ensure!(row.original.row.request == request, "wrong request binding");
+            return Ok(Some((n, row.event)));
+        }
+        Ok(None)
     }
 
-    pub fn row(&self, outgoing: bool, number: u64) -> Result<(&Row, Id)> {
+    fn record(&self, sent: bool, number: u64) -> Result<Record> {
         self.ready()?;
-        let r = if outgoing {
-            &self.history.outgoing(number)?.record
+        ensure!(number != 0, "zero ordinal");
+        let base = self.history.base;
+        if number
+            <= if sent {
+                base.sent.number
+            } else {
+                base.received.number
+            }
+        {
+            return self.archive()?.record(sent, number);
+        }
+        if sent {
+            Ok(self.history.hot_sent(number)?.record.clone())
         } else {
             self.history
                 .received
-                .get(index(number)?)
-                .context("not durable")?
+                .get(index(number - base.received.number)?)
+                .cloned()
+                .context("not durable")
+        }
+    }
+
+    pub fn row(&self, outgoing: bool, number: u64) -> Result<(Row, Id)> {
+        let r = self.record(outgoing, number)?;
+        Ok((r.original.row, r.event))
+    }
+
+    /// Durable rows in one direction, in ascending order. Pass None for
+    /// the newest page or its oldest ordinal as the next exclusive cursor.
+    pub fn history_before(
+        &self,
+        outgoing: bool,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<(Row, Id)>> {
+        self.ready()?;
+        ensure!((1..=MAX_ITEMS).contains(&limit), "invalid page size");
+        let select = |p: Prefix| {
+            if outgoing {
+                p.sent.number
+            } else {
+                p.received.number
+            }
         };
-        Ok((&r.original.row, r.event))
+        let archived = select(self.history.base);
+        let last = select(self.history.prefix());
+        let mut n = match before {
+            Some(cursor) => {
+                let prev = cursor.checked_sub(1).context("zero history cursor")?;
+                ensure!(prev <= last, "future history cursor");
+                prev
+            }
+            None => last,
+        };
+        let mut page = Vec::with_capacity(limit);
+        let mut budget = 256 * 1024;
+        // Consume a whole block backwards before following the preceding
+        // ordinal. Do not fetch a second block when the caller's page is full.
+        let mut block = Vec::new();
+        while n > 0 && page.len() < limit {
+            let entry = if n > archived {
+                self.row(outgoing, n)?
+            } else {
+                if block.is_empty() {
+                    block = self.archive()?.block(outgoing, n)?;
+                    block.truncate(block.partition_point(|r| r.original.row.number <= n));
+                }
+                let item = block.pop().context("missing archived row")?;
+                ensure!(item.original.row.number == n, "discontinuous page");
+                let event = digest(&item.original)?;
+                (item.original.row, event)
+            };
+            if entry.0.text.len() > budget {
+                break;
+            }
+            budget -= entry.0.text.len();
+            page.push(entry);
+            n -= 1;
+            if budget == 0 {
+                break;
+            }
+        }
+        page.reverse();
+        Ok(page)
     }
 
     /// Volatile preview only. Never a source of proofs or durable cursors.
     pub fn buffered(&self, number: u64) -> Result<Option<&Row>> {
-        self.ready()?;
-        Ok(index(number)?
-            .checked_sub(self.history.received.len())
-            .and_then(|n| self.pending.get(n))
-            .map(|data| &data.original.row))
+        let saved = self.frontier()?.number;
+        ensure!(number > 0, "zero ordinal");
+        if number <= saved {
+            return Ok(None);
+        }
+        Ok(self
+            .pending
+            .get(index(number - saved)?)
+            .map(|d| &d.original.row))
     }
 
     pub fn send(&mut self, request: Request, text: String) -> Result<Id> {
@@ -411,11 +550,12 @@ impl Owner {
             return Ok(event);
         }
         ensure!(!text.is_empty() && text.len() <= MAX_TEXT, "text length");
-        let number = self.history.sent.len() as u64 + 1;
+        let prior = self.history.prefix().sent;
+        let number = prior.number.checked_add(1).context("outgoing exhausted")?;
         let row = Row {
             number,
             request,
-            previous: self.history.sent.last().map(|s| s.record.event),
+            previous: prior.event,
             text,
         };
         let signer = &self.profile.signer;
@@ -435,13 +575,23 @@ impl Owner {
             },
         };
         self.commit(Some(outgoing), trial)?;
-        Ok(self.history.outgoing(number)?.record.event)
+        Ok(self.history.hot_sent(number)?.record.event)
     }
 
-    pub fn envelope(&self, number: u64) -> Result<Option<&Envelope>> {
+    fn delivery(&self, n: u64) -> Result<Delivery> {
         self.ready()?;
-        Ok(match &self.history.outgoing(number)?.delivery {
-            Delivery::Waiting(e) => Some(e),
+        ensure!(n != 0, "zero ordinal");
+        if let Some(ack) = self.history.late.get(&n) {
+            return Ok(Delivery::Done(ack.clone()));
+        }
+        if n <= self.history.base.sent.number {
+            return self.archive()?.delivery(n);
+        }
+        Ok(self.history.hot_sent(n)?.delivery.clone())
+    }
+    pub fn envelope(&self, n: u64) -> Result<Option<Envelope>> {
+        Ok(match self.delivery(n)? {
+            Delivery::Waiting(wire) => Some(wire),
             Delivery::Done(_) => None,
         })
     }
@@ -449,18 +599,20 @@ impl Owner {
     pub fn receive(&mut self, now: Instant, envelope: Envelope) -> Result<Id> {
         self.advance(now)?;
         ensure!(envelope.bytes.len() <= MAX_BYTES, "oversize envelope");
-        let pos = index(envelope.number)?;
         let wire = digest(&envelope)?;
-        let saved = self.history.received.len();
-        if let Some(existing) = self.history.received.get(pos) {
+        let saved = self.history.prefix().received;
+        if envelope.number <= saved.number {
+            let existing = self.record(false, envelope.number)?;
             ensure!(wire == existing.wire, "different envelope");
             return Ok(existing.event);
         }
-        if let Some(existing) = self.pending.get(pos - saved) {
+        let pos = index(envelope.number - saved.number)?;
+        if let Some(existing) = self.pending.get(pos) {
             ensure!(wire == existing.wire, "different pending envelope");
             return digest(&existing.original);
         }
-        ensure!(pos == saved + self.pending.len(), "gap");
+        ensure!(pos == self.pending.len(), "gap");
+
         let msg = OlmMessage::from_parts(envelope.kind.into(), &envelope.bytes)?;
         let mut trial = Session::from_pickle(self.session.pickle());
         let plain = Zeroizing::new(trial.decrypt(&msg)?);
@@ -468,7 +620,7 @@ impl Owner {
         original.verify(self.scope, self.profile.peer)?;
         let previous = match self.pending.last() {
             Some(data) => Some(digest(&data.original)?),
-            None => self.history.received.last().map(|r| r.event),
+            None => saved.event,
         };
         ensure!(
             original.row.number == envelope.number && original.row.previous == previous,
@@ -510,6 +662,7 @@ impl Owner {
     }
 
     fn commit(&mut self, outgoing: Option<Outgoing>, session: Session) -> Result<()> {
+        self.rotate()?;
         let snapshot = serde_json::to_vec(&session.pickle())?;
         let batch = Batch::Change {
             incoming: std::mem::take(&mut self.pending),
@@ -543,37 +696,67 @@ impl Owner {
 
     pub fn frontier(&self) -> Result<Frontier> {
         self.ready()?;
-        let rows = &self.history.received;
-        Ok(Frontier {
-            number: rows.len() as u64,
-            event: rows.last().map(|r| r.event),
-        })
+        Ok(self.history.prefix().received)
     }
 
-    /// Validate before offering the missing suffix. This never retires debt.
-    pub fn resume(&self, point: Frontier) -> Result<impl Iterator<Item = (u64, bool)> + '_> {
+    /// Complete plan for a small outbox. Larger outboxes require paging.
+    pub fn resume(&self, point: Frontier) -> Result<impl Iterator<Item = (u64, bool)> + use<>> {
+        ensure!(
+            self.debt()? <= MAX_ITEMS,
+            "use resume_after for a large outbox"
+        );
+        Ok(self.resume_after(point, 0)?.into_iter())
+    }
+
+    /// Continue with the last returned ordinal. A full page can have a successor.
+    pub fn resume_after(&self, point: Frontier, after: u64) -> Result<Vec<(u64, bool)>> {
         self.ready()?;
         let expected = if point.number == 0 {
             None
         } else {
-            Some(self.history.outgoing(point.number)?.record.event)
+            Some(self.record(true, point.number)?.event)
         };
         ensure!(
             point.event == expected && point.number >= self.history.highest_proven,
             "unproven frontier"
         );
-        Ok(self
+        let mut page = Vec::new();
+        let mut cursor = after;
+        while cursor < self.history.base.sent.number
+            && self.history.base.outstanding > self.history.late.len()
+        {
+            let Some(n) = self.archive()?.next_pending(cursor + 1)? else {
+                break;
+            };
+            ensure!(
+                n > cursor && n <= self.history.base.sent.number,
+                "invalid outbox cursor"
+            );
+            cursor = n;
+            if !self.history.late.contains_key(&n) {
+                page.push((n, n <= point.number));
+                if page.len() == MAX_ITEMS {
+                    return Ok(page);
+                }
+            }
+        }
+        use std::ops::Bound::{Excluded, Unbounded};
+        for &n in self
             .history
             .outstanding
-            .iter()
-            .map(move |&n| (n, n <= point.number)))
+            .range((Excluded(after), Unbounded))
+            .take(MAX_ITEMS - page.len())
+        {
+            page.push((n, n <= point.number));
+        }
+        Ok(page)
     }
 
     pub fn receipt(&self, number: u64) -> Result<Option<Receipt>> {
-        self.ready()?;
-        let Some(row) = self.history.received.get(index(number)?) else {
+        if number > self.frontier()?.number {
             return Ok(None);
-        };
+        }
+        let row = self.record(false, number)?;
         let mut ack = Receipt {
             number,
             event: row.event,
@@ -588,20 +771,22 @@ impl Owner {
     }
 
     pub fn acknowledge(&mut self, ack: Receipt) -> Result<()> {
-        self.ready()?;
-        let sent = self.history.outgoing(ack.number)?;
-        if let Delivery::Done(prior) = &sent.delivery {
-            ensure!(prior == &ack, "different proof");
+        if let Delivery::Done(prior) = self.delivery(ack.number)? {
+            ensure!(prior == ack, "different proof");
             return Ok(());
         }
-        ack.check(self.scope, self.profile.peer, &sent.record)?;
+        ack.check(
+            self.scope,
+            self.profile.peer,
+            &self.record(true, ack.number)?,
+        )?;
+        self.rotate()?;
         self.store.append(&Batch::Ack(ack.clone()))?;
         self.history.finish(ack)
     }
 
-    pub fn committed(&self, number: u64) -> Result<Option<&Receipt>> {
-        self.ready()?;
-        Ok(match &self.history.outgoing(number)?.delivery {
+    pub fn committed(&self, number: u64) -> Result<Option<Receipt>> {
+        Ok(match self.delivery(number)? {
             Delivery::Waiting(_) => None,
             Delivery::Done(r) => Some(r),
         })

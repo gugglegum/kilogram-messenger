@@ -1,30 +1,42 @@
-//! Same sealed, ordered commits for an append file and an immediate redb table.
-//! A bounded experimental tail only. Never truncate a suspect last record.
-use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Write},
-    path::Path,
+//! Segmented uses a bounded redb log plus a lazy immutable archive.
+//! Journal and Redb retain the original replay-all layout as controls.
+use crate::{
+    Batch, History, Id, Prefix,
+    archive::{Archive, Root},
+    decode, store_io,
 };
-
 use anyhow::{Context, Result, ensure};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
     aead::{Aead, Payload},
 };
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use zeroize::Zeroizing;
 
-use crate::{Batch, Id, decode};
-
-pub const MAX_TAIL: u64 = 16 * 1024 * 1024;
+const LEGACY_LIMIT: u64 = 16 * 1024 * 1024;
 const MAX_FRAME: usize = 512 * 1024;
+const CUT_BYTES: u64 = 1024 * 1024;
+const CUT_COMMITS: u64 = 256;
 const TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("kilogram2.batches.1");
+const HEAD: TableDefinition<u8, &[u8]> = TableDefinition::new("kilogram2.head.1");
+const TIP: u8 = 0;
+const SNAPSHOT: u8 = 1;
 
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum Engine {
     Journal,
     Redb,
+    Segmented,
 }
 
 enum Medium {
@@ -32,17 +44,41 @@ enum Medium {
     Table(Database),
 }
 
-#[derive(Default, Serialize, Clone, Copy)]
+#[derive(Default, Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
     pub commits: u64,
     pub sealed_bytes: u64,
 }
 
+#[derive(Default, Debug, Serialize, Clone, Copy)]
+pub struct Opening {
+    pub checkpoint_bytes: u64,
+    pub replay: Stats,
+    pub hot_read_bytes: u64,
+    pub archive_read_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Checkpoint {
+    generation: u64,
+    prefix: Prefix,
+    root: Root,
+    stats: Stats,
+    session: Vec<u8>,
+}
+
 pub(crate) struct Store {
     medium: Medium,
     chain: Id,
+    snapshot_aad: Id,
+    tip_aad: Id,
     cipher: XChaCha20Poly1305,
     stats: Stats,
+    base: Stats,
+    generation: u64,
+    pub(crate) archive: Option<Archive>,
+    pub(crate) opening: Opening,
+    pub(crate) session: Zeroizing<Vec<u8>>,
     pub(crate) uncertain: bool,
     #[cfg(test)]
     pub(crate) fault: Option<Fault>,
@@ -53,6 +89,51 @@ pub(crate) enum Fault {
     BeforeWrite,
     BeforeSync,
     AfterSync,
+    BeforeInstall,
+    AfterInstall,
+}
+
+pub(crate) fn seal<T: Serialize>(
+    cipher: &XChaCha20Poly1305,
+    aad: &Id,
+    value: &T,
+) -> Result<Vec<u8>> {
+    let payload = Zeroizing::new(postcard::to_allocvec(value)?);
+    let len = payload.len() + 44;
+    ensure!(len <= MAX_FRAME, "record too large");
+    let mut frame = Vec::with_capacity(len);
+    frame.extend_from_slice(&(len as u32).to_le_bytes());
+    let mut nonce = [0; 24];
+    getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("nonce generation"))?;
+    frame.extend_from_slice(&nonce);
+    frame.extend(
+        cipher
+            .encrypt(XNonce::from_slice(&nonce), Payload { msg: &payload, aad })
+            .map_err(|_| anyhow::anyhow!("encryption failed"))?,
+    );
+    Ok(frame)
+}
+
+pub(crate) fn unseal(
+    cipher: &XChaCha20Poly1305,
+    aad: &Id,
+    data: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(
+        (44..=MAX_FRAME).contains(&data.len()) && data[..4] == (data.len() as u32).to_le_bytes(),
+        "frame size"
+    );
+    Ok(Zeroizing::new(
+        cipher
+            .decrypt(
+                XNonce::from_slice(&data[4..28]),
+                Payload {
+                    msg: &data[28..],
+                    aad,
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("authentication failed"))?,
+    ))
 }
 
 impl Store {
@@ -62,8 +143,17 @@ impl Store {
         key: &Id,
         binding: Id,
         create: bool,
-        mut replay: impl FnMut(Batch) -> Result<()>,
+        history: &mut History,
     ) -> Result<Self> {
+        let bytes = Arc::new(AtomicU64::new(0));
+        let segmented = engine == Engine::Segmented;
+        // Even a not-yet-checkpointed journal must not be writable by the
+        // replay-all engine. Its writer would omit the authenticated tip.
+        let binding = if segmented {
+            crate::digest(&("kilogram.segmented.hot.1", binding))?
+        } else {
+            binding
+        };
         let medium = match engine {
             Engine::Journal => {
                 let file = OpenOptions::new()
@@ -73,31 +163,40 @@ impl Store {
                     .open(path)?;
                 file.try_lock().context("profile already open")?;
                 ensure!(
-                    file.metadata()?.len() <= MAX_TAIL,
+                    file.metadata()?.len() <= LEGACY_LIMIT,
                     "tail requires checkpoint"
                 );
                 Medium::File(file)
             }
+            Engine::Segmented => Medium::Table(store_io::open(path, create, bytes.clone())?),
             Engine::Redb if create => {
-                let file = File::create_new(path)?;
-                Medium::Table(Database::builder().create_file(file)?)
+                Medium::Table(Database::builder().create_file(File::create_new(path)?)?)
             }
             Engine::Redb => Medium::Table(Database::open(path)?),
         };
         let mut state = Self {
             medium,
             chain: binding,
+            snapshot_aad: crate::digest(&("kilogram.segmented.snapshot.1", binding))?,
+            tip_aad: crate::digest(&("kilogram.segmented.tip.1", binding))?,
             cipher: XChaCha20Poly1305::new(key.into()),
             stats: Stats::default(),
+            base: Stats::default(),
+            generation: 0,
+            archive: None,
+            session: Zeroizing::new(Vec::new()),
+            opening: Opening::default(),
             uncertain: false,
             #[cfg(test)]
             fault: None,
         };
+        let mut root = Root::default();
         if !create {
-            match &mut state.medium {
+            match &state.medium {
                 Medium::File(file) => {
                     let mut file = file.try_clone()?;
                     let mut remaining = file.metadata()?.len();
+                    state.opening.hot_read_bytes = remaining;
                     while remaining != 0 {
                         let mut len = [0; 4];
                         file.read_exact(&mut len)?;
@@ -106,85 +205,147 @@ impl Store {
                             (44..=MAX_FRAME).contains(&size) && size as u64 <= remaining,
                             "incomplete frame"
                         );
-                        let mut bytes = vec![0; size];
-                        bytes[..4].copy_from_slice(&len);
-                        file.read_exact(&mut bytes[4..])?;
-                        state.read(&bytes, &mut replay)?;
+                        let mut data = vec![0; size];
+                        data[..4].copy_from_slice(&len);
+                        file.read_exact(&mut data[4..])?;
+                        state.read(&data, history, false)?;
                         remaining -= size as u64;
                     }
+                    file.sync_all()?;
                 }
                 Medium::Table(db) => {
                     let tx = db.begin_read()?;
+                    let tip = if segmented {
+                        let head = tx.open_table(HEAD)?;
+                        if let Some(record) = head.get(SNAPSHOT)? {
+                            state.opening.checkpoint_bytes = record.value().len() as u64;
+                            let cut: Checkpoint = decode(&unseal(
+                                &state.cipher,
+                                &state.snapshot_aad,
+                                record.value(),
+                            )?)?;
+                            ensure!(
+                                cut.generation > 0
+                                    && cut.stats.commits > 0
+                                    && !cut.session.is_empty(),
+                                "invalid checkpoint"
+                            );
+                            state.chain = *blake3::hash(record.value()).as_bytes();
+                            state.base = cut.stats;
+                            state.stats = cut.stats;
+                            state.generation = cut.generation;
+                            state.session = Zeroizing::new(cut.session);
+                            history.reset(cut.prefix);
+                            root = cut.root;
+                        }
+                        let tag = head.get(TIP)?.context("missing hot tip")?;
+                        Some(decode::<(Stats, Id)>(&unseal(
+                            &state.cipher,
+                            &state.tip_aad,
+                            tag.value(),
+                        )?)?)
+                    } else {
+                        None
+                    };
                     let table = tx.open_table(TABLE)?;
                     for pair in table.iter()? {
                         let (key, value) = pair?;
                         ensure!(key.value() == state.stats.commits, "batch sequence");
-                        state.read(value.value(), &mut replay)?;
+                        state.read(value.value(), history, segmented)?;
                     }
+                    if let Some(expected) = tip {
+                        ensure!(
+                            expected == (state.stats, state.chain),
+                            "missing or mismatched journal suffix"
+                        );
+                    }
+                    state.opening.hot_read_bytes = bytes.load(Ordering::Relaxed);
                 }
             }
-            ensure!(state.stats.commits != 0, "missing profile");
-            // A complete trailing write could have survived an ambiguous sync
-            // in the system cache. Establish durability before serving proofs.
-            if let Medium::File(file) = &state.medium {
-                file.sync_all()?;
-            }
+            ensure!(!state.session.is_empty(), "missing profile");
+            state.opening.replay = state.tail();
+        }
+        if segmented {
+            let archive = Archive::open(path, create, key, binding, root)?;
+            state.opening.archive_read_bytes = archive.reads().bytes;
+            state.archive = Some(archive);
         }
         Ok(state)
     }
 
-    fn read(&mut self, data: &[u8], replay: &mut impl FnMut(Batch) -> Result<()>) -> Result<()> {
+    fn read(&mut self, data: &[u8], history: &mut History, segmented: bool) -> Result<()> {
         ensure!(
-            (44..=MAX_FRAME).contains(&data.len())
-                && data[..4] == (data.len() as u32).to_le_bytes()
-                && self.stats.sealed_bytes + data.len() as u64 <= MAX_TAIL,
-            "frame size"
+            if segmented {
+                self.tail().commits < CUT_COMMITS && self.tail().sealed_bytes < CUT_BYTES
+            } else {
+                self.stats.sealed_bytes + data.len() as u64 <= LEGACY_LIMIT
+            },
+            "tail capacity"
         );
-        let body = Zeroizing::new(
-            self.cipher
-                .decrypt(
-                    XNonce::from_slice(&data[4..28]),
-                    Payload {
-                        msg: &data[28..],
-                        aad: &self.chain,
-                    },
-                )
-                .map_err(|_| anyhow::anyhow!("batch authentication"))?,
-        );
-        replay(decode(&body)?)?;
-        self.advance(data);
+        let body = unseal(&self.cipher, &self.chain, data)?;
+        match decode::<Batch>(&body)? {
+            Batch::Start(bytes) => {
+                ensure!(
+                    self.stats.commits == 0 && !bytes.is_empty(),
+                    "duplicate start"
+                );
+                self.session = Zeroizing::new(bytes);
+            }
+            Batch::Change {
+                incoming,
+                outgoing,
+                session,
+            } => {
+                ensure!(
+                    !self.session.is_empty()
+                        && !session.is_empty()
+                        && incoming.len() <= crate::MAX_ITEMS
+                        && (!incoming.is_empty() || outgoing.is_some()),
+                    "bad change"
+                );
+                for row in incoming {
+                    history.insert_received(row)?;
+                }
+                if let Some(sent) = outgoing {
+                    history.insert_sent(sent)?;
+                }
+                self.session = Zeroizing::new(session);
+            }
+            Batch::Ack(ack) => history.finish(ack)?,
+        }
+        (self.stats, self.chain) = self.next(data)?;
         Ok(())
     }
 
-    fn advance(&mut self, bytes: &[u8]) {
-        self.chain = *blake3::hash(bytes).as_bytes();
-        self.stats.commits += 1;
-        self.stats.sealed_bytes += bytes.len() as u64;
+    fn next(&self, data: &[u8]) -> Result<(Stats, Id)> {
+        Ok((
+            Stats {
+                commits: self
+                    .stats
+                    .commits
+                    .checked_add(1)
+                    .context("counter exhausted")?,
+                sealed_bytes: self
+                    .stats
+                    .sealed_bytes
+                    .checked_add(data.len() as u64)
+                    .context("byte count overflow")?,
+            },
+            *blake3::hash(data).as_bytes(),
+        ))
     }
 
     pub fn append(&mut self, batch: &Batch) -> Result<()> {
         ensure!(!self.uncertain, "reopen required");
-        let payload = Zeroizing::new(postcard::to_allocvec(batch)?);
-        let len = payload.len() + 44;
+        let frame = seal(&self.cipher, &self.chain, batch)?;
+        let next = self.next(&frame)?;
         ensure!(
-            len <= MAX_FRAME && self.stats.sealed_bytes + len as u64 <= MAX_TAIL,
+            if self.archive.is_some() {
+                !self.due()
+            } else {
+                next.0.sealed_bytes <= LEGACY_LIMIT
+            },
             "tail capacity"
-        );
-        let mut frame = Vec::with_capacity(len);
-        frame.extend_from_slice(&(len as u32).to_le_bytes());
-        let mut nonce = [0; 24];
-        getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("nonce generation"))?;
-        frame.extend_from_slice(&nonce);
-        frame.extend(
-            self.cipher
-                .encrypt(
-                    XNonce::from_slice(&nonce),
-                    Payload {
-                        msg: &payload,
-                        aad: &self.chain,
-                    },
-                )
-                .map_err(|_| anyhow::anyhow!("batch encryption"))?,
         );
         self.uncertain = true;
         #[cfg(test)]
@@ -212,6 +373,10 @@ impl Store {
                         "existing commit"
                     );
                 }
+                if self.archive.is_some() {
+                    let tag = seal(&self.cipher, &self.tip_aad, &next)?;
+                    tx.open_table(HEAD)?.insert(TIP, tag.as_slice())?;
+                }
                 tx.commit()?;
             }
         }
@@ -219,12 +384,84 @@ impl Store {
         if matches!(self.fault, Some(Fault::AfterSync)) {
             anyhow::bail!("injected unknown outcome");
         }
-        self.advance(&frame);
+        (self.stats, self.chain) = next;
+        if let Batch::Start(session) | Batch::Change { session, .. } = batch {
+            self.session = Zeroizing::new(session.clone());
+        }
         self.uncertain = false;
         Ok(())
     }
 
     pub fn stats(&self) -> Stats {
         self.stats
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn tail(&self) -> Stats {
+        Stats {
+            commits: self.stats.commits - self.base.commits,
+            sealed_bytes: self.stats.sealed_bytes - self.base.sealed_bytes,
+        }
+    }
+
+    pub fn due(&self) -> bool {
+        self.archive.is_some()
+            && (self.tail().commits >= CUT_COMMITS || self.tail().sealed_bytes >= CUT_BYTES)
+    }
+
+    pub fn checkpoint(&mut self, history: &mut History) -> Result<()> {
+        ensure!(!self.uncertain, "reopen required");
+        let archive = self.archive.as_mut().context("segmented layout required")?;
+        if history.sent.is_empty() && history.received.is_empty() && history.late.is_empty() {
+            return Ok(());
+        }
+        let Medium::Table(db) = &self.medium else {
+            anyhow::bail!("missing transactional store")
+        };
+        let generation = self
+            .generation
+            .checked_add(1)
+            .context("checkpoint counter exhausted")?;
+        let prefix = history.prefix();
+        let root = archive.prepare(history)?;
+        // The current trial may contain volatile messages. Snapshot only the
+        // session that accompanied the last successful durable transition.
+        let checkpoint = Checkpoint {
+            generation,
+            prefix,
+            root,
+            stats: self.stats,
+            session: self.session.to_vec(),
+        };
+        let data = seal(&self.cipher, &self.snapshot_aad, &checkpoint)?;
+        let chain = *blake3::hash(&data).as_bytes();
+        let tip = seal(&self.cipher, &self.tip_aad, &(self.stats, chain))?;
+        self.uncertain = true;
+        let mut tx = db.begin_write()?;
+        tx.set_durability(Durability::Immediate)?;
+        tx.open_table(TABLE)?.retain(|_, _| false)?;
+        {
+            let mut head = tx.open_table(HEAD)?;
+            head.insert(SNAPSHOT, data.as_slice())?;
+            head.insert(TIP, tip.as_slice())?;
+        }
+        #[cfg(test)]
+        if matches!(self.fault, Some(Fault::BeforeInstall)) {
+            anyhow::bail!("before install");
+        }
+        tx.commit()?;
+        #[cfg(test)]
+        if matches!(self.fault, Some(Fault::AfterInstall)) {
+            anyhow::bail!("after install");
+        }
+        archive.install(root);
+        self.base = self.stats;
+        self.generation = generation;
+        self.chain = chain;
+        history.reset(prefix);
+        self.uncertain = false;
+        Ok(())
     }
 }

@@ -61,12 +61,12 @@ fn pair(dir: &Path, engine: Engine) -> Result<[(Vault, Owner); 2]> {
 }
 
 fn wire(a: &Owner, n: u64) -> Result<Envelope> {
-    Ok(a.envelope(n)?.context("missing envelope")?.clone())
+    a.envelope(n)?.context("missing envelope")
 }
 
 #[test]
 fn crash_replay_ack_and_unknown_last_message() -> Result<()> {
-    for engine in [Engine::Journal, Engine::Redb] {
+    for engine in [Engine::Journal, Engine::Redb, Engine::Segmented] {
         let dir = tempdir()?;
         let [(va, mut a), (vb, mut b)] = pair(dir.path(), engine)?;
         let t = Instant::now();
@@ -197,7 +197,7 @@ fn bad_ciphertext_deadline_pressure_and_dependent_send() -> Result<()> {
 
 #[test]
 fn unknown_write_outcome_latches_until_reopen() -> Result<()> {
-    for engine in [Engine::Journal, Engine::Redb] {
+    for engine in [Engine::Journal, Engine::Redb, Engine::Segmented] {
         for persisted in [false, true] {
             let dir = tempdir()?;
             let [(vault, mut a), (_, mut b)] = pair(dir.path(), engine)?;
@@ -249,7 +249,7 @@ fn unconfirmed_receiver_write_cannot_issue_proof_before_reopen() -> Result<()> {
 
 #[test]
 fn split_prefix_and_crossed_sends() -> Result<()> {
-    for engine in [Engine::Journal, Engine::Redb] {
+    for engine in [Engine::Journal, Engine::Redb, Engine::Segmented] {
         let dir = tempdir()?;
         let [(va, mut a), (vb, mut b)] = pair(dir.path(), engine)?;
         let t = Instant::now();
@@ -317,3 +317,5 @@ fn journal_rejects_torn_frames_and_wrong_binding_without_repair() -> Result<()> 
     }
     Ok(())
 }
+
+mod segmented;
