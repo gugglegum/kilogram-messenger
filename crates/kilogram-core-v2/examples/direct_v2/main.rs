@@ -276,7 +276,7 @@ fn handle(owner: &mut Owner, link: &mut link::Link, command: Command) -> Result<
             json!(owner.generation())
         }
         Command::Storage => json!({
-            "generation": owner.generation(), "opening": owner.opening(),
+            "generation": owner.generation(), "opening": owner.opening(), "journal_cost":owner.journal_cost(),
             "archive": owner.archive_reads(), "tail": owner.tail(), "collection":owner.last_collection(),
         }),
         Command::Writes => json!(owner.write_meter()?.snapshot()),

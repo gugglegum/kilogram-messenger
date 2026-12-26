@@ -130,14 +130,35 @@ impl Store {
         } else {
             let data = files.read(self.generation)?;
             self.opening.hot_read_bytes += data.len() as u64;
-            let (mut body, tag) = data.split_at(data.len() - FOOTER as usize);
-            while !body.is_empty() {
-                let (data, rest) = frame(body)?;
-                self.read(data, history, true)?;
-                body = rest;
-            }
-            self.check_tail(tag, data.len())?;
+            // A live authenticated end marker has exactly zero payload.
+            // Never scan past a bad record looking for a plausible marker.
+            let mut rest = data.as_slice();
+            let tag = loop {
+                let (record, following) = frame(rest)?;
+                rest = following;
+                if record.len() == FRAME_OVERHEAD {
+                    break record;
+                }
+                self.read(record, history, true)?;
+            };
+            let committed = data.len() - rest.len();
+            self.check_tail(tag, committed)?;
+            ensure!(self.stats.commits > 0, "empty journal");
+            // Only a prefix of one unpublished extension can follow a
+            // verified current marker. A preview never alters either slot.
+            ensure!(
+                rest.is_empty()
+                    || (rest.len() <= MAX_FRAME
+                        && self.tail().commits < CUT_COMMITS
+                        && self.tail().sealed_bytes < CUT_BYTES),
+                "unexpected journal extension"
+            );
+            self.opening.unpublished_bytes = rest.len() as u64;
             if access != Access::Browse {
+                if !rest.is_empty() {
+                    files.file(self.generation).set_len(committed as u64)?;
+                    files.counts.resize();
+                }
                 files.sync(self.generation)?;
                 files.clear(self.generation ^ 1)?;
             }
@@ -169,12 +190,30 @@ impl Store {
             file.metadata()?.len() == if self.stats.commits == 0 { 0 } else { end },
             "journal changed"
         );
-        // One contiguous write covers the old footer. A lost complete frame
-        // cannot turn the preceding frame into an apparently valid tip.
-        let mut bytes = Vec::with_capacity(frame.len() + FOOTER as usize);
-        bytes.extend_from_slice(frame);
-        bytes.extend_from_slice(&footer(&self.cipher, self.anchor, next.0, next.1)?);
-        files.write(file, end - FOOTER, &bytes)?;
+        ensure!(frame.len() > FRAME_OVERHEAD, "empty journal record");
+        let tag = footer(&self.cipher, self.anchor, next.0, next.1)?;
+        if self.stats.commits == 0 {
+            // No prior message exists until initialization completes.
+            let mut bytes = frame.to_vec();
+            bytes.extend_from_slice(&tag);
+            files.write(file, 0, &bytes)?;
+        } else {
+            // Preserve the entire old authenticated tip during extension.
+            // Until publication the new frame lacks its first 44 bytes.
+            // Overwrite exactly one marker last, without allocating an
+            // extra record, keeping a single sync before external effects.
+            let (header, tail) = frame.split_at(FRAME_OVERHEAD);
+            let mut extension = Vec::with_capacity(frame.len());
+            extension.extend_from_slice(tail);
+            extension.extend_from_slice(&tag);
+            #[cfg(test)]
+            if let Some(Fault::InterruptedExtension(n)) = self.fault {
+                files.write(file, end, &extension[..n.min(extension.len())])?;
+                anyhow::bail!("interrupted journal extension");
+            }
+            files.write(file, end, &extension)?;
+            files.write(file, end - FOOTER, header)?;
+        }
         #[cfg(test)]
         if matches!(self.fault, Some(Fault::BeforeSync)) {
             anyhow::bail!("injected before sync");

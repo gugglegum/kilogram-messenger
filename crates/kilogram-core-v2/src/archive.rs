@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
 use crate::store::{Access, FRAME_OVERHEAD, seal, unseal};
-use crate::{Delivery, Envelope, History, Id, Incoming, Receipt, Record, Request, decode};
+use crate::{Delivery, Envelope, History, Id, Receipt, Record, Request, StoredIncoming, decode};
 
 // Sealed pages and request runs are immutable until replaced.
 // Their keys are the hashes embedded in the authenticated parent.
@@ -77,6 +77,7 @@ enum Page {
 pub struct Reads {
     pub pages: u64,
     pub blocks: u64,
+    pub block_expansions: u64,
     pub envelopes: u64,
     pub bytes: u64,
 }
@@ -86,6 +87,7 @@ pub(crate) struct Archive {
     file: Arc<Sidecar>,
     spool: Arc<outbox::Spool>,
     cache: requests::Cache,
+    last_block: std::cell::RefCell<Option<Decoded>>,
     pub inline: Inline,
     cipher: XChaCha20Poly1305,
     binding: Id,
@@ -104,6 +106,8 @@ pub struct Collection {
     pub history_retired: u64,
     pub metadata_inserted: u64,
     pub request_runs: u64,
+    pub root_merges: u64,
+    pub run_merges: u64,
     pub outbox_written: u64,
     pub outbox_reclaimed: u64,
     pub inline_bytes: u64,
@@ -174,6 +178,8 @@ impl Prepared {
 
 struct Append {
     run_bytes: u64,
+    merges: u64,
+    root_merges: u64,
     spooled: u64,
     reclaimed: u64,
     acked: u64,
@@ -191,9 +197,11 @@ pub(crate) struct Deletion {
     pub event: Id,
 }
 
-#[derive(Serialize, Deserialize)]
+type Decoded = (Id, Arc<[Archived]>);
+
+#[derive(Clone)]
 pub(crate) enum Archived {
-    Live(Incoming),
+    Live(Record),
     Deleted {
         number: u64,
         request: Request,
@@ -211,7 +219,7 @@ impl Archived {
     }
     pub fn record(self) -> Result<Record> {
         match self {
-            Self::Live(i) => Record::new(i.original, i.wire),
+            Self::Live(i) => Ok(i),
             // Internal identity only. Empty text is never a valid original.
             Self::Deleted {
                 number,
@@ -235,6 +243,78 @@ impl Archived {
     }
 }
 
+// Only the first position and its predecessor are needed. A deleted row
+// retains its event, so the next signature still covers the very same link.
+#[derive(Serialize, Deserialize)]
+enum StoredRow {
+    Live(StoredIncoming),
+    Deleted {
+        request: Request,
+        event: Id,
+        wire: Id,
+    },
+}
+
+impl StoredRow {
+    fn new(row: &Record, deleted: bool) -> Self {
+        if deleted {
+            Self::Deleted {
+                request: row.original.row.request,
+                event: row.event,
+                wire: row.wire,
+            }
+        } else {
+            Self::Live(StoredIncoming {
+                request: row.original.row.request,
+                text: row.original.row.text.clone(),
+                signature: row.original.signature.clone(),
+                wire: row.wire,
+            })
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Block {
+    first: u64,
+    previous: Option<Id>,
+    rows: Vec<StoredRow>,
+}
+impl Block {
+    fn expand(self) -> Result<Vec<Archived>> {
+        let mut previous = self.previous;
+        let mut records = Vec::with_capacity(self.rows.len());
+        for (i, row) in self.rows.into_iter().enumerate() {
+            let number = self
+                .first
+                .checked_add(i as u64)
+                .context("archive position")?;
+            match row {
+                StoredRow::Live(live) => {
+                    let item = live.expand(number, previous)?;
+                    let record = Record::new(item.original, item.wire)?;
+                    previous = Some(record.event);
+                    records.push(Archived::Live(record));
+                }
+                StoredRow::Deleted {
+                    request,
+                    event,
+                    wire,
+                } => {
+                    previous = Some(event);
+                    records.push(Archived::Deleted {
+                        number,
+                        request,
+                        event,
+                        wire,
+                    });
+                }
+            }
+        }
+        Ok(records)
+    }
+}
+
 type Edits = BTreeMap<Key, Option<Value>>;
 type Children = Vec<(Key, Id)>;
 
@@ -250,6 +330,7 @@ impl Archive {
             file: Arc::new(file),
             spool: Arc::new(outbox::Spool::new(path)),
             cache: requests::Cache::default(),
+            last_block: Default::default(),
             inline: None,
             cipher: XChaCha20Poly1305::new((&*key).into()),
             binding,
@@ -272,6 +353,7 @@ impl Archive {
         self.reads.get()
     }
     pub fn install(&mut self, root: Root) -> Result<()> {
+        self.last_block.get_mut().take();
         self.file.publish(root)?;
         self.root = root;
         Ok(())
@@ -281,7 +363,7 @@ impl Archive {
         View { archive: self, tx }
     }
 
-    fn load_block(&self, link: Link) -> Result<Vec<Archived>> {
+    fn load_block(&self, link: Link) -> Result<Arc<[Archived]>> {
         ensure!(link.at < self.root.end, "invalid archive link");
         let bytes = self.file.read(link)?;
         let len = bytes.len();
@@ -289,7 +371,20 @@ impl Archive {
         reads.bytes += len as u64;
         reads.blocks += 1;
         self.reads.set(reads);
-        decode(&unseal(&self.cipher, &self.binding, &bytes)?)
+        // The current reference and file hash were checked above, even on a
+        // cache hit. Do not retain decoded blocks across installation.
+        if let Some((id, rows)) = self.last_block.borrow().as_ref()
+            && *id == link.hash
+        {
+            return Ok(rows.clone());
+        }
+        let rows: Arc<[Archived]> = decode::<Block>(&unseal(&self.cipher, &self.binding, &bytes)?)?
+            .expand()?
+            .into();
+        reads.block_expansions += 1;
+        self.reads.set(reads);
+        self.last_block.replace(Some((link.hash, rows.clone())));
+        Ok(rows)
     }
 
     fn put<T: Serialize>(&self, out: &mut Append, data: &T) -> Result<Link> {
@@ -379,7 +474,7 @@ impl View<'_> {
         Ok(Delivery::Waiting(self.waiting(n)?))
     }
 
-    fn locate(&self, sent: bool, n: u64) -> Result<(Key, Link, Vec<Archived>)> {
+    fn locate(&self, sent: bool, n: u64) -> Result<(Key, Link, Arc<[Archived]>)> {
         let key = if sent { Key::Sent } else { Key::Received };
         let Some((bound, Value::Block(link))) = self.lower_bound(key(n))? else {
             bail!("missing history block")
@@ -391,13 +486,14 @@ impl View<'_> {
     }
 
     pub fn block(&self, sent: bool, n: u64) -> Result<Vec<Archived>> {
-        Ok(self.locate(sent, n)?.2)
+        Ok(self.locate(sent, n)?.2.to_vec())
     }
 
     pub fn record(&self, sent: bool, n: u64) -> Result<Record> {
-        self.block(sent, n)?
-            .into_iter()
-            .find(|row| row.number() == n)
+        let (_, _, rows) = self.locate(sent, n)?;
+        rows.get(rows.partition_point(|row| row.number() < n))
+            .filter(|row| row.number() == n)
+            .cloned()
             .context("missing archived original")?
             .record()
     }
@@ -511,45 +607,52 @@ impl View<'_> {
         edits: &mut Edits,
         out: &mut Append,
     ) -> Result<()> {
-        let mut block: Vec<Archived> = Vec::new();
+        let mut block = Block {
+            first: 0,
+            previous: None,
+            rows: Vec::new(),
+        };
         let mut size = 0;
-        let mut flush = |block: &mut Vec<Archived>| -> Result<()> {
-            let n = block.last().context("empty block")?.number();
+        let mut flush = |block: &mut Block| -> Result<()> {
+            let n = block
+                .first
+                .checked_add(block.rows.len() as u64 - 1)
+                .context("archive boundary")?;
             let key = if sent { Key::Sent(n) } else { Key::Received(n) };
             edits.insert(key, Some(Value::Block(self.archive.put(out, block)?)));
-            block.clear();
+            block.rows.clear();
             Ok(())
         };
         for row in rows {
-            let item = if delete.as_ref().is_some_and(|target| {
-                target.sent == sent && target.number == row.original.row.number
-            }) {
-                let target = delete.take().context("missing hot target")?;
-                ensure!(target.event == row.event, "wrong hot target");
-                Archived::Deleted {
-                    number: target.number,
-                    request: row.original.row.request,
-                    event: row.event,
-                    wire: row.wire,
-                }
-            } else {
-                Archived::Live(Incoming {
-                    original: row.original.clone(),
-                    wire: row.wire,
-                })
-            };
-            let bytes = postcard::to_allocvec(&item)?.len();
-            // Budget the final file, including postcard's variable-width
-            // sequence length. A single oversized row keeps its own block.
-            let prefix = postcard::to_slice(&(block.len() + 1), &mut [0; 10])?.len();
-            if !block.is_empty() && FRAME_OVERHEAD + prefix + size + bytes > BLOCK {
-                flush(&mut block)?;
-                size = 0;
+            let number = row.original.row.number;
+            let deleted = delete
+                .as_ref()
+                .is_some_and(|target| target.sent == sent && target.number == number);
+            if deleted {
+                ensure!(
+                    delete.take().context("missing hot target")?.event == row.event,
+                    "wrong hot target"
+                );
             }
-            block.push(item);
+            let item = StoredRow::new(row, deleted);
+            let bytes = postcard::to_allocvec(&item)?.len();
+            let prefix = postcard::to_slice(&(block.rows.len() + 1), &mut [0; 10])?.len();
+            if !block.rows.is_empty() && FRAME_OVERHEAD + prefix + size + bytes > BLOCK {
+                flush(&mut block)?;
+            }
+            if block.rows.is_empty() {
+                block.first = number;
+                block.previous = row.original.row.previous;
+                size = postcard::to_allocvec(&(number, block.previous))?.len();
+            }
+            ensure!(
+                block.first.checked_add(block.rows.len() as u64) == Some(number),
+                "history gap"
+            );
             size += bytes;
+            block.rows.push(item);
         }
-        if !block.is_empty() {
+        if !block.rows.is_empty() {
             flush(&mut block)?;
         }
         Ok(())
@@ -564,6 +667,8 @@ impl View<'_> {
             reclaimed: 0,
             acked: 0,
             run_bytes: 0,
+            root_merges: 0,
+            merges: 0,
             end: archive.root.end,
             last: archive.root.last,
             replace: None,
@@ -595,23 +700,51 @@ impl View<'_> {
             event,
         }) = delete
         {
-            let (key, old, mut rows) = self.locate(sent, number)?;
+            let (key, old, rows) = self.locate(sent, number)?;
+            let first = rows.first().context("missing first")?.number();
+            let previous = match &rows[0] {
+                Archived::Live(record) => record.original.row.previous,
+                Archived::Deleted { .. } => None,
+            };
             let target = rows
-                .iter_mut()
+                .iter()
                 .find(|r| r.number() == number)
                 .context("missing target")?;
             let Archived::Live(item) = target else {
                 bail!("already deleted")
             };
-            ensure!(crate::digest(&item.original)? == event, "wrong target");
-            *target = Archived::Deleted {
-                number,
-                request: item.original.row.request,
-                event,
-                wire: item.wire,
-            };
+            ensure!(item.event == event, "wrong target");
+            let rows = rows
+                .iter()
+                .cloned()
+                .map(|r| match r {
+                    Archived::Live(item) => {
+                        StoredRow::new(&item, item.original.row.number == number)
+                    }
+                    Archived::Deleted {
+                        request,
+                        event,
+                        wire,
+                        ..
+                    } => StoredRow::Deleted {
+                        request,
+                        event,
+                        wire,
+                    },
+                })
+                .collect();
             out.replace = Some(old);
-            edits.insert(key, Some(Value::Block(archive.put(&mut out, &rows)?)));
+            edits.insert(
+                key,
+                Some(Value::Block(archive.put(
+                    &mut out,
+                    &Block {
+                        first,
+                        previous,
+                        rows,
+                    },
+                )?)),
+            );
         }
         ensure!(!edits.is_empty(), "empty cut");
         let sorted: Vec<_> = edits.into_iter().collect();
@@ -636,6 +769,8 @@ impl View<'_> {
             stats: Collection {
                 history_appended: out.written,
                 request_runs: out.run_bytes,
+                root_merges: out.root_merges,
+                run_merges: out.merges,
                 envelopes_retired: out.acked,
                 outbox_written: out.spooled,
                 outbox_reclaimed: out.reclaimed,

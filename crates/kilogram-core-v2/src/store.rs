@@ -1,5 +1,6 @@
 //! Segmented uses a bounded journal plus a lazy immutable archive.
 //! Journal and Redb retain the original replay-all layout as controls.
+mod splice;
 mod tail;
 use crate::{
     Batch, History, Id, Prefix, SavedProof,
@@ -71,11 +72,68 @@ pub struct Opening {
     pub replay: Stats,
     pub hot_read_bytes: u64,
     pub archive_read_bytes: u64,
+    pub unpublished_bytes: u64,
+}
+
+/// Successful logical appends since open, excluding the initial key setup.
+/// The difference to the file adapter is the cost of generation transfers.
+#[derive(Clone, Copy, Default, Debug, Serialize)]
+pub struct JournalCost {
+    pub text: u64,
+    pub requests: u64,
+    pub signatures: u64,
+    pub wire_suffixes: u64,
+    pub wire_digests: u64,
+    pub session_changes: u64,
+    pub receipts: u64,
+    pub encoding: u64,
+    pub protection: u64,
+    pub prefix_saved: u64,
+    pub session_saved: u64,
+    pub prekey_messages: u64,
+}
+
+impl JournalCost {
+    fn account(&mut self, batch: &Batch, frame: usize, next_len: usize) {
+        let body = (frame - FRAME_OVERHEAD) as u64;
+        match batch {
+            Batch::Start(_) => return,
+            Batch::Acks(_) => self.receipts += body,
+            Batch::Change {
+                incoming,
+                outgoing,
+                session,
+            } => {
+                let text = incoming.iter().map(|r| r.text.len()).sum::<usize>()
+                    + outgoing.iter().map(|r| r.text.len()).sum::<usize>();
+                let requests = (incoming.len() + outgoing.len()) * size_of::<crate::Request>();
+                let signatures = incoming.iter().map(|r| r.signature.len()).sum::<usize>()
+                    + outgoing.iter().map(|r| r.signature.len()).sum::<usize>();
+                let wires = outgoing.iter().map(|r| r.bytes.len()).sum::<usize>();
+                let digests = incoming.len() * size_of::<Id>();
+                self.text += text as u64;
+                self.requests += requests as u64;
+                self.signatures += signatures as u64;
+                self.wire_suffixes += wires as u64;
+                self.wire_digests += digests as u64;
+                self.session_changes += session.change.len() as u64;
+                self.encoding += body
+                    - (text + requests + signatures + wires + digests + session.change.len())
+                        as u64;
+                self.prefix_saved += outgoing.iter().map(|r| u64::from(r.copied)).sum::<u64>();
+                self.session_saved +=
+                    (next_len - session.prefix - session.suffix - session.change.len()) as u64;
+                self.prekey_messages += outgoing.iter().filter(|r| r.kind == 0).count() as u64;
+            }
+        }
+        self.protection += 2 * FRAME_OVERHEAD as u64;
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
     cleanup: crate::archive::Cleanup,
+    wire_window: Vec<u8>,
     inline: crate::archive::Inline,
     credit: u64,
     generation: u64,
@@ -104,7 +162,7 @@ impl SnapshotEdit {
             "bad snapshot edit"
         );
         let mut next = Zeroizing::new(base[..self.prefix].to_vec());
-        next.extend_from_slice(&self.change);
+        splice::expand(&self.change, &mut next)?;
         next.extend_from_slice(&base[base.len() - self.suffix..]);
         ensure!(
             !next.is_empty() && next.len() <= MAX_FRAME,
@@ -122,6 +180,7 @@ impl Drop for SnapshotEdit {
 
 struct Packing {
     worker: std::thread::JoinHandle<Result<Prepared>>,
+    wire_window: Vec<u8>,
     prefix: Prefix,
     stats: Stats,
     chain: Id,
@@ -136,6 +195,7 @@ pub(crate) struct Store {
     anchor: Id,
     packing: Option<Packing>,
     pub collection: Collection,
+    pub journal_cost: JournalCost,
     pub credit: u64,
     path: std::path::PathBuf,
     namespace: Id,
@@ -162,6 +222,7 @@ pub(crate) struct Store {
 pub(crate) enum Fault {
     BeforeWrite,
     BeforeSync,
+    InterruptedExtension(usize),
     AfterSync,
     BeforeInstall,
     AfterInstall,
@@ -236,7 +297,7 @@ impl Store {
         // Even a not-yet-checkpointed journal must not be writable by the
         // replay-all engine. Its writer would omit the authenticated tip.
         let binding = if segmented {
-            crate::digest(&("kilogram.segmented.hot.5", binding, shared))?
+            crate::digest(&("kilogram.segmented.hot.6", binding, shared))?
         } else {
             binding
         };
@@ -295,6 +356,7 @@ impl Store {
             medium,
             packing: None,
             collection: Collection::default(),
+            journal_cost: JournalCost::default(),
             credit: 0,
             path: path.to_owned(),
             namespace: *slot.as_bytes(),
@@ -395,6 +457,11 @@ impl Store {
                             state.generation = cut.generation;
                             state.session = Zeroizing::new(cut.session);
                             history.reset(cut.prefix);
+                            ensure!(
+                                cut.wire_window.len() <= crate::WIRE_WINDOW,
+                                "invalid wire window"
+                            );
+                            history.wire_window = cut.wire_window;
                             cleanup = cut.cleanup;
                             root = cut.root;
                             inline = cut.inline;
@@ -483,7 +550,16 @@ impl Store {
                     "bad change"
                 );
                 for row in incoming {
-                    history.insert_received(row)?;
+                    let previous = history.prefix().received;
+                    history.insert_received(
+                        row.expand(
+                            previous
+                                .number
+                                .checked_add(1)
+                                .context("incoming exhausted")?,
+                            previous.event,
+                        )?,
+                    )?;
                 }
                 for sent in outgoing {
                     history.insert_sent(sent)?;
@@ -539,11 +615,16 @@ impl Store {
             .zip(next[prefix..].iter().rev())
             .take_while(|(a, b)| a == b)
             .count();
-        Ok(SnapshotEdit {
+        let edit = SnapshotEdit {
             prefix,
             suffix,
-            change: next[prefix..next.len() - suffix].to_vec(),
-        })
+            change: splice::pack(&next[prefix..next.len() - suffix])?,
+        };
+        ensure!(
+            edit.apply(old)?.as_slice() == next,
+            "inexact session splice"
+        );
+        Ok(edit)
     }
 
     pub fn proofs(&self, proofs: Vec<crate::Receipt>, base: u64) -> Batch {
@@ -632,6 +713,10 @@ impl Store {
             Batch::Start(session) => self.session = Zeroizing::new(session.clone()),
             Batch::Change { session, .. } => self.session = session.apply(&self.session)?,
             Batch::Acks(_) => {}
+        }
+        if self.logs.is_some() {
+            self.journal_cost
+                .account(batch, frame.len(), self.session.len());
         }
         self.uncertain = false;
         Ok(())
@@ -726,6 +811,7 @@ impl Store {
             worker,
             stats: self.stats,
             prefix: history.prefix(),
+            wire_window: history.wire_window.clone(),
             chain: self.chain,
             session: self.session.clone(),
             late: Default::default(),
@@ -762,6 +848,7 @@ impl Store {
             .saturating_sub(prepared.stats.metadata_inserted);
         let checkpoint = Checkpoint {
             cleanup: prepared.cleanup,
+            wire_window: job.wire_window,
             inline: prepared.inline.take(),
             credit,
             generation,

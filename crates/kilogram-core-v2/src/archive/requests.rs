@@ -1,6 +1,7 @@
 //! An immutable, sorted run per frozen group of requests. A directory can
-//! buffer 1024 entries. On overflow move 256 entries down ONE radix path,
-//! so a single cut never has to merge an entire conversation.
+//! buffer 1024 entries. On overflow the root drains up to one batch per
+//! child to leave space for fresh runs. Below it, follow just one path per
+//! branch. Even a cascading merge has at most four paths of 64 steps.
 use super::*;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -111,12 +112,18 @@ impl View<'_> {
             rows.windows(2).all(|p| p[0].0 != p[1].0),
             "duplicate request"
         );
-        self.add_run(old, rows, out).map(Some)
+        self.add_run(old, rows, out, 0).map(Some)
     }
 
-    fn add_run(&self, mut old: Option<Id>, mut added: Vec<Entry>, out: &mut Append) -> Result<Id> {
+    fn add_run(
+        &self,
+        mut old: Option<Id>,
+        mut added: Vec<Entry>,
+        out: &mut Append,
+        start: usize,
+    ) -> Result<Id> {
         let mut parents: Vec<(Directory, usize)> = vec![];
-        for depth in 0..=LEVELS {
+        for depth in start..=LEVELS {
             let prior = old.map(|id| self.directory(id)).transpose()?;
             if let Some(id) = old {
                 out.retire.push(id);
@@ -127,6 +134,10 @@ impl View<'_> {
                 dir.children = node.directory.children;
                 let runs = &node.directory.segments;
                 if node.rows.len() + added.len() > LIMIT || runs.len() >= RUNS {
+                    out.merges += 1;
+                    if depth == 0 {
+                        out.root_merges += 1;
+                    }
                     out.retire.extend(runs.iter().copied());
                     added.extend_from_slice(&node.rows);
                     added.sort_unstable_by_key(|row| row.0);
@@ -134,7 +145,26 @@ impl View<'_> {
                         added.windows(2).all(|p| p[0].0 != p[1].0),
                         "duplicate request"
                     );
-                    if added.len() > LIMIT {
+                    if added.len() > LIMIT && depth == 0 {
+                        // Each child gets at most MOVE. At least one bucket
+                        // has that many, so the remaining root is never full
+                        // beyond LIMIT, even for skewed IDs. The input count
+                        // exceeds WIDTH*MOVE, leaving a nonempty root.
+                        let mut bins: [Vec<Entry>; WIDTH] = Default::default();
+                        added.retain(|pair| {
+                            let bin = &mut bins[branch(pair.0, 0)];
+                            if bin.len() == MOVE {
+                                return true;
+                            }
+                            bin.push(*pair);
+                            false
+                        });
+                        for (child, rows) in dir.children.iter_mut().zip(bins) {
+                            if !rows.is_empty() {
+                                *child = Some(self.add_run(*child, rows, out, 1)?);
+                            }
+                        }
+                    } else if added.len() > LIMIT {
                         ensure!(depth < LEVELS, "request depth");
                         let mut counts = [0; WIDTH];
                         for row in &added {

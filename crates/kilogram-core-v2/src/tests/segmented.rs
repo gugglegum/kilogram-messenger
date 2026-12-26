@@ -38,7 +38,7 @@ fn archive_budget_counts_the_sealed_file_and_allows_one_large_row() -> Result<()
     for extra in [0, 1] {
         let dir = tempdir()?;
         let [(v, mut a), _] = pair(dir.path(), Engine::Segmented)?;
-        let sizes = [16_227, 16_228 + extra, MAX_TEXT];
+        let sizes = [16_244, 16_245 + extra, MAX_TEXT];
         for (i, len) in sizes.iter().enumerate() {
             a.send(key(i as u64 + 1), "x".repeat(*len))?;
         }
@@ -191,6 +191,8 @@ fn archived_corruption_is_never_an_absent_request() -> Result<()> {
     a.checkpoint()?;
     drop(a);
     let cold = sidecar(&v.path);
+    let a = v.open()?;
+    assert!(a.lookup(key(1))?.is_some());
     let mut file = std::fs::OpenOptions::new().write(true).open(&cold)?;
     let len = file.metadata()?.len();
     let last = *std::fs::read(&cold)?.last().context("missing archive")?;
@@ -198,6 +200,8 @@ fn archived_corruption_is_never_an_absent_request() -> Result<()> {
     file.write_all(&[last ^ 1])?;
     file.sync_all()?;
     drop(file);
+    assert!(a.lookup(key(1)).is_err());
+    drop(a);
     let mut a = v.open()?;
     assert_eq!(a.archive_reads().bytes, 0);
     let stats = a.stats();
@@ -1094,7 +1098,7 @@ fn immutable_runs_split_and_exact_retry_after_reopen() -> Result<()> {
     let [(v, mut a), _] = pair(dir.path(), Engine::Segmented)?;
     let mut ids = Vec::new();
     let mut old = None;
-    for start in (1..=1280).step_by(16) {
+    for start in (1..=2048).step_by(16) {
         ids.extend(
             a.send_ready(
                 (start..start + 16)
@@ -1107,11 +1111,14 @@ fn immutable_runs_split_and_exact_retry_after_reopen() -> Result<()> {
             let change = a.last_collection();
             if start == 241 {
                 old = Some(std::fs::read(sidecar(&v.path))?);
-            } else if start < 1024 {
+            } else if start + 15 != 1280 {
                 assert_eq!(change.pages_retired, 2); // page + directory, no old sorted run
                 assert!(change.request_runs < 6000);
+                assert_eq!(change.run_merges, 0);
             } else {
+                assert_eq!(change.pages_retired, 6); // page, directory and four runs
                 assert!(change.request_runs > 18000);
+                assert_eq!((change.root_merges, change.run_merges), (1, 1));
             }
         }
     }
@@ -1124,11 +1131,112 @@ fn immutable_runs_split_and_exact_retry_after_reopen() -> Result<()> {
         let n = i as u64 + 1;
         assert_eq!(a.lookup(key(n))?, Some((n, id)));
     }
+    let reads = a.archive_reads();
+    assert_eq!(reads.blocks, 2048);
+    assert_eq!(reads.block_expansions, 8);
     for n in [1, 2, 3, 4, 256, 257, 1024, 1280] {
         assert_eq!(a.send(key(n), n.to_string())?, ids[n as usize - 1]);
         assert!(a.send(key(n), "different".into()).is_err());
     }
     assert_eq!(a.tail(), before);
-    assert_eq!(a.debt()?, 1280);
+    assert_eq!(a.debt()?, 2048);
+    Ok(())
+}
+
+#[test]
+fn interrupted_journal_extension_is_not_a_commit() -> Result<()> {
+    for length in [1, 43, 44, 45, 129, usize::MAX] {
+        let dir = tempdir()?;
+        let [(v, mut a), (_, mut b)] = pair(dir.path(), Engine::Segmented)?;
+        let first = a.send(key(1), "first".into())?;
+        let original = wire(&a, 1)?;
+        if length % 2 == 1 {
+            a.checkpoint()?;
+        }
+        let path = v
+            .path
+            .with_added_extension(format!("kgj{}", a.generation() & 1));
+        drop(a);
+        let base = std::fs::read(&path)?;
+        let mut a = v.open()?;
+        let batch = || vec![(key(2), "two".to_owned()), (key(3), "three".to_owned())];
+        a.store.fault = Some(Fault::InterruptedExtension(length));
+        assert!(a.send_ready(batch()).is_err());
+        assert!(a.envelope(2).is_err());
+        drop(a);
+        let interrupted = std::fs::read(&path)?;
+        assert!(interrupted.starts_with(&base));
+        assert!(interrupted.len() > base.len());
+        let preview = Timeline::open(&v.path, v.profile(), v.scope)?;
+        assert_eq!(preview.history_before(true, None, 5)?.len(), 1);
+        drop(preview);
+        assert_eq!(std::fs::read(&path)?, interrupted);
+        // Even a single changed byte in the publication marker is ambiguous.
+        let mut torn = interrupted.clone();
+        torn[base.len() - 1] ^= 1;
+        std::fs::write(&path, &torn)?;
+        assert!(v.open().is_err());
+        assert_eq!(std::fs::read(&path)?, torn);
+        std::fs::write(&path, &interrupted)?;
+        let a = v.open()?;
+        assert_eq!(
+            a.opening().unpublished_bytes,
+            (interrupted.len() - base.len()) as u64
+        );
+        drop(a);
+        assert_eq!(std::fs::read(&path)?, base);
+        let mut a = v.open()?;
+        assert_eq!(a.lookup(key(1))?, Some((1, first)));
+        assert_eq!(wire(&a, 1)?, original);
+        assert!(a.lookup(key(2))?.is_none() && a.lookup(key(3))?.is_none());
+        let ids = a.send_ready(batch())?;
+        let originals = [wire(&a, 2)?, wire(&a, 3)?];
+        drop(a);
+        let mut a = v.open()?;
+        assert_eq!(a.opening().unpublished_bytes, 0);
+        assert_eq!(a.send_ready(batch())?, ids);
+        assert_eq!([wire(&a, 2)?, wire(&a, 3)?], originals);
+        for n in 1..=3 {
+            let got = b.receive(Instant::now(), wire(&a, n)?)?;
+            assert_eq!(a.lookup(key(n))?, Some((n, got)));
+        }
+        b.flush()?;
+        a.acknowledge_batch(&b.receipts(1, 3)?)?;
+        assert_eq!(a.debt()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_journal_receive_and_proof_require_replay() -> Result<()> {
+    let dir = tempdir()?;
+    let [(va, mut a), (vb, mut b)] = pair(dir.path(), Engine::Segmented)?;
+    let first = a.send(key(1), "first".into())?;
+    let payload = wire(&a, 1)?;
+    let t = Instant::now();
+    assert_eq!(b.receive(t, payload.clone())?, first);
+    b.store.fault = Some(Fault::InterruptedExtension(35));
+    assert!(b.flush().is_err());
+    assert!(b.receipt(1).is_err());
+    drop(b);
+    let mut b = vb.open()?;
+    assert_eq!(b.opening().unpublished_bytes, 35);
+    assert_eq!(b.frontier()?, Frontier::default());
+    assert!(b.receipt(1)?.is_none());
+    assert_eq!(b.receive(t, payload.clone())?, first);
+    b.flush()?;
+    let proof = b.receipt(1)?.context("missing receipt")?;
+    a.store.fault = Some(Fault::InterruptedExtension(usize::MAX));
+    assert!(a.acknowledge(proof.clone()).is_err());
+    drop(a);
+    let mut a = va.open()?;
+    assert!(a.opening().unpublished_bytes > 0);
+    assert_eq!(a.debt()?, 1);
+    assert_eq!(wire(&a, 1)?, payload);
+    a.acknowledge(proof.clone())?;
+    drop(a);
+    let a = va.open()?;
+    assert_eq!(a.committed(1)?, Some(proof));
+    assert_eq!(a.debt()?, 0);
     Ok(())
 }

@@ -1,4 +1,4 @@
-"""Two disposable Direct processes. No explicit checkpoints or maintenance requests."""
+"""Two disposable Direct processes. Optional final packing is measured outside the flow."""
 import argparse
 from collections import Counter
 from hashlib import sha256
@@ -89,7 +89,7 @@ def audit(result):
                 generations=[p[1]["storage"]["generation"] for p in (a, b)])
 
 
-def run(exe, root, disk, n, group, pauses, send_group=1):
+def run(exe, root, disk, n, group, pauses, send_group=1, settle=False):
     assert len(TEXT.encode()) == 17 and n % 256 == 0 and 256 % group == 0
     steps, events = [], []
     with pair(exe, "Segmented", root=root, lifetime=900) as peers:
@@ -138,8 +138,19 @@ def run(exe, root, disk, n, group, pauses, send_group=1):
             p.start()
             assert p.ready() == p.init["reopen"][1] and p.call("status")["debt"] == 0
         verify_history(a, b, events)
+        settlement = None
+        if settle:
+            settlement = []
+            for p in peers:
+                before_cut = p.call("writes")
+                generation = p.call("checkpoint")
+                state = p.call("storage")
+                delta = [difference(x, y) for x, y in zip(before_cut, p.call("writes"), strict=True)]
+                assert state["tail"]["commits"] == 0 and state["generation"] == generation
+                settlement.append(dict(generation=generation, meters=delta, storage=state))
+            verify_history(a, b, events)
 
-    result = dict(n=n, group=group, send_group=send_group, before=before, after=after, paths=disk.paths,
+    result = dict(settlement=settlement, n=n, group=group, send_group=send_group, before=before, after=after, paths=disk.paths,
                   cluster=cluster_size(root), steps=steps, files=lengths,
                   sessions=[p.sessions for p in peers], events=[bytes(e).hex() for e in events])
     return result
@@ -155,6 +166,7 @@ if __name__ == "__main__":
     cli.add_argument("--messages", type=int, default=4096)
     cli.add_argument("--group", type=int, choices=[1, 16, 256], default=256)
     cli.add_argument("--send-group", type=int, choices=[1, 16], default=1)
+    cli.add_argument("--settle", action="store_true", help="pack both remaining journals after reopen")
     args = cli.parse_args()
     if args.group % args.send_group:
         cli.error("receipt group must be a multiple of the ready send group")
@@ -166,7 +178,7 @@ if __name__ == "__main__":
     checksum = sha256(exe.read_bytes()).hexdigest()
     disk = Disks(root, args.instance)
     try:
-        result = run(exe, root, disk, args.messages, args.group, 8, args.send_group)
+        result = run(exe, root, disk, args.messages, args.group, 8, args.send_group, args.settle)
     finally:
         disk.close()
     assert sha256(exe.read_bytes()).hexdigest() == checksum

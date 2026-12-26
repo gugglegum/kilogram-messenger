@@ -31,7 +31,7 @@ def capture(exe, root, group):
             events.extend(a.call("send_ready", rows))
             now = a.call("writes")
             parts = [difference(x, y) for x, y in zip(prior, now, strict=True)]
-            assert parts[2]["syncs"] == parts[2]["calls"] == 1
+            assert parts[2]["syncs"] == 1 and parts[2]["calls"] == 2
             # First mutation invalidates the previously clean catalog card.
             if start == 1:
                 activation = parts[0]
@@ -71,11 +71,16 @@ def standalone(path, disk, name, widths):
     frames = [shake_256(i.to_bytes(4, "little")).digest(size) for i, size in enumerate(widths)]
     expected = b"".join(frame[:-FOOTER] for frame in frames) + frames[-1][-FOOTER:]
     with path.open("xb", buffering=0) as f:
+        # Initial active boundary for the first append.
+        assert f.write(bytes(FOOTER)) == FOOTER
+        os.fsync(f.fileno())
         begin = disk.snapshot()
         offset = 0
         for record in frames:
+            f.seek(offset + FOOTER)
+            assert f.write(record[FOOTER:]) == len(record) - FOOTER
             f.seek(offset)
-            assert f.write(record) == len(record)
+            assert f.write(record[:FOOTER]) == FOOTER
             os.fsync(f.fileno())
             offset += len(record) - FOOTER
         end = disk.snapshot()

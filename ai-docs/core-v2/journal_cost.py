@@ -1,0 +1,139 @@
+"""Audit one-way short texts with a complete 256-row receipt per window.
+
+No payloads or session bytes are read. Runtime counters count serialized
+fields. A reconstruction of the older format is a separate estimate.
+"""
+import argparse
+import json
+from pathlib import Path
+
+from long_cycle import audit, TEXT
+
+FIELDS = ("text", "requests", "signatures", "wire_suffixes", "wire_digests",
+          "session_changes", "receipts", "encoding", "protection")
+
+
+def read(directory):
+    data = json.loads((directory / "records.json").read_bytes())
+    summary = audit(data)
+    assert summary == json.loads((directory / "summary.json").read_bytes())
+    assert data["group"] == 256 and data["n"] % 256 == 0
+    return data, summary
+
+
+def index_cost(data):
+    # If multiple cuts happen between samples their individual counters
+    # are unavailable. Do not silently substitute the last cut for all.
+    states = [p["states"][0] for p in data["steps"]]
+    cuts = []
+    for left, right in zip(states[:-1], states[1:], strict=True):
+        delta = right["generation"] - left["generation"]
+        assert delta in (0, 1)
+        if delta:
+            cuts.append(right["collection"])
+    assert len(cuts) == states[-1]["generation"]
+    return dict(cuts=len(cuts), metadata=sum(c["metadata_inserted"] for c in cuts),
+                sorted_runs=sum(c["request_runs"] for c in cuts),
+                root_merges=sum(c["root_merges"] for c in cuts) if cuts and "root_merges" in cuts[0] else None,
+                all_merges=sum(c["run_merges"] for c in cuts) if cuts and "run_merges" in cuts[0] else None)
+
+
+def final_pack(data, summary):
+    cuts = data.get("settlement")
+    if cuts is None:
+        return None
+    sizes = []
+    for side, cut in zip(data["sessions"], cuts, strict=True):
+        state = cut["storage"]
+        assert cut["generation"] == state["generation"] == side[1]["storage"]["generation"] + 1
+        assert state["tail"] == dict(commits=0, sealed_bytes=0)
+        assert not state["collection"]["outbox_written"]
+        assert state["collection"]["history_appended"] == cut["meters"][1]["bytes"]
+        for inc, end in zip(cut["meters"], side[1]["close_writes"], strict=True):
+            assert all(value <= end[k] for k, value in inc.items())
+        sizes.append(sum(m["bytes"] for m in cut["meters"]))
+    return dict(by_peer=sizes, bytes_including_flow=summary["flow"]["bytes"] + sum(sizes))
+
+
+def first_4096(data, summary):
+    if data["n"] < 4096:
+        return None
+    # Compare windows with identical cut counts and no hidden receiver
+    # block preparation, which can precede publication by one interval.
+    step = data["steps"][16]
+    assert [s["generation"] for s in step["states"]] == [15, 0]
+    assert step["meters"][1][1]["bytes"] == 0
+    return sum(row["application"]["bytes"] for row in summary["intervals"][:16])
+
+
+def measure(directory):
+    data, summary = read(directory)
+    n = data["n"]
+    parts = []
+    savings = []
+    for side, meters in enumerate(summary["meters"]):
+        start = data["steps"][0]["states"][side]["journal_cost"]
+        end = data["steps"][-1]["states"][side]["journal_cost"]
+        assert not any(start.values())
+        fields = {k: end[k] for k in FIELDS}
+        assert fields["text"] == n * len(TEXT.encode())
+        assert fields["requests"] == 16*n and fields["signatures"] == 64*n
+        assert fields["wire_digests"] == 32*n*side
+        commits = n//data["group"] + (n//data["send_group"] if side == 0 else 0)
+        assert fields["protection"] == 88*commits
+        move = meters[2]["bytes"] - sum(fields.values())
+        generations = summary["generations"][side]
+        assert move >= 44*generations
+        assert meters[2]["calls"] == 2*commits + generations
+        fields.update(transfer=move, database=meters[0]["bytes"], archive=meters[1]["bytes"],
+                      catalog=meters[3]["bytes"], queue=meters[4]["bytes"])
+        assert sum(fields.values()) == sum(m["bytes"] for m in meters)
+        parts.append(fields)
+        savings.append({k: end[k] for k in ("prefix_saved", "session_saved", "prekey_messages")})
+    assert sum(sum(p.values()) for p in parts) == summary["flow"]["bytes"]
+    return dict(image=data["image"], count=n, parts=parts, saved=savings, index=index_cost(data),
+                first_4096=first_4096(data, summary), final_pack=final_pack(data, summary))
+
+
+def compare(old_directory, current):
+    old, summary = read(old_directory)
+    n = old["n"]
+    assert n == current["count"] and old["send_group"] == 1 and n < 16384
+    # Here every A cut was exactly at the start of the next receive
+    # window, with no transfer of pending data. Verify from the raw log.
+    steps = old["steps"]
+    for left, right in zip(steps[1:-1], steps[2:], strict=True):
+        delta = right["meters"][0][2]["bytes"] - left["meters"][0][2]["bytes"]
+        assert delta == right["states"][0]["tail"]["sealed_bytes"] + 44*(256+1+1)
+    assert steps[1]["states"][0]["generation"] == 0
+    assert summary["generations"][0] == n//256 - 1
+    assert current["saved"][0]["prekey_messages"] == n
+    # Body lengths are inferred from the unchanged transport on the new
+    # trace, checked against the first 256 envelopes from the previous EXE.
+    # The prior raw file contains aggregate journal bytes, no field lengths.
+    wire = current["parts"][0]["wire_suffixes"] + current["saved"][0]["prefix_saved"]
+    assert wire == 265 + 126*298 + (n-127)*299
+    # Batch::Change tag, empty incoming list, outgoing count, text length,
+    # signature length, Olm kind and two-byte ciphertext length.
+    sender = dict(text=17*n, requests=16*n, signatures=64*n, encoding=8*n,
+                  wire=wire, receipts=(n//256)*3+68*n-127,
+                  protection=88*(n+n//256), transfer=44*(n//256-1))
+    meters = summary["meters"]
+    sender["session_with_lengths"] = meters[0][2]["bytes"] - sum(sender.values())
+    assert sender["session_with_lengths"] > 0
+    return dict(image=old["image"], count=n, meters=meters, index=index_cost(old),
+                estimated_sender_journal=sender, first_4096=first_4096(old, summary))
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("Run without -O")
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("directory", type=Path)
+    cli.add_argument("--previous", type=Path)
+    args = cli.parse_args()
+    measured = measure(args.directory)
+    result = dict(current=measured)
+    if args.previous:
+        result["previous"] = compare(args.previous, measured)
+    print(json.dumps(result, indent=2))

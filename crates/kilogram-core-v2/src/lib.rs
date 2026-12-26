@@ -21,7 +21,7 @@ mod store;
 mod store_io;
 pub use archive::{Collection, Reads};
 pub use maintenance::{Maintenance, QUIET};
-pub use store::{Engine, Opening, Stats};
+pub use store::{Engine, JournalCost, Opening, Stats};
 pub use store_io::{WriteMeter, Writes};
 
 pub type Id = [u8; 32];
@@ -128,12 +128,58 @@ struct Incoming {
     wire: Id,
 }
 
+// Position and link come from the preceding authenticated row or
+// from the block header. Signatures and wire digests stay byte exact.
+#[derive(Serialize, Deserialize)]
+struct StoredIncoming {
+    request: Request,
+    text: String,
+    signature: Vec<u8>,
+    wire: Id,
+}
+
+impl From<&Incoming> for StoredIncoming {
+    fn from(item: &Incoming) -> Self {
+        Self {
+            request: item.original.row.request,
+            text: item.original.row.text.clone(),
+            signature: item.original.signature.clone(),
+            wire: item.wire,
+        }
+    }
+}
+impl StoredIncoming {
+    fn expand(self, number: u64, previous: Option<Id>) -> Result<Incoming> {
+        ensure!(
+            number > 0 && self.signature.len() == 64 && (1..=MAX_TEXT).contains(&self.text.len()),
+            "invalid stored original"
+        );
+        let row = Row {
+            number,
+            previous,
+            request: self.request,
+            text: self.text,
+        };
+        Ok(Incoming {
+            original: Original {
+                row,
+                signature: self.signature,
+            },
+            wire: self.wire,
+        })
+    }
+}
+
+// Bounded dictionary per direction. Never feed compacted bytes to Olm.
+const WIRE_WINDOW: usize = 160;
+
 #[derive(Serialize, Deserialize)]
 struct Outgoing {
     request: Request,
     text: String,
     signature: Vec<u8>,
     kind: u8,
+    copied: u8,
     bytes: Vec<u8>,
 }
 
@@ -143,7 +189,7 @@ struct Outgoing {
 enum Batch {
     Start(Vec<u8>),
     Change {
-        incoming: Vec<Incoming>,
+        incoming: Vec<StoredIncoming>,
         outgoing: Vec<Outgoing>,
         session: store::SnapshotEdit,
     },
@@ -218,6 +264,7 @@ struct Prefix {
 #[derive(Clone, Default)]
 struct History {
     base: Prefix,
+    wire_window: Vec<u8>,
     sent: Vec<Sent>,
     received: Vec<Record>,
     requests: HashMap<Request, usize>,
@@ -319,10 +366,24 @@ impl History {
                 && row.text.len() <= MAX_TEXT,
             "inconsistent outgoing"
         );
+        let prefix = self
+            .wire_window
+            .get(..usize::from(data.copied))
+            .context("wire prefix unavailable")?;
+        ensure!(
+            prefix.len() + data.bytes.len() <= MAX_BYTES,
+            "envelope size"
+        );
+        let mut bytes = Vec::with_capacity(prefix.len() + data.bytes.len());
+        bytes.extend_from_slice(prefix);
+        bytes.extend_from_slice(&data.bytes);
+        self.wire_window.clear();
+        self.wire_window
+            .extend_from_slice(&bytes[..bytes.len().min(WIRE_WINDOW)]);
         let envelope = Envelope {
             number,
             kind: data.kind,
-            bytes: data.bytes,
+            bytes,
         };
         self.requests.insert(row.request, self.sent.len());
         self.outstanding.insert(row.number);
@@ -609,6 +670,10 @@ impl Owner {
         self.store.finish(&mut self.history)
     }
 
+    pub fn journal_cost(&self) -> JournalCost {
+        self.store.journal_cost
+    }
+
     pub fn last_collection(&self) -> Collection {
         self.store.collection
     }
@@ -739,8 +804,7 @@ impl Owner {
                     n -= 1;
                     continue;
                 };
-                let event = digest(&item.original)?;
-                (item.original.row, event)
+                (item.original.row, item.event)
             };
             if entry.0.text.len() > budget {
                 break;
@@ -807,6 +871,7 @@ impl Owner {
         let signer = &self.profile.signer;
         let mut prior = self.history.prefix().sent;
         let mut outgoing = Vec::with_capacity(fresh.len());
+        let mut window = self.history.wire_window.clone();
         for (i, request, text) in fresh {
             let number = prior.number.checked_add(1).context("outgoing exhausted")?;
             let row = Row {
@@ -827,12 +892,21 @@ impl Owner {
                 event: Some(event),
             };
             results[i] = event;
+            ensure!(bytes.len() <= MAX_BYTES, "envelope size");
+            let copied = window
+                .iter()
+                .zip(&bytes)
+                .take_while(|(a, b)| a == b)
+                .count();
+            window.clear();
+            window.extend_from_slice(&bytes[..bytes.len().min(WIRE_WINDOW)]);
             outgoing.push(Outgoing {
+                copied: u8::try_from(copied)?,
                 request,
                 text: original.row.text,
                 signature: original.signature,
                 kind: kind.try_into()?,
-                bytes,
+                bytes: bytes[copied..].to_vec(),
             });
         }
         self.commit(outgoing, trial)?;
@@ -933,23 +1007,16 @@ impl Owner {
             .store
             .snapshot_edit(&Zeroizing::new(serde_json::to_vec(&session.pickle())?))?;
         let batch = Batch::Change {
-            incoming: std::mem::take(&mut self.pending),
+            incoming: self.pending.iter().map(StoredIncoming::from).collect(),
             outgoing,
             session: snapshot,
         };
-        let result = self.store.append(&batch);
-        let Batch::Change {
-            incoming, outgoing, ..
-        } = batch
-        else {
+        self.store.append(&batch)?;
+        self.store.uncertain = true;
+        let Batch::Change { outgoing, .. } = batch else {
             unreachable!()
         };
-        if let Err(err) = result {
-            self.pending = incoming;
-            return Err(err);
-        }
-        self.store.uncertain = true;
-        for data in incoming {
+        for data in self.pending.drain(..) {
             self.history.insert_received(data)?;
         }
         for data in outgoing {
