@@ -11,7 +11,7 @@ use tokio::{sync::oneshot, time::timeout};
 
 const ALPN: &[u8] = b"kilogram/direct/v2/local/1";
 const MAX_FRAME: usize = MAX_BYTES + 4096;
-const WAIT: Duration = Duration::from_secs(8);
+pub(super) const WAIT: Duration = Duration::from_secs(8);
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Action {
@@ -172,7 +172,40 @@ pub(super) fn matches_route(network: Network, conn: &Connection, r: Route) -> bo
     })
 }
 
-async fn connect(ep: &Endpoint, network: Network, route: Route) -> Result<Connection> {
+// A QUIC dial started while disconnected may still be sleeping on a lost
+// handshake. Only a *new* relay-ready edge during a handover can start one
+// more handshake. Neither future opens a stream or sees the application packet.
+async fn on_ready<T, E, F: Future<Output = std::result::Result<T, E>>>(
+    dial: impl Fn() -> F,
+    ready: impl Future<Output = Duration>,
+) -> std::result::Result<T, E> {
+    let first = dial();
+    tokio::pin!(first);
+    let elapsed = tokio::select! {
+        biased;
+        result = &mut first => return result,
+        elapsed = ready => elapsed,
+    };
+    let margin = Duration::from_secs(1);
+    if elapsed < margin || elapsed > WAIT - margin {
+        return first.await;
+    }
+    phase("fresh_handshake");
+    let fresh = dial();
+    tokio::pin!(fresh);
+    tokio::select! {
+        biased;
+        result = &mut first => match result { Ok(c) => Ok(c), Err(_) => fresh.await },
+        result = &mut fresh => match result { Ok(c) => Ok(c), Err(_) => first.await },
+    }
+}
+
+async fn connect(
+    ep: &Endpoint,
+    network: Network,
+    route: Route,
+    handover: bool,
+) -> Result<Connection> {
     ensure!(network.allows(route.ip, route.port), "route unavailable");
     let id = iroh::EndpointId::from_bytes(&route.endpoint)?;
     let addr = if route.ip.is_unspecified() {
@@ -182,11 +215,23 @@ async fn connect(ep: &Endpoint, network: Network, route: Route) -> Result<Connec
     } else {
         EndpointAddr::new(id).with_ip_addr(SocketAddr::from((route.ip, route.port)))
     };
-    let conn = ep.connect(addr, ALPN).await?;
+    phase("dial");
+    let conn = if handover && network.uses_relay() {
+        let start = Instant::now();
+        on_ready(|| ep.connect(addr.clone(), ALPN), async {
+            ep.online().await;
+            phase("relay_ready");
+            start.elapsed()
+        })
+        .await?
+    } else {
+        ep.connect(addr, ALPN).await?
+    };
     ensure!(
         conn.alpn() == ALPN && conn.remote_id() == id && matches_route(network, &conn, route),
         "unexpected transport path"
     );
+    phase("connected");
     Ok(conn)
 }
 
@@ -200,19 +245,27 @@ pub(super) async fn join(
     reverse: Option<oneshot::Receiver<Connection>>,
 ) -> Result<(Link, Response)> {
     let Some(reverse) = reverse else {
-        return exchange(ep, network, route, None, Packet::Join(p)).await;
+        return exchange(ep, network, route, None, Packet::Join(p), false).await;
     };
     let conn = tokio::select! {
         biased;
         result=reverse=>result.context("invitation cancelled")?,
         result=timeout(Duration::from_secs(180),async {
             loop {
-                if let Ok(Ok(conn))=timeout(WAIT,connect(&ep,network,route)).await{return conn;}
+                if let Ok(Ok(conn))=timeout(WAIT,connect(&ep,network,route,false)).await{return conn;}
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         })=>result?,
     };
-    exchange(ep, network, route, Some(Link::new(conn)), Packet::Join(p)).await
+    exchange(
+        ep,
+        network,
+        route,
+        Some(Link::new(conn)),
+        Packet::Join(p),
+        false,
+    )
+    .await
 }
 
 pub(super) async fn connect_back(
@@ -222,7 +275,7 @@ pub(super) async fn connect_back(
     tx: mpsc::Sender<RequestIn>,
 ) -> Result<()> {
     timeout(Duration::from_secs(24), async {
-        let c = connect(&ep, network, route).await?;
+        let c = connect(&ep, network, route, false).await?;
         receive(&c, network, &tx).await
     })
     .await?
@@ -303,12 +356,13 @@ pub(super) async fn exchange(
     route: Route,
     link: Option<Link>,
     packet: Packet,
+    handover: bool,
 ) -> Result<(Link, Response)> {
     timeout(WAIT, async {
         let id = iroh::EndpointId::from_bytes(&route.endpoint)?;
         let mut link = match link {
             Some(link) if link.conn.close_reason().is_none() => link,
-            _ => Link::new(connect(&ep, network, route).await?),
+            _ => Link::new(connect(&ep, network, route, handover).await?),
         };
         if matches!(
             packet,
@@ -327,10 +381,13 @@ pub(super) async fn exchange(
         ensure!(matches_route(network, conn, route), "unexpected path");
         let bytes = postcard::to_allocvec(&packet)?;
         ensure!(bytes.len() <= MAX_FRAME, "oversize packet");
+        phase(selected(conn));
         let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(&bytes).await?;
         send.finish()?;
+        phase("request_finished");
         let response = decode(&recv.read_to_end(MAX_FRAME).await?)?;
+        phase("reply_received");
         ensure!(matches_route(network, conn, route), "unexpected path");
         Ok((link, response))
     })
@@ -340,6 +397,74 @@ pub(super) async fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_handover_ready_only_before_payload() -> Result<()> {
+        use std::{cell::Cell, future::ready};
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let dials = Cell::new(0);
+                let delay = Duration::from_secs(2);
+                let winner = on_ready(
+                    || {
+                        let n = dials.get() + 1;
+                        dials.set(n);
+                        async move {
+                            if n == 1 {
+                                // A single yield can complete on the next select poll.
+                                timeout(Duration::from_secs(1), std::future::pending::<()>())
+                                    .await?;
+                            }
+                            Ok::<_, anyhow::Error>(n)
+                        }
+                    },
+                    ready(delay),
+                )
+                .await?;
+                ensure!(winner == 2 && dials.get() == 2);
+                for t in [Duration::ZERO, delay, WAIT] {
+                    dials.set(0);
+                    let first = on_ready(
+                        || {
+                            dials.set(dials.get() + 1);
+                            ready(Ok::<_, anyhow::Error>(true))
+                        },
+                        ready(t),
+                    )
+                    .await?;
+                    ensure!(first && dials.get() == 1);
+                }
+                // A failed fresh handshake must not throw away the first.
+                for t in [Duration::ZERO, delay, WAIT] {
+                    dials.set(0);
+                    let failed = &tokio::sync::Notify::new();
+                    let first = on_ready(
+                        || {
+                            let n = dials.get() + 1;
+                            dials.set(n);
+                            async move {
+                                if n == 2 {
+                                    failed.notify_one();
+                                    anyhow::bail!("second handshake failed");
+                                }
+                                if t == delay {
+                                    timeout(Duration::from_secs(1), failed.notified()).await?;
+                                } else {
+                                    tokio::task::yield_now().await;
+                                }
+                                Ok::<_, anyhow::Error>(n)
+                            }
+                        },
+                        ready(t),
+                    )
+                    .await?;
+                    ensure!(first == 1 && dials.get() == if t == delay { 2 } else { 1 });
+                }
+                Ok(())
+            })
+    }
 
     #[test]
     #[ignore = "integration"]

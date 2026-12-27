@@ -30,7 +30,12 @@ impl Network {
     }
 }
 
-pub(super) async fn open(path: &Path, create: bool, network: Network) -> Result<(Node, Endpoint)> {
+pub(super) async fn open(
+    path: &Path,
+    create: bool,
+    network: Network,
+    online: bool,
+) -> Result<(Node, sockets::Sockets)> {
     let file = path.join("device.dpapi");
     let (signer, key, port) = if create {
         let mut secret = Zeroizing::new([0u8; 32]);
@@ -56,7 +61,7 @@ pub(super) async fn open(path: &Path, create: bool, network: Network) -> Result<
         )
     };
     let local = signer.device_id();
-    let (ep, bound) = transport::bind(key, network, port).await?;
+    let (sockets, bound) = sockets::Sockets::open(key.clone(), network, port, online).await?;
     ensure!(port == 0 || port == bound, "port changed");
     let database = if create {
         WindowsProfile::create(path, local)?
@@ -67,7 +72,7 @@ pub(super) async fn open(path: &Path, create: bool, network: Network) -> Result<
         let mut bytes = Zeroizing::new(Vec::with_capacity(PREFIX.len() + 74));
         bytes.extend_from_slice(PREFIX);
         bytes.extend_from_slice(&*Zeroizing::new(signer.secret_bytes()));
-        bytes.extend_from_slice(&*Zeroizing::new(ep.secret_key().to_bytes()));
+        bytes.extend_from_slice(&*Zeroizing::new(key.to_bytes()));
         bytes.extend_from_slice(&bound.to_be_bytes());
         bytes.extend_from_slice(&network.bind.octets());
         bytes.extend_from_slice(&network.peer.octets());
@@ -83,7 +88,7 @@ pub(super) async fn open(path: &Path, create: bool, network: Network) -> Result<
     let route = Route {
         ip: network.local_ip(),
         device: local,
-        endpoint: *ep.id().as_bytes(),
+        endpoint: *key.public().as_bytes(),
         port: bound,
     };
     let mut peers = BTreeMap::new();
@@ -111,10 +116,10 @@ pub(super) async fn open(path: &Path, create: bool, network: Network) -> Result<
             selected: None,
             exposed: None,
             serial: 0,
-            online: true,
-            network_epoch: tokio::sync::watch::Sender::new(0),
+            online,
+            network_epoch: 0,
             cards: None,
         },
-        ep,
+        sockets,
     ))
 }

@@ -57,7 +57,7 @@ impl Node {
         &mut self,
         command: Command,
         desktop: bool,
-        ep: &Endpoint,
+        ep: Option<&Endpoint>,
         jobs: &mut JoinSet<Outcome>,
         events: &mut Vec<Event>,
     ) -> Result<Event> {
@@ -74,6 +74,7 @@ impl Node {
                 Ok(Event::Invitation { ticket, expires })
             }
             Command::Join { ticket } => {
+                let ep = ep.context("network unavailable")?;
                 ensure!(matches!(self.pairing, Pairing::Idle), "pairing in progress");
                 ensure!(jobs.len() < 16, "busy");
                 let (join, route, p) = pair::Joining::begin(self.local, &self.signer, &ticket)?;
@@ -277,10 +278,17 @@ impl Node {
                 owner.storage.clear_draft = false;
                 result?;
                 let sent = sent(owner, scope, request, key)?;
-                self.peers
-                    .get_mut(&id)
-                    .context("no peer")?
-                    .flushed(before, events)?;
+                let peer = self.peers.get_mut(&id).context("no peer")?;
+                peer.flushed(before, events)?;
+                if matches!(
+                    sent,
+                    Event::Sent {
+                        delivered: false,
+                        ..
+                    }
+                ) {
+                    peer.prioritize_work();
+                }
                 Ok(sent)
             }
             Command::Status { scope, request } => {

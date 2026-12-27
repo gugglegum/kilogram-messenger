@@ -20,6 +20,24 @@ mod pair;
 #[cfg(all(test, feature = "direct-tests"))]
 mod relay_tests;
 mod routes;
+mod sockets;
+
+// Test operators can correlate handover phases on one monotonic clock.
+// No file, network sink, identifiers, packet data or per-contact labels.
+fn phase(label: &'static str) {
+    use std::{io::Write, sync::OnceLock};
+    static START: OnceLock<Option<Instant>> = OnceLock::new();
+    if let Some(start) = START.get_or_init(|| {
+        (std::env::var_os("KILOGRAM_TRACE_HANDOVER").as_deref() == Some(std::ffi::OsStr::new("1")))
+            .then(Instant::now)
+    }) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "handover {} {label}",
+            start.elapsed().as_millis()
+        );
+    }
+}
 mod transport;
 
 fn encode(bytes: &[u8]) -> String {
@@ -302,7 +320,7 @@ enum Pairing {
 struct Node {
     network: Network,
     online: bool,
-    network_epoch: tokio::sync::watch::Sender<u64>,
+    network_epoch: u64,
     database: WindowsProfile,
     local: Route,
     signer: DeviceIdentity,
@@ -322,7 +340,10 @@ struct Peer {
     signature: Vec<u8>,
     verified: Option<Vec<u8>>,
     hello: bool,
+    probe: bool,
+    handover: Option<Instant>,
     flight: Option<Flight>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
     link: Option<transport::Link>,
     routes: routes::Routes,
     retry: Option<Instant>,
@@ -337,6 +358,7 @@ struct Peer {
 #[derive(Clone, Copy)]
 enum Flight {
     Superseded,
+    Probe,
     Hello,
     Push(u64),
     Saved(u64, u64),
@@ -380,8 +402,13 @@ async fn run_watched(
     mut emit: impl FnMut(Event) -> Result<()>,
     mut monitor: Option<Monitor>,
 ) -> Result<()> {
-    let (mut node, endpoint) = device::open(path, create, network).await?;
-    node.online = monitor.as_ref().is_none_or(|m| m.initial);
+    let online = monitor.as_ref().is_none_or(|m| m.initial);
+    phase(if online {
+        "start_online"
+    } else {
+        "start_offline"
+    });
+    let (mut node, mut sockets) = device::open(path, create, network, online).await?;
     let mut serving = JoinSet::new();
     let mut callbacks = JoinSet::new();
     let mut outbound = JoinSet::new();
@@ -399,7 +426,8 @@ async fn run_watched(
         })?;
         loop {
             let mut events = vec![];
-            let next = node.schedule(&endpoint, &mut outbound, &mut events)?;
+            let endpoint = sockets.endpoint().filter(|_| node.online).cloned();
+            let next = node.schedule(endpoint.as_ref(), &mut outbound, &mut events)?;
             for event in events {
                 emit(event)?;
             }
@@ -416,11 +444,11 @@ async fn run_watched(
                     let answer=if matches!(body,Command::ConnectBack{..}) && !callbacks.is_empty() {
                         Event::Error { reason:"busy".into() }
                     } else {
-                        node.control(body,serial.is_some(),&endpoint,&mut outbound,&mut events)
+                        node.control(body,serial.is_some(),endpoint.as_ref(),&mut outbound,&mut events)
                             .unwrap_or_else(|err|Event::Error{reason:err.to_string()})
                     };
                     if let Some((route,challenge))=node.connect_back.take() {
-                        let call=transport::connect_back(endpoint.clone(),route,network,tx.clone());
+                        let call=transport::connect_back(endpoint.context("network unavailable")?,route,network,tx.clone());
                         callbacks.spawn(async move { let _=call.await; challenge });
                     }
                     if cancelling && matches!(answer,Event::Cancelled) {
@@ -441,7 +469,7 @@ async fn run_watched(
                         _=>{}
                     }
                 }
-                request=endpoint.accept(), if serving.len()<32=>{
+                request=sockets::accept(endpoint.as_ref()), if serving.len()<32=>{
                     let request=request.context("endpoint stopped")?;
                     serving.spawn(transport::accept(request,network,tx.clone(),links.clone()));
                 }
@@ -455,7 +483,11 @@ async fn run_watched(
                 done=serving.join_next(), if !serving.is_empty()=>{
                     if let Some(done)=done{let _=done?;}
                 }
-                online=Monitor::next(&mut monitor)=>node.network_changed(online,&mut events)?,
+                online=Monitor::next(&mut monitor)=>{
+                    sockets.changed(online);
+                    node.network_changed(online,&mut events)?;
+                }
+                ready=sockets.step(node.online)=>ready?,
                 event=node.route_change()=>events.push(event),
                 Some(request)=incoming.recv()=>{
                     let RequestIn{link,packet,response}=request;
@@ -491,10 +523,11 @@ async fn run_watched(
     outbound.shutdown().await;
     callbacks.shutdown().await;
     serving.shutdown().await;
-    let flush = node.shutdown(&endpoint, finish).await;
-    endpoint.close().await;
+    let flush = node.shutdown(sockets.endpoint(), finish).await;
+    let close = sockets.close().await;
     drop(node);
     result?;
     flush?;
+    close?;
     emit(Event::Stopped)
 }

@@ -1,58 +1,13 @@
 //! Wake the Internet owner when Windows replaces the usable network. Iroh
 //! still owns path selection. Never infer a peer route from a local adapter.
 use super::*;
-use std::{collections::BTreeSet, net::IpAddr};
+mod adapters;
+use adapters::Snapshot;
 use tokio::{sync::watch, task::JoinHandle};
-use windows::Networking::{
-    Connectivity::{NetworkInformation, NetworkStatusChangedEventHandler},
-    HostNameType,
-};
-
-#[derive(PartialEq, Eq)]
-struct Snapshot {
-    addresses: BTreeSet<IpAddr>,
-    // Distinguish two Wi-Fi networks even if DHCP assigned the same IP.
-    preferred: Option<u128>,
-}
-
-fn snapshot() -> windows::core::Result<Snapshot> {
-    let hosts = NetworkInformation::GetHostNames()?;
-    let mut addresses = BTreeSet::new();
-    for i in 0..hosts.Size()? {
-        let host = hosts.GetAt(i)?;
-        if !matches!(host.Type()?, HostNameType::Ipv4 | HostNameType::Ipv6) {
-            continue;
-        }
-        let name = host.CanonicalName()?.to_string();
-        if let Ok(ip) = name.split('%').next().unwrap_or_default().parse::<IpAddr>()
-            && !ip.is_loopback()
-            && !ip.is_unspecified()
-            && !matches!(ip, IpAddr::V4(a) if a.is_link_local())
-            && !matches!(ip, IpAddr::V6(a) if a.is_unicast_link_local())
-        {
-            addresses.insert(ip);
-        }
-    }
-    // A LAN can work even when Windows has not confirmed Internet access.
-    let preferred = NetworkInformation::GetInternetConnectionProfile()
-        .and_then(|p| p.NetworkAdapter())
-        .and_then(|a| a.NetworkItem())
-        .and_then(|n| n.NetworkId())
-        .ok()
-        .map(|id| id.to_u128());
-    Ok(Snapshot {
-        addresses,
-        preferred,
-    })
-}
+use windows::Networking::Connectivity::{NetworkInformation, NetworkStatusChangedEventHandler};
 
 async fn read() -> Option<Snapshot> {
-    tokio::task::spawn_blocking(snapshot).await.ok()?.ok()
-}
-
-fn online(state: &Option<Snapshot>) -> bool {
-    // An unavailable Windows API must never strand a durable outbox.
-    state.as_ref().is_none_or(|s| !s.addresses.is_empty())
+    tokio::task::spawn_blocking(Snapshot::read).await.ok()?
 }
 
 struct Subscription(i64);
@@ -93,7 +48,7 @@ impl Monitor {
         });
         let subscription = Subscription(NetworkInformation::NetworkStatusChanged(&handler).ok()?);
         let mut last = read().await;
-        let initial = online(&last);
+        let initial = last.as_ref().is_none_or(Snapshot::online);
         let (tx, changes) = mpsc::channel(4);
         let task = tokio::spawn(async move {
             let _guard = subscription;
@@ -101,12 +56,30 @@ impl Monitor {
                 // One bounded coalescing window per burst, no idle timer.
                 tokio::time::sleep(Duration::from_millis(120)).await;
                 changed.borrow_and_update();
-                let state = read().await;
-                if state != last {
-                    last = state;
-                    if tx.send(online(&last)).await.is_err() {
-                        return;
+                let update = match (last.as_mut(), read().await) {
+                    (Some(old), Some(next)) => old.update(next),
+                    (None, Some(next)) => {
+                        let online = next.online();
+                        last = Some(next);
+                        Some(online)
                     }
+                    // A failed read cannot invalidate a live route or leave
+                    // a previously suspended transport permanently parked.
+                    (Some(old), None) if !old.online() => {
+                        last = None;
+                        Some(true)
+                    }
+                    (_, None) => None,
+                };
+                phase(match update {
+                    Some(false) => "network_down",
+                    Some(true) => "network_available",
+                    None => "network_unchanged",
+                });
+                if let Some(online) = update
+                    && tx.send(online).await.is_err()
+                {
+                    return;
                 }
             }
         });

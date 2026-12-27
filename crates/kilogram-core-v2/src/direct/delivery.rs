@@ -21,7 +21,10 @@ impl Peer {
             signature,
             verified: None,
             hello: true,
+            probe: false,
+            handover: None,
             flight: None,
+            cancel: None,
             link: None,
             routes: routes::Routes::default(),
             retry: None,
@@ -31,6 +34,21 @@ impl Peer {
             saved: None,
             seen: None,
         })
+    }
+
+    fn supersede(&mut self) {
+        self.flight = Some(Flight::Superseded);
+        self.cancel = None;
+    }
+
+    // Only the optional reachability check yields. Initial consent and
+    // restart Hello, messages and storage proofs retain their ordering.
+    pub(super) fn prioritize_work(&mut self) {
+        self.probe = false;
+        if matches!(self.flight, Some(Flight::Probe)) {
+            phase("probe_preempted");
+            self.supersede();
+        }
     }
 
     fn authenticate(
@@ -89,6 +107,7 @@ impl Peer {
             }
             let first = self.saved.map_or(before + 1, |r| r.0);
             self.saved = Some((first, last));
+            self.prioritize_work();
             events.push(Event::Persisted {
                 scope: encode(&self.contact.scope),
                 through: last,
@@ -110,7 +129,7 @@ impl Peer {
                 // The receiver may have lost the entire volatile suffix.
                 self.link = None;
                 if matches!(self.flight, Some(Flight::Push(_))) {
-                    self.flight = Some(Flight::Superseded);
+                    self.supersede();
                 }
                 self.skip = 0;
                 self.retry_buffer = None;
@@ -195,6 +214,9 @@ impl Peer {
             self.hello = false;
             return Ok(Some((Flight::Hello, Action::Hello)));
         }
+        if std::mem::take(&mut self.probe) {
+            return Ok(Some((Flight::Probe, Action::Hello)));
+        }
         let Some(owner) = self.owner.as_ref() else {
             return Ok(None);
         };
@@ -227,7 +249,7 @@ impl Peer {
 
     fn finish(&mut self, flight: Flight, reply: Reply, events: &mut Vec<Event>) -> Result<()> {
         match (flight, reply) {
-            (Flight::Hello | Flight::Saved(..), Reply::Ready) => {}
+            (Flight::Hello | Flight::Probe | Flight::Saved(..), Reply::Ready) => {}
             (Flight::Push(n), Reply::Stored(proof)) => {
                 ensure!(proof.number == n, "unexpected proof");
                 let owner = self.owner.as_mut().context("missing dialog")?;
@@ -311,13 +333,14 @@ impl Node {
             return Ok(());
         };
         // This includes results already queued when the interface changed.
-        if outcome.serial != *self.network_epoch.borrow() {
+        if outcome.serial != self.network_epoch {
             return Ok(());
         }
         // A locally withdrawn provisional scope must never be recreated by a late proof.
         let Some(peer) = self.peers.get_mut(&id) else {
             return Ok(());
         };
+        peer.cancel = None;
         let flight = peer.flight.take().context("missing request")?;
         if matches!(flight, Flight::Superseded) {
             return Ok(());
@@ -335,7 +358,9 @@ impl Node {
         {
             events.extend(peer.routes.sent(id, Some(&link.conn)));
             peer.link = Some(link);
+            peer.handover = None;
         } else {
+            phase("exchange_failed");
             peer.fail(events)?;
         }
         Ok(())
@@ -343,13 +368,14 @@ impl Node {
 
     pub(super) fn network_changed(&mut self, online: bool, events: &mut Vec<Event>) -> Result<()> {
         self.online = online;
-        let next = self
+        self.network_epoch = self
             .network_epoch
-            .borrow()
             .checked_add(1)
             .context("network epoch exhausted")?;
-        self.network_epoch.send_replace(next);
         for (&scope, peer) in &mut self.peers {
+            peer.cancel = None;
+            peer.probe = false;
+            peer.handover = online.then(Instant::now);
             peer.link = None;
             if peer.active {
                 events.extend(peer.routes.invalidate(scope));
@@ -370,6 +396,7 @@ impl Node {
             // Restore an idle open chat without probing every contact.
             // A pending message or receipt already authenticates its link.
             if online
+                && !peer.hello
                 && peer.active
                 && self.selected.is_some_and(|(id, _)| id == scope)
                 && peer.saved.is_none()
@@ -381,7 +408,7 @@ impl Node {
                     .unwrap_or(0)
                     == 0
             {
-                peer.hello = true;
+                peer.probe = true;
             }
         }
         Ok(())
@@ -389,7 +416,7 @@ impl Node {
 
     pub(super) fn schedule(
         &mut self,
-        ep: &Endpoint,
+        ep: Option<&Endpoint>,
         jobs: &mut JoinSet<Outcome>,
         events: &mut Vec<Event>,
     ) -> Result<Option<Instant>> {
@@ -423,6 +450,7 @@ impl Node {
                     wake(deadline);
                 }
             }
+            let Some(ep) = ep else { continue };
             if !self.online
                 || !self
                     .network
@@ -447,6 +475,13 @@ impl Node {
             if jobs.len() < 12
                 && let Some((flight, action)) = peer.action()?
             {
+                phase(match flight {
+                    Flight::Probe => "probe",
+                    Flight::Hello => "hello",
+                    Flight::Saved(..) => "receipt",
+                    Flight::Push(..) => "message",
+                    Flight::Superseded => "superseded",
+                });
                 peer.flight = Some(flight);
                 if peer.active {
                     events.extend(peer.routes.starting(scope));
@@ -460,13 +495,17 @@ impl Node {
                 let ep = ep.clone();
                 let link = peer.link.take();
                 let network = self.network;
-                let mut epoch = self.network_epoch.subscribe();
-                let serial = *epoch.borrow();
+                let (cancel, cancelled) = tokio::sync::oneshot::channel();
+                peer.cancel = Some(cancel);
+                let serial = self.network_epoch;
+                let handover = peer
+                    .handover
+                    .is_some_and(|at| at.elapsed() < transport::WAIT);
                 jobs.spawn(async move {
                     let result = tokio::select! {
                         biased;
-                        _ = epoch.changed() => Err(anyhow::anyhow!("network changed")),
-                        result = transport::exchange(ep, network, route, link, packet) => result,
+                        _ = cancelled => Err(anyhow::anyhow!("exchange superseded")),
+                        result = transport::exchange(ep, network, route, link, packet, handover) => result,
                     };
                     Outcome {
                         scope: Some(scope),
@@ -486,7 +525,11 @@ impl Node {
 impl Node {
     // All local flushes take precedence over a best-effort network courtesy.
     // The sender still owns its encrypted outbox until it verifies the proof.
-    pub(super) async fn shutdown(&mut self, endpoint: &Endpoint, finish: bool) -> Result<()> {
+    pub(super) async fn shutdown(
+        &mut self,
+        endpoint: Option<&Endpoint>,
+        finish: bool,
+    ) -> Result<()> {
         let mut result = Ok(());
         let mut jobs = JoinSet::new();
         for (&scope, peer) in &mut self.peers {
@@ -502,6 +545,7 @@ impl Node {
                 result = Err(e);
                 continue;
             }
+            let Some(endpoint) = endpoint else { continue };
             if !finish
                 || !self.online
                 || !self
@@ -540,7 +584,7 @@ impl Node {
             let network = self.network;
             let route = peer.contact.remote;
             jobs.spawn(async move {
-                let _ = transport::exchange(ep, network, route, None, packet).await;
+                let _ = transport::exchange(ep, network, route, None, packet, false).await;
             });
         }
         let _ = tokio::time::timeout(Duration::from_millis(1200), async {

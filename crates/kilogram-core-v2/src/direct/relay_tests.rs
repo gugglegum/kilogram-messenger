@@ -89,6 +89,7 @@ async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Res
         })
         .await?;
     }
+    let long_loss = known.is_none();
     let scope = if let Some(scope) = known {
         scope
     } else {
@@ -202,6 +203,20 @@ async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Res
     ensure!(
         matches!(a.rx.recv().await, Some(Event::Sent{event_id:id, delivered:false,..}) if id==event_id)
     );
+    if long_loss {
+        // Both directions were authenticated. The peer must observe a real
+        // close after the grace period, without a test sleep or a new message.
+        b.next(|e| matches!(e,Event::Unavailable{scope:s} if s==&scope))
+            .await?;
+        a.send(Command::Status {
+            scope: scope.clone(),
+            request: request.clone(),
+        })
+        .await?;
+        ensure!(
+            matches!(a.rx.recv().await, Some(Event::Sent{event_id:id, delivered:false,..}) if id==event_id)
+        );
+    }
     a.network.send(true).await?;
     a.next(|e| matches!(e,Event::Connecting{scope:s} if s==&scope))
         .await?;
@@ -247,9 +262,26 @@ fn direct_relay_only_pair_post_reopen_reverse() -> Result<()> {
             let area = tempfile::tempdir()?;
             let (left, right) = (area.path().join("a"), area.path().join("b"));
             let result = timeout(Duration::from_secs(30), async {
+                // Initial startup in an outage must not require a live bind.
+                let (mut owner, sockets) = device::open(&left, true, network, false).await?;
+                let local = owner.local;
+                ensure!(sockets.endpoint().is_none());
+                owner.shutdown(None, true).await?;
+                sockets.close().await?;
+                drop(owner);
+                let (mut owner, sockets) = device::open(&left, false, network, false).await?;
+                ensure!(
+                    sockets.endpoint().is_none()
+                        && owner.local.endpoint == local.endpoint
+                        && owner.local.device == local.device
+                );
+                owner.shutdown(None, true).await?;
+                sockets.close().await?;
+                drop(owner);
+
                 let mut scope = None;
                 for create in [true, false] {
-                    let (mut a, owner_a) = client(&left, network, create);
+                    let (mut a, owner_a) = client(&left, network, false);
                     let (mut b, owner_b) = client(&right, network, create);
                     let turn = if create {
                         via_relay(&mut a, &mut b, scope)
@@ -276,7 +308,7 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
         .block_on(async {
             let area = tempfile::tempdir()?;
             let (mut node, ep) =
-                device::open(&area.path().join("a"), true, Network::local()).await?;
+                device::open(&area.path().join("a"), true, Network::local(), true).await?;
             let scope = [4; 32];
             let contact = Contact {
                 scope,
@@ -294,13 +326,17 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
             node.peers.insert(scope, peer);
             let mut jobs = JoinSet::new();
             let mut events = Vec::new();
-            ensure!(node.schedule(&ep, &mut jobs, &mut events)?.is_some() && jobs.is_empty());
+            ensure!(
+                node.schedule(ep.endpoint(), &mut jobs, &mut events)?
+                    .is_some()
+                    && jobs.is_empty()
+            );
             node.network_changed(true, &mut events)?;
-            node.schedule(&ep, &mut jobs, &mut events)?;
+            node.schedule(ep.endpoint(), &mut jobs, &mut events)?;
             ensure!(jobs.len() == 1 && node.peers[&scope].backoff == 0);
             // Change again before the obsolete job can poll its socket.
             node.network_changed(false, &mut events)?;
-            node.schedule(&ep, &mut jobs, &mut events)?;
+            node.schedule(ep.endpoint(), &mut jobs, &mut events)?;
             ensure!(jobs.len() == 1 && node.peers[&scope].hello);
             let stale = jobs.join_next().await.context("no cancelled job")??;
             ensure!(stale.result.is_err());
@@ -315,7 +351,28 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
             );
             node.network_changed(true, &mut events)?;
             ensure!(node.peers[&scope].saved == Some((1, 6)));
-            ep.close().await;
+            let peer = node.peers.get_mut(&scope).context("no peer")?;
+            peer.saved = None;
+            peer.hello = false;
+            node.selected = Some((scope, 1));
+            node.network_changed(true, &mut events)?;
+            node.schedule(ep.endpoint(), &mut jobs, &mut events)?;
+            let peer = node.peers.get_mut(&scope).context("no peer")?;
+            ensure!(matches!(peer.flight, Some(Flight::Probe)));
+            peer.prioritize_work();
+            ensure!(matches!(peer.flight, Some(Flight::Superseded)));
+            let cancelled = jobs.join_next().await.context("no cancelled probe")??;
+            ensure!(cancelled.result.is_err());
+            events.clear();
+            node.complete(cancelled, &mut events)?;
+            let peer = &node.peers[&scope];
+            ensure!(
+                events.is_empty()
+                    && peer.flight.is_none()
+                    && peer.backoff == 0
+                    && peer.retry.is_none()
+            );
+            ep.close().await?;
             Ok(())
         })
 }
