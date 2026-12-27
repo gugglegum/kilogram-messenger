@@ -5,6 +5,7 @@ param(
     [ValidateNotNullOrEmpty()][string]$Case,
     [switch]$PlanOnly,
     [switch]$RedbControl,
+    [switch]$SqlCipher,
     [switch]$Deep
 )
 Set-StrictMode -Version Latest
@@ -12,7 +13,8 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $runner = Join-Path $PSScriptRoot 'run-cargo-tests-stable.ps1'
 $inventory = @(Import-Csv -LiteralPath (Join-Path $PSScriptRoot 'core-v2-tests.csv'))
-$backend = if ($RedbControl) { 'Redb' } else { 'Native' }
+if ($SqlCipher -and $RedbControl) { throw 'Select only one storage provider' }
+$backend = if ($SqlCipher) { 'SqlCipher' } elseif ($RedbControl) { 'Redb' } else { 'Native' }
 
 # Plan must work without Cargo, a test executable or a writable cache.
 # Require simple, globally unique test names. Check also compares the compiled paths.
@@ -22,7 +24,7 @@ foreach ($row in $inventory) {
     if ($row.Selector -cnotmatch '^([a-z][a-z0-9_]*::)+[a-z][a-z0-9_]*$' -or
         $byName.ContainsKey($id) -or !$row.Fixture -or
         $row.Lane -cnotin @('Fast','Integration','Scale') -or
-        $row.Backend -cnotin @('Native','Redb','Both')) {
+        $row.Backend -cnotin @('Native','Redb','Both','All','SqlCipher','WindowsSqlCipher')) {
         throw "Invalid or duplicate test: $($row.Selector)"
     }
     $byName[$id] = $row
@@ -50,7 +52,10 @@ foreach ($file in Get-ChildItem (Join-Path $root 'crates/kilogram-core-v2/src') 
 foreach ($id in $byName.Keys) {
     if (!$seen.ContainsKey($id)) { throw "Stale case: $id" }
 }
-$active = @($inventory | Where-Object { $_.Backend -in @('Both', $backend) })
+$providers = @('All', $backend)
+if (!$SqlCipher) { $providers += 'Both' }
+if ($SqlCipher -and $env:OS -eq 'Windows_NT') { $providers += 'WindowsSqlCipher' }
+$active = @($inventory | Where-Object { $_.Backend -in $providers })
 if (!$active.Count) { throw 'Empty test inventory' }
 # libtest uses substrings for both filters and skips. Never allow ambiguous names.
 foreach ($row in $active) {
@@ -75,7 +80,8 @@ Write-Host "backend=$backend mode=$Mode deep=$Deep inventory=$($active.Count) se
 if ($Mode -eq 'Plan' -or $PlanOnly) {
     if ($Mode -eq 'Check') { Write-Output 'List compiled tests only. No test bodies.'; return }
     foreach ($row in $selected) {
-        Write-Output "$($row.Lane) $($row.Selector) processes=1 external_owners=0 $($row.Fixture)"
+        $processes = if ($row.Selector -eq 'sqlcipher::tests::sql_restart_unclosed') { 2 } else { 1 }
+        Write-Output "$($row.Lane) $($row.Selector) processes=$processes external_owners=0 $($row.Fixture)"
     }
     return
 }
@@ -119,6 +125,7 @@ $build = @{
     CargoJobs = 1
 }
 $build.CargoFeatures = @('experimental-store')
+if ($SqlCipher) { $build.CargoFeatures = @('sqlcipher') }
 if ($RedbControl) { $build.CargoFeatures += 'redb-control' }
 $process = [Diagnostics.Process]::GetCurrentProcess()
 $priority = $process.PriorityClass

@@ -9,8 +9,8 @@ Fast,Both,experimental::replay::tests::rebase_keeps_late_proof_and_reindexes_suf
 Fast,Both,experimental::replay::tests::replay_proof_discharges_only_one_matching_debt,2 synthetic debts
 Integration,Redb,experimental::store::joint::tests::lost_shared_frame_does_not_discard_peer_history,two dialogs and a missing frame
 Integration,Both,tests::bad_ciphertext_deadline_pressure_and_dependent_send,2 maximum length texts and a reply
-Integration,Both,tests::contract::public_profile_delivery_and_readback,2 profiles and 2 sends through the public API
-Integration,Both,tests::contract::public_profile_group_unknown_and_retry,2 dialogs with refused write and lost commit response
+Integration,All,tests::contract::public_profile_delivery_and_readback,2 profiles and 2 sends through the public API
+Integration,All,tests::contract::public_profile_group_unknown_and_retry,2 dialogs with refused write and lost commit response
 Integration,Both,tests::crash_replay_ack_and_unknown_last_message,11 messages per backend and replay
 Integration,Both,tests::journal_rejects_torn_frames_and_wrong_binding_without_repair,1 send and damaged frames
 Integration,Native,tests::native::native_compaction_switch_does_not_rewrite_blocks,4 sends per install outcome
@@ -55,3 +55,11 @@ Scale,Redb,tests::shared::joint::shared_append_record_limit_damage_and_independe
 Scale,Both,tests::shared::joint::shared_ready_profile_sync_budgets,16 sessions and sync budget comparison
 Scale,Both,tests::shared::shared_profile_many_dialogs_one_database,16 sessions and disk footprint
 Scale,Both,tests::shared::shared_profile_separate_owners_promote_and_recover,98 sends plus install faults
+Fast,SqlCipher,sqlcipher::tests::sql_unsigned_page_order,in-memory unsigned ordinal boundary
+Integration,All,tests::contract::public_profile_buffer_range_and_deletion,10 short texts and one reply with crash model and range overlap
+Integration,SqlCipher,sqlcipher::tests::sql_encrypted_pages_key_and_schema_guards,1 profile with WAL and temp probe plus plain and damaged controls
+Integration,SqlCipher,sqlcipher::tests::sql_full_aborts_both_dialogs,2 chats and one 32 KiB text under a SQLite page cap
+Integration,SqlCipher,sqlcipher::tests::sql_swapped_rows_and_sessions,2 generations and logical row substitution
+Integration,SqlCipher,sqlcipher::tests::sql_restart_unclosed,stable child exits without destructors after 2 messages
+Integration,WindowsSqlCipher,sqlcipher::tests::sql_dpapi_roundtrip_and_lost_key,1 disposable user-scoped key and one message
+Integration,SqlCipher,sqlcipher::tests::sql_unknown_fences_entire_profile,2 dialogs with lost commit response after real COMMIT

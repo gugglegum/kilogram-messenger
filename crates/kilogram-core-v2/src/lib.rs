@@ -22,6 +22,8 @@ use storage::{Change, DialogStore, Messages, Outbound, Prefix};
 
 #[cfg(feature = "experimental-store")]
 pub mod experimental;
+#[cfg(feature = "sqlcipher")]
+pub mod sqlcipher;
 type SendPlan = (Vec<Id>, Option<(Vec<Outbound>, Session)>);
 
 pub type Id = [u8; 32];
@@ -686,3 +688,8 @@ impl<D: DialogStore> Dialog<D> {
 
 #[cfg(all(test, feature = "experimental-store"))]
 mod tests;
+#[cfg(all(test, feature = "sqlcipher", not(feature = "experimental-store")))]
+mod tests {
+    mod contract;
+    pub(crate) use contract::sessions;
+}

@@ -3,7 +3,6 @@ use crate::experimental::{Catalog, Engine, Maintenance, Owner, QUIET, Timeline, 
 use anyhow::bail;
 use std::path::Path;
 use tempfile::tempdir;
-use vodozemac::olm::{Account, SessionConfig};
 
 struct Vault {
     signer: DeviceIdentity,
@@ -28,22 +27,7 @@ impl Vault {
     }
 }
 
-pub(crate) fn sessions() -> Result<[Session; 2]> {
-    let a = Account::new();
-    let mut b = Account::new();
-    b.generate_one_time_keys(1);
-    let otk = *b.one_time_keys().values().next().context("missing key")?;
-    let cfg = SessionConfig::version_1();
-    let mut left = a.create_outbound_session(cfg, b.curve25519_key(), otk)?;
-    let OlmMessage::PreKey(first) = left.encrypt(b"pair")? else {
-        bail!("expected pre-key");
-    };
-    let mut right = b
-        .create_inbound_session(cfg, a.curve25519_key(), &first)?
-        .session;
-    ensure!(left.decrypt(&right.encrypt(b"pair-ok")?)? == b"pair-ok");
-    Ok([left, right])
-}
+pub(crate) use contract::sessions;
 
 fn pair(dir: &Path, engine: Engine) -> Result<[(Vault, Owner); 2]> {
     let [left, right] = sessions()?;
