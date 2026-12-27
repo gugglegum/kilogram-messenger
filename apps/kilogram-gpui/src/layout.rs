@@ -379,30 +379,6 @@ impl Messenger {
             .flex_shrink_0()
             .border_t_1()
             .border_color(p.line)
-            // Per-message checks already convey delivery on a live route.
-            // Keep the queue reminder for contacts without a working link.
-            .when(
-                c.pending > 0
-                    && !matches!(
-                        self.live.paths.get(&c.scope).map(String::as_str),
-                        Some("direct" | "relay")
-                    ),
-                |s| {
-                    s.child(
-                        strip()
-                            .px(px(16.))
-                            .pt(px(7.))
-                            .gap(px(8.))
-                            .text_size(px(13.))
-                            .text_color(p.muted)
-                            .child(icon("clock", 16., p.muted))
-                            .child(format!(
-                                "Ждут подтверждения записи у собеседника: {}",
-                                c.pending
-                            )),
-                    )
-                },
-            )
             .when(count > story::LIMIT, |s| {
                 s.child(
                     div()
@@ -622,7 +598,13 @@ impl Render for Messenger {
             .font_family("Segoe UI")
             .text_size(px(14.))
             .capture_key_down(cx.listener(Self::key))
+            .capture_any_mouse_down(cx.listener(|this, _, w, cx| this.chat_activity(w, cx)))
+            .on_scroll(cx.listener(|this, _, w, cx| this.chat_activity(w, cx)))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
+                if this.pointer != e.position {
+                    this.pointer = e.position;
+                    this.chat_activity(w, cx);
+                }
                 if !this.resizing {
                     return;
                 }

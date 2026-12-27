@@ -258,7 +258,11 @@ impl Messenger {
             });
         let c = &mut self.chats[id];
         let last = &row["last"];
-        c.incoming = num(&row["incoming"]) as u64;
+        let incoming = num(&row["incoming"]) as u64;
+        if self.active == Some(id) && incoming > c.incoming {
+            self.pointer = w.mouse_position();
+        }
+        c.incoming = incoming;
         c.peer_read = c.peer_read.max(num(&row["peer_read"]) as u64);
         c.rank = num(&last[1]);
         c.last = last.is_array().then(|| {
@@ -270,7 +274,6 @@ impl Messenger {
             )
         });
         c.pinned = row["pinned"] == true;
-        c.pending = num(&row["debt"]);
         c.unread = num(&row["unread"]);
         let old = c.total;
         if old != num(&row["total"]) {
@@ -370,6 +373,7 @@ impl Messenger {
         self.results.clear();
         self.epoch += 1;
         if let Some(id) = self.active.take() {
+            self.chats[id].reset_activity();
             self.chats[id].rows.clear();
         }
         self.active = next;
@@ -664,12 +668,12 @@ impl Messenger {
                         .and_then(|s| self.chats.iter().position(|c| c.scope == *s));
                     if next.is_some() {
                         self.live.open_next = None;
-                        self.open(next, w, cx);
+                        self.navigate(next, cx);
                     } else if self.live.initial
                         && !narrow(w)
                         && let Some(&id) = self.filtered(cx).first()
                     {
-                        self.open(Some(id), w, cx);
+                        self.navigate(Some(id), cx);
                     }
                 }
                 self.live.initial = false;

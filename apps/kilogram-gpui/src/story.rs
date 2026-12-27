@@ -20,11 +20,11 @@ pub struct StatusMark {
 
 const QUEUED: StatusMark = StatusMark {
     icon: "clock",
-    hint: "Сохранено на этом устройстве.\nЖдём подтверждения доставки.",
+    hint: "Ожидает доставки",
 };
 const DELIVERED: StatusMark = StatusMark {
     icon: "check",
-    hint: "Доставлено на устройство собеседника",
+    hint: "Доставлено",
 };
 const READ: StatusMark = StatusMark {
     icon: "check-check",
@@ -55,6 +55,8 @@ pub struct Chat {
     pub draft: String,
     pub unread: usize,
     pub incoming: u64,
+    // Input only applies to messages already known at the time of the gesture.
+    pub(crate) activity_through: u64,
     // Volatile, per-conversation acknowledgement of an ordered push.
     pub buffered: u64,
     pub peer_read: u64,
@@ -62,7 +64,6 @@ pub struct Chat {
     pub last: Option<Message>,
     pub saved: Option<(usize, f32)>,
     pub divider: Option<usize>,
-    pub pending: usize,
     pub total: usize,
     pub start: usize,
     pub rows: Vec<Message>,
@@ -97,6 +98,19 @@ impl Chat {
         !m.mine()
             && m.number <= self.incoming
             && m.number > self.incoming.saturating_sub(self.unread as u64)
+    }
+    pub fn note_activity(&mut self) -> bool {
+        if self.unread == 0 || self.incoming <= self.activity_through {
+            return false;
+        }
+        self.activity_through = self.incoming;
+        true
+    }
+    pub fn reset_activity(&mut self) {
+        self.activity_through = 0;
+    }
+    pub fn can_mark_read(&self, m: &Message) -> bool {
+        m.number <= self.activity_through && self.unread_incoming(m)
     }
     pub fn read_to(&mut self, number: u64) {
         if number <= self.incoming {
@@ -210,6 +224,58 @@ mod tests {
         page.extend_tail(2049, true);
         assert_eq!(page.0.end, 2050);
         assert_eq!(page.0.len(), WINDOW);
+    }
+    #[test]
+    fn four_outstanding_only_two_waiting_for_delivery() {
+        let c = Chat {
+            peer_read: 7,
+            buffered: 7,
+            ..Default::default()
+        };
+        let marks = (6..=9)
+            .map(|number| {
+                c.status_mark(&Message {
+                    number,
+                    state: State::Waiting,
+                    text: String::new(),
+                    time: String::new(),
+                    day: String::new(),
+                    event: number.to_string(),
+                })
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(marks, [READ, READ, QUEUED, QUEUED]);
+        assert_eq!(QUEUED.hint, "Ожидает доставки");
+    }
+    #[test]
+    fn input_never_marks_a_later_arrival_read() {
+        let mut c = Chat::default();
+        let mut row = Message {
+            number: 1,
+            state: State::Incoming,
+            text: String::new(),
+            time: String::new(),
+            day: String::new(),
+            event: "1".into(),
+        };
+        assert!(!c.note_activity());
+        c.incoming = 1;
+        c.unread = 1;
+        assert!(!c.can_mark_read(&row));
+        assert!(c.note_activity());
+        assert!(!c.note_activity());
+        c.incoming = 2;
+        c.unread = 2;
+        assert!(c.can_mark_read(&row));
+        c.read_to(1);
+        assert!(!c.can_mark_read(&row));
+        row.number = 2;
+        assert!(!c.can_mark_read(&row));
+        assert!(c.note_activity());
+        assert!(c.can_mark_read(&row));
+        c.reset_activity();
+        assert!(!c.can_mark_read(&row));
     }
     #[test]
     fn storage_and_peer_read_are_independent() {

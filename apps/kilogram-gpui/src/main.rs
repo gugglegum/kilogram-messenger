@@ -52,6 +52,7 @@ struct Messenger {
     sidebar: ScrollHandle,
     sidebar_width: Option<Pixels>,
     resizing: bool,
+    pointer: Point<Pixels>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -83,8 +84,12 @@ impl Messenger {
                 }
             }),
             cx.observe_window_activation(window, |this, window, cx| {
+                this.pointer = window.mouse_position();
                 if !window.is_window_active() {
                     this.popup = None;
+                    if let Some(id) = this.active {
+                        this.chats[id].reset_activity();
+                    }
                 }
                 cx.notify()
             }),
@@ -97,8 +102,11 @@ impl Messenger {
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             let key = &event.keystroke;
             let m = &key.modifiers;
-            if handle == window.window_handle()
-                && !m.control
+            if handle != window.window_handle() {
+                return;
+            }
+            let _ = owner.update(cx, |this, cx| this.chat_activity(window, cx));
+            if !m.control
                 && !m.shift
                 && !m.alt
                 && !m.platform
@@ -130,6 +138,7 @@ impl Messenger {
             sidebar: ScrollHandle::new(),
             sidebar_width: None,
             resizing: false,
+            pointer: window.mouse_position(),
             _subscriptions: subscriptions,
         };
         let owner = cx.weak_entity();

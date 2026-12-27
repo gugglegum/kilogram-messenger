@@ -19,6 +19,18 @@ pub(crate) enum Action {
 }
 
 impl Messenger {
+    pub(crate) fn chat_activity(&mut self, w: &Window, cx: &mut Cx) {
+        if let Some(id) = self.active
+            && w.is_window_active()
+            && self.live.ready()
+            && !self.searching
+            && self.popup.is_none()
+            && self.chats[id].note_activity()
+        {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn filtered(&self, cx: &App) -> Vec<usize> {
         let q = self.filter.read(cx).value().trim().to_lowercase();
         let mut ids: Vec<_> = (0..self.chats.len())
@@ -45,6 +57,12 @@ impl Messenger {
         self.popup = None;
         if !self.live.ready() || self.live.busy() {
             return;
+        }
+        // Explicit selection is input. Automatic startup uses navigate directly.
+        if let Some(id) = active
+            && window.is_window_active()
+        {
+            self.chats[id].note_activity();
         }
         if self.active == active {
             self.focus_input(window, cx);

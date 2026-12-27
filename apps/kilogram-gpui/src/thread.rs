@@ -80,7 +80,7 @@ impl Messenger {
             && !self.live.busy()
             && !self.live.reading
             && let Some(m) = c.get(n)
-            && c.unread_incoming(m)
+            && c.can_mark_read(m)
         {
             let body = json!({"op":"seen","scope":c.scope,"view":self.live.view,"number":m.number,"event_id":m.event});
             self.live.reading = self.ask(body, Wait::Read(id, self.live.view, m.number));
@@ -176,7 +176,7 @@ impl Messenger {
             );
         let edge = (self.slice.0.start > 0 && n <= self.slice.0.start + 3)
             || (self.slice.0.end < c.len() && n + 4 >= self.slice.0.end);
-        let read = c.get(n).is_some_and(|item| c.unread_incoming(item))
+        let read = c.get(n).is_some_and(|item| c.can_mark_read(item))
             && !self.searching
             && self.popup.is_none()
             && !self.live.loading
