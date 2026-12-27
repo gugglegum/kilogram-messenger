@@ -112,6 +112,7 @@ impl Peer {
             verified: None,
             hello: true,
             probe: None,
+            last_path_recovery: None,
             handover: None,
             flight: None,
             cancel: None,
@@ -147,6 +148,33 @@ impl Peer {
         self.probe = None;
         if let Some(tx) = self.expedite.take() {
             let _ = tx.send(true);
+        }
+    }
+
+    // The remote computer can move while our own network stays unchanged.
+    // Only an actual transition to zero paths can arm this burst. A peer
+    // that repeatedly accepts and closes must not drive a tight dial loop.
+    pub(super) fn last_path_lost(&mut self) {
+        let now = Instant::now();
+        if self.active
+            && self.verified.is_some()
+            && !self.hello
+            && matches!(self.flight, None | Some(Flight::Read))
+            && self.probe.is_none()
+            && self.saved.is_none()
+            && self
+                .owner
+                .as_ref()
+                .is_some_and(|d| matches!(d.debt(), Ok(0)))
+            && self
+                .last_path_recovery
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60))
+        {
+            phase("last_path_lost");
+            self.link = None;
+            self.greeting = None;
+            self.last_path_recovery = Some(now);
+            self.probe = Some(BoundedRetry::Ready.failed(now));
         }
     }
 
@@ -354,7 +382,10 @@ impl Peer {
             // network refinement during this dial already queued a fresh probe.
             let next = attempt.failed(Instant::now());
             if !matches!(next, BoundedRetry::Parked) {
+                phase("probe_retry");
                 self.probe = Some(next);
+            } else {
+                phase("probe_parked");
             }
         }
         if debt != 0 || (!self.active && self.backoff < 3) {
@@ -610,6 +641,7 @@ impl Node {
             peer.greeting = None;
             peer.probe = None;
             peer.handover = online.then(Instant::now);
+            peer.last_path_recovery = None;
             peer.link = None;
             if peer.active {
                 let redial = replaced && self.selected.is_some_and(|(id, _)| id == scope);

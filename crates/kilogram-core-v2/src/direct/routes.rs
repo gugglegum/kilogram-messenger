@@ -1,6 +1,6 @@
 //! Connection reachability, not human presence or delivery confirmation.
 //! Subscribe only after mutual authentication. A weak observer cannot extend
-//! a QUIC connection's lifetime or schedule a reconnect.
+//! a QUIC connection's lifetime. The owner handles loss of the last path.
 use super::*;
 use futures_core::Stream;
 use iroh::endpoint::{PathEventStream, WeakConnectionHandle};
@@ -64,6 +64,13 @@ impl Routes {
             return None;
         }
         self.shown = Some(kind);
+        phase(match kind {
+            "direct" => "route_direct",
+            "relay" => "route_relay",
+            "connecting" => "route_connecting",
+            "unavailable" => "route_unavailable",
+            _ => "route_unknown",
+        });
         let scope = encode(&scope);
         Some(match kind {
             "connecting" => Event::Connecting { scope },
@@ -150,6 +157,13 @@ impl Node {
         std::future::poll_fn(|cx| {
             for (&scope, peer) in &mut self.peers {
                 if let Some(event) = peer.routes.poll(scope, cx) {
+                    if matches!(event, Event::Unavailable { .. })
+                        && self.network.uses_relay()
+                        && self.online
+                        && self.selected.is_some_and(|(id, _)| id == scope)
+                    {
+                        peer.last_path_lost();
+                    }
                     return Poll::Ready(event);
                 }
             }

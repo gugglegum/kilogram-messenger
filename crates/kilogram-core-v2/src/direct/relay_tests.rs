@@ -824,6 +824,43 @@ async fn idle_handover(network: Network) -> Result<()> {
     ));
     ensure!(a.peers[&id].routes.reachable() && b.peers[&id].routes.reachable());
     ensure!(a.schedule(Some(ea), &mut jobs, &mut events)?.is_none() && jobs.is_empty());
+    // Only the other computer moves. No local adapter event, command, or
+    // message will wake us after the last authenticated path closes.
+    recovered.close(0u32.into(), b"moving");
+    ensure!(matches!(
+        timeout(Duration::from_secs(3), a.route_change()).await?,
+        Event::Unavailable { scope: s } if s == scope
+    ));
+    events.clear();
+    let at = a
+        .schedule(Some(ea), &mut jobs, &mut events)?
+        .context("lost last route left the open chat stranded")?;
+    ensure!(jobs.is_empty() && events.is_empty());
+    tokio::time::sleep_until(at.into()).await;
+    a.schedule(Some(ea), &mut jobs, &mut events)?;
+    let replacement = eb.accept().await.context("replacement")?.await?;
+    let body = answer(&replacement, &mut b, &mut incoming).await?;
+    ensure!(matches!(
+        decode::<Packet>(&body)?,
+        Packet::Chat {
+            action: Action::Hello,
+            ..
+        }
+    ));
+    a.complete(
+        jobs.join_next().await.context("replacement reply")??,
+        &mut events,
+    )?;
+    ensure!(a.peers[&id].routes.reachable());
+    ensure!(a.schedule(Some(ea), &mut jobs, &mut events)?.is_none() && jobs.is_empty());
+    // Immediate repeated disconnects must not sustain infinite redials.
+    replacement.close(0u32.into(), b"flap");
+    ensure!(matches!(
+        timeout(Duration::from_secs(3), a.route_change()).await?,
+        Event::Unavailable { scope: s } if s == scope
+    ));
+    ensure!(a.schedule(Some(ea), &mut jobs, &mut events)?.is_none() && jobs.is_empty());
+    drop(replacement);
     // Fail the next batch without sleeping through the backoffs. A permanently
     // unavailable peer must not turn a handover into a periodic presence poll.
     a.network_changed(true, &mut events)?;

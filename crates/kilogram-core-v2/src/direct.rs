@@ -351,6 +351,7 @@ struct Peer {
     verified: Option<Vec<u8>>,
     hello: bool,
     probe: Option<delivery::BoundedRetry>,
+    last_path_recovery: Option<Instant>,
     handover: Option<Instant>,
     flight: Option<Flight>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,

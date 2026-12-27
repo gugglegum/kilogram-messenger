@@ -25,6 +25,31 @@ pub fn local_test() -> bool {
         .is_some_and(|flag| flag == "--local-profile")
 }
 
+// Field checks on a previously created test profile only. The normal
+// launcher never saves stderr. Keep only the worker's fixed phase markers.
+fn trace_profile() -> bool {
+    cfg!(debug_assertions)
+        && std::env::args_os()
+            .nth(1)
+            .is_some_and(|s| s == "--trace-profile")
+}
+
+fn record_phases(input: impl Read, mut file: std::fs::File) {
+    let lines = BufReader::new(input.take(256 * 1024)).lines();
+    for line in lines.map_while(Result::ok) {
+        let mut words = line.split_ascii_whitespace();
+        if let (Some("handover"), Some(t), Some(tag), None) =
+            (words.next(), words.next(), words.next(), words.next())
+            && let Ok(ms) = t.parse::<u64>()
+            && tag.len() <= 48
+            && tag.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+            && writeln!(file, "{ms} {tag}").is_err()
+        {
+            break;
+        }
+    }
+}
+
 pub fn profile() -> Option<PathBuf> {
     let mut args = std::env::args_os().skip(1);
     let path = match args.next() {
@@ -33,6 +58,10 @@ pub fn profile() -> Option<PathBuf> {
             .join("Direct-v2"),
         Some(flag) if flag == "--profile" || flag == "--local-profile" => {
             PathBuf::from(args.next()?)
+        }
+        Some(_) if trace_profile() => {
+            let path = PathBuf::from(args.next()?);
+            path.is_dir().then_some(path)?
         }
         _ => return None,
     };
@@ -58,23 +87,36 @@ pub fn launch(path: PathBuf, mode: Start) -> std::io::Result<Port> {
                         // Even an accidentally reused Internet profile must not start
                         // networking from a local-only launcher.
                         cmd.arg(if local_test() { "open" } else { "resume" })
-                            .arg(path);
+                            .arg(&path);
                     }
                     Start::Create => {
                         if let Some(parent) = path.parent() {
                             std::fs::create_dir_all(parent)?;
                         }
-                        cmd.arg("create").arg(path);
+                        cmd.arg("create").arg(&path);
                         if !local_test() {
                             cmd.arg("--internet");
                         }
                     }
                 }
-                let mut child = cmd
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()?;
+                let trace = if trace_profile() && matches!(mode, Start::Resume) {
+                    let name = format!("handover-{}.log", std::process::id());
+                    let file = std::fs::File::create_new(path.join(name))?;
+                    cmd.env("KILOGRAM_TRACE_HANDOVER", "1")
+                        .stderr(Stdio::piped());
+                    Some(file)
+                } else {
+                    cmd.stderr(Stdio::null());
+                    None
+                };
+                let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+                let recorder = trace.and_then(|file| {
+                    let input = child.stderr.take()?;
+                    thread::Builder::new()
+                        .name("kilogram-test-phases".into())
+                        .spawn(move || record_phases(input, file))
+                        .ok()
+                });
                 let mut input = child.stdin.take().unwrap();
                 let mut output = BufReader::new(child.stdout.take().unwrap());
                 let writer = thread::Builder::new()
@@ -124,7 +166,11 @@ pub fn launch(path: PathBuf, mode: Start) -> std::io::Result<Port> {
                 if !stopped {
                     let _ = events.send_blocking(json!({"event":"disconnected"}));
                 }
-                Ok(child.wait()?.success() && stopped)
+                let success = child.wait()?.success();
+                if let Some(recorder) = recorder {
+                    let _ = recorder.join();
+                }
+                Ok(success && stopped)
             };
             let success = drive().unwrap_or(false);
             let _ = events.send_blocking(json!({"event":"exit","success":success}));
