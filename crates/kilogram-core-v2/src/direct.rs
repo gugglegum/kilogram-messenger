@@ -355,6 +355,7 @@ struct Peer {
     skip: u64,
     retry_buffer: Option<Instant>,
     saved: Option<(u64, u64)>,
+    receipt_retry: delivery::ReceiptRetry,
     seen: Option<u64>,
 }
 

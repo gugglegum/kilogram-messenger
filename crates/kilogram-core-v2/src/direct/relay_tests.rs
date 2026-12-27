@@ -374,8 +374,35 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
             node.refine_network()?;
             ensure!(node.peers[&scope].saved == Some((1, 6)) && !node.peers[&scope].probe);
             let peer = node.peers.get_mut(&scope).context("no peer")?;
-            peer.saved = None;
+            // A failed receipt restores its in-flight prefix ahead of
+            // concurrent arrivals. No message debt or periodic idle wake.
             peer.hello = false;
+            for delay in [1, 2, 4, 0] {
+                let peer = node.peers.get_mut(&scope).context("no peer")?;
+                peer.flight = Some(Flight::Saved(1, 3));
+                peer.saved = Some((4, 6));
+                let now = Instant::now();
+                node.complete(
+                    Outcome {
+                        scope: Some(scope),
+                        serial: node.network_epoch,
+                        result: Err(anyhow::anyhow!("lost proof")),
+                    },
+                    &mut events,
+                )?;
+                let at = node.schedule(ep.endpoint(), &mut jobs, &mut events)?;
+                ensure!(jobs.is_empty() && node.peers[&scope].saved == Some((1, 6)));
+                if delay == 0 {
+                    ensure!(at.is_none());
+                } else {
+                    ensure!(at.is_some_and(|t| t >= now + Duration::from_secs(delay)
+                        && t <= Instant::now() + Duration::from_secs(delay)));
+                }
+            }
+            node.refine_network()?;
+            let peer = node.peers.get_mut(&scope).context("no peer")?;
+            ensure!(matches!(peer.receipt_retry, delivery::ReceiptRetry::Ready));
+            peer.saved = None;
             node.selected = Some((scope, 1));
             node.network_changed(true, &mut events)?;
             node.schedule(ep.endpoint(), &mut jobs, &mut events)?;
@@ -433,14 +460,10 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
         })
 }
 
-// Use two real SQLCipher owners. Control only the remote delivery of the
-// handshake and response so each stalled phase has an unambiguous cause.
-async fn interrupted(network: Network) -> Result<()> {
-    let area = tempfile::tempdir()?;
-    let (left, right) = (area.path().join("a"), area.path().join("b"));
+async fn establish(left: &Path, right: &Path, network: Network) -> Result<String> {
     let scope = {
-        let (mut a, owner_a) = client(&left, network, true);
-        let (mut b, owner_b) = client(&right, network, true);
+        let (mut a, owner_a) = client(left, network, true);
+        let (mut b, owner_b) = client(right, network, true);
         let enroll = async {
             let scope = opened_pair(&mut a, &mut b, None).await?;
             a.send(Command::Stop).await?;
@@ -449,6 +472,15 @@ async fn interrupted(network: Network) -> Result<()> {
         };
         tokio::try_join!(owner_a, owner_b, enroll)?.2
     };
+    Ok(scope)
+}
+
+// Use two real SQLCipher owners. Control only the remote delivery of the
+// handshake and response so each stalled phase has an unambiguous cause.
+async fn interrupted(network: Network) -> Result<()> {
+    let area = tempfile::tempdir()?;
+    let (left, right) = (area.path().join("a"), area.path().join("b"));
+    let scope = establish(&left, &right, network).await?;
     let id = parse(&scope)?;
     let (mut a, sa) = device::open(&left, false, network, true).await?;
     let (mut b, sb) = device::open(&right, false, network, true).await?;
@@ -699,6 +731,16 @@ async fn interrupted(network: Network) -> Result<()> {
 #[test]
 #[ignore = "integration"]
 fn direct_stalled_greeting_reply_and_dial() -> Result<()> {
+    isolated(interrupted)
+}
+
+#[test]
+#[ignore = "integration"]
+fn direct_saved_retry_after_failed_dial() -> Result<()> {
+    isolated(receipt_retry)
+}
+
+fn isolated<F: Future<Output = Result<()>>>(test: impl FnOnce(Network) -> F) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -710,8 +752,157 @@ fn direct_stalled_greeting_reply_and_dial() -> Result<()> {
             ensure!(addr.ip().is_loopback());
             let mut network = Network::internet();
             network.relay_port = Some(addr.port());
-            let result = timeout(Duration::from_secs(22), interrupted(network)).await;
+            let result = timeout(Duration::from_secs(22), test(network)).await;
             relay.shutdown().await?;
             result.context("stalled exchanges timed out")?
         })
+}
+
+async fn receipt_retry(network: Network) -> Result<()> {
+    let area = tempfile::tempdir()?;
+    let (left, right) = (area.path().join("a"), area.path().join("b"));
+    let scope = establish(&left, &right, network).await?;
+    let id = parse(&scope)?;
+    let (mut a, sa) = device::open(&left, false, network, true).await?;
+    let (mut b, sb) = device::open(&right, false, network, true).await?;
+    let ea = sa.endpoint().context("missing a")?;
+    let eb = sb.endpoint().context("missing b")?;
+    tokio::join!(ea.online(), eb.online());
+    let mut jobs = JoinSet::new();
+    let mut incoming = vec![];
+    let mut out = vec![];
+    for (node, ep) in [(&mut a, ea), (&mut b, eb)] {
+        ensure!(node.peers[&id].active);
+        node.peers.get_mut(&id).context("missing contact")?.hello = false;
+        node.control(
+            Command::Select {
+                scope: scope.clone(),
+            },
+            false,
+            Some(ep),
+            &mut jobs,
+            &mut out,
+        )?;
+    }
+    let view = a.selected.context("no view")?.1;
+    let v = b.selected.context("no view")?.1;
+    let issue = |index: u8, view| Command::Send {
+        view,
+        scope: scope.clone(),
+        request: encode(&[index; 16]),
+        text: format!("test-{index}"),
+    };
+    a.control(issue(1, view), false, Some(ea), &mut jobs, &mut out)?;
+    a.schedule(Some(ea), &mut jobs, &mut out)?;
+    let ab = eb.accept().await.context("a to b")?.await?;
+    answer(&ab, &mut b, &mut incoming).await?;
+    a.complete(jobs.join_next().await.context("buffered")??, &mut out)?;
+    ensure!(a.selected(&scope, view)?.debt()? == 1);
+    let flush = || Command::Flush {
+        scope: scope.clone(),
+    };
+    b.control(flush(), false, Some(eb), &mut jobs, &mut incoming)?;
+    b.schedule(Some(eb), &mut jobs, &mut incoming)?;
+    ensure!(matches!(b.peers[&id].flight, Some(Flight::Saved(1, 1))));
+    let first = ea.accept().await.context("receipt dial")?;
+    b.control(issue(2, v), false, Some(eb), &mut jobs, &mut incoming)?;
+    first.refuse();
+    let refusal = jobs.join_next().await.context("refused")??;
+    ensure!(refusal.result.is_err());
+    b.complete(refusal, &mut incoming)?;
+    phase("test_receipt_dial_refused");
+    ensure!(
+        b.peers[&id].saved == Some((1, 1)),
+        "lost receipt after failed dial"
+    );
+    // A reply must make progress even while the receipt is cooling down.
+    b.schedule(Some(eb), &mut jobs, &mut incoming)?;
+    ensure!(matches!(b.peers[&id].flight, Some(Flight::Push(1))));
+    let ba = ea.accept().await.context("b to a")?.await?;
+    answer(&ba, &mut a, &mut out).await?;
+    b.complete(jobs.join_next().await.context("reply")??, &mut incoming)?;
+    ensure!(a.selected(&scope, view)?.debt()? == 1);
+    b.schedule(Some(eb), &mut jobs, &mut incoming)?;
+    ensure!(matches!(b.peers[&id].flight, Some(Flight::Saved(1, 1))));
+    answer(&ba, &mut a, &mut out).await?;
+    b.complete(jobs.join_next().await.context("retry")??, &mut incoming)?;
+    ensure!(a.selected(&scope, view)?.debt()? == 0);
+    phase("test_saved_on_reply_link");
+    a.control(flush(), false, Some(ea), &mut jobs, &mut out)?;
+    a.schedule(Some(ea), &mut jobs, &mut out)?;
+    ensure!(matches!(a.peers[&id].flight, Some(Flight::Saved(1, 1))));
+    // Drop the reply after applying Saved. The repeated proof must be
+    // idempotent and retry independently of any outgoing message debt.
+    let (_hold, mut read) = ab.accept_bi().await?;
+    let proof = read.read_to_end(MAX_BYTES + 4096).await?;
+    b.handle(&ab, decode(&proof)?, &mut incoming)?;
+    ensure!(b.selected(&scope, v)?.debt()? == 0);
+    ab.close(0u32.into(), b"test");
+    let lost = jobs.join_next().await.context("lost reply")??;
+    ensure!(lost.result.is_err());
+    a.complete(lost, &mut out)?;
+    let at = a
+        .schedule(Some(ea), &mut jobs, &mut out)?
+        .context("missing receipt-only timer")?;
+    ensure!(jobs.is_empty());
+    tokio::time::sleep_until(at.into()).await;
+    a.schedule(Some(ea), &mut jobs, &mut out)?;
+    ensure!(matches!(a.peers[&id].flight, Some(Flight::Saved(1, 1))));
+    let again = eb.accept().await.context("retry alone")?.await?;
+    ensure!(answer(&again, &mut b, &mut incoming).await? == proof);
+    a.complete(
+        jobs.join_next().await.context("retry alone completed")??,
+        &mut out,
+    )?;
+    phase("test_exact_saved_after_lost_reply");
+    for (owner, ep, events) in [(&mut a, ea, &mut out), (&mut b, eb, &mut incoming)] {
+        ensure!(
+            events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Event::Delivered {
+                        first: 1,
+                        last: 1,
+                        ..
+                    }
+                ))
+                .count()
+                == 1
+        );
+        ensure!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Incoming { .. }))
+                .count()
+                == 1
+        );
+        ensure!(owner.schedule(Some(ep), &mut jobs, events)?.is_none() && jobs.is_empty());
+        owner.shutdown(None, false).await?;
+    }
+    drop((a, b));
+    tokio::try_join!(sa.close(), sb.close())?;
+    for dir in [&left, &right] {
+        let (mut node, sockets) = device::open(dir, false, network, false).await?;
+        let owner = node
+            .peers
+            .get_mut(&id)
+            .context("no peer")?
+            .open(&node.database, &node.signer)?;
+        ensure!(owner.debt()? == 0);
+        ensure!(owner.row(true, 1)?.0.request != owner.row(false, 1)?.0.request);
+        node.shutdown(None, false).await?;
+        sockets.close().await?;
+    }
+    phase("test_receipt_reopened");
+    Ok(())
+}
+
+async fn answer(c: &Connection, node: &mut Node, events: &mut Vec<Event>) -> Result<Vec<u8>> {
+    let (mut send, mut recv) = c.accept_bi().await?;
+    let bytes = recv.read_to_end(MAX_BYTES + 4096).await?;
+    let response = node.handle(c, decode(&bytes)?, events)?;
+    send.write_all(&postcard::to_allocvec(&response)?).await?;
+    send.finish()?;
+    Ok(bytes)
 }

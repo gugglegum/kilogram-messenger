@@ -4,6 +4,45 @@ fn grant(scope: Id, transcript: Id, from: DeviceId, to: DeviceId) -> Result<Id> 
     digest(&("kg.direct.v2.mutual-consent.1", scope, transcript, from, to))
 }
 
+// Receipt notifications have no outbox debt of their own. Keep one range
+// per peer, try three times, then wait for actual activity. If the receiver
+// exits, the original sender's durable replay still obtains Stored.
+#[derive(Clone, Copy, Default)]
+pub(super) enum ReceiptRetry {
+    #[default]
+    Ready,
+    Waiting {
+        attempt: u8,
+        at: Instant,
+    },
+    Parked,
+}
+
+impl ReceiptRetry {
+    fn failed(self, now: Instant) -> Self {
+        let attempt = match self {
+            Self::Ready => 1,
+            Self::Waiting { attempt, .. } if attempt < 3 => attempt + 1,
+            _ => return Self::Parked,
+        };
+        Self::Waiting {
+            attempt,
+            at: now + Duration::from_secs(1 << (attempt - 1)),
+        }
+    }
+
+    fn due(self, now: Instant, wake: &mut impl FnMut(Instant)) -> bool {
+        match self {
+            Self::Waiting { at, .. } if at > now => {
+                wake(at);
+                false
+            }
+            Self::Parked => false,
+            _ => true,
+        }
+    }
+}
+
 impl Peer {
     pub(super) fn new(contact: Contact, active: bool, signer: &DeviceIdentity) -> Result<Self> {
         let signature = signer
@@ -34,6 +73,7 @@ impl Peer {
             skip: 0,
             retry_buffer: None,
             saved: None,
+            receipt_retry: ReceiptRetry::Ready,
             seen: None,
         })
     }
@@ -109,6 +149,9 @@ impl Peer {
             }
             let first = self.saved.map_or(before + 1, |r| r.0);
             self.saved = Some((first, last));
+            if matches!(self.receipt_retry, ReceiptRetry::Parked) {
+                self.receipt_retry = ReceiptRetry::Ready;
+            }
             self.prioritize_work();
             events.push(Event::Persisted {
                 scope: encode(&self.contact.scope),
@@ -138,6 +181,7 @@ impl Peer {
                 self.retry_buffer = None;
                 self.retry = None;
                 self.backoff = 0;
+                self.receipt_retry = ReceiptRetry::Ready;
                 Ok(Reply::Ready)
             }
             Action::Push(wire) => {
@@ -199,9 +243,21 @@ impl Peer {
         }
     }
 
-    fn fail(&mut self, events: &mut Vec<Event>) -> Result<()> {
+    fn restore_saved(&mut self, first: u64, last: u64) {
+        // A flush while this proof was in flight may have extended the tail.
+        self.saved = Some((first, self.saved.map_or(last, |(_, end)| end)));
+    }
+
+    fn fail(&mut self, flight: Flight, events: &mut Vec<Event>) -> Result<()> {
         self.link = None;
         events.extend(self.routes.sent(self.contact.scope, None));
+        if let Flight::Saved(first, last) = flight {
+            self.restore_saved(first, last);
+            self.receipt_retry = self.receipt_retry.failed(Instant::now());
+            phase("receipt_retained");
+            // Do not delay an outgoing reply or replay a buffered Push.
+            return Ok(());
+        }
         self.skip = 0;
         self.retry_buffer = None;
         // A receipt notification may be lost. The sender retains the
@@ -222,7 +278,7 @@ impl Peer {
         Ok(())
     }
 
-    fn action(&mut self) -> Result<Option<(Flight, Action)>> {
+    fn action(&mut self, receipt_due: bool) -> Result<Option<(Flight, Action)>> {
         if self.hello {
             self.hello = false;
             return Ok(Some((Flight::Hello, Action::Hello)));
@@ -233,7 +289,7 @@ impl Peer {
         let Some(owner) = self.owner.as_ref() else {
             return Ok(None);
         };
-        if let Some((first, end)) = self.saved {
+        if receipt_due && let Some((first, end)) = self.saved {
             let last = first.saturating_add(MAX_ITEMS as u64 - 1).min(end);
             let proof = owner.range_receipt(first, last)?;
             self.saved = if last < end {
@@ -288,6 +344,8 @@ impl Peer {
         }
         self.backoff = 0;
         self.retry = None;
+        // A verified response gives us a live link for pending proofs.
+        self.receipt_retry = ReceiptRetry::Ready;
         Ok(())
     }
 }
@@ -395,7 +453,7 @@ impl Node {
             peer.handover = None;
         } else {
             phase("exchange_failed");
-            peer.fail(events)?;
+            peer.fail(flight, events)?;
         }
         Ok(())
     }
@@ -411,6 +469,7 @@ impl Node {
             if !peer.active {
                 continue;
             }
+            peer.receipt_retry = ReceiptRetry::Ready;
             if peer.retry.take().is_some() {
                 peer.backoff = 0;
             }
@@ -453,13 +512,14 @@ impl Node {
             }
             peer.backoff = 0;
             peer.retry = None;
+            peer.receipt_retry = ReceiptRetry::Ready;
             peer.skip = 0;
             peer.retry_buffer = None;
             // Push is still in the durable outbox. Hello and Saved were
             // removed by action(), so put them back before rescheduling.
             match peer.flight.take() {
                 Some(Flight::Saved(first, last)) => {
-                    peer.saved = Some((first, peer.saved.map_or(last, |(_, end)| end)));
+                    peer.restore_saved(first, last);
                 }
                 Some(Flight::Hello) => peer.hello = true,
                 _ => {}
@@ -532,19 +592,23 @@ impl Node {
             if peer.flight.is_some() {
                 continue;
             }
+            let receipt_due = peer.saved.is_some() && peer.receipt_retry.due(now, &mut wake);
             if let Some(at) = peer.retry {
                 if at > now {
                     wake(at);
-                    continue;
+                    if !receipt_due {
+                        continue;
+                    }
+                } else {
+                    peer.retry = None;
                 }
-                peer.retry = None;
             }
             if peer.retry_buffer.is_some_and(|at| at <= now) {
                 peer.skip = 0;
                 peer.retry_buffer = None;
             }
             if jobs.len() < 12
-                && let Some((flight, action)) = peer.action()?
+                && let Some((flight, action)) = peer.action(receipt_due)?
             {
                 phase(match flight {
                     Flight::Probe => "probe",
