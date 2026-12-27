@@ -86,11 +86,37 @@ function Wait-Wifi($Stage, $Prompt) {
         Write-Host 'Смена сети не подтверждена. Проверь подключение и повтори ввод.'
     } while ($true)
 }
-function Read-Row($Seconds) {
-    $task = $proc.StandardOutput.ReadLineAsync()
-    if (!$task.Wait($Seconds*1000) -or !$task.Result -or $task.Result.Length -gt 1500) {
-        throw 'Нет ответа диагностической программы.'
+function Start-ProbeProcess([Diagnostics.ProcessStartInfo]$Info) {
+    $plain = [Text.UTF8Encoding]::new($false)
+    if ($Info.PSObject.Properties['StandardInputEncoding']) {
+        $Info.StandardInputEncoding = $plain
+        return [Diagnostics.Process]::Start($Info)
     }
+    # Windows PowerShell 5.1 constructs the stdin writer from Console.InputEncoding.
+    # With chcp 65001 the default instance writes EF BB BF before the first ID.
+    $previous = [Console]::InputEncoding
+    if (!$previous.GetPreamble().Length) { return [Diagnostics.Process]::Start($Info) }
+    try {
+        [Console]::InputEncoding = $plain
+        return [Diagnostics.Process]::Start($Info)
+    } finally { [Console]::InputEncoding = $previous }
+}
+function Read-Row($Seconds, $Step) {
+    $task = $proc.StandardOutput.ReadLineAsync()
+    if (!$task.Wait($Seconds*1000)) {
+        throw "Этап «$Step». Программа не ответила за $Seconds с."
+    }
+    if ($null -eq $task.Result) {
+        if ($proc.WaitForExit(1500)) {
+            # Only classify known diagnostics. Do not copy arbitrary stderr or IDs to the console.
+            if ($errors.IsCompleted -and $errors.Result -match 'Invalid symbol 239, offset 0') {
+                throw "Этап «$Step». Лишний префикс UTF-8 во входных данных."
+            }
+            throw "Этап «$Step». Программа завершилась с кодом $($proc.ExitCode) до получения ответа."
+        }
+        throw "Этап «$Step». Закрыт канал вывода программы."
+    }
+    if (!$task.Result -or $task.Result.Length -gt 1500) { throw "Этап «$Step». Некорректная длина ответа." }
     return (ConvertFrom-Json -InputObject $task.Result)
 }
 function Save-Row($Data) {
@@ -103,7 +129,7 @@ function Invoke-Stage($Stage) {
     Save-Environment $Stage
     $proc.StandardInput.WriteLine($Stage)
     for ($i=0; $i -lt 48; $i++) {
-        $row = Read-Row 40
+        $row = Read-Row 40 $Stage
         if (!(Test-Wifi $Stage)) { throw 'Сеть сменилась во время измерения.' }
         Save-Row $row
         if ($row.event -eq 'echo') {
@@ -136,7 +162,7 @@ function Invoke-Listen($Key) {
     if ($incoming -cnotmatch '^([a-zA-Z0-9_-]{43} ){4}[a-zA-Z0-9_-]{43}$') { throw 'Недопустимые идентификаторы ноутбука.' }
     $proc.StandardInput.WriteLine($incoming)
     do {
-        $row = Read-Row 25
+        $row = Read-Row 25 'подготовка приёмника'
         Save-Row $row
     } until ($row.event -eq 'ready')
     & $Exchange 'ready' $session $Key
@@ -213,9 +239,12 @@ try {
         $psi.RedirectStandardInput = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
-        $proc = [Diagnostics.Process]::Start($psi)
+        $proc = Start-ProbeProcess $psi
         $errors = $proc.StandardError.ReadToEndAsync()
-        $ids = (Read-Row 10).ids -join ' '
+        if ($proc.StandardInput.Encoding.GetPreamble().Length) {
+            throw 'Кодировка управляющего канала добавляет префикс перед идентификатором.'
+        }
+        $ids = (Read-Row 10 'получение идентификаторов').ids -join ' '
         if ($listener) {
             if ($ids -cnotmatch '^[a-zA-Z0-9_-]{43}$') { throw 'Неверный ключ.' }
             Invoke-Listen $ids
