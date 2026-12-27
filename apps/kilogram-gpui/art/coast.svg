@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="320" viewBox="0 0 360 320">
+<g fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<!-- A day on the coast -->
+<g transform="translate(20 16) rotate(-17 15 15)">
+<path d="M3 19C-2 2 28 -4 32 14L18 29H15ZM10 24Q5 6 13 6M16 28L15 5M21 25Q28 9 21 5M5 19Q15 14 29 17"/>
+</g>
+<g transform="translate(91 32) rotate(15)">
+<path d="M1 22L37 22 31 30 9 30ZM17 18V-8L1 18ZM22-3L34 18H22ZM17-8L26-5 17-2M0 35Q4 32 8 35T16 35T24 35T32 35"/>
+</g>
+<g transform="translate(157 11) rotate(-8)">
+<circle cx="14" cy="14" r="8"/><path d="M14 1V-2M14 27V30M1 14H-2M27 14H30M4 4L2 2M24 24L26 26M4 24L2 26M24 4L26 2"/>
+</g>
+<g transform="translate(222 18) rotate(21)">
+<rect x="0" y="6" width="36" height="23" rx="5"/><path d="M8 6L11 1H24L27 6M4 11H7M29 11H32"/><circle cx="18" cy="17" r="8"/><circle cx="18" cy="17" r="4"/>
+</g>
+<g transform="translate(302 33) rotate(-20)">
+<path d="M1 15Q16-5 33 11L43 5 41 22 32 16Q12 30 1 15ZM13 7L20 0 24 6M12 8Q18 14 12 21M19 13L26 17M6 14H7"/>
+</g>
+<g transform="translate(26 92) rotate(-13)"><path d="M1 4H34L29 32Q18 40 7 32ZM34 9C50 6 43 26 31 25M9-2C15-6 4-9 10-13M19-4Q14-8 19-12M3 12H32M7 28H30"/></g>
+<g transform="translate(99 106) rotate(14)"><path d="M7 14L0 8Q-4 3 2 3Q7 3 7 7Q9-2 14 1Q22 4 7 14Z"/></g>
+<g transform="translate(143 73) rotate(-14)"><path d="M8 35L14 12H27L33 35M10 28L29 21M12 22L27 16M10 12H31M15 12V4H26V12M12 4L20-2 29 4ZM5 4H0M33 5L39 4M0 38Q7 33 14 38T28 38T42 38"/></g>
+<g transform="translate(230 85)"><path d="M2 14A8 8 0 0 1 10 5A12 12 0 0 1 33 10A7 7 0 0 1 35 24H9Q1 24 2 14ZM12 30H28M20 35H36"/></g>
+<g transform="translate(310 90) rotate(18)"><path d="M21 4V36Q11 36 4 25L2 29M21 36Q32 34 39 24L40 30M10 11H32M4 25L11 24M39 24L33 23"/><circle cx="21" cy="0" r="4"/></g>
+<g transform="translate(6 160) rotate(-7)"><path d="M2 7L25 0 48 9 20 17ZM4 8L10 15 18 18 18 29 26 30 30 19 43 16 48 9M24 1L20 16M25 29L36 24"/></g>
+<g transform="translate(76 142) rotate(-15)"><path d="M8 17C-6 2 19-6 21 7 36 5 30 21 22 18ZM9 18L15 43 23 18ZM11 25L21 23M13 31L19 30M6 12H26"/></g>
+<g transform="translate(155 156) rotate(12)"><path d="M1 0L42 2 37 29 0 26ZM2 2L22 18 40 3M1 24L15 14M37 27L27 14"/></g>
+<g transform="translate(229 148) rotate(-15)"><path d="M2 30Q17 22 38 29M19 25Q19 11 24 4M24 4Q4-6 7 15 17 6 24 4ZM24 4Q31-6 40 9L24 4ZM24 4Q39 9 30 19L24 4ZM24 4Q20-10 9-5L24 4Z"/></g>
+<g transform="translate(305 162) rotate(15)"><circle r="18"/><circle r="9"/><path d="M-5-17L-3-9M5-17L3-9M-5 17L-3 9M5 17L3 9M-17 5L-9 3M-17-5L-9-3M17 5L9 3M17-5L9-3"/></g>
+<g transform="translate(23 222) rotate(16)"><path d="M0 26L12 3 20 16 28 1 43 26ZM6 15L11 17 15 11M20 16L26 26M23 10L28 13 32 8"/></g>
+<g transform="translate(124 218) rotate(-33)"><path d="M2 5Q14-3 26 5L19 42H10ZM4 12H24M7 24H21M15 2V-10H23"/></g>
+<g transform="translate(182 214) rotate(12)"><path d="M0 20Q19-5 42 17Q23 37 0 20M0 20L42 17M20 19L19 10M13 19L9 14M29 18L30 26M20 20L18 28M42 17L53 15"/></g>
+<g transform="translate(279 202) rotate(30)"><path d="M20 1A17 17 0 1 0 35 23Q12 27 20 1ZM30 3L32 10 39 12 32 14 30 20 28 14 22 12 28 10Z"/></g>
+<path d="M10 290Q20 280 30 290T50 290M5 299Q15 289 25 299T45 299M72 289Q79 270 87 289Q97 274 105 288M109 306Q115 296 121 306Q128 296 133 305"/>
+<g transform="translate(172 276) rotate(-9)"><path d="M2 23Q20-5 39 22Q29 19 26 23Q18 18 13 23Q7 20 2 23M20 10V4M20 22V41M13 23Q14 13 20 10Q25 12 26 23"/></g>
+<g transform="translate(258 269) rotate(12)"><rect x="0" y="0" width="29" height="34" rx="2"/><path d="M4 4H25V24H4ZM4 22L11 13 16 18 20 15 25 20M6 29H15"/><circle cx="19" cy="10" r="2"/></g>
+<path d="M317 280Q339 274 342 300L325 304Q331 288 317 280ZM322 285L309 302M342 270L348 266M336 267V261"/>
+<path d="M72 13V25M66 19H78M284 67V79M278 73H290M196 126H208M202 120V132M66 198H78M72 192V204M343 210H355M349 204V216M237 254V266M231 260H243M291 304V316M285 310H297M16 57L21 61 14 64M51 140L56 145 61 138M140 123L144 131 150 125M95 249L103 259M96 258L102 249M262 178L267 183M267 178L262 183"/>
+<g stroke-width="2.8" stroke-dasharray="0.5 9"><path d="M80 76L65 86M40 266L51 260M313 200L324 214M189 57L206 63M131 191L144 185M278 130L285 142M296 244L311 234M59 56L72 46M157 280L154 263"/></g>
+<circle cx="69" cy="122" r="4"/><circle cx="203" cy="277" r="4"/><circle cx="263" cy="23" r="5"/><circle cx="116" cy="166" r="4"/><circle cx="218" cy="198" r="4"/><circle cx="324" cy="254" r="4"/>
+</g></svg>
