@@ -1,0 +1,55 @@
+Lane,Backend,Selector,Fixture
+Fast,Both,archive::requests::tests::request_split_preserves_sorted_skewed_and_balanced_ids,root split with numeric keys only
+Fast,Both,ranges::tests::receipt_width_and_sparse_bitmap_at_last_ordinal,sparse bitmap and u64 boundary
+Fast,Both,store::splice::tests::exact_decimal_splices_and_invalid_runs,240 small codec slices
+Fast,Native,store::splice::tests::literal_array_and_counter_round_trip,literal wire fragments
+Fast,Both,tests::replay::incoming_replay_requires_contiguous_originals,synthetic incoming chain
+Fast,Both,tests::replay::outgoing_replay_rejects_duplicate_and_unavailable_prefix,3 synthetic prefix attempts
+Fast,Both,tests::replay::rebase_keeps_late_proof_and_reindexes_suffix,synthetic frozen prefix and suffix
+Fast,Both,tests::replay::replay_proof_discharges_only_one_matching_debt,2 synthetic debts
+Integration,Redb,store::joint::tests::lost_shared_frame_does_not_discard_peer_history,two dialogs and a missing frame
+Integration,Both,tests::bad_ciphertext_deadline_pressure_and_dependent_send,2 maximum length texts and a reply
+Integration,Both,tests::crash_replay_ack_and_unknown_last_message,11 messages per backend and replay
+Integration,Both,tests::journal_rejects_torn_frames_and_wrong_binding_without_repair,1 send and damaged frames
+Integration,Native,tests::native::native_compaction_switch_does_not_rewrite_blocks,4 sends per install outcome
+Integration,Native,tests::native::native_directory_snapshot_extension_and_replacement,catalog replacement
+Integration,Native,tests::native::native_linked_authority_is_the_journal_until_install,linked writes at install faults
+Integration,Native,tests::native::native_linked_crash_replay_and_zero_copy_publish,4 messages up to 18 KB
+Integration,Native,tests::native::native_one_bad_dialog_does_not_disable_another,5 corruption targets across 2 dialogs
+Integration,Both,tests::ranges::signed_range_membership_overlap_cut_and_reopen,12 scoped receipts
+Integration,Both,tests::ranges::signed_range_straddling_frozen_prefix_and_lost_ack,6 receipts across a cut
+Integration,Both,tests::segmented::ack_group_preflight_overlap_cut_and_lost_result,8 messages and overlapping proofs
+Integration,Both,tests::segmented::archive_budget_counts_the_sealed_file_and_allows_one_large_row,2 runs at 32 KiB block boundary
+Integration,Both,tests::segmented::archived_corruption_is_never_an_absent_request,damaged block and request retry
+Integration,Both,tests::segmented::archived_requests_and_late_receipts_survive_multiple_generations,12 messages and late proofs
+Integration,Both,tests::segmented::catalog_tracks_committed_frontiers_and_repairs_only_selected_chat,3 sends and card repair
+Integration,Both,tests::segmented::held_worker_allows_sends_acks_and_reopen_across_install,held checkpoint across 3 outcomes
+Integration,Both,tests::segmented::interrupted_journal_extension_is_not_a_commit,6 journal cut offsets
+Integration,Both,tests::segmented::interrupted_journal_receive_and_proof_require_replay,torn receive and proof
+Integration,Both,tests::segmented::local_body_removal_crash_resolves_from_the_installed_root,1 deletion per install outcome
+Integration,Both,tests::segmented::local_body_removal_replaces_only_the_affected_block,12 large messages then removal
+Integration,Both,tests::segmented::ready_group_preflight_lost_reply_and_mixed_retries,16 ready per failure case
+Integration,Both,tests::segmented::segmented_footer_and_growing_suffix_fail_closed,damaged footer and suffix
+Integration,Both,tests::segmented::segmented_store_rejects_mixed_writer_and_lost_tail,missing active tail
+Integration,Both,tests::segmented::small_cut_retry_paging_and_buffered_delivery,5 texts on 1 pair with a 3 row cut
+Integration,Both,tests::segmented::spool_integrity_final_retirement_and_unrelated_files,2 pending wires per install outcome
+Integration,Both,tests::segmented::unknown_cut_uses_only_committed_root_and_keeps_old_prefix,2 install outcomes
+Integration,Native,tests::shared::joint::native_large_joint_extension_publishes_all_or_none,large joint log cut
+Integration,Redb,tests::shared::joint::shared_append_crashes_and_slot_selection,joint log slot recovery
+Integration,Redb,tests::shared::joint::shared_oversize_group_is_one_atomic_fold,oversize joint fold
+Integration,Both,tests::shared::joint::shared_ready_atomic_unknown_and_independent_replay,2 dialogs with independent peers
+Integration,Both,tests::split_prefix_and_crossed_sends,crossed sends and partial replay
+Integration,Both,tests::unconfirmed_receiver_write_cannot_issue_proof_before_reopen,1 delivered text and a failed sync
+Integration,Both,tests::unknown_write_outcome_latches_until_reopen,before and after sync per backend
+Scale,Redb,catalog::tests::catalog_first_screen_and_stable_reverse_cursor,32 and 100 cards or 4096 deep
+Scale,Native,catalog::tests::native_directory_reports_one_bad_card_and_retains_healthy_order,130 durable cards
+Scale,Both,tests::segmented::automatic_cut_and_paged_outbox,260 individual durable sends
+Scale,Both,tests::segmented::byte_limit_rotates_before_count_limit,20 maximum length texts
+Scale,Both,tests::segmented::immutable_runs_split_and_exact_retry_after_reopen,2048 texts in 128 batches then 2048 lookups
+Scale,Both,tests::segmented::retire_envelopes_and_compact_without_rewriting_history,20 large rows plus compaction
+Scale,Both,tests::segmented::selective_retirement_is_atomic_across_index_branches,80 archived deliveries
+Scale,Both,tests::segmented::startup_reads_only_checkpoint_and_fixed_suffix,1024 synthetic rows or 100000 deep
+Scale,Redb,tests::shared::joint::shared_append_record_limit_damage_and_independent_packing,68 joint commits in 2 dialogs
+Scale,Both,tests::shared::joint::shared_ready_profile_sync_budgets,16 sessions and sync budget comparison
+Scale,Both,tests::shared::shared_profile_many_dialogs_one_database,16 sessions and disk footprint
+Scale,Both,tests::shared::shared_profile_separate_owners_promote_and_recover,98 sends plus install faults

@@ -150,6 +150,7 @@ mod tests {
     use super::*;
     use crate::{Catalog, DeviceIdentity, Profile, Ready};
     #[test]
+    #[ignore = "integration"]
     fn lost_shared_frame_does_not_discard_peer_history() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("account");

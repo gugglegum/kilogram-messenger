@@ -11,6 +11,7 @@ fn dialog(signer: &DeviceIdentity, peer: DeviceId, key: u8) -> Profile {
 }
 
 #[test]
+#[ignore = "scale"]
 fn shared_profile_separate_owners_promote_and_recover() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("account");
@@ -156,6 +157,7 @@ fn shared_profile_separate_owners_promote_and_recover() -> Result<()> {
 }
 
 #[test]
+#[ignore = "scale"]
 fn shared_profile_many_dialogs_one_database() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("account");

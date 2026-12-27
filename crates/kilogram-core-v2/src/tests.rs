@@ -70,6 +70,7 @@ fn wire(a: &Owner, n: u64) -> Result<Envelope> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn crash_replay_ack_and_unknown_last_message() -> Result<()> {
     for engine in [
         Engine::Journal,
@@ -175,6 +176,7 @@ fn crash_replay_ack_and_unknown_last_message() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn bad_ciphertext_deadline_pressure_and_dependent_send() -> Result<()> {
     let dir = tempdir()?;
     let [(va, mut a), (vb, mut b)] = pair(dir.path(), Engine::Journal)?;
@@ -206,6 +208,7 @@ fn bad_ciphertext_deadline_pressure_and_dependent_send() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn unknown_write_outcome_latches_until_reopen() -> Result<()> {
     for engine in [
         Engine::Journal,
@@ -243,6 +246,7 @@ fn unknown_write_outcome_latches_until_reopen() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn unconfirmed_receiver_write_cannot_issue_proof_before_reopen() -> Result<()> {
     let dir = tempdir()?;
     let [(_, mut a), (vb, mut b)] = pair(dir.path(), Engine::Journal)?;
@@ -263,6 +267,7 @@ fn unconfirmed_receiver_write_cannot_issue_proof_before_reopen() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn split_prefix_and_crossed_sends() -> Result<()> {
     for engine in [
         Engine::Journal,
@@ -315,6 +320,7 @@ fn split_prefix_and_crossed_sends() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn journal_rejects_torn_frames_and_wrong_binding_without_repair() -> Result<()> {
     let dir = tempdir()?;
     let [(vault, mut a), _] = pair(dir.path(), Engine::Journal)?;
@@ -341,5 +347,6 @@ fn journal_rejects_torn_frames_and_wrong_binding_without_repair() -> Result<()> 
 #[cfg(not(feature = "redb-control"))]
 mod native;
 mod ranges;
+mod replay;
 mod segmented;
 mod shared;

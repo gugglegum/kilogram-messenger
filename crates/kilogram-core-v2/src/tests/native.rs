@@ -2,6 +2,7 @@ use super::*;
 use std::fs;
 
 #[test]
+#[ignore = "integration"]
 fn native_compaction_switch_does_not_rewrite_blocks() -> Result<()> {
     for installed in [false, true] {
         let dir = tempdir()?;
@@ -49,6 +50,7 @@ fn native_compaction_switch_does_not_rewrite_blocks() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn native_one_bad_dialog_does_not_disable_another() -> Result<()> {
     for damage in ["root", "index", "tail", "block", "group"] {
         let dir = tempdir()?;
@@ -134,6 +136,7 @@ fn native_one_bad_dialog_does_not_disable_another() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn native_directory_snapshot_extension_and_replacement() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("profile");
@@ -181,6 +184,7 @@ fn native_directory_snapshot_extension_and_replacement() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn native_linked_crash_replay_and_zero_copy_publish() -> Result<()> {
     let dir = tempdir()?;
     let [(va, mut a), (vb, mut b)] = pair(dir.path(), Engine::Segmented)?;
@@ -235,6 +239,7 @@ fn native_linked_crash_replay_and_zero_copy_publish() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn native_linked_authority_is_the_journal_until_install() -> Result<()> {
     for fault in [
         Fault::InterruptedExtension(5),

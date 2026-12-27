@@ -268,6 +268,7 @@ impl Inner {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "scale"]
     fn native_directory_reports_one_bad_card_and_retains_healthy_order() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("account");

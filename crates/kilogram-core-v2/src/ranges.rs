@@ -190,3 +190,36 @@ impl Owner {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipt_width_and_sparse_bitmap_at_last_ordinal() -> Result<()> {
+        let last = u64::MAX;
+        let first = last - 255;
+        assert_eq!(width(first, last)?, 256);
+        assert_eq!(width(last, last)?, 1);
+        for (start, end) in [(0, 1), (2, 1), (first - 1, last)] {
+            assert!(width(start, end).is_err());
+        }
+        let applied = Applied {
+            proof: RangeReceipt {
+                bounds: Bounds {
+                    first,
+                    last,
+                    commitment: [0; 32],
+                },
+                signature: vec![],
+            },
+            members: [1 | (1 << 63), 1, 0, 1 << 63],
+            cold: vec![],
+        };
+        assert_eq!(
+            applied.numbers().collect::<Vec<_>>(),
+            [first, first + 63, first + 64, last]
+        );
+        Ok(())
+    }
+}

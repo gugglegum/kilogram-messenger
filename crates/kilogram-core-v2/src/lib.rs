@@ -1107,7 +1107,7 @@ impl Owner {
     /// Complete plan for a small outbox. Larger outboxes require paging.
     pub fn resume(&self, point: Frontier) -> Result<impl Iterator<Item = (u64, bool)> + use<>> {
         ensure!(
-            self.debt()? <= MAX_ITEMS,
+            self.debt()? <= self.store.outbox_limit(),
             "use resume_after for a large outbox"
         );
         Ok(self.resume_after(point, 0)?.into_iter())
@@ -1140,7 +1140,7 @@ impl Owner {
             cursor = n;
             if !self.history.late.contains_key(&n) {
                 page.push((n, n <= point.number));
-                if page.len() == MAX_ITEMS {
+                if page.len() == self.store.outbox_limit() {
                     return Ok(page);
                 }
             }
@@ -1150,7 +1150,7 @@ impl Owner {
             .history
             .outstanding
             .range((Excluded(after), Unbounded))
-            .take(MAX_ITEMS - page.len())
+            .take(self.store.outbox_limit() - page.len())
         {
             page.push((n, n <= point.number));
         }

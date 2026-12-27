@@ -373,6 +373,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "scale"]
     fn catalog_first_screen_and_stable_reverse_cursor() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let local = DeviceIdentity::generate()?.device_id();

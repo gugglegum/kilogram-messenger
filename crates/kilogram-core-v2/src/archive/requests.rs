@@ -35,6 +35,19 @@ fn branch(request: Request, depth: usize) -> usize {
     usize::from((request[15 - depth / 4] >> (2 * (depth % 4))) & 3)
 }
 
+fn split_root(rows: &mut Vec<Entry>, per_child: usize) -> [Vec<Entry>; WIDTH] {
+    let mut bins: [Vec<Entry>; WIDTH] = Default::default();
+    rows.retain(|pair| {
+        let bin = &mut bins[branch(pair.0, 0)];
+        if bin.len() == per_child {
+            return true;
+        }
+        bin.push(*pair);
+        false
+    });
+    bins
+}
+
 impl View<'_> {
     fn directory(&self, id: Addr) -> Result<Arc<Loaded>> {
         let mut cache = self.archive.cache.0.borrow_mut();
@@ -150,15 +163,7 @@ impl View<'_> {
                         // has that many, so the remaining root is never full
                         // beyond LIMIT, even for skewed IDs. The input count
                         // exceeds WIDTH*MOVE, leaving a nonempty root.
-                        let mut bins: [Vec<Entry>; WIDTH] = Default::default();
-                        added.retain(|pair| {
-                            let bin = &mut bins[branch(pair.0, 0)];
-                            if bin.len() == MOVE {
-                                return true;
-                            }
-                            bin.push(*pair);
-                            false
-                        });
+                        let bins = split_root(&mut added, MOVE);
                         for (child, rows) in dir.children.iter_mut().zip(bins) {
                             if !rows.is_empty() {
                                 *child = Some(self.add_run(*child, rows, out, 1)?);
@@ -206,5 +211,37 @@ impl View<'_> {
             return Ok(hash);
         }
         bail!("invalid request path")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_split_preserves_sorted_skewed_and_balanced_ids() {
+        // Exercise minimum and maximum final batches, including a one-child
+        // distribution. There are no sessions, signed rows or files here.
+        for capacity in [1, 2, MOVE] {
+            for extra in [1, capacity] {
+                for step in [1, WIDTH] {
+                    let mut rows = (1..=capacity * WIDTH + extra)
+                        .map(|n| (((n * step) as u128).to_be_bytes(), n as u64))
+                        .collect::<Vec<_>>();
+                    let expected = rows.clone();
+                    let bins = split_root(&mut rows, capacity);
+                    assert!((1..=capacity * WIDTH).contains(&rows.len()));
+                    assert!(rows.windows(2).all(|w| w[0].0 < w[1].0));
+                    for (i, bin) in bins.into_iter().enumerate() {
+                        assert!(bin.len() <= capacity);
+                        assert!(bin.iter().all(|(id, _)| branch(*id, 0) == i));
+                        assert!(bin.windows(2).all(|w| w[0].0 < w[1].0));
+                        rows.extend(bin);
+                    }
+                    rows.sort_unstable();
+                    assert_eq!(rows, expected);
+                }
+            }
+        }
     }
 }

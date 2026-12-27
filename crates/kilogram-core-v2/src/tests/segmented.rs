@@ -32,6 +32,7 @@ fn key(n: u64) -> Request {
 }
 
 #[test]
+#[ignore = "integration"]
 fn archive_budget_counts_the_sealed_file_and_allows_one_large_row() -> Result<()> {
     // Two rows with these text lengths fill exactly eight 4 KiB clusters,
     // including the sequence length, envelope and authenticated tag.
@@ -61,6 +62,7 @@ fn archive_budget_counts_the_sealed_file_and_allows_one_large_row() -> Result<()
 }
 
 #[test]
+#[ignore = "integration"]
 fn archived_requests_and_late_receipts_survive_multiple_generations() -> Result<()> {
     let dir = tempdir()?;
     let [(va, mut a), (vb, mut b)] = pair(dir.path(), Engine::Segmented)?;
@@ -144,6 +146,7 @@ fn archived_requests_and_late_receipts_survive_multiple_generations() -> Result<
 }
 
 #[test]
+#[ignore = "integration"]
 fn unknown_cut_uses_only_committed_root_and_keeps_old_prefix() -> Result<()> {
     for installed in [false, true] {
         let dir = tempdir()?;
@@ -184,6 +187,7 @@ fn unknown_cut_uses_only_committed_root_and_keeps_old_prefix() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn archived_corruption_is_never_an_absent_request() -> Result<()> {
     let dir = tempdir()?;
     let [(v, mut a), _] = pair(dir.path(), Engine::Segmented)?;
@@ -244,7 +248,84 @@ fn archived_corruption_is_never_an_absent_request() -> Result<()> {
     Ok(())
 }
 
+// One fresh pair covers both sides of a tiny cut. The real 256-row cut
+// and the 2048-row index split still run separately at their original sizes.
 #[test]
+#[ignore = "integration"]
+fn small_cut_retry_paging_and_buffered_delivery() -> Result<()> {
+    let dir = tempdir()?;
+    let [(va, mut a), (vb, mut b)] = pair(dir.path(), Engine::Segmented)?;
+    a.store.test_outbox_limit = Some(3);
+    let batch = |start, end| {
+        (start..=end)
+            .map(|n: u64| (key(n), n.to_string()))
+            .collect()
+    };
+    let mut ids = a.send_ready(batch(1, 3))?;
+    assert_eq!(a.generation(), 0);
+    let first = wire(&a, 1)?;
+    ids.extend(a.send_ready(batch(4, 5))?);
+    assert_eq!(a.generation(), 1);
+    drop(a);
+    let mut a = va.open()?;
+    a.store.test_outbox_limit = Some(3);
+    assert_eq!(a.opening().replay.commits, 1);
+    assert_eq!(a.archive_reads().bytes, 0);
+    assert_eq!(a.debt()?, 5);
+    assert!(a.resume(Frontier::default()).is_err());
+    let saved = a.tail();
+    assert_eq!(a.send_ready(batch(1, 5))?, ids);
+    assert!(a.send(key(1), "different".into()).is_err());
+    assert_eq!(a.tail(), saved);
+    assert_eq!(wire(&a, 1)?, first);
+    let end = a.history_before(true, None, 3)?;
+    assert_eq!(
+        end.iter().map(|(r, _)| r.number).collect::<Vec<_>>(),
+        [3, 4, 5]
+    );
+    let start = a.history_before(true, Some(3), 3)?;
+    assert_eq!(
+        start.iter().map(|(r, _)| r.number).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let t = Instant::now();
+    let point = b.frontier()?;
+    assert_eq!(
+        a.resume_after(point, 0)?,
+        [(1, false), (2, false), (3, false)]
+    );
+    assert_eq!(a.resume_after(point, 3)?, [(4, false), (5, false)]);
+    assert_eq!(
+        a.resume_after(point, 2)?,
+        [(3, false), (4, false), (5, false)]
+    );
+    assert!(a.resume_after(point, 5)?.is_empty());
+    for (i, event) in ids.iter().enumerate() {
+        let n = i as u64 + 1;
+        assert_eq!(a.lookup(key(n))?, Some((n, *event)));
+        assert_eq!(
+            b.receive(t + Duration::from_millis(i as u64 * 256), wire(&a, n)?)?,
+            *event
+        );
+    }
+    b.advance(t + AGE - Duration::from_millis(1))?;
+    assert_eq!(b.pending_count(), 5);
+    assert_eq!(b.frontier()?, point);
+    assert!(b.receipt(1)?.is_none());
+    let before = b.stats().commits;
+    b.advance(t + AGE)?;
+    assert_eq!(b.stats().commits, before + 1);
+    drop(b);
+    let b = vb.open()?;
+    assert_eq!(b.row(false, 5)?.1, ids[4]);
+    a.acknowledge_range(b.range_receipt(1, 5)?)?;
+    drop(a);
+    assert_eq!(va.open()?.debt()?, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "scale"]
 fn automatic_cut_and_paged_outbox() -> Result<()> {
     let dir = tempdir()?;
     let [(v, mut a), _] = pair(dir.path(), Engine::Segmented)?;
@@ -303,6 +384,7 @@ fn automatic_cut_and_paged_outbox() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn segmented_store_rejects_mixed_writer_and_lost_tail() -> Result<()> {
     let dir = tempdir()?;
     let [(v, mut a), _] = pair(dir.path(), Engine::Segmented)?;
@@ -325,6 +407,7 @@ fn segmented_store_rejects_mixed_writer_and_lost_tail() -> Result<()> {
 }
 
 #[test]
+#[ignore = "scale"]
 fn byte_limit_rotates_before_count_limit() -> Result<()> {
     let dir = tempdir()?;
     let [(v, mut a), _] = pair(dir.path(), Engine::Segmented)?;
@@ -351,6 +434,7 @@ fn byte_limit_rotates_before_count_limit() -> Result<()> {
 // Synthetic validated rows isolate storage work from public-key operations.
 // No ratchet, receipt or signature claims for this fixture.
 #[test]
+#[ignore = "scale"]
 fn startup_reads_only_checkpoint_and_fixed_suffix() -> Result<()> {
     let dir = tempdir()?;
     let [(v, mut a), _] = pair(dir.path(), Engine::Segmented)?;
@@ -460,6 +544,7 @@ const OBJECTS: redb::TableDefinition<&[u8], &[u8]> =
     redb::TableDefinition::new("kilogram2.objects.1");
 
 #[test]
+#[ignore = "scale"]
 fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
     #[cfg(feature = "redb-control")]
     use redb::{ReadableDatabase, ReadableTableMetadata};
@@ -572,6 +657,7 @@ fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn held_worker_allows_sends_acks_and_reopen_across_install() -> Result<()> {
     for fault in [None, Some(Fault::BeforeInstall), Some(Fault::AfterInstall)] {
         let dir = tempdir()?;
@@ -632,6 +718,7 @@ fn held_worker_allows_sends_acks_and_reopen_across_install() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn catalog_tracks_committed_frontiers_and_repairs_only_selected_chat() -> Result<()> {
     let dir = tempdir()?;
     let [(va, mut a), (_, mut b)] = pair(dir.path(), Engine::Segmented)?;
@@ -684,6 +771,7 @@ fn catalog_tracks_committed_frontiers_and_repairs_only_selected_chat() -> Result
 }
 
 #[test]
+#[ignore = "scale"]
 fn selective_retirement_is_atomic_across_index_branches() -> Result<()> {
     #[cfg(feature = "redb-control")]
     use redb::{ReadableDatabase, ReadableTable};
@@ -763,6 +851,7 @@ fn selective_retirement_is_atomic_across_index_branches() -> Result<()> {
     Ok(())
 }
 #[test]
+#[ignore = "integration"]
 fn local_body_removal_replaces_only_the_affected_block() -> Result<()> {
     let dir = tempdir()?;
     let [(va, mut a), (vb, mut b)] = pair(dir.path(), Engine::Segmented)?;
@@ -838,6 +927,7 @@ fn local_body_removal_replaces_only_the_affected_block() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn local_body_removal_crash_resolves_from_the_installed_root() -> Result<()> {
     for installed in [false, true] {
         let dir = tempdir()?;
@@ -868,6 +958,7 @@ fn local_body_removal_crash_resolves_from_the_installed_root() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn segmented_footer_and_growing_suffix_fail_closed() -> Result<()> {
     let dir = tempdir()?;
     let [(v, mut a), (vb, mut b)] = pair(dir.path(), Engine::Segmented)?;
@@ -916,6 +1007,7 @@ fn segmented_footer_and_growing_suffix_fail_closed() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn ack_group_preflight_overlap_cut_and_lost_result() -> Result<()> {
     let dir = tempdir()?;
     let [(v, mut a), (_, mut b)] = pair(dir.path(), Engine::Segmented)?;
@@ -1004,6 +1096,7 @@ fn ack_group_preflight_overlap_cut_and_lost_result() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn ready_group_preflight_lost_reply_and_mixed_retries() -> Result<()> {
     for fault in [Fault::BeforeWrite, Fault::AfterSync] {
         let dir = tempdir()?;
@@ -1075,6 +1168,7 @@ fn ready_group_preflight_lost_reply_and_mixed_retries() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn spool_integrity_final_retirement_and_unrelated_files() -> Result<()> {
     for installed in [false, true] {
         let dir = tempdir()?;
@@ -1121,6 +1215,7 @@ fn spool_integrity_final_retirement_and_unrelated_files() -> Result<()> {
 }
 
 #[test]
+#[ignore = "scale"]
 fn immutable_runs_split_and_exact_retry_after_reopen() -> Result<()> {
     let dir = tempdir()?;
     let [(v, mut a), _] = pair(dir.path(), Engine::Segmented)?;
@@ -1172,6 +1267,7 @@ fn immutable_runs_split_and_exact_retry_after_reopen() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn interrupted_journal_extension_is_not_a_commit() -> Result<()> {
     for length in [1, 43, 44, 45, 129, usize::MAX] {
         let dir = tempdir()?;
@@ -1236,6 +1332,7 @@ fn interrupted_journal_extension_is_not_a_commit() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn interrupted_journal_receive_and_proof_require_replay() -> Result<()> {
     let dir = tempdir()?;
     let [(va, mut a), (vb, mut b)] = pair(dir.path(), Engine::Segmented)?;

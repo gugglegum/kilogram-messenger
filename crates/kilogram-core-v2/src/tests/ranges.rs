@@ -1,6 +1,7 @@
 use super::*;
 
 #[test]
+#[ignore = "integration"]
 fn signed_range_membership_overlap_cut_and_reopen() -> Result<()> {
     let dir = tempdir()?;
     let [(va, mut a), (vb, mut b)] = pair(dir.path(), Engine::Segmented)?;
@@ -90,6 +91,7 @@ fn signed_range_membership_overlap_cut_and_reopen() -> Result<()> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn signed_range_straddling_frozen_prefix_and_lost_ack() -> Result<()> {
     let dir = tempdir()?;
     let [(v, mut a), (_, mut b)] = pair(dir.path(), Engine::Segmented)?;

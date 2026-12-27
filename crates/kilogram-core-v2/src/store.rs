@@ -252,6 +252,9 @@ pub(crate) struct Store {
     pub(crate) uncertain: bool,
     #[cfg(test)]
     pub(crate) fault: Option<Fault>,
+    // Per-store only. Never change record validation or the on-disk format.
+    #[cfg(test)]
+    pub(crate) test_outbox_limit: Option<usize>,
 }
 
 #[cfg(test)]
@@ -481,6 +484,8 @@ impl Store {
             uncertain: false,
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            test_outbox_limit: None,
         };
         // Take the journal lease before obtaining a read transaction. This
         // prevents an overlapping writer from installing a different root
@@ -1184,6 +1189,15 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn outbox_limit(&self) -> usize {
+        #[cfg(test)]
+        if let Some(size) = self.test_outbox_limit {
+            assert!((1..=crate::MAX_ITEMS).contains(&size));
+            return size;
+        }
+        crate::MAX_ITEMS
+    }
+
     pub fn rotate(&mut self, history: &mut History, sends: usize) -> Result<()> {
         if self.archive.is_none() {
             return Ok(());
@@ -1196,10 +1210,12 @@ impl Store {
         {
             self.finish(history)?;
         }
-        if history.sent.len() + sends > crate::MAX_ITEMS {
+        if history.sent.len() + sends > self.outbox_limit() {
             self.finish(history)?;
         }
-        if self.due() || history.late.len() >= 4096 || history.sent.len() + sends > crate::MAX_ITEMS
+        if self.due()
+            || history.late.len() >= 4096
+            || history.sent.len() + sends > self.outbox_limit()
         {
             // A large frame can cross both watermarks in one step. The hard
             // replay bound takes precedence over hiding preparation latency.

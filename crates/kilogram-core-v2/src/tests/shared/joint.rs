@@ -8,6 +8,7 @@ fn send(owner: &mut Owner, n: u8) -> Ready<'_> {
 }
 
 #[test]
+#[ignore = "integration"]
 fn shared_ready_atomic_unknown_and_independent_replay() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("account");
@@ -127,6 +128,7 @@ fn shared_ready_atomic_unknown_and_independent_replay() -> Result<()> {
 }
 
 #[test]
+#[ignore = "scale"]
 fn shared_ready_profile_sync_budgets() -> Result<()> {
     let dir = tempdir()?;
     let a = DeviceIdentity::generate()?;
@@ -195,6 +197,7 @@ fn shared_ready_profile_sync_budgets() -> Result<()> {
 
 #[cfg(feature = "redb-control")]
 #[test]
+#[ignore = "integration"]
 fn shared_append_crashes_and_slot_selection() -> Result<()> {
     use crate::store::append::Crash;
     let dir = tempdir()?;
@@ -270,6 +273,7 @@ fn shared_append_crashes_and_slot_selection() -> Result<()> {
 
 #[cfg(feature = "redb-control")]
 #[test]
+#[ignore = "scale"]
 fn shared_append_record_limit_damage_and_independent_packing() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("account");
@@ -329,6 +333,7 @@ fn shared_append_record_limit_damage_and_independent_packing() -> Result<()> {
 // It must either publish with the old overlay, or preserve both old streams.
 #[cfg(feature = "redb-control")]
 #[test]
+#[ignore = "integration"]
 fn shared_oversize_group_is_one_atomic_fold() -> Result<()> {
     use crate::store::append::Crash;
     let dir = tempdir()?;
@@ -390,6 +395,7 @@ fn shared_oversize_group_is_one_atomic_fold() -> Result<()> {
 // replacing its first 44 bytes. Neither member may skip the missing record.
 #[cfg(not(feature = "redb-control"))]
 #[test]
+#[ignore = "integration"]
 fn native_large_joint_extension_publishes_all_or_none() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("account");
