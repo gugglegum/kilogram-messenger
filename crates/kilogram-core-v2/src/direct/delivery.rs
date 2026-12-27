@@ -23,7 +23,7 @@ impl Peer {
             hello: true,
             flight: None,
             link: None,
-            last_path: None,
+            routes: routes::Routes::default(),
             retry: None,
             backoff: 0,
             skip: 0,
@@ -169,7 +169,7 @@ impl Peer {
 
     fn fail(&mut self, events: &mut Vec<Event>) -> Result<()> {
         self.link = None;
-        self.last_path = None;
+        events.extend(self.routes.sent(self.contact.scope, None));
         self.skip = 0;
         self.retry_buffer = None;
         // A receipt notification may be lost. The sender retains the
@@ -180,11 +180,6 @@ impl Peer {
             .map(Dialog::debt)
             .transpose()?
             .unwrap_or(0);
-        if self.backoff == 0 {
-            events.push(Event::Unavailable {
-                scope: encode(&self.contact.scope),
-            });
-        }
         if debt != 0 || (!self.active && self.backoff < 3) {
             self.retry = Some(Instant::now() + Duration::from_secs(1 << self.backoff.min(4)));
             self.backoff = self.backoff.saturating_add(1);
@@ -265,10 +260,11 @@ impl Peer {
 impl Node {
     pub(super) fn handle(
         &mut self,
-        endpoint: Id,
+        link: &Connection,
         p: Packet,
         events: &mut Vec<Event>,
     ) -> Result<Response> {
+        let endpoint = *link.remote_id().as_bytes();
         match p {
             Packet::Join(p) => self.proposal(endpoint, p, events),
             Packet::Chat {
@@ -282,7 +278,9 @@ impl Node {
                     "wrong peer connection"
                 );
                 peer.authenticate(&self.database, &self.signer, signature, events)?;
+                let hello = matches!(action, Action::Hello);
                 let reply = peer.incoming(&self.database, &self.signer, action, events)?;
+                events.extend(peer.routes.received(scope, link, hello));
                 Ok(Response::Chat {
                     signature: peer.signature.clone(),
                     reply,
@@ -329,14 +327,7 @@ impl Node {
                 .is_ok()
             && peer.finish(flight, reply, events).is_ok()
         {
-            let kind = transport::selected(&link);
-            if peer.last_path != Some(kind) {
-                peer.last_path = Some(kind);
-                events.push(Event::Path {
-                    scope: encode(&id),
-                    kind,
-                });
-            }
+            events.extend(peer.routes.sent(id, Some(&link.conn)));
             peer.link = Some(link);
         } else {
             peer.fail(events)?;
@@ -404,6 +395,9 @@ impl Node {
                 && let Some((flight, action)) = peer.action()?
             {
                 peer.flight = Some(flight);
+                if peer.active {
+                    events.extend(peer.routes.starting(scope));
+                }
                 let packet = Packet::Chat {
                     scope,
                     signature: peer.signature.clone(),

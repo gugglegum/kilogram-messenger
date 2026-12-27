@@ -17,6 +17,7 @@ use std::net::Ipv4Addr;
 mod pair;
 #[cfg(all(test, feature = "direct-tests"))]
 mod relay_tests;
+mod routes;
 mod transport;
 
 fn encode(bytes: &[u8]) -> String {
@@ -199,6 +200,9 @@ pub enum Event {
         start: u64,
         rows: Vec<serde_json::Value>,
     },
+    Connecting {
+        scope: String,
+    },
     Path {
         scope: String,
         kind: &'static str,
@@ -315,8 +319,8 @@ struct Peer {
     verified: Option<Vec<u8>>,
     hello: bool,
     flight: Option<Flight>,
-    link: Option<Connection>,
-    last_path: Option<&'static str>,
+    link: Option<transport::Link>,
+    routes: routes::Routes,
     retry: Option<Instant>,
     backoff: u32,
     // Speculative delivery progress belongs to this process only.
@@ -427,9 +431,10 @@ pub async fn run(
                 done=serving.join_next(), if !serving.is_empty()=>{
                     if let Some(done)=done{let _=done?;}
                 }
+                event=node.route_change()=>events.push(event),
                 Some(request)=incoming.recv()=>{
-                    let RequestIn{endpoint,packet,response}=request;
-                    let reply=match node.handle(endpoint,packet,&mut events) {
+                    let RequestIn{link,packet,response}=request;
+                    let reply=match node.handle(&link,packet,&mut events) {
                         Ok(reply)=>reply,
                         Err(err)=>{
                             if err.is::<CommitError>() || err.is::<rusqlite::Error>(){

@@ -454,9 +454,10 @@ impl Messenger {
 
     fn event(&mut self, mut msg: Value, w: &mut Window, cx: &mut Cx) {
         match msg["event"].as_str().unwrap_or_default(){
-            "disconnected"=>{self.live.port=None;}
+            "disconnected"=>{self.live.port=None; self.live.paths.clear();}
             "exit"=>{
                 self.live.port=None;
+                self.live.paths.clear();
                 if msg["success"]==true && self.live.flow==Flow::Closing {
                     w.remove_window();return;
                 }
@@ -491,13 +492,12 @@ impl Messenger {
                     self.closing(w,cx);
                 }
             }
-            "path"=>{
+            "path" | "connecting" | "unavailable"=>{
                 let scope=string(&msg["scope"]);
-                let kind=string(&msg["kind"]);
+                let kind=if msg["event"]=="path"{string(&msg["kind"])}else{string(&msg["event"])};
                 if self.live.paths.get(&scope)==Some(&kind){return}
                 self.live.paths.insert(scope,kind);
             }
-            "unavailable"=>{self.live.paths.remove(&string(&msg["scope"]));}
             "incoming"=>self.cards(),
             "delivered"=>{
                 if let Some(c)=self.chats.iter_mut().find(|c|msg["scope"]==c.scope){

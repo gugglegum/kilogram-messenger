@@ -159,8 +159,15 @@ async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Res
     .await?;
     a.next(|e| matches!(e,Event::Sent{event_id:id,delivered:true,..} if id==&event_id))
         .await?;
-    a.send(Command::Stop).await?;
+    if !b.relayed {
+        b.next(|e| matches!(e, Event::Path { .. })).await?;
+    }
+    // Shutting down the other endpoint must clear the route without
+    // publishing another message or probing the contact from Kilogram.
     b.send(Command::Stop).await?;
+    a.next(|e| matches!(e,Event::Unavailable{scope:s} if s==&scope))
+        .await?;
+    a.send(Command::Stop).await?;
     Ok(scope)
 }
 

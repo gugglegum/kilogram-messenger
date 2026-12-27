@@ -45,15 +45,55 @@ pub(super) enum Response {
 }
 
 pub(super) struct RequestIn {
-    pub endpoint: Id,
+    pub link: Connection,
     pub packet: Packet,
     pub response: oneshot::Sender<Response>,
+}
+
+/// Only a freshly established, relay-first connection has a grace period.
+/// Start the clock at connection establishment, not when a user types.
+pub(super) struct Link {
+    pub conn: Connection,
+    direct_until: Option<tokio::time::Instant>,
+}
+
+impl Link {
+    fn new(conn: Connection) -> Self {
+        let direct_until = (selected(&conn) == "relay")
+            .then(|| tokio::time::Instant::now() + Duration::from_secs(1));
+        Self { conn, direct_until }
+    }
+
+    async fn prefer_direct(&mut self) {
+        use futures_core::Stream;
+        let Some(until) = self.direct_until.take() else {
+            return;
+        };
+        if until <= tokio::time::Instant::now() {
+            return;
+        }
+        // Subscribe first so an upgrade during setup is never missed. On
+        // timeout we use the normal authenticated fallback; the caller checks
+        // the selected path again before opening a stream.
+        let mut events = self.conn.path_events();
+        let _ = tokio::time::timeout_at(until, async {
+            while selected(&self.conn) == "relay" {
+                if std::future::poll_fn(|cx| std::pin::Pin::new(&mut events).poll_next(cx))
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
 }
 
 pub(super) struct Outcome {
     pub scope: Option<Id>,
     pub serial: u64,
-    pub result: Result<(Connection, Response)>,
+    pub result: Result<(Link, Response)>,
 }
 
 pub(super) async fn bind(
@@ -158,7 +198,7 @@ pub(super) async fn join(
     route: Route,
     p: pair::Proposal,
     reverse: Option<oneshot::Receiver<Connection>>,
-) -> Result<(Connection, Response)> {
+) -> Result<(Link, Response)> {
     let Some(reverse) = reverse else {
         return exchange(ep, network, route, None, Packet::Join(p)).await;
     };
@@ -172,7 +212,7 @@ pub(super) async fn join(
             }
         })=>result?,
     };
-    exchange(ep, network, route, Some(conn), Packet::Join(p)).await
+    exchange(ep, network, route, Some(Link::new(conn)), Packet::Join(p)).await
 }
 
 pub(super) async fn connect_back(
@@ -218,7 +258,6 @@ pub(super) async fn accept(
 }
 
 async fn receive(conn: &Connection, network: Network, tx: &mpsc::Sender<RequestIn>) -> Result<()> {
-    let endpoint = *conn.remote_id().as_bytes();
     let (mut send, mut receive) = conn.accept_bi().await?;
     timeout(WAIT, async {
         let packet = decode::<Packet>(&receive.read_to_end(MAX_FRAME).await?)?;
@@ -243,7 +282,7 @@ async fn receive(conn: &Connection, network: Network, tx: &mpsc::Sender<RequestI
         }
         let (response, rx) = oneshot::channel();
         tx.send(RequestIn {
-            endpoint,
+            link: conn.clone(),
             packet,
             response,
         })
@@ -262,28 +301,38 @@ pub(super) async fn exchange(
     ep: Endpoint,
     network: Network,
     route: Route,
-    link: Option<Connection>,
+    link: Option<Link>,
     packet: Packet,
-) -> Result<(Connection, Response)> {
+) -> Result<(Link, Response)> {
     timeout(WAIT, async {
         let id = iroh::EndpointId::from_bytes(&route.endpoint)?;
-        let conn = match link {
-            Some(link) if link.close_reason().is_none() => link,
-            _ => connect(&ep, network, route).await?,
+        let mut link = match link {
+            Some(link) if link.conn.close_reason().is_none() => link,
+            _ => Link::new(connect(&ep, network, route).await?),
         };
+        if matches!(
+            packet,
+            Packet::Chat {
+                action: Action::Push(_),
+                ..
+            }
+        ) {
+            link.prefer_direct().await;
+        }
+        let conn = &link.conn;
         ensure!(
             conn.alpn() == ALPN && conn.remote_id() == id,
             "wrong connection"
         );
-        ensure!(matches_route(network, &conn, route), "unexpected path");
+        ensure!(matches_route(network, conn, route), "unexpected path");
         let bytes = postcard::to_allocvec(&packet)?;
         ensure!(bytes.len() <= MAX_FRAME, "oversize packet");
         let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(&bytes).await?;
         send.finish()?;
         let response = decode(&recv.read_to_end(MAX_FRAME).await?)?;
-        ensure!(matches_route(network, &conn, route), "unexpected path");
-        Ok((conn, response))
+        ensure!(matches_route(network, conn, route), "unexpected path");
+        Ok((link, response))
     })
     .await?
 }
@@ -327,7 +376,7 @@ mod tests {
                     let Packet::Join(p) = req.packet else {
                         anyhow::bail!("wrong packet")
                     };
-                    let (left, answer) = invite.receive(&a, req.endpoint, p)?;
+                    let (left, answer) = invite.receive(&a, *req.link.remote_id().as_bytes(), p)?;
                     ensure!(req.response.send(Response::Answer(answer)).is_ok());
                     Ok::<_, anyhow::Error>(left.code())
                 };
@@ -337,7 +386,7 @@ mod tests {
                     let (tx, rx) = oneshot::channel();
                     ensure!(tx.send(conn).is_ok());
                     let (link, reply) = join(eb.clone(), net, route, p, Some(rx)).await?;
-                    ensure!(selected(&link) == "direct");
+                    ensure!(selected(&link.conn) == "direct" && link.direct_until.is_none());
                     let Response::Answer(answer) = reply else {
                         anyhow::bail!("wrong answer")
                     };

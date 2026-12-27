@@ -1,0 +1,134 @@
+//! Connection reachability, not human presence or delivery confirmation.
+//! Subscribe only after mutual authentication. A weak observer cannot extend
+//! a QUIC connection's lifetime or schedule a reconnect.
+use super::*;
+use futures_core::Stream;
+use iroh::endpoint::{PathEventStream, WeakConnectionHandle};
+use std::task::{Context, Poll};
+
+struct Watch {
+    link: WeakConnectionHandle,
+    changes: PathEventStream,
+}
+
+impl Watch {
+    fn attach(slot: &mut Option<Self>, conn: &Connection) {
+        if slot
+            .as_ref()
+            .and_then(|w| w.link.upgrade())
+            .is_some_and(|c| c.stable_id() == conn.stable_id())
+        {
+            return;
+        }
+        // Subscribe before taking the snapshot. Replacement also drops any
+        // unconsumed events from the previous connection.
+        *slot = Some(Self {
+            link: conn.weak_handle(),
+            changes: conn.path_events(),
+        });
+    }
+
+    fn current(&self) -> Option<&'static str> {
+        let c = self.link.upgrade()?;
+        c.close_reason().is_none().then(|| transport::selected(&c))
+    }
+
+    fn drain(slot: &mut Option<Self>, cx: &mut Context<'_>) -> bool {
+        let Some(watch) = slot else { return false };
+        // Include Lagged. We always read the latest selection from Iroh.
+        for n in 0..16 {
+            match std::pin::Pin::new(&mut watch.changes).poll_next(cx) {
+                Poll::Pending => return n > 0,
+                Poll::Ready(None) => {
+                    *slot = None;
+                    return true;
+                }
+                Poll::Ready(Some(_)) => {}
+            }
+        }
+        cx.waker().wake_by_ref();
+        true
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Routes {
+    outgoing: Option<Watch>,
+    incoming: Option<Watch>,
+    shown: Option<&'static str>,
+}
+
+impl Routes {
+    fn change(&mut self, scope: Id, kind: &'static str) -> Option<Event> {
+        if self.shown == Some(kind) {
+            return None;
+        }
+        self.shown = Some(kind);
+        let scope = encode(&scope);
+        Some(match kind {
+            "connecting" => Event::Connecting { scope },
+            "unavailable" => Event::Unavailable { scope },
+            _ => Event::Path { scope, kind },
+        })
+    }
+
+    pub(super) fn starting(&mut self, scope: Id) -> Option<Event> {
+        if matches!(self.shown, None | Some("unavailable")) {
+            self.change(scope, "connecting")
+        } else {
+            None
+        }
+    }
+
+    fn refresh(&mut self, scope: Id) -> Option<Event> {
+        // Prefer the connection used for sends. The accepted connection can
+        // stay alive independently, even when our last dial failed.
+        let kind = self
+            .outgoing
+            .as_ref()
+            .and_then(Watch::current)
+            .or_else(|| self.incoming.as_ref().and_then(Watch::current))
+            .unwrap_or("unavailable");
+        self.change(scope, kind)
+    }
+
+    pub(super) fn received(&mut self, scope: Id, conn: &Connection, hello: bool) -> Option<Event> {
+        if hello {
+            self.outgoing = None;
+        }
+        Watch::attach(&mut self.incoming, conn);
+        self.refresh(scope)
+    }
+
+    pub(super) fn sent(&mut self, scope: Id, conn: Option<&Connection>) -> Option<Event> {
+        if let Some(conn) = conn {
+            Watch::attach(&mut self.outgoing, conn);
+        } else {
+            self.outgoing = None;
+        }
+        self.refresh(scope)
+    }
+
+    fn poll(&mut self, scope: Id, cx: &mut Context<'_>) -> Option<Event> {
+        let changed = Watch::drain(&mut self.outgoing, cx);
+        if Watch::drain(&mut self.incoming, cx) || changed {
+            self.refresh(scope)
+        } else {
+            None
+        }
+    }
+}
+
+impl Node {
+    pub(super) async fn route_change(&mut self) -> Event {
+        std::future::poll_fn(|cx| {
+            for (&scope, peer) in &mut self.peers {
+                if let Some(event) = peer.routes.poll(scope, cx) {
+                    return Poll::Ready(event);
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}

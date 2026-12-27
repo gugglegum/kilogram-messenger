@@ -291,6 +291,37 @@ impl Messenger {
                     cx,
                 ));
         }
+        let (label, hint, connected) = match self.live.paths.get(&c.scope).map(String::as_str) {
+            Some("direct") => (
+                "Напрямую",
+                "Устройства связаны напрямую. Сообщения защищены сквозным шифрованием.",
+                true,
+            ),
+            Some("relay") => (
+                "Через ретранслятор",
+                "Ретранслятор передаёт зашифрованные данные. При доступности прямого пути Kilogram переключится автоматически.",
+                true,
+            ),
+            Some("connecting") => (
+                "Подключение…",
+                "Устанавливаем связь с устройством собеседника.",
+                false,
+            ),
+            Some("unavailable") => (
+                "Нет соединения",
+                "Сейчас нет связи с устройством. Отправленные сообщения останутся в очереди до подтверждения доставки.",
+                false,
+            ),
+            Some(_) => ("Выбор маршрута…", "Проверяем доступные пути связи.", false),
+            None => ("", "Сообщения защищены сквозным шифрованием.", false),
+        };
+        let status = if label.is_empty() {
+            "Сквозное шифрование".to_string()
+        } else if small {
+            label.to_string()
+        } else {
+            format!("{label} · сквозное шифрование")
+        };
         bar.when(small, |s| {
             s.child(tool(
                 "back",
@@ -305,6 +336,7 @@ impl Messenger {
         .child(
             column()
                 .flex_1()
+                .min_w_0()
                 .pl(px(4.))
                 .child(
                     div()
@@ -315,14 +347,12 @@ impl Messenger {
                 )
                 .child(
                     div()
+                        .id("connection-route")
                         .truncate()
                         .text_size(px(13.5))
-                        .text_color(p.muted)
-                        .child(match self.live.paths.get(&c.scope).map(String::as_str) {
-                            Some("direct") => "Сквозное шифрование · напрямую",
-                            Some("relay") => "Сквозное шифрование · через ретранслятор",
-                            _ => "Сквозное шифрование",
-                        }),
+                        .text_color(if connected { p.accent } else { p.muted })
+                        .tooltip(move |w, cx| Tooltip::new(hint).build(w, cx))
+                        .child(status),
                 ),
         )
         .child(tool(
