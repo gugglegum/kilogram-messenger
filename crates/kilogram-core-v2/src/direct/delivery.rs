@@ -206,7 +206,7 @@ impl Peer {
             } else {
                 None
             };
-            return Ok(Some((Flight::Saved(first), Action::Saved(proof))));
+            return Ok(Some((Flight::Saved(first, last), Action::Saved(proof))));
         }
         if owner.debt()? == 0 {
             self.retry_buffer = None;
@@ -280,7 +280,9 @@ impl Node {
                 peer.authenticate(&self.database, &self.signer, signature, events)?;
                 let hello = matches!(action, Action::Hello);
                 let reply = peer.incoming(&self.database, &self.signer, action, events)?;
-                events.extend(peer.routes.received(scope, link, hello));
+                if self.online {
+                    events.extend(peer.routes.received(scope, link, hello));
+                }
                 Ok(Response::Chat {
                     signature: peer.signature.clone(),
                     reply,
@@ -308,6 +310,10 @@ impl Node {
             }
             return Ok(());
         };
+        // This includes results already queued when the interface changed.
+        if outcome.serial != *self.network_epoch.borrow() {
+            return Ok(());
+        }
         // A locally withdrawn provisional scope must never be recreated by a late proof.
         let Some(peer) = self.peers.get_mut(&id) else {
             return Ok(());
@@ -331,6 +337,52 @@ impl Node {
             peer.link = Some(link);
         } else {
             peer.fail(events)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn network_changed(&mut self, online: bool, events: &mut Vec<Event>) -> Result<()> {
+        self.online = online;
+        let next = self
+            .network_epoch
+            .borrow()
+            .checked_add(1)
+            .context("network epoch exhausted")?;
+        self.network_epoch.send_replace(next);
+        for (&scope, peer) in &mut self.peers {
+            peer.link = None;
+            if peer.active {
+                events.extend(peer.routes.invalidate(scope));
+            }
+            peer.backoff = 0;
+            peer.retry = None;
+            peer.skip = 0;
+            peer.retry_buffer = None;
+            // Push is still in the durable outbox. Hello and Saved were
+            // removed by action(), so put them back before rescheduling.
+            match peer.flight.take() {
+                Some(Flight::Saved(first, last)) => {
+                    peer.saved = Some((first, peer.saved.map_or(last, |(_, end)| end)));
+                }
+                Some(Flight::Hello) => peer.hello = true,
+                _ => {}
+            }
+            // Restore an idle open chat without probing every contact.
+            // A pending message or receipt already authenticates its link.
+            if online
+                && peer.active
+                && self.selected.is_some_and(|(id, _)| id == scope)
+                && peer.saved.is_none()
+                && peer
+                    .owner
+                    .as_ref()
+                    .map(Dialog::debt)
+                    .transpose()?
+                    .unwrap_or(0)
+                    == 0
+            {
+                peer.hello = true;
+            }
         }
         Ok(())
     }
@@ -371,9 +423,10 @@ impl Node {
                     wake(deadline);
                 }
             }
-            if !self
-                .network
-                .allows(peer.contact.remote.ip, peer.contact.remote.port)
+            if !self.online
+                || !self
+                    .network
+                    .allows(peer.contact.remote.ip, peer.contact.remote.port)
             {
                 continue;
             }
@@ -407,11 +460,18 @@ impl Node {
                 let ep = ep.clone();
                 let link = peer.link.take();
                 let network = self.network;
+                let mut epoch = self.network_epoch.subscribe();
+                let serial = *epoch.borrow();
                 jobs.spawn(async move {
+                    let result = tokio::select! {
+                        biased;
+                        _ = epoch.changed() => Err(anyhow::anyhow!("network changed")),
+                        result = transport::exchange(ep, network, route, link, packet) => result,
+                    };
                     Outcome {
                         scope: Some(scope),
-                        serial: 0,
-                        result: transport::exchange(ep, network, route, link, packet).await,
+                        serial,
+                        result,
                     }
                 });
             }
@@ -443,6 +503,7 @@ impl Node {
                 continue;
             }
             if !finish
+                || !self.online
                 || !self
                     .network
                     .allows(peer.contact.remote.ip, peer.contact.remote.port)
@@ -455,7 +516,7 @@ impl Node {
                 continue;
             };
             let first = match peer.flight {
-                Some(Flight::Saved(start)) => start,
+                Some(Flight::Saved(start, _)) => start,
                 _ => peer
                     .saved
                     .map(|range| range.0)

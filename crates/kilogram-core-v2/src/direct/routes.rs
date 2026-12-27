@@ -72,6 +72,12 @@ impl Routes {
         })
     }
 
+    pub(super) fn invalidate(&mut self, scope: Id) -> Option<Event> {
+        self.outgoing = None;
+        self.incoming = None;
+        self.change(scope, "unavailable")
+    }
+
     pub(super) fn starting(&mut self, scope: Id) -> Option<Event> {
         if matches!(self.shown, None | Some("unavailable")) {
             self.change(scope, "connecting")

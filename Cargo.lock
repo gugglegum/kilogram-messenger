@@ -3730,6 +3730,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "vodozemac",
+ "windows 0.62.2",
  "zeroize",
 ]
 

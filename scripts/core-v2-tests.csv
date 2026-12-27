@@ -68,4 +68,6 @@ Integration,Direct,direct::pair::tests::direct_handshake_binds_ticket_endpoint_a
 Fast,Direct,direct::connect::tests::direct_network_boundaries_and_offline,network policy without sockets
 Integration,Direct,direct::pair::tests::direct_callback_requires_exact_respondent,stale response and valid signed substitute
 Integration,Direct,direct::transport::tests::direct_return_connection_carries_original_proposal,one callback between two loopback endpoints
-Integration,Direct,direct::relay_tests::direct_relay_only_pair_post_reopen_reverse,isolated loopback relay with direct UDP disabled and two fresh SQLCipher profiles
+Integration,Direct,direct::relay_tests::direct_relay_only_pair_post_reopen_reverse,isolated loopback relay with simulated outage and durable replay in both directions
+Integration,Direct,direct::relay_tests::direct_network_epoch_cancels_wait_and_restores_receipts,obsolete retry and receipt on one local endpoint
+Integration,Direct,direct::connectivity::direct_windows_network_subscription,Windows network notification subscription and local snapshot without dialing

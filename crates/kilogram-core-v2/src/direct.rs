@@ -9,6 +9,8 @@ use storage::CardReader;
 use tokio::{sync::mpsc, task::JoinSet};
 use transport::{Action, Outcome, Packet, Reply, RequestIn, Response};
 
+mod connectivity;
+use connectivity::Monitor;
 mod control;
 mod delivery;
 mod desktop;
@@ -299,6 +301,8 @@ enum Pairing {
 
 struct Node {
     network: Network,
+    online: bool,
+    network_epoch: tokio::sync::watch::Sender<u64>,
     database: WindowsProfile,
     local: Route,
     signer: DeviceIdentity,
@@ -335,7 +339,7 @@ enum Flight {
     Superseded,
     Hello,
     Push(u64),
-    Saved(u64),
+    Saved(u64, u64),
 }
 
 impl Node {
@@ -354,10 +358,30 @@ pub async fn run(
     path: &Path,
     create: bool,
     network: Network,
+    commands: mpsc::Receiver<Command>,
+    emit: impl FnMut(Event) -> Result<()>,
+) -> Result<()> {
+    run_watched(
+        path,
+        create,
+        network,
+        commands,
+        emit,
+        Monitor::start(network).await,
+    )
+    .await
+}
+
+async fn run_watched(
+    path: &Path,
+    create: bool,
+    network: Network,
     mut commands: mpsc::Receiver<Command>,
     mut emit: impl FnMut(Event) -> Result<()>,
+    mut monitor: Option<Monitor>,
 ) -> Result<()> {
     let (mut node, endpoint) = device::open(path, create, network).await?;
+    node.online = monitor.as_ref().is_none_or(|m| m.initial);
     let mut serving = JoinSet::new();
     let mut callbacks = JoinSet::new();
     let mut outbound = JoinSet::new();
@@ -431,6 +455,7 @@ pub async fn run(
                 done=serving.join_next(), if !serving.is_empty()=>{
                     if let Some(done)=done{let _=done?;}
                 }
+                online=Monitor::next(&mut monitor)=>node.network_changed(online,&mut events)?,
                 event=node.route_change()=>events.push(event),
                 Some(request)=incoming.recv()=>{
                     let RequestIn{link,packet,response}=request;

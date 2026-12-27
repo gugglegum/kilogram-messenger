@@ -111,6 +111,8 @@ pub(super) async fn open(path: &Path, create: bool, network: Network) -> Result<
             selected: None,
             exposed: None,
             serial: 0,
+            online: true,
+            network_epoch: tokio::sync::watch::Sender::new(0),
             cards: None,
         },
         ep,

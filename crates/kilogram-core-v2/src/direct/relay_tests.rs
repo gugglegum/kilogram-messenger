@@ -7,6 +7,7 @@ struct Client {
     tx: mpsc::Sender<Command>,
     rx: mpsc::Receiver<Event>,
     relayed: bool,
+    network: mpsc::Sender<bool>,
 }
 
 impl Client {
@@ -53,16 +54,25 @@ fn client(
     assert!(network.relay_port.is_some());
     let (tx, cmds) = mpsc::channel(10);
     let (out, rx) = mpsc::channel(32);
+    let (changes, monitor) = Monitor::simulated();
     (
         Client {
             tx,
             rx,
             relayed: false,
+            network: changes,
         },
-        run(dir, create, network, cmds, move |evt| {
-            out.try_send(evt)
-                .map_err(|_| anyhow::anyhow!("event overflow"))
-        }),
+        run_watched(
+            dir,
+            create,
+            network,
+            cmds,
+            move |evt| {
+                out.try_send(evt)
+                    .map_err(|_| anyhow::anyhow!("event overflow"))
+            },
+            Some(monitor),
+        ),
     )
 }
 
@@ -162,6 +172,55 @@ async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Res
     if !b.relayed {
         b.next(|e| matches!(e, Event::Path { .. })).await?;
     }
+    // With both connections still healthy, a local interface loss must
+    // immediately clear the badge and prevent dials, but allow durable Send.
+    a.network.send(false).await?;
+    a.next(|e| matches!(e, Event::Unavailable{scope:s} if s == &scope))
+        .await?;
+    let request = encode(&[8; 16]);
+    a.send(Command::Send {
+        scope: scope.clone(),
+        view,
+        request: request.clone(),
+        text: "offline".into(),
+    })
+    .await?;
+    let Event::Sent {
+        event_id,
+        number: 2,
+        delivered: false,
+        ..
+    } = a.rx.recv().await.context("missing offline send")?
+    else {
+        anyhow::bail!("unexpected activity while offline");
+    };
+    a.send(Command::Status {
+        scope: scope.clone(),
+        request: request.clone(),
+    })
+    .await?;
+    ensure!(
+        matches!(a.rx.recv().await, Some(Event::Sent{event_id:id, delivered:false,..}) if id==event_id)
+    );
+    a.network.send(true).await?;
+    a.next(|e| matches!(e,Event::Connecting{scope:s} if s==&scope))
+        .await?;
+    b.next(|e| matches!(e,Event::Incoming{item,scope:s} if s==&scope && item.request==request && item.number==2 && item.event_id==event_id && item.text=="offline")).await?;
+    a.next(|e| matches!(e, Event::Path{scope:s,kind:"relay"} if s==&scope))
+        .await?;
+    b.send(Command::Flush {
+        scope: scope.clone(),
+    })
+    .await?;
+    a.next(|e| matches!(e,Event::Delivered{last:2,scope:s,..} if s==&scope))
+        .await?;
+    a.send(Command::Status {
+        scope: scope.clone(),
+        request,
+    })
+    .await?;
+    a.next(|e| matches!(e,Event::Sent{event_id:id,delivered:true,..} if id==&event_id))
+        .await?;
     // Shutting down the other endpoint must clear the route without
     // publishing another message or probing the contact from Kilogram.
     b.send(Command::Stop).await?;
@@ -205,5 +264,58 @@ fn direct_relay_only_pair_post_reopen_reverse() -> Result<()> {
             .await;
             relay.shutdown().await?;
             result.context("isolated relay timed out")?
+        })
+}
+
+#[test]
+#[ignore = "integration"]
+fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let area = tempfile::tempdir()?;
+            let (mut node, ep) =
+                device::open(&area.path().join("a"), true, Network::local()).await?;
+            let scope = [4; 32];
+            let contact = Contact {
+                scope,
+                remote: Route {
+                    ip: Ipv4Addr::LOCALHOST,
+                    port: node.local.port,
+                    device: DeviceIdentity::generate()?.device_id(),
+                    endpoint: node.local.endpoint,
+                },
+                transcript: [5; 32],
+            };
+            let mut peer = Peer::new(contact, true, &node.signer)?;
+            peer.backoff = 5;
+            peer.retry = Some(Instant::now() + Duration::from_secs(16));
+            node.peers.insert(scope, peer);
+            let mut jobs = JoinSet::new();
+            let mut events = Vec::new();
+            ensure!(node.schedule(&ep, &mut jobs, &mut events)?.is_some() && jobs.is_empty());
+            node.network_changed(true, &mut events)?;
+            node.schedule(&ep, &mut jobs, &mut events)?;
+            ensure!(jobs.len() == 1 && node.peers[&scope].backoff == 0);
+            // Change again before the obsolete job can poll its socket.
+            node.network_changed(false, &mut events)?;
+            node.schedule(&ep, &mut jobs, &mut events)?;
+            ensure!(jobs.len() == 1 && node.peers[&scope].hello);
+            let stale = jobs.join_next().await.context("no cancelled job")??;
+            ensure!(stale.result.is_err());
+            node.network_changed(true, &mut events)?;
+            let peer = node.peers.get_mut(&scope).context("no peer")?;
+            peer.flight = Some(Flight::Saved(1, 3));
+            peer.saved = Some((4, 6));
+            events.clear();
+            node.complete(stale, &mut events)?;
+            ensure!(
+                events.is_empty() && matches!(node.peers[&scope].flight, Some(Flight::Saved(1, 3)))
+            );
+            node.network_changed(true, &mut events)?;
+            ensure!(node.peers[&scope].saved == Some((1, 6)));
+            ep.close().await;
+            Ok(())
         })
 }
