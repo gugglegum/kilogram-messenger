@@ -80,7 +80,7 @@ fn client(
     )
 }
 
-async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Result<String> {
+async fn opened_pair(a: &mut Client, b: &mut Client, known: Option<String>) -> Result<String> {
     for c in [&mut *a, &mut *b] {
         c.next(|e| {
             matches!(
@@ -93,7 +93,7 @@ async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Res
         })
         .await?;
     }
-    let long_loss = known.is_none();
+
     let scope = if let Some(scope) = known {
         scope
     } else {
@@ -126,6 +126,12 @@ async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Res
             .await?;
         scope
     };
+    Ok(scope)
+}
+
+async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Result<String> {
+    let long_loss = known.is_none();
+    let scope = opened_pair(a, b, known).await?;
     a.send(Command::Select {
         scope: scope.clone(),
     })
@@ -222,7 +228,9 @@ async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Res
         );
         (&mut a.retiring).await?;
     }
-    a.network.send(Change::Up).await?;
+    a.network
+        .send(if long_loss { Change::Up } else { Change::Moved })
+        .await?;
     // NCSI and gateway info can arrive while a real encrypted push is pending.
     a.network.send(Change::Profile).await?;
     a.network.send(Change::Gateway).await?;
@@ -382,7 +390,15 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
                 matches!(peer.flight, Some(Flight::Probe)) && peer.probe && peer.cancel.is_some()
             );
             peer.prioritize_work();
-            ensure!(matches!(peer.flight, Some(Flight::Superseded)));
+            ensure!(
+                matches!(peer.flight, Some(Flight::Probe))
+                    && !peer.probe
+                    && peer.expedite.is_none()
+                    && peer.cancel.is_some()
+            );
+            // The priority signal alone does not abort this connection.
+            // A real network loss must still cancel the priming job.
+            node.network_changed(false, &mut events)?;
             let cancelled = jobs.join_next().await.context("no cancelled probe")??;
             ensure!(cancelled.result.is_err());
             events.clear();
@@ -395,10 +411,12 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
                     && peer.backoff == 0
                     && peer.retry.is_none()
             );
-            // The profile is still online. A real gateway replacement
-            // invalidates old work but must not flash Offline mid-probe.
             node.network_changed(true, &mut events)?;
             node.schedule(ep.endpoint(), &mut jobs, &mut events)?;
+            ensure!(jobs.len() == 1);
+            events.clear();
+            // The profile is still online. A real gateway replacement
+            // invalidates old work but must not flash Offline mid-probe.
             ensure!(events.is_empty() && jobs.len() == 1);
             let epoch = node.network_epoch;
             node.network_changed(true, &mut events)?;
@@ -412,5 +430,288 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
             jobs.shutdown().await;
             ep.close().await?;
             Ok(())
+        })
+}
+
+// Use two real SQLCipher owners. Control only the remote delivery of the
+// handshake and response so each stalled phase has an unambiguous cause.
+async fn interrupted(network: Network) -> Result<()> {
+    let area = tempfile::tempdir()?;
+    let (left, right) = (area.path().join("a"), area.path().join("b"));
+    let scope = {
+        let (mut a, owner_a) = client(&left, network, true);
+        let (mut b, owner_b) = client(&right, network, true);
+        let enroll = async {
+            let scope = opened_pair(&mut a, &mut b, None).await?;
+            a.send(Command::Stop).await?;
+            b.send(Command::Stop).await?;
+            Ok::<_, anyhow::Error>(scope)
+        };
+        tokio::try_join!(owner_a, owner_b, enroll)?.2
+    };
+    let id = parse(&scope)?;
+    let (mut a, sa) = device::open(&left, false, network, true).await?;
+    let (mut b, sb) = device::open(&right, false, network, true).await?;
+    let ea = sa.endpoint().context("missing sender")?;
+    let eb = sb.endpoint().context("missing receiver")?;
+    tokio::join!(ea.online(), eb.online());
+    let mut jobs = JoinSet::new();
+    let mut out = vec![];
+    let mut incoming = vec![];
+    let Event::Selected { view, .. } = a.control(
+        Command::Select {
+            scope: scope.clone(),
+        },
+        false,
+        Some(ea),
+        &mut jobs,
+        &mut out,
+    )?
+    else {
+        anyhow::bail!("selection")
+    };
+    a.schedule(Some(ea), &mut jobs, &mut out)?;
+    let warm = eb.accept().await.context("hello")?.await?;
+    let (_held, mut read) = warm.accept_bi().await?;
+    let hello = decode(&read.read_to_end(MAX_BYTES + 4096).await?)?;
+    ensure!(matches!(
+        hello,
+        Packet::Chat {
+            action: Action::Hello,
+            ..
+        }
+    ));
+    ensure!(matches!(
+        b.handle(&warm, hello, &mut incoming)?,
+        Response::Chat {
+            reply: Reply::Ready,
+            ..
+        }
+    ));
+    phase("test_hello_withheld");
+
+    for number in 1..=4u64 {
+        let request = encode(&[number as u8; 16]);
+        if number > 1 {
+            a.network_changed(false, &mut out)?;
+            a.network_changed(true, &mut out)?;
+        }
+        let mut stalled = None;
+        if number == 4 {
+            a.schedule(Some(ea), &mut jobs, &mut out)?;
+            ensure!(matches!(a.peers[&id].flight, Some(Flight::Probe)));
+            stalled = Some(eb.accept().await.context("probe handshake")?);
+            phase("test_probe_held_before_send");
+        }
+        let cmd = Command::Send {
+            scope: scope.clone(),
+            view,
+            request: request.clone(),
+            text: format!("test-{number}"),
+        };
+        let Event::Sent {
+            event_id,
+            number: n,
+            delivered: false,
+            ..
+        } = a.control(cmd, false, Some(ea), &mut jobs, &mut out)?
+        else {
+            anyhow::bail!("no durable send")
+        };
+        ensure!(n == number);
+        let mut rescued = None;
+        if number == 4 {
+            let c = eb
+                .accept()
+                .await
+                .context("waiting for urgent handshake")?
+                .await?;
+            let (send, mut recv) = c.accept_bi().await?;
+            let hello = decode(&recv.read_to_end(MAX_BYTES + 4096).await?)?;
+            ensure!(matches!(
+                hello,
+                Packet::Chat {
+                    action: Action::Hello,
+                    ..
+                }
+            ));
+            b.handle(&c, hello, &mut incoming)?;
+            rescued = Some((c, send));
+        }
+        if number == 1 || number == 4 {
+            let outcome = jobs.join_next().await.context("hello stuck")??;
+            ensure!(matches!(
+                outcome.result,
+                Ok(transport::Completion::Primed(..))
+            ));
+            a.complete(outcome, &mut out)?;
+            if number == 1 {
+                ensure!(a.peers[&id].verified.is_none());
+                ensure!(
+                    !out.iter()
+                        .any(|e| matches!(e, Event::Delivered { .. } | Event::Path { .. }))
+                );
+            }
+        }
+        a.schedule(Some(ea), &mut jobs, &mut out)?;
+        ensure!(jobs.len() == 1);
+        let mut unanswered = None;
+        if number == 2 {
+            let c = eb.accept().await.context("first dial")?.await?;
+            let (send, mut recv) = c.accept_bi().await?;
+            let raw = recv.read_to_end(MAX_BYTES + 4096).await?;
+            ensure!(matches!(
+                b.handle(&c, decode(&raw)?, &mut incoming)?,
+                Response::Chat {
+                    reply: Reply::Buffered,
+                    ..
+                }
+            ));
+            b.control(
+                Command::Flush {
+                    scope: scope.clone(),
+                },
+                false,
+                Some(eb),
+                &mut JoinSet::new(),
+                &mut incoming,
+            )?;
+            unanswered = Some((c, send, raw));
+            phase("test_reply_withheld");
+        } else if number == 3 {
+            stalled = Some(eb.accept().await.context("first handshake")?);
+            phase("test_handshake_withheld");
+        }
+        let c = if number == 1 {
+            warm.clone()
+        } else if let Some((c, _)) = rescued.as_ref() {
+            c.clone()
+        } else {
+            eb.accept().await.context("missing standby")?.await?
+        };
+        let (mut send, mut recv) = c.accept_bi().await?;
+        let raw = recv.read_to_end(MAX_BYTES + 4096).await?;
+        if let Some((old, _, original)) = unanswered.as_ref() {
+            ensure!(old.stable_id() != c.stable_id() && *original == raw);
+            phase("test_exact_replay");
+        }
+        let answer = b.handle(&c, decode(&raw)?, &mut incoming)?;
+        let matches = incoming
+            .iter()
+            .filter(|e| matches!(e,Event::Incoming{item,..} if item.number==number))
+            .collect::<Vec<_>>();
+        ensure!(
+            matches.len() == 1
+                && matches!(matches[0],Event::Incoming{item,..} if item.request==request && item.event_id==event_id)
+        );
+        ensure!(a.selected(&scope, view)?.debt()? == 1);
+        if number == 2 {
+            ensure!(matches!(
+                answer,
+                Response::Chat {
+                    reply: Reply::Stored(_),
+                    ..
+                }
+            ));
+        } else {
+            ensure!(matches!(
+                answer,
+                Response::Chat {
+                    reply: Reply::Buffered,
+                    ..
+                }
+            ));
+        }
+        send.write_all(&postcard::to_allocvec(&answer)?).await?;
+        send.finish()?;
+        let result = jobs.join_next().await.context("missing exchange")??;
+        ensure!(matches!(result.result, Ok(transport::Completion::Reply(_))));
+        a.complete(result, &mut out)?;
+        if number != 2 {
+            ensure!(a.selected(&scope, view)?.debt()? == 1);
+            b.control(
+                Command::Flush {
+                    scope: scope.clone(),
+                },
+                false,
+                Some(eb),
+                &mut JoinSet::new(),
+                &mut incoming,
+            )?;
+            let peer = b.peers.get(&id).context("missing contact")?;
+            let receipt = peer
+                .owner
+                .as_ref()
+                .context("missing history")?
+                .range_receipt(number, number)?;
+            let link = a.peers[&id].link.as_ref().context("missing link")?.clone();
+            a.handle(
+                &link,
+                Packet::Chat {
+                    scope: id,
+                    signature: peer.signature.clone(),
+                    action: Action::Saved(receipt),
+                },
+                &mut out,
+            )?;
+        }
+        ensure!(a.selected(&scope, view)?.debt()? == 0);
+        ensure!(
+            out.iter()
+                .filter(|e| matches!(e,Event::Delivered{last,..} if *last==number))
+                .count()
+                == 1
+        );
+        drop(stalled);
+        drop(unanswered);
+    }
+    ensure!(
+        incoming
+            .iter()
+            .filter(|e| matches!(e, Event::Incoming { .. }))
+            .count()
+            == 4
+    );
+    ensure!(jobs.is_empty());
+    a.shutdown(None, false).await?;
+    b.shutdown(None, false).await?;
+    drop((a, b));
+    tokio::try_join!(sa.close(), sb.close())?;
+    for (dir, mine) in [(&left, true), (&right, false)] {
+        let (mut node, sockets) = device::open(dir, false, network, false).await?;
+        let peer = node
+            .peers
+            .get_mut(&id)
+            .context("missing contact on reopen")?;
+        let owner = peer.open(&node.database, &node.signer)?;
+        ensure!(owner.debt()? == 0);
+        for n in 1..=4u64 {
+            let row = owner.row(mine, n)?.0;
+            ensure!(row.request == [n as u8; 16] && row.text == format!("test-{n}"));
+        }
+        node.shutdown(None, false).await?;
+        sockets.close().await?;
+    }
+    phase("test_reopened");
+    Ok(())
+}
+
+#[test]
+#[ignore = "integration"]
+fn direct_stalled_greeting_reply_and_dial() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut config = ServerConfig::default();
+            config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+            let relay = Server::spawn(config).await?;
+            let addr = relay.http_addr().context("listener")?;
+            ensure!(addr.ip().is_loopback());
+            let mut network = Network::internet();
+            network.relay_port = Some(addr.port());
+            let result = timeout(Duration::from_secs(22), interrupted(network)).await;
+            relay.shutdown().await?;
+            result.context("stalled exchanges timed out")?
         })
 }

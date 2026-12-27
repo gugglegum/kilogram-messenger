@@ -50,10 +50,15 @@ pub(super) struct RequestIn {
     pub response: oneshot::Sender<Response>,
 }
 
+pub(super) enum Completion {
+    Reply((Connection, Response)),
+    Primed(Connection, iroh::endpoint::RecvStream),
+}
+
 pub(super) struct Outcome {
     pub scope: Option<Id>,
     pub serial: u64,
-    pub result: Result<(Connection, Response)>,
+    pub result: Result<Completion>,
 }
 
 pub(super) async fn bind(
@@ -133,8 +138,8 @@ pub(super) fn matches_route(network: Network, conn: &Connection, r: Route) -> bo
 }
 
 // A QUIC dial started while disconnected may still be sleeping on a lost
-// handshake. Only a *new* relay-ready edge during a handover can start one
-// more handshake. Neither future opens a stream or sees the application packet.
+// handshake. A fresh relay-ready edge or urgent work queued behind a
+// stalled greeting can start ONE more handshake. Neither sees a packet.
 async fn on_ready<T, E, F: Future<Output = std::result::Result<T, E>>>(
     dial: impl Fn() -> F,
     ready: impl Future<Output = Duration>,
@@ -165,6 +170,7 @@ async fn connect(
     network: Network,
     route: Route,
     handover: bool,
+    priority: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<Connection> {
     ensure!(network.allows(route.ip, route.port), "route unavailable");
     let id = iroh::EndpointId::from_bytes(&route.endpoint)?;
@@ -176,12 +182,34 @@ async fn connect(
         EndpointAddr::new(id).with_ip_addr(SocketAddr::from((route.ip, route.port)))
     };
     phase("dial");
-    let conn = if handover && network.uses_relay() {
+    let conn = if (handover || priority.is_some()) && network.uses_relay() {
         let start = Instant::now();
+        let relay_edge = async {
+            if handover {
+                ep.online().await;
+                phase("relay_ready");
+                let elapsed = start.elapsed();
+                if elapsed >= Duration::from_secs(1) {
+                    return elapsed;
+                }
+            }
+            std::future::pending().await
+        };
+        let urgent = async {
+            if let Some(mut priority) = priority
+                && priority.wait_for(|v| *v).await.is_ok()
+            {
+                tokio::time::sleep_until((start + STALL).into()).await;
+                phase("urgent_handshake");
+                return start.elapsed();
+            }
+            std::future::pending().await
+        };
         on_ready(|| ep.connect(addr.clone(), ALPN), async {
-            ep.online().await;
-            phase("relay_ready");
-            start.elapsed()
+            tokio::select! {
+                elapsed = relay_edge => elapsed,
+                elapsed = urgent => elapsed,
+            }
         })
         .await?
     } else {
@@ -212,7 +240,7 @@ pub(super) async fn join(
         result=reverse=>result.context("invitation cancelled")?,
         result=timeout(Duration::from_secs(180),async {
             loop {
-                if let Ok(Ok(conn))=timeout(WAIT,connect(&ep,network,route,false)).await{return conn;}
+                if let Ok(Ok(conn))=timeout(WAIT,connect(&ep,network,route,false,None)).await{return conn;}
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         })=>result?,
@@ -227,7 +255,7 @@ pub(super) async fn connect_back(
     tx: mpsc::Sender<RequestIn>,
 ) -> Result<()> {
     timeout(Duration::from_secs(24), async {
-        let c = connect(&ep, network, route, false).await?;
+        let c = connect(&ep, network, route, false, None).await?;
         receive(&c, network, &tx).await
     })
     .await?
@@ -252,18 +280,30 @@ pub(super) async fn accept(
         incoming.refuse();
         anyhow::bail!("unexpected source address");
     }
-    let conn = timeout(WAIT, async { incoming.await }).await??;
+    phase("incoming_handshake");
+    let conn = timeout(WAIT, async { incoming.await })
+        .await
+        .inspect_err(|_| phase("incoming_handshake_deadline"))?
+        .inspect_err(|_| phase("incoming_handshake_error"))?;
+    phase("incoming_connected");
     ensure!(conn.alpn() == ALPN);
     if network.nearby_active() {
         let _ = links.try_send(conn.clone());
     }
     loop {
-        receive(&conn, network, &tx).await?;
+        receive(&conn, network, &tx).await.inspect_err(|_| {
+            phase(if conn.close_reason().is_some() {
+                "incoming_closed"
+            } else {
+                "incoming_failed"
+            });
+        })?;
     }
 }
 
 async fn receive(conn: &Connection, network: Network, tx: &mpsc::Sender<RequestIn>) -> Result<()> {
     let (mut send, mut receive) = conn.accept_bi().await?;
+    phase("incoming_stream");
     timeout(WAIT, async {
         let packet = decode::<Packet>(&receive.read_to_end(MAX_FRAME).await?)?;
         ensure!(
@@ -285,6 +325,28 @@ async fn receive(conn: &Connection, network: Network, tx: &mpsc::Sender<RequestI
                 "wrong claimed route"
             );
         }
+        let greeting = matches!(
+            packet,
+            Packet::Chat {
+                action: Action::Hello,
+                ..
+            }
+        );
+        phase(match &packet {
+            Packet::Join(_) => "incoming_join",
+            Packet::Chat {
+                action: Action::Hello,
+                ..
+            } => "incoming_hello",
+            Packet::Chat {
+                action: Action::Saved(_),
+                ..
+            } => "incoming_receipt",
+            Packet::Chat {
+                action: Action::Push(_),
+                ..
+            } => "incoming_message",
+        });
         let (response, rx) = oneshot::channel();
         tx.send(RequestIn {
             link: conn.clone(),
@@ -293,11 +355,22 @@ async fn receive(conn: &Connection, network: Network, tx: &mpsc::Sender<RequestI
         })
         .await
         .map_err(|_| anyhow::anyhow!("owner stopped"))?;
-        let bytes = postcard::to_allocvec(&rx.await?)?;
+        let response = rx.await?;
+        phase(if matches!(response, Response::Refused) {
+            "owner_refused"
+        } else {
+            "owner_answered"
+        });
+        let bytes = postcard::to_allocvec(&response)?;
         ensure!(bytes.len() <= MAX_FRAME);
         send.write_all(&bytes).await?;
         send.finish()?;
-        ensure!(send.stopped().await?.is_none());
+        phase("reply_finished");
+        // FIN retains the bytes for retransmission. Keep accepting a
+        // follow-up stream on this connection while Ready is in flight.
+        if !greeting {
+            ensure!(send.stopped().await?.is_none());
+        }
         Ok::<_, anyhow::Error>(())
     })
     .await?
@@ -310,33 +383,199 @@ pub(super) async fn exchange(
     packet: Packet,
     handover: bool,
 ) -> Result<(Connection, Response)> {
-    timeout(WAIT, async {
-        let id = iroh::EndpointId::from_bytes(&route.endpoint)?;
-        // Iroh can upgrade the same connection in the background. Do not
-        // hold the first payload on an already authenticated usable path.
+    match attempt(ep, network, route, link, packet, handover, None).await? {
+        Completion::Reply(pair) => Ok(pair),
+        Completion::Primed(..) => anyhow::bail!("unexpected greeting"),
+    }
+}
+
+// The retry belongs to one post-handover Push, not to the regular retry
+// timer. Keep the primary live until a new checked connection is available.
+// Do not overlap application writes or restart the overall deadline.
+const STALL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Dial,
+    Path,
+    Open,
+    Write,
+    Read,
+    Decode,
+}
+
+impl Stage {
+    fn trace(self) {
+        phase(match self {
+            Self::Dial => "at_dial",
+            Self::Path => "at_path_check",
+            Self::Open => "at_stream_open",
+            Self::Write => "at_request_write",
+            Self::Read => "at_reply_read",
+            Self::Decode => "at_reply_decode",
+        });
+    }
+}
+
+struct Request<'a> {
+    ep: &'a Endpoint,
+    network: Network,
+    route: Route,
+    bytes: &'a [u8],
+}
+
+impl Request<'_> {
+    async fn transmit(
+        &self,
+        link: Option<Connection>,
+        handover: bool,
+        priority: Option<tokio::sync::watch::Receiver<bool>>,
+        stage: &mut Stage,
+    ) -> Result<Completion> {
+        let id = iroh::EndpointId::from_bytes(&self.route.endpoint)?;
         let link = match link {
             Some(link) if link.close_reason().is_none() => link,
-            _ => connect(&ep, network, route, handover).await?,
+            _ => {
+                connect(
+                    self.ep,
+                    self.network,
+                    self.route,
+                    handover,
+                    priority.clone(),
+                )
+                .await?
+            }
         };
-        let conn = &link;
+        *stage = Stage::Path;
         ensure!(
-            conn.alpn() == ALPN && conn.remote_id() == id,
+            link.alpn() == ALPN && link.remote_id() == id,
             "wrong connection"
         );
-        ensure!(matches_route(network, conn, route), "unexpected path");
-        let bytes = postcard::to_allocvec(&packet)?;
-        ensure!(bytes.len() <= MAX_FRAME, "oversize packet");
-        phase(selected(conn));
-        let (mut send, mut recv) = conn.open_bi().await?;
-        send.write_all(&bytes).await?;
+        ensure!(
+            matches_route(self.network, &link, self.route),
+            "unexpected path"
+        );
+        phase(selected(&link));
+        *stage = Stage::Open;
+        let (mut send, mut recv) = link.open_bi().await?;
+        *stage = Stage::Write;
+        send.write_all(self.bytes).await?;
         send.finish()?;
         phase("request_finished");
-        let response = decode(&recv.read_to_end(MAX_FRAME).await?)?;
+        *stage = Stage::Read;
+        let bytes = if let Some(mut priority) = priority {
+            tokio::select! {
+                biased;
+                bytes = recv.read_to_end(MAX_FRAME) => bytes?,
+                urgent = priority.wait_for(|q| *q) => {
+                    drop(urgent?);
+                    phase("greeting_yielded");
+                    return Ok(Completion::Primed(link, recv));
+                }
+            }
+        } else {
+            recv.read_to_end(MAX_FRAME).await?
+        };
+        *stage = Stage::Decode;
+        let response = decode(&bytes)?;
         phase("reply_received");
-        ensure!(matches_route(network, conn, route), "unexpected path");
-        Ok((link, response))
+        *stage = Stage::Path;
+        ensure!(
+            matches_route(self.network, &link, self.route),
+            "unexpected path"
+        );
+        Ok(Completion::Reply((link, response)))
+    }
+
+    async fn recover_push(
+        &self,
+        link: Option<Connection>,
+        stage: &mut Stage,
+    ) -> Result<Completion> {
+        let fresh = {
+            // Exactly one standby dial. Do not combine with the separate
+            // relay-ready handshake race used by probes and other traffic.
+            let primary = self.transmit(link, false, None, stage);
+            let standby = async {
+                tokio::time::sleep(STALL).await;
+                phase("standby_dial");
+                connect(self.ep, self.network, self.route, false, None).await
+            };
+            tokio::pin!(primary);
+            tokio::select! {
+                biased;
+                result = &mut primary => return result,
+                alternative = standby => match alternative {
+                    Ok(conn) => conn,
+                    Err(_) => {
+                        phase("standby_failed");
+                        return primary.await;
+                    }
+                }
+            }
+        };
+        // The first stream can have reached its peer. Resend the exact same
+        // encoded envelope. The receiver deduplicates by original; delivery
+        // still needs its authenticated receipt, never merely a completed FIN.
+        stage.trace();
+        phase("standby_selected");
+        *stage = Stage::Dial;
+        self.transmit(Some(fresh), false, None, stage).await
+    }
+}
+
+pub(super) async fn attempt(
+    ep: Endpoint,
+    network: Network,
+    route: Route,
+    link: Option<Connection>,
+    packet: Packet,
+    handover: bool,
+    priority: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<Completion> {
+    let push = matches!(
+        packet,
+        Packet::Chat {
+            action: Action::Push(_),
+            ..
+        }
+    );
+    ensure!(
+        priority.is_none()
+            || matches!(
+                packet,
+                Packet::Chat {
+                    action: Action::Hello,
+                    ..
+                }
+            )
+    );
+    let bytes = postcard::to_allocvec(&packet)?;
+    ensure!(bytes.len() <= MAX_FRAME, "oversize packet");
+    let request = Request {
+        ep: &ep,
+        network,
+        route,
+        bytes: &bytes,
+    };
+    let mut stage = Stage::Dial;
+    let result = timeout(WAIT, async {
+        if handover && push && network.uses_relay() {
+            request.recover_push(link, &mut stage).await
+        } else {
+            request.transmit(link, handover, priority, &mut stage).await
+        }
     })
-    .await?
+    .await;
+    if !matches!(result, Ok(Ok(_))) {
+        stage.trace();
+        phase(if result.is_err() {
+            "exchange_deadline"
+        } else {
+            "transport_error"
+        });
+    }
+    result?
 }
 
 #[cfg(test)]

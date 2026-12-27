@@ -345,6 +345,9 @@ struct Peer {
     flight: Option<Flight>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     link: Option<Connection>,
+    // Only active contacts may pipeline work after their greeting.
+    expedite: Option<tokio::sync::watch::Sender<bool>>,
+    greeting: Option<iroh::endpoint::RecvStream>,
     routes: routes::Routes,
     retry: Option<Instant>,
     backoff: u32,
@@ -481,7 +484,7 @@ async fn run_watched(
                     }
                 }
                 done=serving.join_next(), if !serving.is_empty()=>{
-                    if let Some(done)=done{let _=done?;}
+                    if let Some(done)=done {let _=done?;}
                 }
                 change=Monitor::next(&mut monitor)=>{
                     match change {
@@ -489,6 +492,9 @@ async fn run_watched(
                         other => {
                             let online = other != Change::Down;
                             sockets.changed(online);
+                            if other == Change::Moved {
+                                sockets.discard_old_path();
+                            }
                             node.network_changed(online,&mut events)?;
                         }
                     }

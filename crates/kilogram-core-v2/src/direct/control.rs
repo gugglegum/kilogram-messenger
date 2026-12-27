@@ -93,7 +93,9 @@ impl Node {
                     Outcome {
                         scope: None,
                         serial,
-                        result: transport::join(ep, network, route, p, reverse).await,
+                        result: transport::join(ep, network, route, p, reverse)
+                            .await
+                            .map(transport::Completion::Reply),
                     }
                 });
                 Ok(Event::Joining { response })

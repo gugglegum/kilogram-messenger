@@ -23,6 +23,7 @@ pub(super) enum Change {
     Down,
     Up,
     Replaced,
+    Moved,
     Gateway,
     Profile,
 }
@@ -86,6 +87,7 @@ impl Monitor {
                     Some(Change::Down) => "network_down",
                     Some(Change::Up) => "network_available",
                     Some(Change::Replaced) => "network_replaced",
+                    Some(Change::Moved) => "network_moved",
                     Some(Change::Gateway) => "network_gateway",
                     Some(Change::Profile) => "network_profile",
                     None => "network_unchanged",

@@ -16,6 +16,7 @@ pub(super) struct Sockets {
     transition: JoinSet<Result<Option<Endpoint>>>,
     at: Option<Instant>,
     failures: u32,
+    retiring: bool,
 }
 
 impl Sockets {
@@ -40,13 +41,24 @@ impl Sockets {
                 transition: JoinSet::new(),
                 at: None,
                 failures: 0,
+                retiring: false,
             },
             bound,
         ))
     }
 
     pub fn endpoint(&self) -> Option<&Endpoint> {
-        self.active.as_ref()
+        self.active.as_ref().filter(|_| !self.retiring)
+    }
+
+    // Only on a real Down -> different path transition. Keep the two
+    // second grace for a quick return to the same network. Also fence
+    // an old bind that hasn't finished yet.
+    pub fn discard_old_path(&mut self) {
+        self.retiring = self.active.is_some() || !self.transition.is_empty();
+        if self.retiring {
+            phase("discard_previous_path");
+        }
     }
 
     pub fn changed(&mut self, online: bool) {
@@ -65,20 +77,25 @@ impl Sockets {
                     } else {
                         "transport_closed"
                     });
+                    self.retiring &= endpoint.is_some();
                     self.active = endpoint;
                     self.changed(online);
                 }
                 Err(_) if online => {
+                    self.retiring = false;
                     phase("bind_retry");
                     let delay = Duration::from_secs(1 << self.failures.min(4));
                     self.failures = self.failures.saturating_add(1);
                     self.at = Some(Instant::now() + delay);
                 }
-                Err(_) => self.at = None,
+                Err(_) => {
+                    self.retiring = false;
+                    self.at = None;
+                }
             }
             return Ok(Step::Progress);
         }
-        if self.active.is_some() == online {
+        if !self.retiring && self.active.is_some() == online {
             return std::future::pending().await;
         }
         if let Some(at) = self.at {
@@ -86,8 +103,9 @@ impl Sockets {
             self.at = None;
         }
         if let Some(ep) = self.active.take() {
+            self.retiring = false;
             phase("transport_closing");
-            // The interface stayed down through GRACE. Do NOT start and
+            // GRACE expired or the old path disappeared. Do NOT start and
             // then cancel Endpoint::close: Iroh 1.1.0 sets at_close_start
             // before waiting for QUIC drain, disabling its drop fallback.
             // Instead release the last handle on this lost network. Only
@@ -153,15 +171,19 @@ fn direct_outage_release_before_same_identity_rebind() -> Result<()> {
                 let key = iroh::SecretKey::from_bytes(&[71; 32]);
                 let id = key.public();
                 let (mut owner, _) = Sockets::open(key, network, 0, true).await?;
+                owner.changed(false);
+                owner.changed(true);
+                ensure!(owner.endpoint().is_some());
                 let held = owner.endpoint().context("initial bind")?.clone();
                 held.online().await;
                 let gone = held.closed();
                 owner.changed(false);
-                // Advance only our own deadline. Return while another job
-                // still has a handle to the old, live Iroh endpoint.
-                owner.at = Some(Instant::now());
-                ensure!(matches!(owner.step(false).await?, Step::Retiring));
+                // Return on a different gateway *before* grace expires,
+                // while another job still owns the old, live endpoint.
                 owner.changed(true);
+                owner.discard_old_path();
+                ensure!(owner.endpoint().is_none());
+                ensure!(matches!(owner.step(true).await?, Step::Retiring));
                 tokio::task::yield_now().await;
                 tokio::select! {
                     biased;

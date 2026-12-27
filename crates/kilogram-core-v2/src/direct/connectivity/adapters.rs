@@ -16,6 +16,7 @@ struct Path {
 #[derive(Default)]
 pub(super) struct Snapshot {
     paths: BTreeSet<Path>,
+    before_down: BTreeSet<Path>,
     preferred: Option<(u128, u128)>,
 }
 
@@ -102,9 +103,23 @@ impl Snapshot {
             next.preferred = self.preferred;
         }
         let change = if !next.online() {
-            self.online().then_some(Change::Down)
+            // Remember only the most recent usable snapshot, even across a
+            // burst of empty inventories. No address ever leaves this task.
+            let online = self.online();
+            next.before_down = std::mem::take(if online {
+                &mut self.paths
+            } else {
+                &mut self.before_down
+            });
+            online.then_some(Change::Down)
         } else if !self.online() {
-            Some(Change::Up)
+            Some(
+                if !self.before_down.is_empty() && self.before_down.is_disjoint(&next.paths) {
+                    Change::Moved
+                } else {
+                    Change::Up
+                },
+            )
         } else if shared {
             // A -> A+B -> B is still a handover when the original path
             // disappears. Don't promote a secondary just by observing it.
@@ -216,6 +231,15 @@ mod tests {
         assert_eq!(observed.update(inventory(false, HOME)), Some(Change::Down));
         assert_eq!(observed.update(inventory(false, HOME)), None);
         assert_eq!(observed.update(inventory(true, HOME)), Some(Change::Up));
+        let mut moved = inventory(true, PHONE);
+        assert_eq!(moved.update(Snapshot::default()), Some(Change::Down));
+        assert_eq!(moved.update(Snapshot::default()), None);
+        assert_eq!(moved.update(inventory(true, HOME)), Some(Change::Moved));
+        assert_eq!(moved.update(inventory(true, HOME)), None);
+        assert_eq!(
+            Snapshot::default().update(inventory(true, HOME)),
+            Some(Change::Up)
+        );
         let mut late = inventory(true, HOME);
         late.preferred = Some((9, 42));
         late.insert("wifi", "2001:db8::100".parse()?, Some("fe80::1".parse()?));

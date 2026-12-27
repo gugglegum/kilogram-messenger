@@ -26,6 +26,8 @@ impl Peer {
             flight: None,
             cancel: None,
             link: None,
+            expedite: None,
+            greeting: None,
             routes: routes::Routes::default(),
             retry: None,
             backoff: 0,
@@ -41,13 +43,13 @@ impl Peer {
         self.cancel = None;
     }
 
-    // Only the optional reachability check yields. Initial consent and
-    // restart Hello, messages and storage proofs retain their ordering.
+    // A restart greeting resets speculative receive progress at the other
+    // end. Preserve its write and the dial, but let a checked contact open
+    // the next stream without waiting for Ready. Never bypass consent.
     pub(super) fn prioritize_work(&mut self) {
         self.probe = false;
-        if matches!(self.flight, Some(Flight::Probe)) {
-            phase("probe_preempted");
-            self.supersede();
+        if let Some(tx) = self.expedite.take() {
+            let _ = tx.send(true);
         }
     }
 
@@ -128,6 +130,7 @@ impl Peer {
             Action::Hello => {
                 // The receiver may have lost the entire volatile suffix.
                 self.link = None;
+                self.greeting = None;
                 if matches!(self.flight, Some(Flight::Push(_))) {
                     self.supersede();
                 }
@@ -180,6 +183,16 @@ impl Peer {
                 if owner.debt()? == 0 {
                     self.retry_buffer = None;
                     self.retry = None;
+                }
+                // A verified cumulative proof can overtake a delayed
+                // Push response. No need for another handover attempt.
+                if self.handover.is_some()
+                    && matches!(self.flight, Some(Flight::Push(n)) if first <= n && n <= last)
+                {
+                    self.supersede();
+                    self.handover = None;
+                    self.backoff = 0;
+                    phase("receipt_overtook_push");
                 }
                 Ok(Reply::Ready)
             }
@@ -321,7 +334,8 @@ impl Node {
                 else {
                     anyhow::bail!("invalid admission state")
                 };
-                if let Ok((_, Response::Answer(answer))) = outcome.result
+                if let Ok(transport::Completion::Reply((_, Response::Answer(answer)))) =
+                    outcome.result
                     && let Ok(review) = join.finish(self.local.device, answer)
                 {
                     events.push(review.event());
@@ -341,16 +355,32 @@ impl Node {
             return Ok(());
         };
         peer.cancel = None;
+        peer.expedite = None;
         let flight = peer.flight.take().context("missing request")?;
         if matches!(flight, Flight::Superseded) {
             return Ok(());
         }
-        if !peer.active && matches!(outcome.result, Ok((_, Response::Refused))) {
+        use transport::Completion;
+        if let Ok(Completion::Primed(conn, greeting)) = outcome.result {
+            ensure!(peer.active && matches!(flight, Flight::Hello | Flight::Probe));
+            // No authenticated application response yet. Don't publish a
+            // route, mark anything delivered, or discard a pending receipt.
+            peer.link = Some(conn);
+            peer.greeting = Some(greeting);
+            peer.probe = false;
+            return Ok(());
+        }
+        if !peer.active
+            && matches!(
+                outcome.result,
+                Ok(Completion::Reply((_, Response::Refused)))
+            )
+        {
             // No consent on the other side yet. Their own confirmation or
             // next startup initiates a fresh exchange, without periodic polls.
             return Ok(());
         }
-        if let Ok((link, Response::Chat { signature, reply })) = outcome.result
+        if let Ok(Completion::Reply((link, Response::Chat { signature, reply }))) = outcome.result
             && peer
                 .authenticate(&self.database, &self.signer, signature, events)
                 .is_ok()
@@ -412,6 +442,8 @@ impl Node {
             .context("network epoch exhausted")?;
         for (&scope, peer) in &mut self.peers {
             peer.cancel = None;
+            peer.expedite = None;
+            peer.greeting = None;
             peer.probe = false;
             peer.handover = online.then(Instant::now);
             peer.link = None;
@@ -536,15 +568,40 @@ impl Node {
                 let network = self.network;
                 let (cancel, cancelled) = tokio::sync::oneshot::channel();
                 peer.cancel = Some(cancel);
+                let greeting = peer.greeting.take();
+                let priority = if peer.active && matches!(flight, Flight::Hello | Flight::Probe) {
+                    let (tx, rx) = tokio::sync::watch::channel(false);
+                    peer.expedite = Some(tx);
+                    // A restart may already have durable work before the
+                    // command port opens, including a send queued offline.
+                    if peer.saved.is_some()
+                        || peer
+                            .owner
+                            .as_ref()
+                            .map(Dialog::debt)
+                            .transpose()?
+                            .unwrap_or(0)
+                            > 0
+                    {
+                        peer.prioritize_work();
+                    }
+                    Some(rx)
+                } else {
+                    None
+                };
                 let serial = self.network_epoch;
                 let handover = peer
                     .handover
                     .is_some_and(|at| at.elapsed() < transport::WAIT);
                 jobs.spawn(async move {
+                    // Hold the tiny, unused greeting response through the
+                    // next exchange, so dropping a stream cannot reset it
+                    // underneath the peer while it is still replying.
+                    let _greeting = greeting;
                     let result = tokio::select! {
                         biased;
                         _ = cancelled => Err(anyhow::anyhow!("exchange superseded")),
-                        result = transport::exchange(ep, network, route, link, packet, handover) => result,
+                        result = transport::attempt(ep, network, route, link, packet, handover, priority) => result,
                     };
                     Outcome {
                         scope: Some(scope),

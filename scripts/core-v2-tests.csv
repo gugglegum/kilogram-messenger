@@ -71,6 +71,7 @@ Fast,Direct,direct::transport::tests::direct_handover_ready_only_before_payload,
 Integration,Direct,direct::transport::tests::direct_return_connection_carries_original_proposal,one callback between two loopback endpoints
 Integration,Direct,direct::relay_tests::direct_relay_only_pair_post_reopen_reverse,isolated relay with interface refinements and offline replay in both directions
 Integration,Direct,direct::sockets::direct_outage_release_before_same_identity_rebind,loopback relay with a held old handle and immediate return during retirement
+Integration,Direct,direct::relay_tests::direct_stalled_greeting_reply_and_dial,isolated relay with withheld greeting reply and handshake and exact replay after durable receive
 Integration,Direct,direct::relay_tests::direct_network_epoch_cancels_wait_and_restores_receipts,obsolete retry and receipt on one local endpoint
 Fast,Direct,direct::connectivity::adapters::tests::direct_network_inventory_and_noise,synthetic home and hotspot transitions with host-only Ethernet and IPv6 updates
 Integration,Direct,direct::connectivity::direct_windows_network_subscription,Windows network notification subscription and local snapshot without dialing
