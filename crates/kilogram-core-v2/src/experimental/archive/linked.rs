@@ -2,8 +2,10 @@
 //! archive representation. Before checkpoint the journal owns the links,
 //! afterwards the index does. There is no second write of these bodies.
 use super::*;
-use crate::{
-    Batch, Incoming, Outgoing,
+use crate::Incoming;
+use crate::experimental::replay::Outgoing;
+use crate::experimental::{
+    Batch,
     store::{JournalCost, SnapshotEdit},
 };
 

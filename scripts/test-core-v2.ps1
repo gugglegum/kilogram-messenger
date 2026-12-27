@@ -68,7 +68,7 @@ if (!$selected.Count -or ($Case -and $selected.Count -ne 1)) {
     throw "No exact case '$Case' in $Mode for $backend"
 }
 if ($Deep -and ($Mode -ne 'Scale' -or $selected[0].Selector -notin @(
-    'catalog::tests::catalog_first_screen_and_stable_reverse_cursor',
+    'experimental::catalog::tests::catalog_first_screen_and_stable_reverse_cursor',
     'tests::segmented::startup_reads_only_checkpoint_and_fixed_suffix'
 ))) { throw 'Deep requires an explicit Scale case with a deep fixture' }
 Write-Host "backend=$backend mode=$Mode deep=$Deep inventory=$($active.Count) selected=$($selected.Count)"
@@ -118,7 +118,8 @@ $build = @{
     SkipCacheStatus = $true
     CargoJobs = 1
 }
-if ($RedbControl) { $build.CargoFeatures = @('redb-control') }
+$build.CargoFeatures = @('experimental-store')
+if ($RedbControl) { $build.CargoFeatures += 'redb-control' }
 $process = [Diagnostics.Process]::GetCurrentProcess()
 $priority = $process.PriorityClass
 $affinity = $process.ProcessorAffinity

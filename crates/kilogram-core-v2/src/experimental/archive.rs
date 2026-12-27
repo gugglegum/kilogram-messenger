@@ -19,8 +19,9 @@ use redb::{ReadTransaction, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
-use crate::store::{Access, FRAME_OVERHEAD, seal, unseal};
-use crate::{Delivery, Envelope, History, Id, Receipt, Record, Request, StoredIncoming, decode};
+use super::{History, StoredIncoming};
+use crate::experimental::store::{Access, FRAME_OVERHEAD, seal, unseal};
+use crate::{Delivery, Envelope, Id, Receipt, Record, Request, decode};
 
 // Sealed pages and request runs are immutable until replaced.
 // Their keys are the hashes embedded in the authenticated parent.
@@ -460,14 +461,14 @@ impl Archive {
         self.file.rollback(end)
     }
 
-    pub fn outbox_counts(&self) -> Arc<crate::store_io::Counts> {
+    pub fn outbox_counts(&self) -> Arc<crate::experimental::store_io::Counts> {
         self.spool.counts.clone()
     }
     pub fn recover_spool(&self, sent: u64, cleanup: &Cleanup, writable: bool) -> Result<()> {
         self.spool.recover(sent, cleanup, writable)
     }
 
-    pub fn counts(&self) -> Arc<crate::store_io::Counts> {
+    pub fn counts(&self) -> Arc<crate::experimental::store_io::Counts> {
         self.file.counts.clone()
     }
     pub fn reads(&self) -> Reads {

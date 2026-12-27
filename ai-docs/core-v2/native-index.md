@@ -49,9 +49,9 @@
 [Сравнение журналов](compare_native.py) повторно вызывает [разбор длинной серии](long_cycle.py) и [сверку компонентов](journal_cost.py). Для повторения использовать свежие каталоги и существующие стабильные имена примеров, зафиксировав хеши EXE для каждой сборки. Не запускать одновременно две версии в одной папке. Для контроля добавить `--features redb-control` к сборке и `--redb-control` к [проверке пар](direct_v2_cases.py). Идентификатор диска зависит от машины.
 
 ```powershell
-cargo tree --locked --offline -p kilogram-core-v2 --edges normal,build,dev
-& ./scripts/run-cargo-tests-stable.ps1 -Package kilogram-core-v2 -Profile verification -CargoJobs 1 -LibOnly -Run -NoCapture -SkipCacheStatus
-cargo build --locked --offline --profile verification --jobs 1 -p kilogram-core-v2 --example direct_v2 --example profile_space
+cargo tree --locked --offline -p kilogram-core-v2 --features experimental-store --edges normal,build,dev
+./scripts/test-core-v2.ps1 -Mode Fast
+cargo build --locked --offline --profile verification --jobs 1 -p kilogram-core-v2 --features experimental-store --example direct_v2 --example profile_space
 $bin = 'target/verification/examples'
 python -B ai-docs/core-v2/long_cycle.py "$bin/direct_v2.exe" .tmp/native-one '1 E:' --messages 6144 --settle --ack range
 python -B ai-docs/core-v2/long_cycle.py "$bin/direct_v2.exe" .tmp/native-ready '1 E:' --messages 6144 --settle --ack range --send-group 16

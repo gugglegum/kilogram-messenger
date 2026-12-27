@@ -1,6 +1,6 @@
 use super::*;
 
-fn send(owner: &mut Owner, n: u8) -> Ready<'_> {
+fn send(owner: &mut Owner, n: u8) -> Ready<'_, experimental::Backend> {
     Ready {
         owner,
         outgoing: vec![([n; 16], format!("shared {n}"))],
@@ -41,7 +41,7 @@ fn shared_ready_atomic_unknown_and_independent_replay() -> Result<()> {
             .commit_ready(vec![send(&mut x, 1), send(&mut y, 1)])
             .is_err()
     );
-    y.store.fault = Some(Fault::BeforeSync);
+    y.storage.store.fault = Some(Fault::BeforeSync);
     assert!(
         db.commit_ready(vec![send(&mut x, 1), send(&mut y, 1)])
             .is_err()
@@ -51,7 +51,7 @@ fn shared_ready_atomic_unknown_and_independent_replay() -> Result<()> {
     let mut x = db.open_dialog(ab(), scopes[0])?;
     let mut y = db.open_dialog(ac(), scopes[1])?;
     assert_eq!((x.debt()?, y.debt()?), (0, 0));
-    x.store.fault = Some(Fault::AfterSync);
+    x.storage.store.fault = Some(Fault::AfterSync);
     assert!(
         db.commit_ready(vec![send(&mut x, 1), send(&mut y, 1)])
             .is_err()
@@ -73,7 +73,7 @@ fn shared_ready_atomic_unknown_and_independent_replay() -> Result<()> {
     x.send([2; 16], "ordinary".into())?;
     db.commit_ready(vec![send(&mut x, 3), send(&mut y, 2)])?;
     let (release, hold) = std::sync::mpsc::channel();
-    x.store.hold = Some(hold);
+    x.storage.store.hold = Some(hold);
     x.begin_checkpoint()?;
     db.commit_ready(vec![send(&mut x, 4), send(&mut y, 3)])?;
     release.send(())?;
@@ -114,7 +114,7 @@ fn shared_ready_atomic_unknown_and_independent_replay() -> Result<()> {
         },
     ])?;
     x.checkpoint()?;
-    y.store.fault = Some(Fault::BeforeInstall);
+    y.storage.store.fault = Some(Fault::BeforeInstall);
     assert!(y.checkpoint().is_err());
     drop((x, y, db));
     let db = Catalog::open(&path, a.device_id(), &[7; 32])?;
@@ -199,7 +199,7 @@ fn shared_ready_profile_sync_budgets() -> Result<()> {
 #[test]
 #[ignore = "integration"]
 fn shared_append_crashes_and_slot_selection() -> Result<()> {
-    use crate::store::append::Crash;
+    use crate::experimental::store::append::Crash;
     let dir = tempdir()?;
     let path = dir.path().join("account");
     let a = DeviceIdentity::generate()?;
@@ -215,8 +215,8 @@ fn shared_append_crashes_and_slot_selection() -> Result<()> {
     let warm = db.commit_ready(vec![send(&mut x, 1), send(&mut y, 1)])?;
     let ids = db.commit_ready(vec![send(&mut x, 2), send(&mut y, 2)])?;
     let file = path.with_added_extension("chats").join("active.kgp0");
-    let prior = x.store.profile_bytes()?;
-    x.store.interrupt_profile(Crash::Extension)?;
+    let prior = x.storage.store.profile_bytes()?;
+    x.storage.store.interrupt_profile(Crash::Extension)?;
     assert!(
         db.commit_ready(vec![send(&mut x, 3), send(&mut y, 3)])
             .is_err()
@@ -226,14 +226,14 @@ fn shared_append_crashes_and_slot_selection() -> Result<()> {
     assert!(file.metadata()?.len() > prior.len() as u64);
     let db = open()?;
     let mut x = db.open_dialog(dialog(&a, b, 7), left)?;
-    assert_eq!(x.store.profile_bytes()?, prior);
+    assert_eq!(x.storage.store.profile_bytes()?, prior);
     let y = db.open_dialog(dialog(&a, c, 7), right)?;
     assert!(x.lookup([3; 16])?.is_none() && y.lookup([3; 16])?.is_none());
     assert_eq!(x.lookup([2; 16])?, Some((2, ids[0][0])));
     assert_eq!(y.lookup([2; 16])?, Some((2, ids[1][0])));
     let expected = (wire(&x, 2)?, wire(&y, 2)?);
     x.checkpoint()?;
-    x.store.interrupt_profile(Crash::BeforeFold)?;
+    x.storage.store.interrupt_profile(Crash::BeforeFold)?;
     assert!(x.consolidate_profile().is_err());
     assert!(y.consolidate_profile().is_err());
     drop((x, y, db));
@@ -242,7 +242,7 @@ fn shared_append_crashes_and_slot_selection() -> Result<()> {
     let y = db.open_dialog(dialog(&a, c, 7), right)?;
     assert_eq!((x.generation(), y.generation()), (1, 0));
     assert_eq!((wire(&x, 2)?, wire(&y, 2)?), expected);
-    x.store.interrupt_profile(Crash::AfterFold)?;
+    x.storage.store.interrupt_profile(Crash::AfterFold)?;
     assert!(x.consolidate_profile().is_err());
     drop((x, y, db));
     assert!(file.metadata()?.len() > 44);
@@ -295,7 +295,7 @@ fn shared_append_record_limit_damage_and_independent_packing() -> Result<()> {
     for i in 1..=68 {
         ids.push(db.commit_ready(vec![send(&mut a, i), send(&mut b, i)])?);
         if i == 2 {
-            a.store.hold = hold.take();
+            a.storage.store.hold = hold.take();
             assert!(a.begin_checkpoint()?);
         }
         if i == 65 {
@@ -335,7 +335,7 @@ fn shared_append_record_limit_damage_and_independent_packing() -> Result<()> {
 #[test]
 #[ignore = "integration"]
 fn shared_oversize_group_is_one_atomic_fold() -> Result<()> {
-    use crate::store::append::Crash;
+    use crate::experimental::store::append::Crash;
     let dir = tempdir()?;
     let path = dir.path().join("account");
     let signer = DeviceIdentity::generate()?;
@@ -351,13 +351,13 @@ fn shared_oversize_group_is_one_atomic_fold() -> Result<()> {
     let scope = [a.scope(), b.scope()];
     db.commit_ready(vec![send(&mut a, 1), send(&mut b, 1)])?;
     let second = db.commit_ready(vec![send(&mut a, 2), send(&mut b, 2)])?;
-    fn large(chat: &mut Owner) -> Ready<'_> {
+    fn large(chat: &mut Owner) -> Ready<'_, experimental::Backend> {
         Ready {
             owner: chat,
             outgoing: vec![([3; 16], "x".repeat(32768)), ([4; 16], "y".repeat(32768))],
         }
     }
-    a.store.interrupt_profile(Crash::BeforeFold)?;
+    a.storage.store.interrupt_profile(Crash::BeforeFold)?;
     let fail = db.commit_ready(vec![large(&mut a), large(&mut b)]);
     assert!(matches!(fail,Err(ref e) if e.to_string()=="before profile fold"));
     drop((a, b, db));
@@ -371,14 +371,14 @@ fn shared_oversize_group_is_one_atomic_fold() -> Result<()> {
     // Warm the catalog cards after attach without touching the old pieces.
     a.send([5; 16], "solo".into())?;
     b.send([5; 16], "solo".into())?;
-    a.store.interrupt_profile(Crash::AfterFold)?;
+    a.storage.store.interrupt_profile(Crash::AfterFold)?;
     let fail = db.commit_ready(vec![large(&mut a), large(&mut b)]);
     assert!(matches!(fail,Err(ref e) if e.to_string()=="after profile fold"));
     drop((a, b, db));
     let db = Catalog::open(&path, signer.device_id(), &[7; 32])?;
     let mut a = db.open_dialog(dialog(&signer, peers[0], 7), scope[0])?;
     let mut b = db.open_dialog(dialog(&signer, peers[1], 7), scope[1])?;
-    assert_eq!(a.store.profile_bytes()?.len(), 44);
+    assert_eq!(a.storage.store.profile_bytes()?.len(), 44);
     let before = a.write_meter()?.snapshot()[0].bytes;
     let ids = db.commit_ready(vec![large(&mut a), large(&mut b)])?;
     assert_eq!(before, a.write_meter()?.snapshot()[0].bytes);
@@ -413,7 +413,7 @@ fn native_large_joint_extension_publishes_all_or_none() -> Result<()> {
     let scopes = [a.scope(), b.scope()];
     let first = db.commit_ready(vec![send(&mut a, 1), send(&mut b, 1)])?;
     let prior = std::fs::read(&path)?;
-    fn large(owner: &mut Owner) -> Ready<'_> {
+    fn large(owner: &mut Owner) -> Ready<'_, experimental::Backend> {
         Ready {
             owner,
             outgoing: vec![([2; 16], "x".repeat(32768)), ([3; 16], "y".repeat(32768))],

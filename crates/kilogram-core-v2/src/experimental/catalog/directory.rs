@@ -2,7 +2,7 @@
 //! values. Recovery reads only descriptors. Body corruption is local to the
 //! selected member, even when several members shared one durable commit.
 use super::*;
-use crate::store::{Access, FRAME_OVERHEAD as TAG, joint::Joint, native};
+use crate::experimental::store::{Access, FRAME_OVERHEAD as TAG, joint::Joint, native};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -132,7 +132,7 @@ impl Shared {
         scope: Id,
         generation: u64,
         anchor: Id,
-    ) -> Result<(Joint, crate::store::joint::Pieces)> {
+    ) -> Result<(Joint, crate::experimental::store::joint::Pieces)> {
         let mut d = self.lock()?;
         d.retire(scope, generation);
         let mut joint = Joint::default();

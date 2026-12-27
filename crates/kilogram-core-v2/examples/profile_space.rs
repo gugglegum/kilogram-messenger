@@ -1,7 +1,8 @@
 //! Opt-in local space diagnostic. No transport, real account or saved secrets.
 //! Run only under a new disposable path. The Python driver owns its lifetime.
 use anyhow::{Context, Result, bail, ensure};
-use kilogram_core_v2::{Catalog, Profile};
+use kilogram_core_v2::ProfileCommands;
+use kilogram_core_v2::{Profile, experimental::Catalog};
 use kilogram_identity::{DeviceId, DeviceIdentity};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -123,7 +124,7 @@ fn main() -> Result<()> {
 // Controlled isolated intervals. Publish a boundary, then wait on stdin.
 // The driver neither sees keys nor measures profile creation as a send.
 fn groups(path: &Path, count: usize) -> Result<()> {
-    use kilogram_core_v2::{Owner, Ready};
+    use kilogram_core_v2::{Ready, experimental::Owner};
     use std::io::{self, Write};
     ensure!([2, 4, 8, 16].contains(&count), "group size");
     let device = DeviceIdentity::generate()?;

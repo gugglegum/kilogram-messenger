@@ -1,6 +1,6 @@
 # Каталог бесед, фоновая упаковка и освобождение места
 
-[Обзор](README.md) · [Первый архив](segmented.md) · [Каталог](../../crates/kilogram-core-v2/src/catalog.rs) · [Владелец](../../crates/kilogram-core-v2/src/lib.rs) · [Фиксация](../../crates/kilogram-core-v2/src/store.rs) · [Архив](../../crates/kilogram-core-v2/src/archive.rs)
+[Обзор](README.md) · [Первый архив](segmented.md) · [Каталог](../../crates/kilogram-core-v2/src/experimental/catalog.rs) · [Владелец](../../crates/kilogram-core-v2/src/lib.rs) · [Фиксация](../../crates/kilogram-core-v2/src/experimental/store.rs) · [Архив](../../crates/kilogram-core-v2/src/experimental/archive.rs)
 
 **Исторический формат.** Новая реализация [журнала, разделённых блоков и автоматического обслуживания](write-cycle.md) заменила единый файл архива. Ниже сохранены устройство и результаты предыдущего опыта.
 

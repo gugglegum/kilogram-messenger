@@ -9,7 +9,7 @@
 Проверить сборку, условия распространения и поведение на новых тестовых профилях при выборе конкретного провайдера SQLite. Механизм MVP — план для v2. Работающий клиент первого поколения пока не использует адаптер SQLCipher.
 
 * В первом ядре на Windows [создание и загрузка ключа](../../crates/kilogram-state/src/key_provider.rs#L217-L267) используют DPAPI CurrentUser. [Хранилище](../../crates/kilogram-state/src/vault/indexed_dialog.rs#L1034-L1079) читает [state-vault.key](../../crates/kilogram-state/src/vault.rs#L37). [Ключ Root](../../crates/kilogram-identity/src/account.rs#L1599-L1650), [черновики](../../crates/kilogram-first-dialog/src/composer/io.rs#L111-L126) и [намерения отправки](../../crates/kilogram-first-dialog/src/send_intent.rs#L655-L663) требуют отдельного учёта.
-* В Direct v2 поле [storage_key](../../crates/kilogram-core-v2/src/lib.rs#L473-L477) передаётся при создании Profile. [Пример](../../crates/kilogram-core-v2/examples/direct_v2/main.rs#L78-L85) получает его от одноразового тестового контроллера. Защита постоянного ключа для рабочего продукта этим не определена.
+* В Direct v2 поле [storage_key](../../crates/kilogram-core-v2/src/lib.rs#L160-L164) передаётся при создании Profile. [Пример](../../crates/kilogram-core-v2/examples/direct_v2/main.rs#L82-L89) получает его от одноразового тестового контроллера. Защита постоянного ключа для рабочего продукта этим не определена.
 * Поиск измерялся на SQLite3 Multiple Ciphers. Опыт записи на SSD использовал SQLite с уже защищёнными данными собственного формата. Эти цифры нельзя переносить на новую схему SQLCipher. Повторить сравнение на фактической схеме отдельно от функциональной проверки.
 
 ## Что шифровать

@@ -66,7 +66,7 @@ impl Store {
             cut.generation > 0
                 && cut.stats.commits > 0
                 && !cut.session.is_empty()
-                && cut.wire_window.len() <= crate::WIRE_WINDOW
+                && cut.wire_window.len() <= crate::experimental::WIRE_WINDOW
                 && cut.inline.is_none(),
             "invalid native checkpoint"
         );

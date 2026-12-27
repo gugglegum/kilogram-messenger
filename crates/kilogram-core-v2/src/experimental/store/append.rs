@@ -2,7 +2,7 @@
 //! checkpoints and multi-dialog sends. Single sends keep their own journal.
 //! At rotation publish the surviving keys and the next slot in ONE transaction.
 use super::*;
-use crate::archive::{Objects, Patch};
+use crate::experimental::archive::{Objects, Patch};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
@@ -121,7 +121,7 @@ impl Changes {
     }
 
     fn publish(&self, tx: &redb::WriteTransaction) -> Result<()> {
-        crate::archive::publish(tx, &self.objects)?;
+        crate::experimental::archive::publish(tx, &self.objects)?;
         let mut table = tx.open_table(HEAD)?;
         for (k, v) in &self.heads {
             if let Some(value) = v {

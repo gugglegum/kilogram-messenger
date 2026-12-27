@@ -13,7 +13,7 @@ pub(crate) struct Cleanup {
 
 pub(super) struct Spool {
     path: PathBuf,
-    pub counts: Arc<crate::store_io::Counts>,
+    pub counts: Arc<crate::experimental::store_io::Counts>,
 }
 
 impl Spool {

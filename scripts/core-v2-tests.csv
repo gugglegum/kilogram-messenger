@@ -1,14 +1,16 @@
 Lane,Backend,Selector,Fixture
-Fast,Both,archive::requests::tests::request_split_preserves_sorted_skewed_and_balanced_ids,root split with numeric keys only
-Fast,Both,ranges::tests::receipt_width_and_sparse_bitmap_at_last_ordinal,sparse bitmap and u64 boundary
-Fast,Both,store::splice::tests::exact_decimal_splices_and_invalid_runs,240 small codec slices
-Fast,Native,store::splice::tests::literal_array_and_counter_round_trip,literal wire fragments
-Fast,Both,tests::replay::incoming_replay_requires_contiguous_originals,synthetic incoming chain
-Fast,Both,tests::replay::outgoing_replay_rejects_duplicate_and_unavailable_prefix,3 synthetic prefix attempts
-Fast,Both,tests::replay::rebase_keeps_late_proof_and_reindexes_suffix,synthetic frozen prefix and suffix
-Fast,Both,tests::replay::replay_proof_discharges_only_one_matching_debt,2 synthetic debts
-Integration,Redb,store::joint::tests::lost_shared_frame_does_not_discard_peer_history,two dialogs and a missing frame
+Fast,Both,experimental::archive::requests::tests::request_split_preserves_sorted_skewed_and_balanced_ids,root split with numeric keys only
+Fast,Both,experimental::proofs::tests::receipt_width_and_sparse_bitmap_at_last_ordinal,sparse bitmap and u64 boundary
+Fast,Both,experimental::store::splice::tests::exact_decimal_splices_and_invalid_runs,240 small codec slices
+Fast,Native,experimental::store::splice::tests::literal_array_and_counter_round_trip,literal wire fragments
+Fast,Both,experimental::replay::tests::incoming_replay_requires_contiguous_originals,synthetic incoming chain
+Fast,Both,experimental::replay::tests::outgoing_replay_rejects_duplicate_and_unavailable_prefix,3 synthetic prefix attempts
+Fast,Both,experimental::replay::tests::rebase_keeps_late_proof_and_reindexes_suffix,synthetic frozen prefix and suffix
+Fast,Both,experimental::replay::tests::replay_proof_discharges_only_one_matching_debt,2 synthetic debts
+Integration,Redb,experimental::store::joint::tests::lost_shared_frame_does_not_discard_peer_history,two dialogs and a missing frame
 Integration,Both,tests::bad_ciphertext_deadline_pressure_and_dependent_send,2 maximum length texts and a reply
+Integration,Both,tests::contract::public_profile_delivery_and_readback,2 profiles and 2 sends through the public API
+Integration,Both,tests::contract::public_profile_group_unknown_and_retry,2 dialogs with refused write and lost commit response
 Integration,Both,tests::crash_replay_ack_and_unknown_last_message,11 messages per backend and replay
 Integration,Both,tests::journal_rejects_torn_frames_and_wrong_binding_without_repair,1 send and damaged frames
 Integration,Native,tests::native::native_compaction_switch_does_not_rewrite_blocks,4 sends per install outcome
@@ -41,8 +43,8 @@ Integration,Both,tests::shared::joint::shared_ready_atomic_unknown_and_independe
 Integration,Both,tests::split_prefix_and_crossed_sends,crossed sends and partial replay
 Integration,Both,tests::unconfirmed_receiver_write_cannot_issue_proof_before_reopen,1 delivered text and a failed sync
 Integration,Both,tests::unknown_write_outcome_latches_until_reopen,before and after sync per backend
-Scale,Redb,catalog::tests::catalog_first_screen_and_stable_reverse_cursor,32 and 100 cards or 4096 deep
-Scale,Native,catalog::tests::native_directory_reports_one_bad_card_and_retains_healthy_order,130 durable cards
+Scale,Redb,experimental::catalog::tests::catalog_first_screen_and_stable_reverse_cursor,32 and 100 cards or 4096 deep
+Scale,Native,experimental::catalog::tests::native_directory_reports_one_bad_card_and_retains_healthy_order,130 durable cards
 Scale,Both,tests::segmented::automatic_cut_and_paged_outbox,260 individual durable sends
 Scale,Both,tests::segmented::byte_limit_rotates_before_count_limit,20 maximum length texts
 Scale,Both,tests::segmented::immutable_runs_split_and_exact_retry_after_reopen,2048 texts in 128 batches then 2048 lookups

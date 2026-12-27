@@ -28,10 +28,10 @@ fn signed_range_membership_overlap_cut_and_reopen() -> Result<()> {
         assert!(a.acknowledge_range(bad).is_err());
     }
     // A genuine signature on the wrong sequence of ciphertexts.
-    let old = a.history.sent[4].record.wire;
-    a.history.sent[4].record.wire[1] ^= 1;
+    let old = a.storage.history.sent[4].record.wire;
+    a.storage.history.sent[4].record.wire[1] ^= 1;
     assert!(a.acknowledge_range(middle.clone()).is_err());
-    a.history.sent[4].record.wire = old;
+    a.storage.history.sent[4].record.wire = old;
     let scope = a.scope;
     a.scope[0] ^= 1;
     assert!(a.acknowledge_range(middle.clone()).is_err());
@@ -96,7 +96,7 @@ fn signed_range_straddling_frozen_prefix_and_lost_ack() -> Result<()> {
     let dir = tempdir()?;
     let [(v, mut a), (_, mut b)] = pair(dir.path(), Engine::Segmented)?;
     let (release, hold) = std::sync::mpsc::channel();
-    a.store.hold = Some(hold);
+    a.storage.store.hold = Some(hold);
     for n in 1..=6 {
         a.send([n; 16], n.to_string())?;
         b.receive(Instant::now(), wire(&a, n.into())?)?;
@@ -125,12 +125,12 @@ fn signed_range_straddling_frozen_prefix_and_lost_ack() -> Result<()> {
     b.receive(Instant::now(), wire(&a, 7)?)?;
     b.flush()?;
     let next = b.range_receipt(4, 7)?;
-    a.store.fault = Some(Fault::InterruptedExtension(35));
+    a.storage.store.fault = Some(Fault::InterruptedExtension(35));
     assert!(a.acknowledge_range(next.clone()).is_err());
     drop(a);
     let mut a = v.open()?;
     assert_eq!(a.debt()?, 1);
-    a.store.fault = Some(Fault::AfterSync);
+    a.storage.store.fault = Some(Fault::AfterSync);
     assert!(a.acknowledge_range(next.clone()).is_err());
     drop(a);
     let mut a = v.open()?;

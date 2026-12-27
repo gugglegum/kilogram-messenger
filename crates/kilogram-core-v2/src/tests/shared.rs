@@ -39,7 +39,10 @@ fn shared_profile_separate_owners_promote_and_recover() -> Result<()> {
     )?;
     let (x, y) = (left.scope(), right.scope());
     assert_ne!(x, y);
-    assert!(Arc::ptr_eq(&left.store.counts, &right.store.counts));
+    assert!(Arc::ptr_eq(
+        &left.storage.store.counts,
+        &right.storage.store.counts
+    ));
     assert_eq!(left.write_meter()?.snapshot()[3].bytes, 0);
     assert!(db.open_dialog(target(), x).is_err());
     assert!(db.timeline(sibling(), y).is_err());
@@ -57,7 +60,7 @@ fn shared_profile_separate_owners_promote_and_recover() -> Result<()> {
     bob.flush()?;
     charlie.flush()?;
     let (release, hold) = std::sync::mpsc::channel();
-    left.store.hold = Some(hold);
+    left.storage.store.hold = Some(hold);
     assert!(left.begin_checkpoint()?);
     right.checkpoint()?;
     let wrong = charlie.receipts(1, 1)?;
@@ -93,27 +96,29 @@ fn shared_profile_separate_owners_promote_and_recover() -> Result<()> {
     }
     bob.flush()?;
     left.acknowledge_batch(&bob.receipts(3, 98)?)?;
-    left.store.fault = Some(Fault::BeforeInstall);
+    left.storage.store.fault = Some(Fault::BeforeInstall);
     assert!(left.checkpoint().is_err());
     drop(left);
     assert_eq!(right.lookup([1; 16])?, Some((1, ey)));
     let mut left = db.open_dialog(target(), x)?;
     assert_eq!(left.generation(), 1);
     assert!(
-        left.store
+        left.storage
+            .store
             .archive
             .as_ref()
             .is_some_and(|a| a.inline.is_some() == cfg!(feature = "redb-control"))
     );
     assert_eq!(wire(&left, 1)?, saved);
     assert_eq!(wire(&left, 2)?, wire2);
-    left.store.fault = Some(Fault::AfterInstall);
+    left.storage.store.fault = Some(Fault::AfterInstall);
     assert!(left.checkpoint().is_err());
     drop(left);
     let mut left = db.open_dialog(target(), x)?;
     assert_eq!(left.generation(), 2);
     assert!(
-        left.store
+        left.storage
+            .store
             .archive
             .as_ref()
             .is_some_and(|a| a.inline.is_none())

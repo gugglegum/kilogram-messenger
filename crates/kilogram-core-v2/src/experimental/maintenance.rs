@@ -16,9 +16,9 @@ pub enum Maintenance {
 
 impl Owner {
     pub fn maintenance_due(&self) -> bool {
-        self.store.credit >= MIN_DROP
-            && !self.store.uncertain
-            && self.store.alone()
+        self.storage.store.credit >= MIN_DROP
+            && !self.storage.store.uncertain
+            && self.storage.store.alone()
             && self.pending.is_empty()
             && !self.checkpoint_pending()
     }
@@ -32,14 +32,14 @@ impl Owner {
         available: impl FnOnce() -> std::io::Result<u64>,
     ) -> Result<Maintenance> {
         self.ready()?;
-        if self.store.credit < MIN_DROP {
+        if self.storage.store.credit < MIN_DROP {
             return Ok(Maintenance::NotWorthwhile);
         }
         if busy || quiet < QUIET || !self.maintenance_due() {
             return Ok(Maintenance::Busy);
         }
-        let cost = self.store.metadata_len()?;
-        if self.store.credit < cost.div_ceil(8) {
+        let cost = self.storage.store.metadata_len()?;
+        if self.storage.store.credit < cost.div_ceil(8) {
             return Ok(Maintenance::NotWorthwhile);
         }
         if available()? < cost.saturating_add(RESERVE) {

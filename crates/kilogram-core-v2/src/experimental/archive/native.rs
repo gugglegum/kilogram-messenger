@@ -1,7 +1,7 @@
 //! Per-dialog, append-only index. Only the authenticated checkpoint names
 //! reachable pages. A retired page never needs a tombstone or a second write.
 use super::*;
-use crate::store_io::Counts;
+use crate::experimental::store_io::Counts;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Mutex;
 

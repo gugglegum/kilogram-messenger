@@ -8,7 +8,16 @@ license.workspace = true
 publish = false
 
 [features]
-redb-control = ["dep:redb"]
+experimental-store = ["dep:chacha20poly1305", "dep:getrandom", "dep:serde_json"]
+redb-control = ["experimental-store", "dep:redb"]
+
+[[example]]
+name = "direct_v2"
+required-features = ["experimental-store"]
+
+[[example]]
+name = "profile_space"
+required-features = ["experimental-store"]
 
 [[example]]
 name = "redb_cost"
@@ -17,13 +26,13 @@ required-features = ["redb-control"]
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
-chacha20poly1305 = "0.10"
-getrandom.workspace = true
+chacha20poly1305 = { version = "0.10", optional = true }
+getrandom = { workspace = true, optional = true }
 kilogram-identity = { path = "../kilogram-identity" }
 postcard.workspace = true
 redb = { workspace = true, optional = true, features = ["cache_metrics"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, optional = true }
 vodozemac.workspace = true
 zeroize.workspace = true
 

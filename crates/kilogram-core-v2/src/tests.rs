@@ -1,6 +1,7 @@
 use super::*;
+use crate::experimental::{Catalog, Engine, Maintenance, Owner, QUIET, Timeline, store::Fault};
 use anyhow::bail;
-use store::Fault;
+use std::path::Path;
 use tempfile::tempdir;
 use vodozemac::olm::{Account, SessionConfig};
 
@@ -219,7 +220,7 @@ fn unknown_write_outcome_latches_until_reopen() -> Result<()> {
         for persisted in [false, true] {
             let dir = tempdir()?;
             let [(vault, mut a), (_, mut b)] = pair(dir.path(), engine)?;
-            a.store.fault = Some(if persisted {
+            a.storage.store.fault = Some(if persisted {
                 Fault::AfterSync
             } else {
                 Fault::BeforeWrite
@@ -235,7 +236,7 @@ fn unknown_write_outcome_latches_until_reopen() -> Result<()> {
             assert_eq!(a.debt()?, 1);
             b.receive(Instant::now(), wire(&a, 1)?)?;
             b.flush()?;
-            a.store.fault = Some(Fault::AfterSync);
+            a.storage.store.fault = Some(Fault::AfterSync);
             assert!(a.acknowledge(b.receipt(1)?.context("receipt")?).is_err());
             assert!(a.debt().is_err());
             drop(a);
@@ -252,7 +253,7 @@ fn unconfirmed_receiver_write_cannot_issue_proof_before_reopen() -> Result<()> {
     let [(_, mut a), (vb, mut b)] = pair(dir.path(), Engine::Journal)?;
     let event = a.send([1; 16], "in cache".into())?;
     b.receive(Instant::now(), wire(&a, 1)?)?;
-    b.store.fault = Some(Fault::BeforeSync);
+    b.storage.store.fault = Some(Fault::BeforeSync);
     assert!(b.flush().is_err());
     assert!(b.receipt(1).is_err());
     assert!(b.frontier().is_err());
@@ -344,9 +345,9 @@ fn journal_rejects_torn_frames_and_wrong_binding_without_repair() -> Result<()> 
     Ok(())
 }
 
+mod contract;
 #[cfg(not(feature = "redb-control"))]
 mod native;
 mod ranges;
-mod replay;
 mod segmented;
 mod shared;

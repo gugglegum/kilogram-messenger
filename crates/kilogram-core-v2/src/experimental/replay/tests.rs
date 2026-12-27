@@ -3,6 +3,7 @@
 //! No file, device identity, session setup, real network or clock.
 
 use super::*;
+use anyhow::bail;
 
 fn outgoing(id: u8) -> Outgoing {
     Outgoing {

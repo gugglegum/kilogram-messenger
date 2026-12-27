@@ -7,11 +7,12 @@ pub(crate) mod joint;
 pub(crate) mod native;
 mod splice;
 mod tail;
-use crate::{
-    Batch, History, Id, Prefix, SavedProof,
+use super::{
+    Batch, History, SavedProof,
     archive::{Archive, Collection, Prepared, Root, View},
-    decode, store_io,
+    store_io,
 };
+use crate::{Id, Prefix, decode};
 use anyhow::{Context, Result, ensure};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
@@ -63,7 +64,7 @@ pub(crate) enum Access {
 
 pub(crate) struct ProfileDb {
     #[cfg(not(feature = "redb-control"))]
-    pub book: crate::catalog::Shared,
+    pub book: crate::experimental::catalog::Shared,
     #[cfg(feature = "redb-control")]
     pub log: append::Log,
     #[cfg(feature = "redb-control")]
@@ -158,9 +159,9 @@ impl JournalCost {
 
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
-    cleanup: crate::archive::Cleanup,
+    cleanup: crate::experimental::archive::Cleanup,
     wire_window: Vec<u8>,
-    inline: crate::archive::Inline,
+    inline: crate::experimental::archive::Inline,
     credit: u64,
     generation: u64,
     prefix: Prefix,
@@ -234,7 +235,7 @@ pub(crate) struct Store {
     #[cfg(feature = "redb-control")]
     log: Option<append::Log>,
     #[cfg(not(feature = "redb-control"))]
-    book: Option<crate::catalog::Shared>,
+    book: Option<crate::experimental::catalog::Shared>,
     #[cfg(test)]
     pub(crate) hold: Option<std::sync::mpsc::Receiver<()>>,
     medium: Medium,
@@ -501,7 +502,7 @@ impl Store {
         };
         let mut inline =
             (cfg!(feature = "redb-control") && shared).then(std::collections::BTreeMap::new);
-        let mut cleanup = crate::archive::Cleanup::default();
+        let mut cleanup = crate::experimental::archive::Cleanup::default();
         let mut root = Root::default();
         if !create {
             match &state.medium {
@@ -577,7 +578,7 @@ impl Store {
                             state.session = Zeroizing::new(cut.session);
                             history.reset(cut.prefix);
                             ensure!(
-                                cut.wire_window.len() <= crate::WIRE_WINDOW,
+                                cut.wire_window.len() <= crate::experimental::WIRE_WINDOW,
                                 "invalid wire window"
                             );
                             history.wire_window = cut.wire_window;
@@ -961,7 +962,7 @@ impl Store {
     pub fn begin_edit(
         &mut self,
         history: &History,
-        delete: Option<crate::archive::Deletion>,
+        delete: Option<crate::experimental::archive::Deletion>,
     ) -> Result<bool> {
         self.pack(history, delete, false)
     }
@@ -969,7 +970,7 @@ impl Store {
     fn pack(
         &mut self,
         history: &History,
-        delete: Option<crate::archive::Deletion>,
+        delete: Option<crate::experimental::archive::Deletion>,
         repack: bool,
     ) -> Result<bool> {
         ensure!(!self.uncertain, "reopen required");
@@ -1127,11 +1128,11 @@ impl Store {
                     self.counts.written.load(Ordering::Relaxed) - begin_bytes;
             }
         } else {
-            let mut objects = crate::archive::Objects::new();
+            let mut objects = crate::experimental::archive::Objects::new();
             patch.merge(&mut objects)?;
             let mut tx = db.begin_write()?;
             tx.set_durability(Durability::Immediate)?;
-            crate::archive::publish(&tx, &objects)?;
+            crate::experimental::archive::publish(&tx, &objects)?;
             {
                 let mut head = tx.open_table(HEAD)?;
                 head.remove(self.head_key(SERVICED).as_slice())?;

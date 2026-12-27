@@ -1,6 +1,6 @@
 # Сколько записывает личный чат
 
-[Обзор](README.md) · [Первое ядро](audit.md) · [Предыдущая реализация](maintenance.md) · [Журнал](../../crates/kilogram-core-v2/src/store/tail.rs) · [Блоки](../../crates/kilogram-core-v2/src/archive/blocks.rs) · [Обслуживание](../../crates/kilogram-core-v2/src/maintenance.rs)
+[Обзор](README.md) · [Первое ядро](audit.md) · [Предыдущая реализация](maintenance.md) · [Журнал](../../crates/kilogram-core-v2/src/experimental/store/tail.rs) · [Блоки](../../crates/kilogram-core-v2/src/experimental/archive/blocks.rs) · [Обслуживание](../../crates/kilogram-core-v2/src/experimental/maintenance.rs)
 
 Здесь приведены результаты e696e14b на базе 561397fe. Новая серия приведена в [измерениях общей базы профиля](shared-profile.md). Используются одноразовые профили нового формата. Изменились представление изменения сеанса и привязка Segmented, каталогом блоков служит `.kga`. Переноса прежних тестовых данных нет. Клиент Windows продолжает пользоваться первым ядром.
 

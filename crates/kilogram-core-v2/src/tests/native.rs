@@ -19,7 +19,7 @@ fn native_compaction_switch_does_not_rewrite_blocks() -> Result<()> {
         let meter = a.write_meter()?;
         let before = meter.snapshot();
         let saved = wire(&a, 4)?;
-        a.store.fault = Some(if installed {
+        a.storage.store.fault = Some(if installed {
             Fault::AfterInstall
         } else {
             Fault::BeforeInstall
@@ -83,10 +83,10 @@ fn native_one_bad_dialog_does_not_disable_another() -> Result<()> {
                 })
                 .collect(),
         )?;
-        let base = x.store.native_path().to_owned();
+        let base = x.storage.store.native_path().to_owned();
         let expected = wire(&y, 1)?;
         let (file, offset) = if damage == "group" {
-            (path.clone(), x.store.piece_at()? as usize + 12)
+            (path.clone(), x.storage.store.piece_at()? as usize + 12)
         } else {
             x.checkpoint()?;
             y.checkpoint()?;
@@ -205,8 +205,8 @@ fn native_linked_crash_replay_and_zero_copy_publish() -> Result<()> {
     drop((a, b));
     let mut a = va.open()?;
     let mut b = vb.open()?;
-    assert_eq!(a.history.blocks.len(), 4);
-    assert_eq!(b.history.blocks.len(), 4);
+    assert_eq!(a.storage.history.blocks.len(), 4);
+    assert_eq!(b.storage.history.blocks.len(), 4);
     assert_eq!(wire(&a, 4)?, saved);
     assert_eq!(b.receipt(4)?, prior);
     for n in 1..=4 {
@@ -224,7 +224,7 @@ fn native_linked_crash_replay_and_zero_copy_publish() -> Result<()> {
         owner.checkpoint()?;
         assert_eq!(before, meter.snapshot()[1].bytes);
         assert_eq!(owner.last_collection().history_appended, 0);
-        assert!(owner.history.blocks.is_empty());
+        assert!(owner.storage.history.blocks.is_empty());
         assert_eq!(fs::read(staged.with_extension("block"))?, bytes);
         assert!(!staged.exists());
     }
@@ -258,10 +258,10 @@ fn native_linked_authority_is_the_journal_until_install() -> Result<()> {
         let orphan = matches!(fault, Fault::InterruptedExtension(_));
         if matches!(fault, Fault::BeforeInstall | Fault::AfterInstall) {
             a.send_ready(messages.clone())?;
-            a.store.fault = Some(fault);
+            a.storage.store.fault = Some(fault);
             assert!(a.checkpoint().is_err());
         } else {
-            a.store.fault = Some(fault);
+            a.storage.store.fault = Some(fault);
             assert!(a.send_ready(messages.clone()).is_err());
         }
         drop(a);

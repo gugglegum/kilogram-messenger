@@ -6,18 +6,19 @@ mod common;
 mod directory;
 #[path = "catalog/joint.rs"]
 mod joint;
-use crate::{
-    DeviceId, Frontier, Id, Owner, Prefix, decode, digest,
+use super::{
+    Owner,
     store::{seal, unseal},
     store_io,
 };
+use crate::Card;
+use crate::{DeviceId, Frontier, Id, Prefix, decode, digest};
 use anyhow::{Context, Result, ensure};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
-pub use common::Card;
 pub(crate) use common::Registration;
 pub(crate) use directory::Shared;
 use directory::{Directory, Location, Source, Target};
-pub use joint::Ready;
+
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -116,19 +117,19 @@ impl Catalog {
         Ok((Self::browse(path, local, key)?.page(limit)?, None))
     }
     pub fn browse(path: &Path, local: DeviceId, key: &Id) -> Result<Cards> {
-        Self::access(path, local, key, crate::store::Access::Browse)?.snapshot()
+        Self::access(path, local, key, crate::experimental::store::Access::Browse)?.snapshot()
     }
     pub fn create(path: &Path, local: DeviceId, key: &Id) -> Result<Self> {
-        Self::access(path, local, key, crate::store::Access::Create)
+        Self::access(path, local, key, crate::experimental::store::Access::Create)
     }
     pub fn open(path: &Path, local: DeviceId, key: &Id) -> Result<Self> {
-        Self::access(path, local, key, crate::store::Access::Resume)
+        Self::access(path, local, key, crate::experimental::store::Access::Resume)
     }
     fn access(
         path: &Path,
         local: DeviceId,
         key: &Id,
-        access: crate::store::Access,
+        access: crate::experimental::store::Access,
     ) -> Result<Self> {
         let counts = Arc::new(store_io::Counts::default());
         let keys = Keys::new(local, key)?;
@@ -161,8 +162,8 @@ impl Catalog {
             _lease: self.0.book.clone(),
         })
     }
-    fn database(&self) -> crate::store::ProfileDb {
-        crate::store::ProfileDb {
+    fn database(&self) -> crate::experimental::store::ProfileDb {
+        crate::experimental::store::ProfileDb {
             book: self.0.book.clone(),
             counts: self.0.counts.clone(),
         }

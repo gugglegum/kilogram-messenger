@@ -2,7 +2,7 @@
 
 Это отчёт о первых двух вариантах на момент их внедрения. В [следующей реализации](segmented.md) появился отдельный архив. Текущий стенд также проверяет третий вариант и сверяет страницы у обоих участников.
 
-[Проект](README.md) · [Критерии](verification.md) · [Владелец](../../crates/kilogram-core-v2/src/lib.rs) · [Хранение](../../crates/kilogram-core-v2/src/store.rs) · [Клиент](../../crates/kilogram-core-v2/examples/direct_v2/main.rs) · [Проверка](direct_v2_cases.py)
+[Проект](README.md) · [Критерии](verification.md) · [Владелец](../../crates/kilogram-core-v2/src/lib.rs) · [Хранение](../../crates/kilogram-core-v2/src/experimental/store.rs) · [Клиент](../../crates/kilogram-core-v2/examples/direct_v2/main.rs) · [Проверка](direct_v2_cases.py)
 
 ## Область
 
@@ -54,9 +54,9 @@ $env:CARGO_INCREMENTAL='1'
 $p=Get-Process -Id $PID
 $p.PriorityClass='Idle'
 $p.ProcessorAffinity=[IntPtr]4194304
-./scripts/run-cargo-tests-stable.ps1 -Package kilogram-core-v2 -LibOnly -Profile verification -CargoJobs 1 -SkipCacheStatus -Run
-cargo build --offline --locked --profile verification --jobs 1 -p kilogram-core-v2 --example direct_v2
-cargo clippy --offline --locked --profile verification --jobs 1 -p kilogram-core-v2 --all-targets --no-deps -- -D warnings
+./scripts/test-core-v2.ps1 -Mode Fast
+cargo build --offline --locked --profile verification --jobs 1 -p kilogram-core-v2 --features experimental-store --example direct_v2
+cargo clippy --offline --locked --profile verification --jobs 1 -p kilogram-core-v2 --features experimental-store --all-targets --no-deps -- -D warnings
 $run=Join-Path '.tmp' ([guid]::NewGuid().ToString())
 python -B ai-docs/core-v2/direct_v2_cases.py target/verification/examples/direct_v2.exe $run
 foreach ($engine in 'Journal','Redb','Segmented') {

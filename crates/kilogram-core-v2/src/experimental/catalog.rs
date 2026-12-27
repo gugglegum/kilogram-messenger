@@ -2,14 +2,15 @@
 //! Only a bound Owner may update a card. Dirty cards are hints after a crash,
 //! never a delivery cursor, source of proofs, or permission to mark a row read.
 mod joint;
-use crate::{
-    DeviceId, Frontier, Id, Owner, Prefix, decode, digest,
+use super::{
+    Owner,
     store::{seal, unseal},
     store_io,
 };
+use crate::{DeviceId, Frontier, Id, Prefix, decode, digest};
 use anyhow::{Context, Result, ensure};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
-pub use joint::Ready;
+
 use redb::{
     Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
     TableDefinition,
@@ -28,7 +29,7 @@ const INDEX: TableDefinition<&[u8], u64> = TableDefinition::new("kg2.catalog.sco
 const MAX_CARDS: usize = 64;
 
 mod common;
-pub use common::Card;
+use crate::Card;
 pub(crate) use common::Registration;
 #[derive(Default, Serialize, Deserialize)]
 struct Header {
@@ -44,7 +45,7 @@ struct Keys {
 
 struct Inner {
     db: store_io::Shared,
-    log: crate::store::append::Log,
+    log: crate::experimental::store::append::Log,
     path: std::path::PathBuf,
     local: DeviceId,
     keys: Keys,
@@ -173,8 +174,14 @@ impl Catalog {
         let db = store_io::open(path, create, counts.clone())?;
         let db = store_io::Shared::new(db);
         let keys = Keys::new(local, key)?;
-        let log =
-            crate::store::append::Log::open(path, &db, counts.clone(), key, keys.binding, create)?;
+        let log = crate::experimental::store::append::Log::open(
+            path,
+            &db,
+            counts.clone(),
+            key,
+            keys.binding,
+            create,
+        )?;
         let inner = Inner {
             db,
             log,
@@ -220,8 +227,8 @@ impl Catalog {
         })
     }
 
-    fn database(&self) -> crate::store::ProfileDb {
-        crate::store::ProfileDb {
+    fn database(&self) -> crate::experimental::store::ProfileDb {
+        crate::experimental::store::ProfileDb {
             db: self.0.db.clone(),
             log: self.0.log.clone(),
             counts: self.0.counts.clone(),

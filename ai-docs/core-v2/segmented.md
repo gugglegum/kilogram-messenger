@@ -2,7 +2,7 @@
 
 Отчёт о первом формате на e575d15f. [Нынешний формат](maintenance.md) переносит переменные данные в таблицу рабочей базы и меняет правила публикации корня. Числа ниже относятся к первому варианту и сохранены для сопоставления.
 
-[Обзор](README.md) · [Первый прототип](direct-v2.md) · [Владелец](../../crates/kilogram-core-v2/src/lib.rs) · [Журнал](../../crates/kilogram-core-v2/src/store.rs) · [Архив](../../crates/kilogram-core-v2/src/archive.rs) · [Счётчик чтения](../../crates/kilogram-core-v2/src/store_io.rs)
+[Обзор](README.md) · [Первый прототип](direct-v2.md) · [Владелец](../../crates/kilogram-core-v2/src/lib.rs) · [Журнал](../../crates/kilogram-core-v2/src/experimental/store.rs) · [Архив](../../crates/kilogram-core-v2/src/experimental/archive.rs) · [Счётчик чтения](../../crates/kilogram-core-v2/src/experimental/store_io.rs)
 
 ## Что открывает владелец
 

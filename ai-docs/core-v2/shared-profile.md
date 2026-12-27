@@ -1,6 +1,6 @@
 # Общая база профиля и пакетные квитанции Direct
 
-[Обзор](README.md) · [Предыдущие измерения](write-cycle.md) · [Проверка](verification.md) · [Каталог](../../crates/kilogram-core-v2/src/catalog.rs) · [Тесты профиля](../../crates/kilogram-core-v2/src/tests/shared.rs)
+[Обзор](README.md) · [Предыдущие измерения](write-cycle.md) · [Проверка](verification.md) · [Каталог](../../crates/kilogram-core-v2/src/experimental/catalog.rs) · [Тесты профиля](../../crates/kilogram-core-v2/src/tests/shared.rs)
 
 Изменения относительно e696e14b. В примере с двумя процессами режим Segmented использует новую схему на одноразовых профилях. Для сравнения сохранены Journal, Redb и отдельное хранилище для тестов архива. Миграция предыдущих тестовых профилей и подключение клиента Windows в опыт не входят.
 

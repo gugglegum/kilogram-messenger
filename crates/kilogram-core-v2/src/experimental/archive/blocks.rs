@@ -8,7 +8,7 @@ use std::path::PathBuf;
 const MAX_NEW_BLOCKS: u64 = 128;
 
 pub(super) struct Sidecar {
-    pub counts: Arc<crate::store_io::Counts>,
+    pub counts: Arc<crate::experimental::store_io::Counts>,
     dir: PathBuf,
 }
 

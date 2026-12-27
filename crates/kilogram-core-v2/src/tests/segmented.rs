@@ -158,7 +158,7 @@ fn unknown_cut_uses_only_committed_root_and_keeps_old_prefix() -> Result<()> {
         let mut a = v.open()?;
         let id = a.send(key(2), "next".into())?;
         let exact = wire(&a, 2)?;
-        a.store.fault = Some(if installed {
+        a.storage.store.fault = Some(if installed {
             Fault::AfterInstall
         } else {
             Fault::BeforeInstall
@@ -255,7 +255,7 @@ fn archived_corruption_is_never_an_absent_request() -> Result<()> {
 fn small_cut_retry_paging_and_buffered_delivery() -> Result<()> {
     let dir = tempdir()?;
     let [(va, mut a), (vb, mut b)] = pair(dir.path(), Engine::Segmented)?;
-    a.store.test_outbox_limit = Some(3);
+    a.storage.store.test_outbox_limit = Some(3);
     let batch = |start, end| {
         (start..=end)
             .map(|n: u64| (key(n), n.to_string()))
@@ -268,7 +268,7 @@ fn small_cut_retry_paging_and_buffered_delivery() -> Result<()> {
     assert_eq!(a.generation(), 1);
     drop(a);
     let mut a = va.open()?;
-    a.store.test_outbox_limit = Some(3);
+    a.storage.store.test_outbox_limit = Some(3);
     assert_eq!(a.opening().replay.commits, 1);
     assert_eq!(a.archive_reads().bytes, 0);
     assert_eq!(a.debt()?, 5);
@@ -339,7 +339,7 @@ fn automatic_cut_and_paged_outbox() -> Result<()> {
     assert_eq!(a.opening().replay.commits, 4);
     assert_eq!(a.archive_reads().bytes, 0);
     assert_eq!(a.debt()?, 260);
-    assert_eq!(a.history.sent.len(), 4);
+    assert_eq!(a.storage.history.sent.len(), 4);
     assert!(a.resume(Frontier::default()).is_err());
     assert_eq!(a.archive_reads().bytes, 0);
     let rows = a.history_before(true, None, 50)?;
@@ -454,14 +454,14 @@ fn startup_reads_only_checkpoint_and_fixed_suffix() -> Result<()> {
                 previous,
                 text: "one local message".into(),
             };
-            a.history.insert_received(Incoming {
+            a.storage.history.insert_received(Incoming {
                 original: Original {
                     row,
                     signature: vec![0; 64],
                 },
                 wire: [3; 32],
             })?;
-            if a.history.received.len() == 1024 || n == total {
+            if a.storage.history.received.len() == 1024 || n == total {
                 a.checkpoint()?;
             }
         }
@@ -487,7 +487,7 @@ fn startup_reads_only_checkpoint_and_fixed_suffix() -> Result<()> {
         assert_eq!(a.archive_reads().bytes, 0);
         assert_eq!(a.opening().replay.commits, 0);
         assert!(a.opening().checkpoint_bytes < 16 * 1024);
-        assert!(a.history.received.is_empty());
+        assert!(a.storage.history.received.is_empty());
         assert_eq!(a.frontier()?.number, n);
         let probe = n.div_ceil(2);
         let (row, _) = a.row(false, probe)?;
@@ -524,8 +524,8 @@ fn startup_reads_only_checkpoint_and_fixed_suffix() -> Result<()> {
         a = v.open()?;
         assert_eq!(a.opening().replay.commits, 1);
         assert_eq!(a.opening().archive_read_bytes, 0);
-        assert_eq!(a.history.sent.len(), 1);
-        assert!(a.history.received.is_empty());
+        assert_eq!(a.storage.history.sent.len(), 1);
+        assert!(a.storage.history.received.is_empty());
         assert_eq!(a.frontier()?.number, n);
         assert_eq!(
             a.lookup(key(total))?.context("missing hot request")?.1,
@@ -567,7 +567,8 @@ fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
         Ok(db.begin_read()?.open_table(OBJECTS)?.len()?)
     };
     #[cfg(not(feature = "redb-control"))]
-    let objects = || -> Result<u64> { Ok(v.open()?.store.view()?.native_hashes()?.len() as u64) };
+    let objects =
+        || -> Result<u64> { Ok(v.open()?.storage.store.view()?.native_hashes()?.len() as u64) };
     let count_before = objects()?;
     let queue = spool(&v.path, 1);
     let extent = queue.metadata()?.len();
@@ -603,7 +604,7 @@ fn retire_envelopes_and_compact_without_rewriting_history() -> Result<()> {
     assert!(!a.maintenance_due());
     // Retiring a spool file needs no redb vacuum. Exercise the independent
     // idle/space gates with simulated metadata credit on this real database.
-    a.store.credit = 256 * 1024;
+    a.storage.store.credit = 256 * 1024;
     assert!(a.maintenance_due());
     let before = blocks(&v.path)?;
     let skip = || Err(std::io::Error::other("unexpected probe"));
@@ -672,7 +673,7 @@ fn held_worker_allows_sends_acks_and_reopen_across_install() -> Result<()> {
         let first = b.receipt(1)?.context("first")?;
         let second = b.receipt(2)?.context("second")?;
         let (release, hold) = std::sync::mpsc::channel();
-        a.store.hold = Some(hold);
+        a.storage.store.hold = Some(hold);
         assert!(a.begin_checkpoint()?);
         assert!(!a.begin_checkpoint()?);
         assert!(a.compact_metadata().is_err());
@@ -689,7 +690,7 @@ fn held_worker_allows_sends_acks_and_reopen_across_install() -> Result<()> {
         release.send(())?;
         let installed = !matches!(fault, Some(Fault::BeforeInstall));
         let fail = fault.is_some();
-        a.store.fault = fault;
+        a.storage.store.fault = fault;
         assert_eq!(a.finish_checkpoint().is_err(), fail);
         if fail {
             assert!(a.debt().is_err());
@@ -803,7 +804,8 @@ fn selective_retirement_is_atomic_across_index_branches() -> Result<()> {
         Ok(keys)
     };
     #[cfg(not(feature = "redb-control"))]
-    let objects = || -> Result<BTreeSet<Vec<u8>>> { v.open()?.store.view()?.native_hashes() };
+    let objects =
+        || -> Result<BTreeSet<Vec<u8>>> { v.open()?.storage.store.view()?.native_hashes() };
     let original = objects()?;
     let sealed = std::fs::read(spool(&v.path, 1))?;
     let bytes = std::fs::read(sidecar(&v.path))?;
@@ -811,14 +813,14 @@ fn selective_retirement_is_atomic_across_index_branches() -> Result<()> {
     let waiting = wire(&a, 2)?;
     let proof = b.receipt(1)?.context("missing receipt")?;
     a.acknowledge(proof.clone())?;
-    a.store.fault = Some(Fault::BeforeInstall);
+    a.storage.store.fault = Some(Fault::BeforeInstall);
     assert!(a.checkpoint().is_err());
     drop(a);
     assert_eq!(objects()?, original);
     let mut a = v.open()?;
     assert_eq!(a.committed(1)?, Some(proof.clone()));
     assert_eq!(a.debt()?, 79);
-    a.store.fault = Some(Fault::AfterInstall);
+    a.storage.store.fault = Some(Fault::AfterInstall);
     assert!(a.checkpoint().is_err());
     drop(a);
     let after = objects()?;
@@ -934,7 +936,7 @@ fn local_body_removal_crash_resolves_from_the_installed_root() -> Result<()> {
         let [(v, mut a), _] = pair(dir.path(), Engine::Segmented)?;
         let id = a.send(key(1), "do not resurrect".into())?;
         a.checkpoint()?;
-        a.store.fault = Some(if installed {
+        a.storage.store.fault = Some(if installed {
             Fault::AfterInstall
         } else {
             Fault::BeforeInstall
@@ -965,7 +967,7 @@ fn segmented_footer_and_growing_suffix_fail_closed() -> Result<()> {
     let t = Instant::now();
     a.send(key(1), "first private message".into())?;
     b.receive(t, wire(&a, 1)?)?;
-    b.store.fault = Some(Fault::BeforeSync);
+    b.storage.store.fault = Some(Fault::BeforeSync);
     assert!(b.flush().is_err());
     assert!(b.receipt(1).is_err());
     drop(b);
@@ -995,7 +997,7 @@ fn segmented_footer_and_growing_suffix_fail_closed() -> Result<()> {
     assert_eq!(a.lookup(key(2))?, Some((2, id)));
     // A valid concurrent suffix survives transfer with the same event.
     let (release, hold) = std::sync::mpsc::channel();
-    a.store.hold = Some(hold);
+    a.storage.store.hold = Some(hold);
     assert!(a.begin_checkpoint()?);
     let next = a.send(key(3), "suffix".into())?;
     release.send(())?;
@@ -1054,7 +1056,7 @@ fn ack_group_preflight_overlap_cut_and_lost_result() -> Result<()> {
     assert_eq!(a.debt()?, 8);
     assert_eq!(meter.snapshot()[2].bytes, before.bytes);
     let (release, hold) = std::sync::mpsc::channel();
-    a.store.hold = Some(hold);
+    a.storage.store.hold = Some(hold);
     assert!(a.begin_checkpoint()?);
     let next = a.send(key(9), "after freeze".into())?;
     b.receive(t, wire(&a, 9)?)?;
@@ -1072,7 +1074,7 @@ fn ack_group_preflight_overlap_cut_and_lost_result() -> Result<()> {
     assert_eq!(a.tail().commits, 2);
     assert_eq!(a.archive_reads().blocks, 0);
     assert_eq!(a.committed(9)?, Some(nine));
-    a.store.fault = Some(Fault::AfterSync);
+    a.storage.store.fault = Some(Fault::AfterSync);
     assert!(a.acknowledge_batch(&all).is_err());
     assert!(a.debt().is_err());
     drop(a);
@@ -1125,7 +1127,7 @@ fn ready_group_preflight_lost_reply_and_mixed_retries() -> Result<()> {
         let durable = matches!(fault, Fault::AfterSync);
         let meter = a.write_meter()?;
         let before = meter.snapshot()[2];
-        a.store.fault = Some(fault);
+        a.storage.store.fault = Some(fault);
         assert!(a.send_ready(ready()).is_err());
         assert!(a.lookup(key(1)).is_err());
         assert_eq!(meter.snapshot()[2].syncs - before.syncs, u64::from(durable));
@@ -1194,7 +1196,7 @@ fn spool_integrity_final_retirement_and_unrelated_files() -> Result<()> {
         std::fs::write(&q, bytes)?;
         assert_eq!(wire(&a, 1)?, expected);
         a.acknowledge_batch(&b.receipts(1, 2)?)?;
-        a.store.fault = Some(if installed {
+        a.storage.store.fault = Some(if installed {
             Fault::AfterInstall
         } else {
             Fault::BeforeInstall
@@ -1284,7 +1286,7 @@ fn interrupted_journal_extension_is_not_a_commit() -> Result<()> {
         let base = std::fs::read(&path)?;
         let mut a = v.open()?;
         let batch = || vec![(key(2), "two".to_owned()), (key(3), "three".to_owned())];
-        a.store.fault = Some(Fault::InterruptedExtension(length));
+        a.storage.store.fault = Some(Fault::InterruptedExtension(length));
         assert!(a.send_ready(batch()).is_err());
         assert!(a.envelope(2).is_err());
         drop(a);
@@ -1340,7 +1342,7 @@ fn interrupted_journal_receive_and_proof_require_replay() -> Result<()> {
     let payload = wire(&a, 1)?;
     let t = Instant::now();
     assert_eq!(b.receive(t, payload.clone())?, first);
-    b.store.fault = Some(Fault::InterruptedExtension(35));
+    b.storage.store.fault = Some(Fault::InterruptedExtension(35));
     assert!(b.flush().is_err());
     assert!(b.receipt(1).is_err());
     drop(b);
@@ -1351,7 +1353,7 @@ fn interrupted_journal_receive_and_proof_require_replay() -> Result<()> {
     assert_eq!(b.receive(t, payload.clone())?, first);
     b.flush()?;
     let proof = b.receipt(1)?.context("missing receipt")?;
-    a.store.fault = Some(Fault::InterruptedExtension(usize::MAX));
+    a.storage.store.fault = Some(Fault::InterruptedExtension(usize::MAX));
     assert!(a.acknowledge(proof.clone()).is_err());
     drop(a);
     let mut a = va.open()?;

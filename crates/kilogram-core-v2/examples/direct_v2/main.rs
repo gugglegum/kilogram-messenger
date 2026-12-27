@@ -2,7 +2,11 @@
 //! controller via private stdin/stdout pipes, never as a public service.
 mod link;
 use anyhow::{Context, Result, bail, ensure};
-use kilogram_core_v2::{Catalog, Engine, Id, Owner, Profile, Request};
+use kilogram_core_v2::ProfileCommands;
+use kilogram_core_v2::{
+    Id, Profile, Request,
+    experimental::{Catalog, Engine, Owner},
+};
 use kilogram_identity::{DeviceId, DeviceIdentity};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -360,7 +364,7 @@ fn main() -> Result<()> {
     let mut serviced = false;
     loop {
         let idle = (!serviced && owner.maintenance_due())
-            .then_some(last_activity + kilogram_core_v2::QUIET);
+            .then_some(last_activity + kilogram_core_v2::experimental::QUIET);
         let deadline = owner.deadline().into_iter().chain(idle).min();
         let input = match deadline {
             None => rx.recv().context("reader closed")?,

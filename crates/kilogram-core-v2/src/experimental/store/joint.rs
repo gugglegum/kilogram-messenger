@@ -110,7 +110,10 @@ impl Store {
     }
 
     #[cfg(not(feature = "redb-control"))]
-    pub(crate) fn stage_joint(&self, batch: &Batch) -> Result<(Staged, crate::catalog::Part)> {
+    pub(crate) fn stage_joint(
+        &self,
+        batch: &Batch,
+    ) -> Result<(Staged, crate::experimental::catalog::Part)> {
         ensure!(
             self.shared && !self.uncertain && !self.due(),
             "shared append unavailable"
@@ -129,7 +132,7 @@ impl Store {
                 next,
                 session: session.apply(&self.session)?,
             },
-            crate::catalog::Part {
+            crate::experimental::catalog::Part {
                 scope: self.namespace,
                 generation: self.generation,
                 anchor: self.anchor,
@@ -148,7 +151,7 @@ impl Store {
 #[cfg(all(test, feature = "redb-control"))]
 mod tests {
     use super::*;
-    use crate::{Catalog, DeviceIdentity, Profile, Ready};
+    use crate::{DeviceIdentity, Profile, ProfileCommands, Ready, experimental::Catalog};
     #[test]
     #[ignore = "integration"]
     fn lost_shared_frame_does_not_discard_peer_history() -> Result<()> {
@@ -180,8 +183,8 @@ mod tests {
                 .collect(),
         )?;
         let scopes = [a.scope(), b.scope()];
-        let key = a.store.piece_key(a.store.joint.slots[0]);
-        let Medium::Table(handle) = &a.store.medium else {
+        let key = a.storage.store.piece_key(a.storage.store.joint.slots[0]);
+        let Medium::Table(handle) = &a.storage.store.medium else {
             unreachable!()
         };
         let tx = handle.begin_write()?;
