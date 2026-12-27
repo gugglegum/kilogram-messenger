@@ -8,9 +8,25 @@ pub(super) const PENDING: &str = "SELECT n FROM outbox WHERE dialog=? AND n>? OR
 
 impl Rows {
     pub(super) fn row_tag(&self, outgoing: bool, r: &Record, visible: bool) -> Result<[u8; 16]> {
-        self.inner.tag(&(
+        self.inner
+            .message_tag(self.state.scope, outgoing, r, visible)
+    }
+    fn unpack(&self, outgoing: bool, r: &rusqlite::Row<'_>) -> Result<Record> {
+        self.inner.message(self.state.scope, outgoing, r)
+    }
+}
+
+impl Shared {
+    fn message_tag(
+        &self,
+        scope: Id,
+        outgoing: bool,
+        r: &Record,
+        visible: bool,
+    ) -> Result<[u8; 16]> {
+        self.tag(&(
             "row",
-            self.state.scope,
+            scope,
             outgoing,
             r.original.row.number,
             r.original.row.request,
@@ -20,7 +36,12 @@ impl Rows {
         ))
     }
 
-    fn unpack(&self, outgoing: bool, r: &rusqlite::Row<'_>) -> Result<Record> {
+    pub(super) fn message(
+        &self,
+        scope: Id,
+        outgoing: bool,
+        r: &rusqlite::Row<'_>,
+    ) -> Result<Record> {
         let number = u64::from_be_bytes(r.get(0)?);
         let request = r.get(1)?;
         let event = r.get(2)?;
@@ -52,7 +73,7 @@ impl Rows {
             wire,
         };
         ensure!(
-            tag == self.row_tag(outgoing, &record, payload.is_some())?,
+            tag == self.message_tag(scope, outgoing, &record, payload.is_some())?,
             "wrong message binding"
         );
         Ok(record)
@@ -188,5 +209,43 @@ impl DialogStore for Rows {
     }
     fn close(&mut self) -> Result<()> {
         self.check()
+    }
+}
+
+#[cfg(all(windows, feature = "direct"))]
+impl Rows {
+    // Keyset bounds on local positions. Both directions remain independent on wire.
+    pub(crate) fn timeline(
+        &self,
+        start: u64,
+        end: u64,
+        mut visit: impl FnMut(u64, Record, i64, bool, bool) -> Result<()>,
+    ) -> Result<()> {
+        self.check()?;
+        let mut stmt = self.inner.db.prepare_cached(
+            "SELECT n,request,event,wire,payload,binding,pos,stamp,outgoing FROM messages
+             WHERE dialog=? AND pos>=? AND pos<? ORDER BY pos",
+        )?;
+        let mut rows = stmt.query(params![
+            self.state.id,
+            start.to_be_bytes(),
+            end.to_be_bytes()
+        ])?;
+        for pos in start..end {
+            let r = rows.next()?.context("missing local row")?;
+            ensure!(
+                r.get::<_, [u8; 8]>(6)? == pos.to_be_bytes(),
+                "wrong local row"
+            );
+            let mine = r.get(8)?;
+            let record = self.unpack(mine, r)?;
+            let done = mine
+                && matches!(
+                    self.delivery(record.original.row.number, Some(&record))?,
+                    Delivery::Done(_)
+                );
+            visit(pos, record, r.get(7)?, mine, done)?;
+        }
+        Ok(())
     }
 }

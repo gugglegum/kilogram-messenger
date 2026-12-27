@@ -11,8 +11,9 @@ fn main() -> anyhow::Result<()> {
     let mode = args.next().context("expected create or open")?;
     let path = PathBuf::from(args.next().context("expected a profile directory")?);
     let network = match args.next() {
+        None if mode == "resume" => Network::resume(&path)?,
         None => Network::local(),
-        Some(flag) if flag == "--lan" => {
+        Some(flag) if mode != "resume" && flag == "--lan" => {
             let mut address = || -> anyhow::Result<_> {
                 Ok(args
                     .next()
@@ -26,8 +27,8 @@ fn main() -> anyhow::Result<()> {
         _ => anyhow::bail!("expected --lan LOCAL_IPV4 PEER_IPV4"),
     };
     ensure!(
-        (mode == "create" || mode == "open") && args.next().is_none(),
-        "usage: kilogram-direct-v2 create|open DIRECTORY [--lan LOCAL_IPV4 PEER_IPV4]"
+        (mode == "create" || mode == "open" || mode == "resume") && args.next().is_none(),
+        "usage: kilogram-direct-v2 create|open|resume DIRECTORY [--lan LOCAL_IPV4 PEER_IPV4]"
     );
     let (tx, rx) = tokio::sync::mpsc::channel::<Command>(16);
     std::thread::Builder::new()

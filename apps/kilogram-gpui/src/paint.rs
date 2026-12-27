@@ -6,11 +6,6 @@ impl AssetSource for Art {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let bytes: &'static [u8] = match path {
             "coast.svg" => include_bytes!("../art/coast.svg"),
-            "anna.svg" => include_bytes!("../art/anna.svg"),
-            "kira.svg" => include_bytes!("../art/kira.svg"),
-            "ilya.svg" => include_bytes!("../art/ilya.svg"),
-            "hills.svg" => include_bytes!("../art/hills.svg"),
-            "sunset.svg" => include_bytes!("../art/sunset.svg"),
             _ => return gpui_kit_assets::AllAssets.load(path),
         };
         Ok(Some(Cow::Borrowed(bytes)))
@@ -76,7 +71,7 @@ pub fn strip() -> Div {
 pub fn column() -> Div {
     div().flex().flex_col().min_w_0().min_h_0()
 }
-pub fn avatar(c: &Chat, d: f32, background: Hsla) -> Div {
+pub fn avatar(c: &Chat, d: f32, _background: Hsla) -> Div {
     let tint = rgb(c.color);
     let mut disk = strip()
         .justify_center()
@@ -91,13 +86,13 @@ pub fn avatar(c: &Chat, d: f32, background: Hsla) -> Div {
                 1.,
             ),
         ));
-    if let Some(path) = c.picture {
-        disk = disk.child(img(path).size_full().rounded_full());
-    } else {
+    {
         let initials = c
             .name
             .split_whitespace()
             .filter_map(|s| s.chars().next())
+            .take(2)
+            .flat_map(char::to_uppercase)
             .collect::<String>();
         disk = disk
             .text_color(rgb(0xffffff))
@@ -105,24 +100,7 @@ pub fn avatar(c: &Chat, d: f32, background: Hsla) -> Div {
             .font_weight(FontWeight::MEDIUM)
             .child(initials);
     }
-    div()
-        .relative()
-        .flex_shrink_0()
-        .size(px(d))
-        .child(disk)
-        .when(c.status == "в сети", |s| {
-            s.child(
-                div()
-                    .absolute()
-                    .bottom(px(1.))
-                    .right_0()
-                    .size(px(d * 0.27))
-                    .border_2()
-                    .border_color(background)
-                    .rounded_full()
-                    .bg(rgb(0x4dcc64)),
-            )
-        })
+    div().relative().flex_shrink_0().size(px(d)).child(disk)
 }
 
 pub fn backdrop(window: &Window, p: Palette) -> Div {

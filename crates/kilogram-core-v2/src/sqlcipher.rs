@@ -131,6 +131,9 @@ struct State {
 }
 
 pub struct Rows {
+    // Only the unsaved tail needs transient arrival times.
+    pub(crate) arrivals: std::collections::BTreeMap<u64, i64>,
+    pub(crate) clear_draft: bool,
     inner: Rc<Shared>,
     state: State,
 }
@@ -184,6 +187,8 @@ impl Database {
         self.0.active.borrow_mut().insert(state.scope);
         Rows {
             inner: self.0.clone(),
+            arrivals: Default::default(),
+            clear_draft: false,
             state,
         }
     }

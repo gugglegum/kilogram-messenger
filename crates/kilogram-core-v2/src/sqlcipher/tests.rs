@@ -350,7 +350,7 @@ fn sql_swapped_rows_and_sessions() -> Result<()> {
     // A logical programming error, on authenticated pages, not a byte flip.
     db.0.db.execute(
         "INSERT INTO messages
-        SELECT ?,outgoing,n,request,event,wire,payload,binding,proof FROM messages WHERE dialog=?",
+        SELECT ?,outgoing,n,request,event,wire,pos,stamp,payload,binding,proof FROM messages WHERE dialog=?",
         params![b, a],
     )?;
     assert!(y.lookup([6; 16]).is_err());

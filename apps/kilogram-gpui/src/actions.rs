@@ -5,20 +5,17 @@ pub(crate) enum Action {
     Toggle(Popup),
     Back,
     Theme,
-    Network,
-    Incoming,
+    New,
     Search,
     CloseSearch,
     Next(bool),
     Jump,
     Send,
-    CancelReply,
-    Reply(usize),
+    Quote(usize),
     Copy(usize),
     Emoji(&'static str),
     Pin(usize),
     FocusFilter,
-    Retry,
 }
 
 impl Messenger {
@@ -36,7 +33,7 @@ impl Messenger {
         ids
     }
 
-    fn focus_input(&self, window: &mut Window, cx: &mut Cx) {
+    pub(crate) fn focus_input(&self, window: &mut Window, cx: &mut Cx) {
         if let Some(id) = self.active {
             self.editors[id].update(cx, |e, cx| e.focus(window, cx));
         } else {
@@ -46,111 +43,53 @@ impl Messenger {
 
     pub(crate) fn open(&mut self, active: Option<usize>, window: &mut Window, cx: &mut Cx) {
         self.popup = None;
-        if let Some(id) = self.active {
-            self.chats[id].saved = if self.searching {
-                self.return_to
-            } else {
-                self.anchor(cx)
-            };
-            if self.chats[id].unread == 0 {
-                self.chats[id].divider = None;
-            }
+        if !self.live.ready() || self.live.busy() {
+            return;
         }
-        self.searching = false;
-        self.results.clear();
-        self.active = active;
-        if let Some(id) = active {
-            let at = self.chats[id]
-                .saved
-                .or(self.chats[id].divider.map(|n| (n.saturating_sub(2), 0.)));
-            self.place(at, cx);
-            if !self.filter.read(cx).value().is_empty() {
-                self.filter
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                self.sidebar.set_offset(Point::default());
-            }
+        if self.active == active {
+            self.focus_input(window, cx);
+            return;
         }
-        self.focus_input(window, cx);
-        cx.notify();
+        self.navigate(active, cx);
     }
 
-    pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Cx) {
-        let Some(id) = self.active else {
+    pub(crate) fn send(&mut self, _window: &mut Window, cx: &mut Cx) {
+        use base64::Engine as _;
+        let Some(id) = self.active else { return };
+        if !self.live.ready() || self.live.busy() {
             return;
-        };
-        let text = self.editors[id].read(cx).value();
+        }
+        let text = self.editors[id].read(cx).value().to_string();
         if text.trim().is_empty() || text.chars().count() > story::LIMIT {
             return;
         }
-        self.editors[id].update(cx, |input, cx| input.set_value("", window, cx));
-        self.chats[id].draft.clear();
-        let state = if self.offline {
-            State::Waiting
-        } else {
-            State::Delivered
-        };
-        self.append(text.trim().to_owned(), state, cx);
-        self.focus_input(window, cx);
-    }
-
-    fn append(&mut self, text: String, state: State, cx: &mut Cx) {
-        let Some(id) = self.active else {
+        let mut bytes = [0u8; 16];
+        if getrandom::fill(&mut bytes).is_err() {
+            self.alert("Не удалось создать номер сообщения.", cx);
             return;
-        };
-        let old = self.chats[id].len();
-        let following = self.anchor(cx).is_none();
-        let own = state != State::Incoming;
-        self.tick += 1;
-        let c = &mut self.chats[id];
-        c.rank = self.tick + 100;
-        let reply = if own { c.reply.take() } else { None };
-        c.push(text, story::clock(870 + self.tick), state, reply);
-        if own {
-            c.divider = None;
-            self.searching = false;
-            self.place(None, cx);
-        } else {
-            if following && !self.searching {
-                c.divider = None;
-            }
-            let mut next = self.slice.clone();
-            next.extend_tail(old, following);
-            self.splice(next, cx);
-            if self.searching {
-                let query = self.search.read(cx).value();
-                if !query.trim().is_empty()
-                    && self.chats[id]
-                        .at(old)
-                        .text
-                        .to_lowercase()
-                        .contains(&query.trim().to_lowercase())
-                {
-                    if !self.results.is_empty() {
-                        self.cursor += 1;
-                    }
-                    self.results.insert(0, old);
-                }
-            }
         }
+        let request = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let body = json!({"op":"send","scope":self.chats[id].scope,"view":self.live.view,"request":request,"text":text});
+        self.live.block = self.ask(body, Wait::Sent(id, text, request));
         cx.notify();
     }
 
     pub(crate) fn query(&mut self, cx: &mut Cx) {
-        let Some(id) = self.active else {
-            return;
-        };
-        self.results = self.chats[id].find(&self.search.read(cx).value());
+        let Some(id) = self.active else { return };
+        self.live.search_epoch += 1;
+        self.results.clear();
         self.cursor = 0;
-        self.place(
-            self.results
-                .first()
-                .map(|n| (n.saturating_sub(2), 0.))
-                .or(self.return_to),
-            cx,
-        );
+        self.live.scanning = false;
+        let s = self.search.read(cx).value().trim().to_owned();
+        if s.is_empty() || self.chats[id].len() == 0 {
+            self.place(self.return_to, cx);
+        } else if s.to_lowercase().len() > 1024 {
+            self.alert("Сократите запрос.", cx);
+        } else {
+            self.scan(s, self.chats[id].len());
+        }
         cx.notify();
     }
-
     pub(crate) fn cycle_result(&mut self, forward: bool, cx: &mut Cx) {
         let n = self.results.len();
         if n > 0 {
@@ -162,6 +101,9 @@ impl Messenger {
 
     pub(crate) fn act(&mut self, action: Action, window: &mut Window, cx: &mut Cx) {
         use self::Action::*;
+        if !self.live.ready() || self.live.busy() {
+            return;
+        }
         let was = self.popup.take();
         match action {
             Toggle(menu) => {
@@ -181,15 +123,10 @@ impl Messenger {
                     cx,
                 );
             }
-            Network | Retry => {
-                self.offline = matches!(action, Network) && !self.offline;
-                if !self.offline {
-                    for chat in &mut self.chats {
-                        chat.resume();
-                    }
-                }
+            New => self.new_chat(window, cx),
+            Pin(id) => {
+                self.ask(json!({"op":"pin","scope":self.chats[id].scope,"pinned":!self.chats[id].pinned}),Wait::Pin);
             }
-            Pin(id) => self.chats[id].pinned = !self.chats[id].pinned,
             FocusFilter => {
                 if narrow(window) {
                     self.open(None, window, cx);
@@ -205,6 +142,7 @@ impl Messenger {
                             if !self.searching {
                                 self.searching = true;
                                 self.return_to = self.anchor(cx);
+                                self.live.before_search = self.bookmark(cx);
                                 self.results.clear();
                                 self.search.update(cx, |e, cx| e.set_value("", window, cx));
                             }
@@ -222,32 +160,24 @@ impl Messenger {
                                 e.insert(s, window, cx);
                             });
                         }
-                        Incoming => {
-                            if !self.offline {
-                                let text = [
-                                    "Кстати, я нашла отличное кафе рядом с вокзалом ☕",
-                                    "Смотри, что ещё придумала!",
-                                    "Встретимся у главного входа?",
-                                    "А во сколько удобнее?",
-                                ][self.tick % 4];
-                                self.append(text.into(), State::Incoming, cx);
-                            }
-                        }
                         Jump => {
                             self.searching = false;
                             self.place(None, cx);
                         }
-                        Reply(n) => {
-                            self.chats[id].reply = Some(n);
-                            self.focus_input(window, cx);
+                        Quote(n) | Copy(n) => {
+                            if let Some(message) = self.chats[id].get(n) {
+                                let text = message.text.clone();
+                                if matches!(action, Quote(_)) {
+                                    let quote = format!("> {}\n", text.replace('\n', "\n> "));
+                                    self.editors[id].update(cx, |e, cx| {
+                                        e.focus(window, cx);
+                                        e.insert(&quote, window, cx);
+                                    });
+                                } else {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                }
+                            }
                         }
-                        CancelReply => {
-                            self.chats[id].reply = None;
-                            self.focus_input(window, cx);
-                        }
-                        Copy(n) => cx.write_to_clipboard(ClipboardItem::new_string(
-                            self.chats[id].at(n).text,
-                        )),
                         _ => {}
                     }
                 }
@@ -261,6 +191,16 @@ impl Messenger {
         let key = &e.keystroke;
         let ctrl = key.modifiers.control;
         let shift = key.modifiers.shift;
+        if !self.live.ready() {
+            if key.key == "escape" {
+                self.back_setup(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.live.busy() {
+            return;
+        }
         match key.key.as_str() {
             "escape" => {
                 if self.popup.take().is_some() {
@@ -274,8 +214,6 @@ impl Messenger {
                         .update(cx, |state, cx| state.set_value("", window, cx));
                     self.sidebar.set_offset(Point::default());
                     cx.notify();
-                } else if self.active.is_some_and(|id| self.chats[id].reply.is_some()) {
-                    self.act(CancelReply, window, cx);
                 } else {
                     self.act(Back, window, cx);
                 }
@@ -290,7 +228,7 @@ impl Messenger {
                 cx,
             ),
             "k" if ctrl => self.act(FocusFilter, window, cx),
-            "i" if ctrl => self.act(Incoming, window, cx),
+            "n" if ctrl => self.act(New, window, cx),
             "d" if ctrl => self.act(Theme, window, cx),
             "end" if ctrl => self.act(Jump, window, cx),
             "tab" if ctrl => {

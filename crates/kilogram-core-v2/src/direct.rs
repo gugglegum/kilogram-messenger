@@ -11,6 +11,7 @@ use transport::{Action, Outcome, Packet, Reply, RequestIn, Response};
 
 mod control;
 mod delivery;
+mod desktop;
 mod device;
 use std::net::Ipv4Addr;
 mod pair;
@@ -79,6 +80,36 @@ pub(crate) struct Contact {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    Ui {
+        serial: u64,
+        body: Box<Command>,
+    },
+    Cards {
+        more: bool,
+    },
+    Page {
+        scope: String,
+        view: u64,
+        start: u64,
+        limit: usize,
+        query: Option<String>,
+    },
+    Pin {
+        scope: String,
+        pinned: bool,
+    },
+    Park {
+        scope: String,
+        view: u64,
+        anchor: Option<(u64, String, f32)>,
+        draft: String,
+    },
+    Seen {
+        scope: String,
+        view: u64,
+        number: u64,
+        event_id: String,
+    },
     Invite,
     Join {
         ticket: String,
@@ -86,6 +117,8 @@ pub enum Command {
     Cancel,
     Confirm {
         code: String,
+        #[serde(default)]
+        name: String,
     },
     Waiting,
     ForgetPending {
@@ -131,6 +164,9 @@ pub enum Command {
     Flush {
         scope: String,
     },
+    /// Save locally and attempt bounded delivery of final storage receipts.
+    Finish,
+    /// Save locally only (also used for EOF).
     Stop,
     Invalid,
 }
@@ -167,7 +203,22 @@ pub struct Summary {
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
+    Result {
+        serial: u64,
+        response: Box<Event>,
+    },
+    Cards {
+        rows: Vec<serde_json::Value>,
+    },
+    Page {
+        scope: String,
+        view: u64,
+        total: u64,
+        start: u64,
+        rows: Vec<serde_json::Value>,
+    },
     Opened {
+        peer_ip: Ipv4Addr,
         ip: Ipv4Addr,
         device: String,
         endpoint: String,
@@ -277,6 +328,7 @@ struct Peer {
     skip: u64,
     retry_buffer: Option<Instant>,
     saved: Option<(u64, u64)>,
+    seen: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -284,7 +336,7 @@ enum Flight {
     Superseded,
     Hello,
     Push(u64),
-    Saved,
+    Saved(u64),
 }
 
 impl Node {
@@ -310,9 +362,11 @@ pub async fn run(
     let mut serving = JoinSet::new();
     let mut outbound = JoinSet::new();
     let (tx, mut incoming) = mpsc::channel(32);
+    let mut finish = false;
     let result = async {
         emit(Event::Opened {
             ip: network.bind,
+            peer_ip:network.peer,
             device: node.local.device.to_string(),
             endpoint: encode(&node.local.endpoint),
             port: node.local.port,
@@ -327,11 +381,17 @@ pub async fn run(
             tokio::select! {
                 cmd=commands.recv()=>{
                     let Some(command)=cmd else {break;};
-                    if matches!(command,Command::Stop){break;}
-                    match node.control(command,&endpoint,&mut outbound,&mut events){
-                        Ok(event)=>emit(event)?,
-                        Err(err)=>emit(Event::Error{reason:err.to_string()})?,
-                    }
+                    if matches!(command,Command::Stop|Command::Finish){finish=matches!(command,Command::Finish);break;}
+                    let (serial,body)=match command {
+                        Command::Ui{serial,body}=>(Some(serial),*body),
+                        body=>(None,body)
+                    };
+                    let answer=node.control(body,serial.is_some(),&endpoint,&mut outbound,&mut events)
+                        .unwrap_or_else(|err|Event::Error{reason:err.to_string()});
+                    emit(match serial {
+                        Some(serial)=>Event::Result{serial,response:Box::new(answer)},
+                        None=>answer,
+                    })?;
                 }
                 request=endpoint.accept(), if serving.len()<32=>{
                     let request=request.context("endpoint stopped")?;
@@ -373,14 +433,7 @@ pub async fn run(
     .await;
     outbound.shutdown().await;
     serving.shutdown().await;
-    let mut flush = Ok(());
-    for peer in node.peers.values_mut() {
-        if let Some(owner) = peer.owner.as_mut()
-            && let Err(e) = owner.shutdown()
-        {
-            flush = Err(e);
-        }
-    }
+    let flush = node.shutdown(&endpoint, finish).await;
     endpoint.close().await;
     drop(node);
     result?;

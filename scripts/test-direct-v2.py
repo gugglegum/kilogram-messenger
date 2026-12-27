@@ -92,11 +92,11 @@ class Client:
     def history(self, scope, outgoing, **args):
         return self.call("history", "history", scope=scope, outgoing=outgoing, limit=16, **args)
 
-    def close(self, crash=False):
+    def close(self, crash=False, finish=False):
         if crash:
             self.process.kill()
         else:
-            self.call("stop", "stopped")
+            self.call("finish" if finish else "stop", "stopped")
         code = self.process.wait(timeout=10)
         require((code != 0) == crash, "unexpected process exit")
         self.thread.join(timeout=2)
@@ -185,6 +185,70 @@ def cancelled_review(a, b):
     b.close()
 
 
+def desktop(a, b, start):
+    """The desktop envelope, mixed timeline, volatile read, orderly close and resume."""
+    serial = 0
+
+    def ui(c, op, kind="updated", **data):
+        nonlocal serial
+        serial += 1
+        msg = c.call("ui", "result", serial=serial, body=dict(op=op, **data))
+        require(msg["serial"] == serial and msg["response"]["event"] == kind, (op, msg))
+        return msg["response"]
+
+    def page(c, start=0, limit=8, **params):
+        return ui(c, "page", "page", scope=scope, view=c.view, start=start,
+                  limit=limit, **params)["rows"]
+
+    def card(c):
+        return ui(c, "cards", "cards", more=False)["rows"][0]
+
+    ticket = ui(a, "invite", "invitation")["ticket"]
+    ui(b, "join", "joining", ticket=ticket)
+    left, right = a.wait("compare"), b.wait("compare")
+    require(left["code"] == right["code"], "code mismatch")
+    scope = ui(a, "confirm", "confirmed", name="Bob", code=left["code"])["scope"]
+    ui(b, "confirm", "confirmed", name="Alice", code=right["code"])
+    for c in (a, b):
+        c.wait("paired", scope=scope)
+        c.select(scope)
+    ui(a, "pin", scope=scope, pinned=True)
+    ui(a, "park", scope=scope, view=a.view, draft="old", anchor=None)
+    original = ui(a, "send", "sent", scope=scope, view=a.view, request=request(1), text="Автомобиль")
+    item = b.wait("incoming")["item"]
+    require(item["event_id"] == original["event_id"], "wrong original")
+    ui(b, "seen", scope=scope, view=b.view, number=1, event_id=item["event_id"])
+    require(card(b)["unread"] == 0 and not a.status(scope, 1)["delivered"], "seen forced receipt")
+    require(page(b, query="ВТо") == [0] and page(b)[0]["item"] == item, "missing RAM row")
+    b.post(scope, 2, "reply")
+    a.wait("delivered", last=1)
+    reply = a.wait("incoming")["item"]
+    require(a.select(scope)["draft"] == "", "draft survived successful send")
+    require(card(a)["divider"] == 1, "wrong unread position")
+    ui(a, "park", "error", scope=scope, view=a.view, draft="bad",
+       anchor=[0, reply["event_id"], 21.0])
+    ui(a, "park", scope=scope, view=a.view, draft="next",
+       anchor=[0, item["event_id"], 7.5])
+    require(page(a, 1, 1)[0]["item"] == reply, "bad keyset page")
+    require(not b.status(scope, 2)["delivered"], "premature proof")
+    a.close(finish=True)
+    b.wait("delivered", last=1)
+    require(b.status(scope, 2)["delivered"], "no final receipt")
+    a = start("a")
+    require(a.select(scope)["draft"] == "next", "draft lost")
+    details = card(a)
+    require(details["name"] == "Bob" and details["pinned"] and details["anchor"] == [0,7.5],
+            "lost alias, pin or bookmark")
+    for c in (a, b):
+        rows = page(c)
+        require([r["item"] for r in rows] == [item, reply] and
+                [r["pos"] for r in rows] == [0,1] and
+                all(x["mine"] == x["done"] and x["time"] > 0 for x in rows), "bad merged history")
+    require(card(b)["name"] == "Alice", "peer overwrote local alias")
+    a.close(finish=True)
+    b.close(finish=True)
+
+
 def run(root, running, case):
     def start(name, first=False):
         return Client(root / name, first, running)
@@ -193,6 +257,9 @@ def run(root, running, case):
     require(a.ready["device"] != b.ready["device"] and a.ready["endpoint"] != b.ready["endpoint"],
             "shared identity")
     require(a.ready["ip"] == b.ready["ip"] == "127.0.0.1", "unexpected network")
+    if case == "desktop":
+        desktop(a, b, start)
+        return
     if case == "consent":
         cancelled_review(a,b)
         return
@@ -292,7 +359,7 @@ def run(root, running, case):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--case", required=True, choices=["smoke", "consent", "full"])
+    parser.add_argument("--case", required=True, choices=["smoke", "consent", "desktop", "full"])
     args = parser.parse_args()
     require(os.name == "nt", "Windows DPAPI required")
     print("image", hashlib.sha256(EXE.read_bytes()).hexdigest(), flush=True)

@@ -39,7 +39,7 @@ impl Node {
         Ok(Event::Chats { chats })
     }
 
-    fn selected(&mut self, scope: &str, view: u64) -> Result<&mut Dialog<Rows>> {
+    pub(super) fn selected(&mut self, scope: &str, view: u64) -> Result<&mut Dialog<Rows>> {
         let id = parse(scope)?;
         ensure!(self.selected == Some((id, view)), "inactive view");
         self.dialog(id)
@@ -53,6 +53,7 @@ impl Node {
     pub(super) fn control(
         &mut self,
         command: Command,
+        desktop: bool,
         ep: &Endpoint,
         jobs: &mut JoinSet<Outcome>,
         events: &mut Vec<Event>,
@@ -87,7 +88,7 @@ impl Node {
                 self.pairing = Pairing::Idle;
                 Ok(Event::Cancelled)
             }
-            Command::Confirm { code } => {
+            Command::Confirm { code, name } => {
                 let Pairing::Checking(review) = &self.pairing else {
                     anyhow::bail!("no comparison")
                 };
@@ -98,7 +99,12 @@ impl Node {
                 let c = review.contact;
                 self.check_new(c.remote)?;
                 let peer = Peer::new(c, false, &self.signer)?;
-                self.database.stage(c, &review.session)?;
+                let name = name.trim();
+                ensure!(
+                    name.chars().count() <= 48 && !name.chars().any(char::is_control),
+                    "invalid alias"
+                );
+                self.database.stage(c, &review.session, name)?;
                 self.peers.insert(c.scope, peer);
                 self.pairing = Pairing::Idle;
                 Ok(Event::Confirmed {
@@ -239,7 +245,10 @@ impl Node {
                 let key = parse(&request)?;
                 let owner = self.selected(&scope, view)?;
                 let before = owner.frontier()?.number;
-                owner.send(key, text)?;
+                owner.storage.clear_draft = desktop;
+                let result = owner.send(key, text);
+                owner.storage.clear_draft = false;
+                result?;
                 let sent = sent(owner, scope, request, key)?;
                 self.peers
                     .get_mut(&id)
@@ -262,7 +271,7 @@ impl Node {
                     .flushed(before, events)?;
                 Ok(Event::Updated)
             }
-            Command::Stop | Command::Invalid => anyhow::bail!("invalid command"),
+            other => self.desktop(other, events),
         }
     }
 

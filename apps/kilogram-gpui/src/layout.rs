@@ -32,7 +32,7 @@ fn tool(
 impl Messenger {
     fn card(&self, id: usize, p: Palette, cx: &Cx) -> impl IntoElement + use<> {
         let c = &self.chats[id];
-        let last = c.len().checked_sub(1).map(|k| c.at(k));
+        let last = c.last.clone();
         let current = self.active == Some(id);
         let back = if current { p.active } else { p.panel };
         let secondary = if current {
@@ -79,7 +79,7 @@ impl Messenger {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(ink)
                                     .text_size(px(15.))
-                                    .child(c.name),
+                                    .child(c.name.clone()),
                             )
                             .when_some(last, |s, m| {
                                 s.when(m.mine(), |s| {
@@ -191,7 +191,15 @@ impl Messenger {
                                         .aria_label("Поиск чатов"),
                                 ),
                             ),
-                    ),
+                    )
+                    .child(tool(
+                        "create",
+                        "plus",
+                        "Новый чат  Ctrl+N",
+                        Action::New,
+                        p,
+                        cx,
+                    )),
             )
             .when(ids.is_empty(), |s| {
                 s.child(
@@ -199,7 +207,11 @@ impl Messenger {
                         .justify_center()
                         .pt(px(28.))
                         .text_color(p.muted)
-                        .child("Чаты не найдены"),
+                        .child(if self.chats.is_empty() {
+                            "Нажмите +, чтобы начать чат"
+                        } else {
+                            "Чаты не найдены"
+                        }),
                 )
             })
             .child(
@@ -214,8 +226,6 @@ impl Messenger {
 
     fn header(&self, id: usize, window: &Window, p: Palette, cx: &Cx) -> Div {
         let c = &self.chats[id];
-        let offline = self.offline;
-        let online = c.status == "в сети";
         let small = narrow(window);
         let bar = strip()
             .h(px(58.))
@@ -226,14 +236,25 @@ impl Messenger {
             .border_b_1()
             .border_color(p.line);
         if self.searching {
-            let count = if self.results.is_empty() {
+            let count = if self.live.scanning && self.results.is_empty() {
+                "…".into()
+            } else if self.results.is_empty() {
                 if self.search.read(cx).value().is_empty() {
                     String::new()
                 } else {
                     "0".into()
                 }
             } else {
-                format!("{} из {}", self.cursor + 1, self.results.len())
+                format!(
+                    "{} из {}{}",
+                    self.cursor + 1,
+                    self.results.len(),
+                    if self.results.len() == 500 || self.live.scanning {
+                        "+"
+                    } else {
+                        ""
+                    }
+                )
             };
             return bar
                 .child(icon("search", 20., p.muted))
@@ -290,22 +311,14 @@ impl Messenger {
                         .truncate()
                         .text_size(px(15.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(c.name),
+                        .child(c.name.clone()),
                 )
                 .child(
                     div()
                         .truncate()
                         .text_size(px(13.5))
-                        .text_color(if online && !offline {
-                            p.accent
-                        } else {
-                            p.muted
-                        })
-                        .child(if offline {
-                            "Ожидание сети…"
-                        } else {
-                            c.status
-                        }),
+                        .text_color(p.muted)
+                        .child("Сквозное шифрование"),
                 ),
         )
         .child(tool(
@@ -329,49 +342,12 @@ impl Messenger {
     fn composer(&self, id: usize, p: Palette, cx: &Cx) -> Div {
         let c = &self.chats[id];
         let count = c.draft.chars().count();
-        let reply = c.reply.map(|index| c.at(index));
+
         column()
             .bg(p.panel)
             .flex_shrink_0()
             .border_t_1()
             .border_color(p.line)
-            .when_some(reply, |s, m| {
-                s.child(
-                    strip()
-                        .px(px(12.))
-                        .pt(px(9.))
-                        .gap(px(12.))
-                        .child(icon("reply", 22., p.accent))
-                        .child(
-                            column()
-                                .flex_1()
-                                .border_l_2()
-                                .pl(px(8.))
-                                .border_color(p.accent)
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.accent)
-                                        .child(if m.mine() { "Вы" } else { c.name }),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(13.))
-                                        .child(story::line(&m.text)),
-                                ),
-                        )
-                        .child(tool(
-                            "cancel-reply",
-                            "x",
-                            "Отменить ответ",
-                            Action::CancelReply,
-                            p,
-                            cx,
-                        )),
-                )
-            })
             .when(c.pending > 0, |s| {
                 s.child(
                     strip()
@@ -380,18 +356,11 @@ impl Messenger {
                         .gap(px(8.))
                         .text_size(px(13.))
                         .text_color(p.muted)
-                        .child(icon("wifi-off", 16., p.muted))
-                        .child(format!("Ждут сети: {}", c.pending))
-                        .child(
-                            div()
-                                .id("retry")
-                                .text_color(p.accent)
-                                .cursor_pointer()
-                                .child("Повторить отправку")
-                                .on_click(
-                                    cx.listener(|this, _, w, cx| this.act(Action::Retry, w, cx)),
-                                ),
-                        ),
+                        .child(icon("clock", 16., p.muted))
+                        .child(format!(
+                            "Сохранено на этом ПК · ждут подтверждения: {}",
+                            c.pending
+                        )),
                 )
             })
             .when(count > story::LIMIT, |s| {
@@ -424,6 +393,7 @@ impl Messenger {
                     .child(
                         div().min_w_0().flex_1().text_size(px(15.)).child(
                             Textarea::new(&self.editors[id])
+                                .disabled(self.live.busy())
                                 .appearance(false)
                                 .aria_label("Сообщение"),
                         ),
@@ -480,16 +450,7 @@ impl Messenger {
             },
             Action::Theme,
         );
-        let network = entry(
-            "network",
-            if self.offline { "wifi" } else { "wifi-off" },
-            if self.offline {
-                "Вернуть связь"
-            } else {
-                "Имитировать обрыв связи"
-            },
-            Action::Network,
-        );
+        let network = entry("new", "plus", "Новый чат   Ctrl+N", Action::New);
         let layer = column()
             .absolute()
             .shadow_lg()
@@ -517,7 +478,7 @@ impl Messenger {
                         .py(px(10.))
                         .text_size(px(12.))
                         .text_color(p.muted)
-                        .child("Демоверсия · Сообщения хранятся до закрытия окна"),
+                        .child(self.live.address.clone()),
                 ),
             Popup::Chat => {
                 let id = self.active.unwrap_or_default();
@@ -537,14 +498,6 @@ impl Messenger {
                     ))
                     .child(theme)
                     .child(network)
-                    .when(!self.offline, |s| {
-                        s.child(entry(
-                            "incoming",
-                            "message-circle",
-                            "Новое входящее   Ctrl+I",
-                            Action::Incoming,
-                        ))
-                    })
             }
             Popup::Emoji => {
                 let width = if narrow(window) {
@@ -605,7 +558,7 @@ impl Messenger {
                     .left(at.x.min(size.width - px(208.)))
                     .top(at.y.min(size.height - px(96.)))
                     .w(px(202.))
-                    .child(entry("reply", "reply", "Ответить", Action::Reply(n)))
+                    .child(entry("quote", "reply", "Цитировать", Action::Quote(n)))
                     .child(entry("copy", "copy", "Копировать", Action::Copy(n)))
             }
         }
@@ -616,6 +569,11 @@ impl Render for Messenger {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let p = Palette::new(self.dark);
         let small = narrow(window);
+        if !self.live.ready() {
+            return self
+                .setup_view(p, window, cx)
+                .capture_key_down(cx.listener(Self::key));
+        }
         strip()
             .size_full()
             .relative()
@@ -702,6 +660,12 @@ impl Render for Messenger {
                     }),
                 ))
                 .child(self.popup_view(m, p, window, cx))
+            })
+            .when(self.live.busy(), |s| {
+                s.child(div().absolute().inset_0().occlude())
+            })
+            .when_some(self.live.error.clone(), |s, text| {
+                s.child(self.banner(text, p, cx))
             })
     }
 }

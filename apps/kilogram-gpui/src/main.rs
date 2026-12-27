@@ -3,8 +3,13 @@
 mod actions;
 mod layout;
 mod paint;
+mod session;
+mod setup;
 mod story;
 mod thread;
+mod worker;
+use serde_json::{Value, json};
+use session::{Flow, Live, Wait};
 
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -31,7 +36,7 @@ struct Messenger {
     chats: Vec<Chat>,
     active: Option<usize>,
     dark: bool,
-    offline: bool,
+    live: Live,
     popup: Option<Popup>,
     filter: Entity<InputState>,
     editors: Vec<Entity<TextareaState>>,
@@ -43,7 +48,7 @@ struct Messenger {
     feed: Entity<MessageScrollerState>,
     slice: Slice,
     epoch: u64,
-    tick: usize,
+
     sidebar: ScrollHandle,
     sidebar_width: Option<Pixels>,
     resizing: bool,
@@ -52,7 +57,6 @@ struct Messenger {
 
 impl Messenger {
     fn new(window: &mut Window, cx: &mut Cx) -> Self {
-        let chats = story::contacts();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск"));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск по сообщениям"));
         let mut subscriptions = vec![
@@ -85,59 +89,39 @@ impl Messenger {
                 cx.notify()
             }),
         ];
-        // Independent inputs keep undo history, caret and composition local.
-        let editors = (0..chats.len())
-            .map(|id| {
-                let editor = cx.new(|cx| {
-                    TextareaState::new(window, cx)
-                        .auto_grow(1, 6)
-                        .submit_on_enter(true)
-                        .placeholder("Написать сообщение...")
-                });
-                subscriptions.push(cx.subscribe_in(
-                    &editor,
-                    window,
-                    move |this, e, ev, window, cx| match ev {
-                        InputEvent::Change => {
-                            this.chats[id].draft = e.read(cx).value().to_string();
-                            cx.notify();
-                        }
-                        InputEvent::PressEnter { shift: false, .. } if this.active == Some(id) => {
-                            this.send(window, cx)
-                        }
-                        _ => {}
-                    },
-                ));
-                editor
-            })
-            .collect();
         let feed =
             cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
         subscriptions.push(cx.observe(&feed, |_, _, cx| cx.notify()));
         let mut app = Self {
-            chats,
+            chats: vec![],
             filter,
-            editors,
+            editors: vec![],
             search,
             feed,
             active: None,
             dark: false,
-            offline: false,
+            live: Live::new(window, cx),
             popup: None,
             searching: false,
             results: vec![],
             cursor: 0,
             slice: Slice::default(),
             epoch: 0,
-            tick: 0,
+
             return_to: None,
             sidebar: ScrollHandle::new(),
             sidebar_width: None,
             resizing: false,
             _subscriptions: subscriptions,
         };
-        if !narrow(window) {
-            app.open(Some(0), window, cx);
+        let owner = cx.weak_entity();
+        window.on_window_should_close(cx, move |w, cx| {
+            owner
+                .update(cx, |this, cx| this.closing(w, cx))
+                .unwrap_or(true)
+        });
+        if app.live.path.as_ref().is_some_and(|p| p.exists()) {
+            app.launch(worker::Start::Resume, window, cx);
         }
         app
     }
@@ -160,7 +144,7 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1090.), px(744.)), cx);
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some("Kilogram — демоверсия".into()),
+                title: Some("Kilogram".into()),
                 ..Default::default()
             }),
             window_bounds: Some(WindowBounds::Windowed(bounds)),

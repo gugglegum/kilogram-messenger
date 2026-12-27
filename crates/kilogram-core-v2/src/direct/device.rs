@@ -6,6 +6,34 @@ use stellar_agent_windows_identity::{dpapi_protect, dpapi_unprotect};
 
 const PREFIX: &[u8] = b"Kilogram-Direct-v2-1\0";
 
+fn identity(file: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let mut blob = Vec::new();
+    std::fs::File::open(file)?
+        .take(16385)
+        .read_to_end(&mut blob)?;
+    ensure!((1..=16384).contains(&blob.len()), "invalid device file");
+    let bytes = Zeroizing::new(dpapi_unprotect(&blob)?);
+    ensure!(
+        bytes.starts_with(PREFIX) && bytes.len() == PREFIX.len() + 74,
+        "bad identity"
+    );
+    Ok(bytes)
+}
+
+impl Network {
+    pub fn resume(path: &Path) -> Result<Self> {
+        let bytes = identity(&path.join("device.dpapi"))?;
+        let ip = &bytes[PREFIX.len() + 66..];
+        let bind = Ipv4Addr::from(<[u8; 4]>::try_from(&ip[..4])?);
+        let peer = Ipv4Addr::from(<[u8; 4]>::try_from(&ip[4..])?);
+        if bind == Ipv4Addr::LOCALHOST && bind == peer {
+            Ok(Self::local())
+        } else {
+            Self::lan(bind, peer)
+        }
+    }
+}
+
 pub(super) async fn open(path: &Path, create: bool, network: Network) -> Result<(Node, Endpoint)> {
     let file = path.join("device.dpapi");
     let (signer, key, port) = if create {
@@ -17,16 +45,8 @@ pub(super) async fn open(path: &Path, create: bool, network: Network) -> Result<
             0,
         )
     } else {
-        let mut blob = Vec::new();
-        std::fs::File::open(&file)?
-            .take(16385)
-            .read_to_end(&mut blob)?;
-        ensure!((1..=16384).contains(&blob.len()), "invalid device file");
-        let bytes = Zeroizing::new(dpapi_unprotect(&blob)?);
-        let secret = bytes
-            .strip_prefix(PREFIX)
-            .context("unknown identity version")?;
-        ensure!(secret.len() == 74, "bad identity");
+        let bytes = identity(&file)?;
+        let secret = &bytes[PREFIX.len()..];
         ensure!(
             secret[66..70] == network.bind.octets() && secret[70..] == network.peer.octets(),
             "network policy differs from profile"
@@ -40,13 +60,13 @@ pub(super) async fn open(path: &Path, create: bool, network: Network) -> Result<
         )
     };
     let local = signer.device_id();
+    let (ep, bound) = transport::bind(key, network.bind, port).await?;
+    ensure!(port == 0 || port == bound, "port changed");
     let database = if create {
         WindowsProfile::create(path, local)?
     } else {
         WindowsProfile::open(path, local)?
     };
-    let (ep, bound) = transport::bind(key, network.bind, port).await?;
-    ensure!(port == 0 || port == bound, "port changed");
     if create {
         let mut bytes = Zeroizing::new(Vec::with_capacity(PREFIX.len() + 74));
         bytes.extend_from_slice(PREFIX);

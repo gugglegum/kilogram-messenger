@@ -33,7 +33,7 @@ fn validate(db: &Connection, local: DeviceId) -> Result<()> {
     let app: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        (app, version) == (1262965298, 2),
+        (app, version) == (1262965298, 3),
         "not a supported Kilogram profile"
     );
     let (device, schema): (Vec<u8>, Id) = db.query_row(

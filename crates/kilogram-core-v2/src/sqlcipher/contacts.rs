@@ -2,7 +2,7 @@ use super::*;
 use crate::direct::{Contact, Route};
 
 impl WindowsProfile {
-    pub(crate) fn stage(&self, contact: Contact, session: &Session) -> Result<()> {
+    pub(crate) fn stage(&self, contact: Contact, session: &Session, alias: &str) -> Result<()> {
         let db = &self.database.0;
         let peer = contact.remote;
         ensure!(
@@ -12,8 +12,8 @@ impl WindowsProfile {
         let bytes = pickle(session)?;
         db.atomic(|tx| {
             tx.execute(
-                "INSERT INTO contacts(scope,peer,endpoint,port,transcript,pending,ip)
-                 VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO contacts(scope,peer,endpoint,port,transcript,pending,ip,alias)
+                 VALUES(?,?,?,?,?,?,?,?)",
                 params![
                     contact.scope,
                     postcard::to_allocvec(&peer.device)?,
@@ -21,7 +21,8 @@ impl WindowsProfile {
                     peer.port,
                     contact.transcript,
                     bytes.as_slice(),
-                    peer.ip.octets()
+                    peer.ip.octets(),
+                    alias
                 ],
             )?;
             Ok(())
@@ -114,5 +115,134 @@ impl WindowsProfile {
             [scope],
             |r| r.get(0),
         )?)
+    }
+}
+
+pub(crate) struct Details {
+    pub name: String,
+    pub pinned: bool,
+    pub draft: String,
+    pub anchor: Option<(u64, f32)>,
+    pub divider: Option<u64>,
+    pub last: Option<(String, i64, bool, bool)>,
+}
+impl WindowsProfile {
+    pub(crate) fn details(&self, card: &Card) -> Result<Details> {
+        let db = &self.database.0;
+        db.check()?;
+        let (id, name, pinned, draft, anchor) = db.db.query_row(
+            "SELECT d.id,c.alias,c.pinned,substr(c.draft,1,100),c.anchor
+             FROM contacts c JOIN dialogs d ON d.scope=c.scope WHERE c.scope=?",
+            [card.scope],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                ))
+            },
+        )?;
+        let anchor = if let Some(raw) = anchor {
+            let (pos, event, offset): (u64, Id, f32) = decode(&raw)?;
+            let key: Id = db.db.query_row(
+                "SELECT event FROM messages WHERE dialog=? AND pos=?",
+                params![id, pos.to_be_bytes()],
+                |r| r.get(0),
+            )?;
+            ensure!(key == event && offset.is_finite(), "wrong reading position");
+            Some((pos, offset))
+        } else {
+            None
+        };
+        let divider = if card.incoming.number > card.read_through {
+            Some(
+                db.db
+                    .query_row(
+                        "SELECT pos FROM messages WHERE dialog=? AND outgoing=0 AND n=?",
+                        params![id, (card.read_through + 1).to_be_bytes()],
+                        |r| r.get::<_, [u8; 8]>(0),
+                    )
+                    .map(u64::from_be_bytes)?,
+            )
+        } else {
+            None
+        };
+        let mut stmt = db.db.prepare_cached(
+            "SELECT n,request,event,wire,payload,binding,stamp,outgoing,proof IS NOT NULL
+             FROM messages WHERE dialog=? ORDER BY pos DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let last = if let Some(r) = rows.next()? {
+            let mine = r.get(7)?;
+            let record = db.message(card.scope, mine, r)?;
+            let expected = if mine { card.outgoing } else { card.incoming };
+            ensure!(
+                expected.event == Some(record.event)
+                    && record.original.row.number == expected.number,
+                "wrong chat preview"
+            );
+            let text = record.original.row.text.chars().take(100).collect();
+            Some((text, r.get(6)?, mine, r.get(8)?))
+        } else {
+            ensure!(
+                card.outgoing.number == 0 && card.incoming.number == 0,
+                "missing preview"
+            );
+            None
+        };
+        Ok(Details {
+            name,
+            pinned,
+            draft,
+            anchor,
+            divider,
+            last,
+        })
+    }
+    pub(crate) fn pin(&self, scope: Id, pinned: bool) -> Result<()> {
+        self.database.0.atomic(|tx| {
+            ensure!(
+                tx.execute(
+                    "UPDATE contacts SET pinned=? WHERE scope=? AND pending IS NULL",
+                    params![pinned, scope]
+                )? == 1,
+                "unknown chat"
+            );
+            Ok(())
+        })?;
+        Ok(())
+    }
+    pub(crate) fn park(
+        &self,
+        scope: Id,
+        anchor: Option<(u64, Id, f32)>,
+        draft: &str,
+    ) -> Result<()> {
+        ensure!(draft.len() <= MAX_TEXT, "draft too long");
+        self.database.0.atomic(|tx| {
+            if let Some((pos, event, offset)) = anchor {
+                ensure!(
+                    offset.is_finite() && offset.abs() <= 1_000_000.,
+                    "bad offset"
+                );
+                let stored: Id = tx.query_row(
+                    "SELECT m.event FROM messages m JOIN dialogs d ON d.id=m.dialog
+                     WHERE d.scope=? AND m.pos=?",
+                    params![scope, pos.to_be_bytes()],
+                    |r| r.get(0),
+                )?;
+                ensure!(stored == event, "wrong message");
+            }
+            let bytes = anchor.map(|a| postcard::to_allocvec(&a)).transpose()?;
+            let changed = tx.execute(
+                "UPDATE contacts SET draft=?,anchor=? WHERE scope=? AND pending IS NULL",
+                params![draft, bytes, scope],
+            )?;
+            ensure!(changed == 1, "unknown chat");
+            Ok(())
+        })?;
+        Ok(())
     }
 }

@@ -28,6 +28,7 @@ impl Peer {
             skip: 0,
             retry_buffer: None,
             saved: None,
+            seen: None,
         })
     }
 
@@ -81,6 +82,10 @@ impl Peer {
             .frontier()?
             .number;
         if last > before {
+            if let Some(owner) = self.owner.as_mut() {
+                desktop::apply_seen(owner, &mut self.seen)?;
+                owner.storage.arrivals.retain(|n, _| *n > last);
+            }
             let first = self.saved.map_or(before + 1, |r| r.0);
             self.saved = Some((first, last));
             events.push(Event::Persisted {
@@ -125,7 +130,12 @@ impl Peer {
                 let event = owner.receive(Instant::now(), wire)?;
                 let ack = owner.receipt(n)?;
                 if n > end {
-                    let row = if let Some(row) = owner.buffered(n)? {
+                    let row = if owner.buffered(n)?.is_some() {
+                        owner
+                            .storage
+                            .arrivals
+                            .insert(n, i64::try_from(pair::now()?)?);
+                        let row = owner.buffered(n)?.context("missing buffered message")?;
                         row.clone()
                     } else {
                         owner.row(false, n)?.0
@@ -199,7 +209,7 @@ impl Peer {
             } else {
                 None
             };
-            return Ok(Some((Flight::Saved, Action::Saved(proof))));
+            return Ok(Some((Flight::Saved(first), Action::Saved(proof))));
         }
         if owner.debt()? == 0 {
             self.retry_buffer = None;
@@ -220,7 +230,7 @@ impl Peer {
 
     fn finish(&mut self, flight: Flight, reply: Reply, events: &mut Vec<Event>) -> Result<()> {
         match (flight, reply) {
-            (Flight::Hello | Flight::Saved, Reply::Ready) => {}
+            (Flight::Hello | Flight::Saved(..), Reply::Ready) => {}
             (Flight::Push(n), Reply::Stored(proof)) => {
                 ensure!(proof.number == n, "unexpected proof");
                 let owner = self.owner.as_mut().context("missing dialog")?;
@@ -398,5 +408,66 @@ impl Node {
             }
         }
         Ok(next)
+    }
+}
+
+impl Node {
+    // All local flushes take precedence over a best-effort network courtesy.
+    // The sender still owns its encrypted outbox until it verifies the proof.
+    pub(super) async fn shutdown(&mut self, endpoint: &Endpoint, finish: bool) -> Result<()> {
+        let mut result = Ok(());
+        let mut jobs = JoinSet::new();
+        for (&scope, peer) in &mut self.peers {
+            let Some(owner) = peer.owner.as_mut() else {
+                continue;
+            };
+            let before = owner.frontier();
+            if let Err(e) = owner
+                .flush()
+                .and_then(|_| desktop::apply_seen(owner, &mut peer.seen))
+                .and_then(|_| owner.shutdown())
+            {
+                result = Err(e);
+                continue;
+            }
+            if !finish || peer.verified.is_none() || jobs.len() >= 12 {
+                continue;
+            }
+            let (Ok(before), Ok(saved)) = (before, owner.frontier()) else {
+                continue;
+            };
+            let first = match peer.flight {
+                Some(Flight::Saved(start)) => start,
+                _ => peer
+                    .saved
+                    .map(|range| range.0)
+                    .unwrap_or(before.number.saturating_add(1)),
+            };
+            let last = saved.number;
+            if first > last || last == 0 {
+                continue;
+            }
+            // A longer outstanding range is repaired by normal outbox replay.
+            let first = first.max(last.saturating_sub(MAX_ITEMS as u64 - 1));
+            let Ok(proof) = owner.range_receipt(first, last) else {
+                continue;
+            };
+            let packet = Packet::Chat {
+                scope,
+                signature: peer.signature.clone(),
+                action: Action::Saved(proof),
+            };
+            let ep = endpoint.clone();
+            let route = peer.contact.remote;
+            jobs.spawn(async move {
+                let _ = transport::exchange(ep, route, None, packet).await;
+            });
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(1200), async {
+            while jobs.join_next().await.is_some() {}
+        })
+        .await;
+        jobs.shutdown().await;
+        result
     }
 }

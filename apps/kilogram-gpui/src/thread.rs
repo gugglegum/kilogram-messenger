@@ -17,14 +17,8 @@ impl Messenger {
         ))
     }
 
-    pub(crate) fn place(&mut self, anchor: Option<(usize, f32)>, cx: &mut Cx) {
-        let Some(id) = self.active else {
-            return;
-        };
-        let len = self.chats[id].len();
-        let anchor = anchor.filter(|(n, _)| *n < len);
+    pub(crate) fn reset_page(&mut self, anchor: Option<(usize, f32)>, cx: &mut Cx) {
         self.epoch += 1;
-        self.slice = anchor.map_or_else(|| Slice::tail(len), |(n, _)| Slice::around(len, n));
         self.feed.update(cx, |feed, cx| {
             feed.reset(self.slice.0.len(), cx);
             if let Some((n, offset)) = anchor {
@@ -71,19 +65,23 @@ impl Messenger {
     // Called only for painted edges. GPUI measures rows outside the viewport
     // too, so neither the row callback nor measurement can imply a read.
     fn painted(&mut self, id: usize, epoch: u64, n: usize, window: &mut Window, cx: &mut Cx) {
-        if self.active != Some(id) || epoch != self.epoch {
+        if self.active != Some(id) || epoch != self.epoch || !self.live.ready() {
             return;
         }
         let c = &mut self.chats[id];
         let len = c.len();
-        if n + 1 == len
+        if !self.live.loading
+            && n + 1 == len
             && c.unread > 0
             && window.is_window_active()
             && !self.searching
             && self.popup.is_none()
+            && !self.live.busy()
+            && !self.live.reading
+            && let Some(m) = c.rows.iter().rev().find(|m| !m.mine())
         {
-            c.unread = 0;
-            cx.notify();
+            let body = json!({"op":"seen","scope":c.scope,"view":self.live.view,"number":m.number,"event_id":m.event});
+            self.live.reading = self.ask(body, Wait::Read);
         }
         let mut next = self.slice.clone();
         if n <= next.0.start + 3 && next.0.start > 0 {
@@ -91,23 +89,26 @@ impl Messenger {
         } else if n + 4 >= next.0.end && next.0.end < len {
             next.newer(len);
         }
-        self.splice(next, cx);
+        if next.0 != self.slice.0 && !self.live.loading && !self.live.busy() {
+            self.fetch(next, None, false, cx)
+        }
     }
 
     fn row(&self, id: usize, n: usize, owner: Entity<Self>, cx: &App) -> Div {
         let c = &self.chats[id];
-        let m = c.at(n);
+        let Some(m) = c.get(n).cloned() else {
+            return div();
+        };
         let own = m.mine();
         let p = Palette::new(self.dark);
-        let prev = n.checked_sub(1).map(|i| c.at(i));
+        let prev = n.checked_sub(1).and_then(|i| c.get(i));
         let show_date = prev.as_ref().is_none_or(|v| v.day != m.day);
         let joined = !show_date && prev.is_some_and(|v| v.mine() == own);
-        let end = n + 1 == c.len() || {
-            let next = c.at(n + 1);
-            next.mine() != own || next.day != m.day
-        };
+        let end = c
+            .get(n + 1)
+            .is_none_or(|next| next.mine() != own || next.day != m.day);
         let highlight = self.searching && self.results.get(self.cursor) == Some(&n);
-        let quote = m.reply.map(|index| c.at(index));
+
         let stamp = if own { p.stamp } else { p.muted };
         let token = id * 10_000_000 + n;
         let epoch = self.epoch;
@@ -126,41 +127,11 @@ impl Messenger {
             .py(px(6.))
             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 context.update(cx, |this, cx| {
-                    if this.active == Some(id) {
+                    if this.active == Some(id) && this.epoch == epoch {
                         this.popup = Some(Popup::Message(n, ev.position));
                         cx.notify();
                     }
                 })
-            })
-            .when_some(quote, |s, q| {
-                let view = owner.clone();
-                let target = m.reply.unwrap_or_default();
-                s.child(
-                    column()
-                        .id(("quote", token))
-                        .mb(px(5.))
-                        .cursor_pointer()
-                        .pl(px(8.))
-                        .py(px(3.))
-                        .pr(px(6.))
-                        .bg(p.accent.opacity(0.09))
-                        .border_l_2()
-                        .border_color(p.accent)
-                        .text_size(px(13.))
-                        .text_color(p.text)
-                        .child(
-                            div()
-                                .text_color(p.accent)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(if q.mine() { "Вы" } else { c.name }),
-                        )
-                        .child(div().truncate().child(story::line(&q.text)))
-                        .on_click(move |_, _, cx| {
-                            view.update(cx, |v, cx| {
-                                v.place(Some((target.saturating_sub(2), 0.)), cx)
-                            })
-                        }),
-                )
             })
             .child(
                 div()
@@ -219,7 +190,7 @@ impl Messenger {
                             .rounded_full()
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(story::date(m.day)),
+                            .child(m.day),
                     ),
                 )
             })
@@ -274,7 +245,7 @@ impl Messenger {
         let scroll = MessageScroller::new("thread", self.feed.clone(), move |i, _, cx| {
             let this = owner.read(cx);
             let n = range.start + i;
-            if this.active != Some(id) || !range.contains(&n) {
+            if this.active != Some(id) || !range.contains(&n) || !this.slice.0.contains(&n) {
                 return div();
             }
             this.row(id, n, owner.clone(), cx)
@@ -287,7 +258,7 @@ impl Messenger {
             .relative()
             .flex_1()
             .overflow_hidden()
-            .when(c.len() == 0, |s| {
+            .when(c.len() == 0 && !self.live.loading, |s| {
                 s.justify_center().items_center().child(
                     div()
                         .rounded_full()

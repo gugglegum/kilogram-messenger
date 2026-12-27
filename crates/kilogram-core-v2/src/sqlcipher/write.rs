@@ -71,6 +71,7 @@ impl Rows {
         &self,
         tx: &Transaction<'_>,
         frontier: &mut Frontier,
+        other: u64,
         record: Record,
         envelope: Option<&Envelope>,
     ) -> Result<()> {
@@ -90,8 +91,8 @@ impl Rows {
             &record.original.signature,
         ))?);
         tx.prepare_cached(
-            "INSERT INTO messages(dialog,outgoing,n,request,event,wire,payload,binding)
-             VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO messages(dialog,outgoing,n,request,event,wire,payload,binding,pos,stamp)
+             VALUES(?,?,?,?,?,?,?,?,?,COALESCE(?,unixepoch()))",
         )?
         .execute(params![
             self.state.id,
@@ -101,7 +102,17 @@ impl Rows {
             record.event,
             record.wire,
             payload.as_slice(),
-            tag
+            tag,
+            frontier
+                .number
+                .checked_add(other)
+                .context("history full")?
+                .to_be_bytes(),
+            if outgoing {
+                None
+            } else {
+                self.arrivals.get(&n)
+            }
         ])?;
         if let Some(wire) = envelope {
             ensure!(
@@ -130,10 +141,28 @@ impl Rows {
         );
         let mut prefix = self.state.prefix;
         for row in messages.received {
-            self.append(tx, &mut prefix.received, row.record()?, None)?;
+            self.append(
+                tx,
+                &mut prefix.received,
+                prefix.sent.number,
+                row.record()?,
+                None,
+            )?;
         }
         for row in messages.sent {
-            self.append(tx, &mut prefix.sent, row.record()?, Some(&row.envelope))?;
+            self.append(
+                tx,
+                &mut prefix.sent,
+                prefix.received.number,
+                row.record()?,
+                Some(&row.envelope),
+            )?;
+        }
+        if self.clear_draft && !messages.sent.is_empty() {
+            tx.execute(
+                "UPDATE contacts SET draft='' WHERE scope=? AND draft<>''",
+                [self.state.scope],
+            )?;
         }
         prefix.outstanding = prefix
             .outstanding

@@ -6,11 +6,16 @@ rust-version = "1.100"
 license = "AGPL-3.0-or-later"
 publish = false
 
-# Keep the preview's windowing stack out of core and transport builds.
+# Keep the desktop's windowing stack out of core and transport builds.
 [workspace]
 resolver = "3"
 
 [dependencies]
+async-channel = "2.5"
+serde_json = "1"
+base64 = "0.22"
+getrandom = "0.4"
+jiff = "0.2"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", default-features = false }
 gpui-component = "=1.1.0"
