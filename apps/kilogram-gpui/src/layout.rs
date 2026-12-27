@@ -84,11 +84,7 @@ impl Messenger {
                             .when_some(last, |s, m| {
                                 s.when(m.mine(), |s| {
                                     s.child(icon(
-                                        if m.state == State::Waiting {
-                                            "clock"
-                                        } else {
-                                            "check-check"
-                                        },
+                                        c.status_icon(&m),
                                         16.,
                                         if current { secondary } else { p.stamp },
                                     ))
@@ -382,21 +378,30 @@ impl Messenger {
             .flex_shrink_0()
             .border_t_1()
             .border_color(p.line)
-            .when(c.pending > 0, |s| {
-                s.child(
-                    strip()
-                        .px(px(16.))
-                        .pt(px(7.))
-                        .gap(px(8.))
-                        .text_size(px(13.))
-                        .text_color(p.muted)
-                        .child(icon("clock", 16., p.muted))
-                        .child(format!(
-                            "Сохранено на этом ПК · ждут подтверждения: {}",
-                            c.pending
-                        )),
-                )
-            })
+            // Per-message checks already convey delivery on a live route.
+            // Keep the queue reminder for contacts without a working link.
+            .when(
+                c.pending > 0
+                    && !matches!(
+                        self.live.paths.get(&c.scope).map(String::as_str),
+                        Some("direct" | "relay")
+                    ),
+                |s| {
+                    s.child(
+                        strip()
+                            .px(px(16.))
+                            .pt(px(7.))
+                            .gap(px(8.))
+                            .text_size(px(13.))
+                            .text_color(p.muted)
+                            .child(icon("clock", 16., p.muted))
+                            .child(format!(
+                                "Ждут подтверждения записи у собеседника: {}",
+                                c.pending
+                            )),
+                    )
+                },
+            )
             .when(count > story::LIMIT, |s| {
                 s.child(
                     div()

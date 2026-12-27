@@ -35,6 +35,9 @@ pub struct Chat {
     pub pinned: bool,
     pub draft: String,
     pub unread: usize,
+    pub incoming: u64,
+    // Volatile, per-conversation acknowledgement of an ordered push.
+    pub buffered: u64,
     pub rank: usize,
     pub last: Option<Message>,
     pub saved: Option<(usize, f32)>,
@@ -59,6 +62,23 @@ impl Chat {
                 .unwrap_or_default()
         } else {
             line(&self.draft)
+        }
+    }
+    pub fn status_icon(&self, m: &Message) -> &'static str {
+        match m.state {
+            State::Delivered => "check-check",
+            State::Waiting if m.number > 0 && m.number <= self.buffered => "check",
+            _ => "clock",
+        }
+    }
+    pub fn unread_incoming(&self, m: &Message) -> bool {
+        !m.mine()
+            && m.number <= self.incoming
+            && m.number > self.incoming.saturating_sub(self.unread as u64)
+    }
+    pub fn read_to(&mut self, number: u64) {
+        if number <= self.incoming {
+            self.unread = self.unread.min((self.incoming - number) as usize);
         }
     }
     pub fn delivered(&mut self, first: u64, last: u64) {
@@ -105,9 +125,48 @@ impl Slice {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Motion {
+    Home,
+    End,
+    Scroll(i8, bool),
+}
+
+pub fn motion(key: &str, ctrl: bool, editing: bool) -> Option<Motion> {
+    match key {
+        "home" if ctrl || !editing => Some(Motion::Home),
+        "end" if ctrl || !editing => Some(Motion::End),
+        "pageup" | "pagedown" if !ctrl => {
+            Some(Motion::Scroll(if key == "pageup" { -1 } else { 1 }, true))
+        }
+        "up" | "down" if !ctrl && !editing => {
+            Some(Motion::Scroll(if key == "up" { -1 } else { 1 }, false))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn navigation_preserves_text_editing() {
+        for key in ["home", "end", "up", "down"] {
+            assert_eq!(motion(key, false, true), None);
+            assert!(motion(key, false, false).is_some());
+        }
+        assert_eq!(motion("end", true, true), Some(Motion::End));
+        assert_eq!(motion("home", true, false), Some(Motion::Home));
+        assert_eq!(
+            motion("pageup", false, false),
+            Some(Motion::Scroll(-1, true))
+        );
+        assert_eq!(
+            motion("pagedown", false, false),
+            Some(Motion::Scroll(1, true))
+        );
+        assert_eq!(motion("up", true, false), None);
+    }
     #[test]
     fn bounded_pages_never_collapse_the_gap() {
         let mut page = Slice::tail(2048);
@@ -148,8 +207,22 @@ mod tests {
             ],
             ..Default::default()
         };
+        assert_eq!(c.status_icon(&c.rows[0]), "clock");
+        c.buffered = 10;
+        assert_eq!(c.status_icon(&c.rows[0]), "check");
+        assert_eq!(c.status_icon(&c.rows[2]), "clock");
         c.delivered(10, 10);
         c.delivered(10, 10);
+        assert_eq!(c.status_icon(&c.rows[0]), "check-check");
+        c.incoming = 12;
+        c.unread = 4;
+        assert!(!c.unread_incoming(&c.rows[2]));
+        assert!(c.unread_incoming(&c.rows[1]));
+        c.read_to(10);
+        assert!(!c.unread_incoming(&c.rows[1]));
+        c.read_to(9);
+        c.read_to(13);
+        assert_eq!(c.unread, 2);
         assert!(c.get(169).is_none() && c.get(173).is_none());
         assert_eq!(c.get(170).unwrap().state, State::Delivered);
         assert_eq!(c.get(171).unwrap().state, State::Incoming);

@@ -2939,6 +2939,7 @@ dependencies = [
  "gpui-kit-assets",
  "gpui_platform",
  "jiff 0.2.46",
+ "rust-embed",
  "serde_json",
 ]
 

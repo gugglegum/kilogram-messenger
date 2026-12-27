@@ -138,6 +138,13 @@ pub struct Rows {
     state: State,
 }
 
+#[cfg(feature = "direct")]
+impl Rows {
+    pub(crate) fn read_through(&self) -> u64 {
+        self.state.read
+    }
+}
+
 impl Drop for Rows {
     fn drop(&mut self) {
         self.inner.active.borrow_mut().remove(&self.state.scope);

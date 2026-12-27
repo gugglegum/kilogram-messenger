@@ -246,6 +246,7 @@ def desktop(a, b, start):
     original = ui(a, "send", "sent", scope=scope, view=a.view, request=request(1), text="Автомобиль")
     item = b.wait("incoming")["item"]
     require(item["event_id"] == original["event_id"], "wrong original")
+    a.wait("buffered", scope=scope, number=1)
     ui(b, "seen", scope=scope, view=b.view, number=1, event_id=item["event_id"])
     require(card(b)["unread"] == 0 and not a.status(scope, 1)["delivered"], "seen forced receipt")
     require(page(b, query="ВТо") == [0] and page(b)[0]["item"] == item, "missing RAM row")
@@ -274,6 +275,34 @@ def desktop(a, b, start):
                 [r["pos"] for r in rows] == [0,1] and
                 all(x["mine"] == x["done"] and x["time"] > 0 for x in rows), "bad merged history")
     require(card(b)["name"] == "Alice", "peer overwrote local alias")
+    # Two unread originals. Search and an earlier view cannot authorize Seen.
+    for n in (3, 4):
+        a.post(scope, n, f"scroll {n}")
+        b.wait("incoming", scope=scope)
+    b.call("flush", scope=scope)
+    a.wait("delivered", scope=scope, last=3)
+    middle, last = (r["item"] for r in page(b, 2, 2))
+    require(card(b)["unread"] == 2, "measurement marked as read")
+    stale = b.view
+    b.select(scope)
+    require(page(b, query="scroll") == [2, 3], "bad search")
+    ui(b, "seen", "error", scope=scope, view=b.view, number=2, event_id=middle["event_id"])
+    page(b)
+    ui(b, "seen", "error", scope=scope, view=stale, number=2, event_id=middle["event_id"])
+    ui(b, "seen", "error", scope=scope, view=b.view, number=2, event_id=last["event_id"])
+    ui(b, "seen", scope=scope, view=b.view, number=2, event_id=middle["event_id"])
+    details = card(b)
+    require((details["unread"], details["incoming"], details["divider"]) == (1, 3, 3),
+            "partial scroll skipped unread messages")
+    ui(b, "park", scope=scope, view=b.view, draft="", anchor=None)
+    b.close(finish=True)
+    b = start("b")
+    b.select(scope)
+    require(card(b)["unread"] == 1, "partial read lost on reopen")
+    require(page(b)[-1]["item"] == last, "last unread changed")
+    ui(b, "seen", scope=scope, view=b.view, number=3, event_id=last["event_id"])
+    require(card(b)["unread"] == 0, "tail unread")
+    ui(b, "seen", "error", scope=scope, view=b.view, number=2, event_id=middle["event_id"])
     a.close(finish=True)
     b.close(finish=True)
 

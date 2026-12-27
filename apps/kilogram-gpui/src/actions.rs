@@ -186,6 +186,46 @@ impl Messenger {
         cx.notify();
     }
 
+    pub(crate) fn history_key(&mut self, key: &Keystroke, w: &mut Window, cx: &mut Cx) {
+        let Some(id) = self.active else { return };
+        if !self.live.ready()
+            || self.live.busy()
+            || self.popup.is_some()
+            || self.searching
+            || self.filter.focus_handle(cx).is_focused(w)
+            || self.chats[id].len() == 0
+        {
+            return;
+        }
+        let editing = !self.editors[id].read(cx).value().is_empty();
+        let Some(motion) = story::motion(&key.key, key.modifiers.control, editing) else {
+            return;
+        };
+        match motion {
+            story::Motion::Home => self.place(Some((0, 0.)), cx),
+            story::Motion::End => self.place(None, cx),
+            story::Motion::Scroll(dir, page) => {
+                let height = self.feed.viewport_bounds().size.height;
+                let step = if page {
+                    (height - px(44.)).max(px(40.))
+                } else {
+                    px(40.)
+                };
+                let limit = self.feed.max_offset_for_scrollbar().y;
+                let y = if self.feed.is_following_tail() {
+                    -limit
+                } else {
+                    self.feed.scroll_px_offset_for_scrollbar().y
+                };
+                self.feed
+                    .set_offset_from_scrollbar(point(px(0.), y - step * dir as f32));
+                cx.notify();
+            }
+        }
+        w.prevent_default();
+        cx.stop_propagation();
+    }
+
     pub(crate) fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Cx) {
         use self::Action::*;
         let key = &e.keystroke;
@@ -230,7 +270,6 @@ impl Messenger {
             "k" if ctrl => self.act(FocusFilter, window, cx),
             "n" if ctrl => self.act(New, window, cx),
             "d" if ctrl => self.act(Theme, window, cx),
-            "end" if ctrl => self.act(Jump, window, cx),
             "tab" if ctrl => {
                 let ids = self.filtered(cx);
                 let len = ids.len();

@@ -294,6 +294,10 @@ pub enum Event {
         event_id: String,
         delivered: bool,
     },
+    Buffered {
+        scope: String,
+        number: u64,
+    },
     Delivered {
         scope: String,
         first: u64,
@@ -329,6 +333,8 @@ struct Node {
     connect_back: Option<(Route, Id)>,
     selected: Option<(Id, u64)>,
     exposed: Option<(u64, String)>,
+    // Exact incoming identities from recent non-search pages in this view.
+    shown: std::collections::VecDeque<(u64, String)>,
     cards: Option<sqlcipher::Cards>,
     serial: u64,
 }

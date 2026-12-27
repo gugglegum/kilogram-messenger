@@ -24,7 +24,7 @@ pub enum Wait {
     Pin,
     Select(usize),
     Leave,
-    Read,
+    Read(usize, u64, u64),
     Park(Option<usize>, bool, Option<(usize, f32)>),
     Sent(usize, String, String),
     Status(usize, String, String),
@@ -258,10 +258,11 @@ impl Messenger {
             });
         let c = &mut self.chats[id];
         let last = &row["last"];
+        c.incoming = num(&row["incoming"]) as u64;
         c.rank = num(&last[1]);
         c.last = last.is_array().then(|| {
             message(
-                &json!({"text":last[0]}),
+                &json!({"text":last[0],"number":num(&row["total"]).saturating_sub(c.incoming as usize)}),
                 &last[1],
                 last[2] == true,
                 last[3] == true,
@@ -292,9 +293,7 @@ impl Messenger {
                 if c.divider.is_none() {
                     c.divider = row["divider"].as_u64().map(|n| n as usize);
                 }
-                let following = self.slice.0.end == old
-                    && !self.searching
-                    && !self.feed.read(cx).is_scrolled_up();
+                let following = self.slice.0.end == old && !self.searching && !self.scrolled_up();
                 if following {
                     self.place(None, cx);
                 } else if self.slice.0.end == old && total - old <= story::PAGE {
@@ -374,7 +373,7 @@ impl Messenger {
         }
         self.active = next;
         self.slice = Slice::default();
-        self.feed.update(cx, |s, cx| s.reset(0, cx));
+        self.feed.reset(0);
         if let Some(id) = next {
             let draft = string(&answer["draft"]);
             self.editors[id].update(cx, |input, cx| input.set_value(draft.clone(), w, cx));
@@ -499,6 +498,11 @@ impl Messenger {
                 self.live.paths.insert(scope,kind);
             }
             "incoming"=>self.cards(),
+            "buffered"=>{
+                if let Some(c)=self.chats.iter_mut().find(|c|msg["scope"]==c.scope){
+                    c.buffered=c.buffered.max(num(&msg["number"]) as u64);
+                }
+            }
             "delivered"=>{
                 if let Some(c)=self.chats.iter_mut().find(|c|msg["scope"]==c.scope){
                     c.delivered(num(&msg["first"]) as u64,num(&msg["last"]) as u64);
@@ -567,7 +571,7 @@ impl Messenger {
                     }
                 }
                 Wait::Park(..) => "Не удалось сохранить черновик или позицию. Переход отменён.",
-                Wait::Read => {
+                Wait::Read(..) => {
                     // A newer arrival can invalidate the boundary while the
                     // command is in flight. Its next page rearms visibility.
                     return;
@@ -676,16 +680,16 @@ impl Messenger {
                     self.stop(cx);
                 } else {
                     self.select(next, cx);
+                    self.cards();
                 }
             }
             Wait::Select(id) => self.selected(Some(id), &a, w, cx),
             Wait::Leave => self.selected(None, &a, w, cx),
-            Wait::Read => {
-                self.live.reading = false;
-                if let Some(id) = self.active {
-                    self.chats[id].unread = 0;
+            Wait::Read(id, view, number) => {
+                if self.active == Some(id) && self.live.view == view {
+                    self.live.reading = false;
+                    self.chats[id].read_to(number);
                 }
-                self.cards();
             }
             Wait::Sent(id, text, key) | Wait::Status(id, text, key) => {
                 if kind != "sent" || a["request"] != key || a["scope"] != self.chats[id].scope {

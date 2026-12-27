@@ -334,6 +334,12 @@ impl Peer {
             }
             (Flight::Push(n), Reply::Buffered) => {
                 self.skip = n;
+                // The peer accepted this push in RAM. Only a verified Stored
+                // proof can settle the outbox or emit Delivered.
+                events.push(Event::Buffered {
+                    scope: encode(&self.contact.scope),
+                    number: n,
+                });
                 self.retry_buffer
                     .get_or_insert_with(|| Instant::now() + AGE + Duration::from_secs(10));
             }

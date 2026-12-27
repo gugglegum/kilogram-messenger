@@ -20,9 +20,12 @@ impl Node {
                     self.cards = Some(self.database.snapshot()?);
                 }
                 let mut rows = vec![];
-                for card in self.cards.as_mut().context("missing cursor")?.page(32)? {
-                    let mut info = self.database.details(&card)?;
+                for mut card in self.cards.as_mut().context("missing cursor")?.page(32)? {
                     let peer = self.peers.get(&card.scope).context("missing peer")?;
+                    if let Some(seen) = peer.seen {
+                        card.read_through = card.read_through.max(seen.min(card.incoming.number));
+                    }
+                    let mut info = self.database.details(&card)?;
                     let count = card
                         .incoming
                         .number
@@ -58,7 +61,7 @@ impl Node {
                     };
                     rows.push(json!({"scope":encode(&card.scope),"peer":card.peer.to_string(),"name":info.name,"draft":info.draft,
                        "pinned":info.pinned,"last":info.last,"anchor":info.anchor,"divider":divider,"unread":unread,
-                       "total":incoming+card.outgoing.number,"debt":card.outstanding}));
+                       "incoming":incoming,"total":incoming+card.outgoing.number,"debt":card.outstanding}));
                 }
                 Ok(Event::Cards { rows })
             }
@@ -87,6 +90,10 @@ impl Node {
                 } else {
                     None
                 };
+                let peer = self.peers.get_mut(&id).context("missing peer")?;
+                if let Some(owner) = peer.owner.as_mut() {
+                    apply_seen(owner, &mut peer.seen)?;
+                }
                 self.database.park(id, anchor, &draft)?;
                 Ok(Event::Updated)
             }
@@ -97,7 +104,10 @@ impl Node {
                 event_id,
             } => {
                 ensure!(
-                    self.exposed.as_ref() == Some(&(number, event_id)),
+                    self.exposed
+                        .as_ref()
+                        .is_some_and(|(n, e)| *n == number && e == &event_id)
+                        || self.shown.contains(&(number, event_id)),
                     "not shown"
                 );
                 let owner = self.selected(&scope, view)?;
@@ -107,10 +117,24 @@ impl Node {
                     number <= saved + owner.pending_count() as u64,
                     "wrong read boundary"
                 );
-                if number <= saved {
-                    owner.storage.publish_card(Some(number))?;
+                // Coalesce partial scrolls. A page is not a read receipt and
+                // scrolling must not flush incoming text or write per row.
+                ensure!(number >= owner.storage.read_through(), "stale read");
+                let at_end = number == saved && owner.pending_count() == 0;
+                let peer = self.peers.get_mut(&id).context("missing peer")?;
+                ensure!(
+                    peer.seen.is_none_or(|previous| number >= previous),
+                    "stale read"
+                );
+                if at_end {
+                    peer.owner
+                        .as_mut()
+                        .context("missing dialog")?
+                        .storage
+                        .publish_card(Some(number))?;
+                    peer.seen = None;
                 } else {
-                    self.peers.get_mut(&id).context("missing peer")?.seen = Some(number);
+                    peer.seen = Some(number);
                 }
                 Ok(Event::Updated)
             }
@@ -141,6 +165,7 @@ impl Node {
                 let end = total.min(start.saturating_add(limit as u64));
                 let mut rows = vec![];
                 let mut latest = None;
+                let mut shown = Vec::new();
                 let mut visit = |pos: u64, item: Item, time: i64, mine: bool, done: bool| {
                     if let Some(q) = &query {
                         if item.text.to_lowercase().contains(q) {
@@ -151,6 +176,7 @@ impl Node {
                             json!({"pos":pos,"item":item,"time":time,"mine":mine,"done":done}),
                         );
                         if !mine {
+                            shown.push((item.number, item.event_id.clone()));
                             latest = Some(item);
                         }
                     }
@@ -180,6 +206,17 @@ impl Node {
                 }
                 if let Some(item) = latest {
                     self.expose(&scope, &item);
+                    // The client keeps up to 160 rows and may fetch just a suffix.
+                    // Deduplicate overlapping pages so a retained row stays eligible.
+                    for identity in shown {
+                        if let Some(pos) = self.shown.iter().position(|k| k == &identity) {
+                            self.shown.remove(pos);
+                        }
+                        self.shown.push_back(identity);
+                        if self.shown.len() > 320 {
+                            self.shown.pop_front();
+                        }
+                    }
                 }
                 Ok(Event::Page {
                     scope,

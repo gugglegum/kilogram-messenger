@@ -177,6 +177,7 @@ impl Node {
                 let view = self.serial()?;
                 self.selected = Some((id, view));
                 self.exposed = None;
+                self.shown.clear();
                 if let Some(item) = buffered.last() {
                     self.expose(&scope, item);
                 }
@@ -194,6 +195,7 @@ impl Node {
                 );
                 self.selected = None;
                 self.exposed = None;
+                self.shown.clear();
                 Ok(Event::Updated)
             }
             Command::History {
@@ -263,6 +265,9 @@ impl Node {
                     .context("no peer")?
                     .flushed(saved, events)?;
                 result?;
+                if let Some(peer) = self.peers.get_mut(&id) {
+                    peer.seen = None;
+                }
                 Ok(Event::Updated)
             }
             Command::Send {

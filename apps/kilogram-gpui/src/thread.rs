@@ -1,12 +1,21 @@
 use super::*;
 use actions::Action;
 
+// One deferred read per painted frame, regardless of paint order or row count.
+type Painted = std::rc::Rc<std::cell::Cell<Option<usize>>>;
+
 impl Messenger {
-    pub(crate) fn anchor(&self, cx: &App) -> Option<(usize, f32)> {
+    pub(crate) fn scrolled_up(&self) -> bool {
+        self.feed.max_offset_for_scrollbar().y > px(0.)
+            && !self.feed.is_following_tail()
+            && !self.feed.is_scrolled_to_end().unwrap_or(false)
+    }
+
+    pub(crate) fn anchor(&self, _cx: &App) -> Option<(usize, f32)> {
         let id = self.active?;
-        let state = self.feed.read(cx);
+        let state = &self.feed;
         if self.slice.0.is_empty()
-            || (self.slice.0.end == self.chats[id].len() && !state.is_scrolled_up())
+            || (self.slice.0.end == self.chats[id].len() && !self.scrolled_up())
         {
             return None;
         }
@@ -19,20 +28,15 @@ impl Messenger {
 
     pub(crate) fn reset_page(&mut self, anchor: Option<(usize, f32)>, cx: &mut Cx) {
         self.epoch += 1;
-        self.feed.update(cx, |feed, cx| {
-            feed.reset(self.slice.0.len(), cx);
-            if let Some((n, offset)) = anchor {
-                feed.scroll_to_offset(
-                    ListOffset {
-                        item_ix: n - self.slice.0.start,
-                        offset_in_item: px(offset),
-                    },
-                    cx,
-                );
-            } else {
-                feed.scroll_to_end(cx);
-            }
-        });
+        self.feed
+            .reset_with_uniform_height(self.slice.0.len(), px(48.));
+        self.feed.set_follow_mode(FollowMode::Tail);
+        if let Some((n, offset)) = anchor {
+            self.feed.scroll_to(ListOffset {
+                item_ix: n - self.slice.0.start,
+                offset_in_item: px(offset),
+            });
+        }
         cx.notify();
     }
 
@@ -42,47 +46,52 @@ impl Messenger {
         if old == *new {
             return;
         }
-        self.feed.update(cx, |feed, cx| {
-            if new.start < old.start {
-                feed.prepend(old.start - new.start, cx);
-            }
-            if new.end > old.end {
-                feed.append(new.end - old.end, cx);
-            }
-            if new.start > old.start {
-                feed.splice(0..new.start - old.start, 0, cx);
-            }
-            if new.end < old.end {
-                feed.splice(new.len()..feed.item_count(), 0, cx);
-            }
-            debug_assert_eq!(feed.item_count(), new.len());
-        });
+        if new.start < old.start {
+            self.feed.splice(0..0, old.start - new.start);
+        }
+        if new.end > old.end {
+            let count = self.feed.item_count();
+            self.feed.splice(count..count, new.end - old.end);
+        }
+        if new.start > old.start {
+            self.feed.splice(0..new.start - old.start, 0);
+        }
+        if new.end < old.end {
+            self.feed.splice(new.len()..self.feed.item_count(), 0);
+        }
+        debug_assert_eq!(self.feed.item_count(), new.len());
         self.slice = next;
         self.epoch += 1;
         cx.notify();
     }
 
-    // Called only for painted edges. GPUI measures rows outside the viewport
+    // Only the bottom of a painted incoming row counts. GPUI measures rows outside the viewport
     // too, so neither the row callback nor measurement can imply a read.
-    fn painted(&mut self, id: usize, epoch: u64, n: usize, window: &mut Window, cx: &mut Cx) {
+    fn painted(&mut self, id: usize, epoch: u64, n: usize, window: &mut Window) {
         if self.active != Some(id) || epoch != self.epoch || !self.live.ready() {
             return;
         }
-        let c = &mut self.chats[id];
-        let len = c.len();
+        let c = &self.chats[id];
         if !self.live.loading
-            && n + 1 == len
             && c.unread > 0
             && window.is_window_active()
             && !self.searching
             && self.popup.is_none()
             && !self.live.busy()
             && !self.live.reading
-            && let Some(m) = c.rows.iter().rev().find(|m| !m.mine())
+            && let Some(m) = c.get(n)
+            && c.unread_incoming(m)
         {
             let body = json!({"op":"seen","scope":c.scope,"view":self.live.view,"number":m.number,"event_id":m.event});
-            self.live.reading = self.ask(body, Wait::Read);
+            self.live.reading = self.ask(body, Wait::Read(id, self.live.view, m.number));
         }
+    }
+
+    fn edge(&mut self, id: usize, epoch: u64, n: usize, cx: &mut Cx) {
+        if self.active != Some(id) || epoch != self.epoch || !self.live.ready() {
+            return;
+        }
+        let len = self.chats[id].len();
         let mut next = self.slice.clone();
         if n <= next.0.start + 3 && next.0.start > 0 {
             next.older();
@@ -94,12 +103,13 @@ impl Messenger {
         }
     }
 
-    fn row(&self, id: usize, n: usize, owner: Entity<Self>, cx: &App) -> Div {
+    fn row(&self, id: usize, n: usize, owner: Entity<Self>, painted: Painted, cx: &App) -> Div {
         let c = &self.chats[id];
         let Some(m) = c.get(n).cloned() else {
             return div();
         };
         let own = m.mine();
+        let status_icon = c.status_icon(&m);
         let p = Palette::new(self.dark);
         let prev = n.checked_sub(1).and_then(|i| c.get(i));
         let show_date = prev.as_ref().is_none_or(|v| v.day != m.day);
@@ -159,23 +169,16 @@ impl Messenger {
                             .text_color(stamp)
                             .line_height(px(15.))
                             .child(m.time)
-                            .when(own, |s| {
-                                s.child(icon(
-                                    if m.state == State::Waiting {
-                                        "clock"
-                                    } else {
-                                        "check-check"
-                                    },
-                                    15.,
-                                    stamp,
-                                ))
-                            }),
+                            .when(own, |s| s.child(icon(status_icon, 15., stamp))),
                     ),
             );
-        let c_len = c.len();
-        let watch = (self.slice.0.start > 0 && n <= self.slice.0.start + 3)
-            || (self.slice.0.end < c.len() && n + 4 >= self.slice.0.end)
-            || (n + 1 == c.len() && c.unread > 0 && !self.searching && self.popup.is_none());
+        let edge = (self.slice.0.start > 0 && n <= self.slice.0.start + 3)
+            || (self.slice.0.end < c.len() && n + 4 >= self.slice.0.end);
+        let read = c.get(n).is_some_and(|item| c.unread_incoming(item))
+            && !self.searching
+            && self.popup.is_none()
+            && !self.live.loading
+            && !self.live.busy();
         column()
             .w_full()
             .relative()
@@ -216,17 +219,35 @@ impl Messenger {
                     .when(highlight, |s| s.bg(p.accent.opacity(0.25)))
                     .child(bubble),
             )
-            .when(watch, move |s| {
+            .when(edge || read, move |s| {
                 s.child(
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, cx| {
                             let visible = window.content_mask().bounds;
-                            if visible.intersects(&bounds)
-                                && (n + 1 != c_len || bounds.bottom() <= visible.bottom() + px(1.))
+                            if !visible.intersects(&bounds) {
+                                return;
+                            }
+                            if read
+                                && window.is_window_active()
+                                && bounds.bottom() <= visible.bottom() + px(1.)
                             {
-                                window.defer(cx, move |window, cx| {
-                                    owner.update(cx, |t, cx| t.painted(id, epoch, n, window, cx))
+                                let previous = painted.get();
+                                painted.set(Some(n.max(previous.unwrap_or(n))));
+                                if previous.is_none() {
+                                    let owner = owner.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        if let Some(last) = painted.take() {
+                                            owner.update(cx, |t, _| {
+                                                t.painted(id, epoch, last, window)
+                                            })
+                                        }
+                                    });
+                                }
+                            }
+                            if edge {
+                                window.defer(cx, move |_, cx| {
+                                    owner.update(cx, |t, cx| t.edge(id, epoch, n, cx))
                                 });
                             }
                         },
@@ -240,20 +261,31 @@ impl Messenger {
     pub(crate) fn thread(&self, id: usize, p: Palette, cx: &mut Cx) -> Div {
         let c = &self.chats[id];
         let range = self.slice.0.clone();
-        let jump = range.end < c.len() || self.feed.read(cx).is_scrolled_up();
+        let jump = range.end < c.len() || self.scrolled_up();
         let owner = cx.entity();
-        let scroll = MessageScroller::new("thread", self.feed.clone(), move |i, _, cx| {
+        let painted = Painted::default();
+        let rows = list(self.feed.clone(), move |i, _, cx| {
             let this = owner.read(cx);
             let n = range.start + i;
             if this.active != Some(id) || !range.contains(&n) || !this.slice.0.contains(&n) {
-                return div();
+                return div().into_any_element();
             }
-            this.row(id, n, owner.clone(), cx)
+            div()
+                .w_full()
+                .px(px(15.))
+                .child(this.row(id, n, owner.clone(), painted.clone(), cx))
+                .into_any_element()
         })
         .size_full()
-        .jump_button(false)
-        .with_row_style(StyleRefinement::default().pb(px(0.)).px(px(15.)))
-        .with_list_style(StyleRefinement::default().pt(px(6.)).pb(px(14.)));
+        .pt(px(6.))
+        .pb(px(14.));
+        let scroll = div()
+            .id("thread")
+            .role(Role::Log)
+            .size_full()
+            .min_h_0()
+            .child(rows)
+            .vertical_scrollbar(&self.feed);
         column()
             .relative()
             .flex_1()

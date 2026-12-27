@@ -16,7 +16,7 @@ use gpui_component::{
     Root, Theme, ThemeMode,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     label::Label,
-    message_scroller::{MessageScroller, MessageScrollerState},
+    scroll::ScrollableElement as _,
 };
 use paint::*;
 use story::{Chat, Slice, State};
@@ -45,7 +45,7 @@ struct Messenger {
     results: Vec<usize>,
     cursor: usize,
     return_to: Option<(usize, f32)>,
-    feed: Entity<MessageScrollerState>,
+    feed: ListState,
     slice: Slice,
     epoch: u64,
 
@@ -89,9 +89,26 @@ impl Messenger {
                 cx.notify()
             }),
         ];
-        let feed =
-            cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
-        subscriptions.push(cx.observe(&feed, |_, _, cx| cx.notify()));
+        let feed = ListState::new(0, ListAlignment::Bottom, px(400.));
+        let handle = window.window_handle();
+        let owner = cx.weak_entity();
+        // Native editor bindings run before capture_key_down. Intercept
+        // just history navigation for this window, leaving text entry alone.
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            let key = &event.keystroke;
+            let m = &key.modifiers;
+            if handle == window.window_handle()
+                && !m.shift
+                && !m.alt
+                && !m.platform
+                && matches!(
+                    key.key.as_str(),
+                    "end" | "home" | "pageup" | "pagedown" | "up" | "down"
+                )
+            {
+                let _ = owner.update(cx, |this, cx| this.history_key(key, window, cx));
+            }
+        }));
         let mut app = Self {
             chats: vec![],
             filter,

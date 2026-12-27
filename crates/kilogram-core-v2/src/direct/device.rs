@@ -115,6 +115,7 @@ pub(super) async fn open(
             connect_back: None,
             selected: None,
             exposed: None,
+            shown: Default::default(),
             serial: 0,
             online,
             network_epoch: 0,

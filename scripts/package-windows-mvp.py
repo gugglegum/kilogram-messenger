@@ -26,9 +26,22 @@ def graph(desktop):
     return set(re.findall(r"^([a-zA-Z0-9_-]+) v(\S+)", text, re.M))
 
 
-def notices():
+def check_icons(image, source):
+    """The native GPUI bundle contains raw SVGs, including in verification builds."""
+    names = ("check", "check-check", "clock", "menu", "send-horizontal", "search",
+             "face-slightly-smiling", "ellipsis-vertical", "chevron-up", "chevron-down",
+             "x", "pin", "arrow-left", "sun", "moon", "plus", "copy", "reply", "message-circle")
+    for name in names:
+        svg = (source / "assets/icons" / (name + ".svg")).read_bytes()
+        if not svg or svg not in image:
+            raise ValueError(f"Portable GUI is missing embedded {name}.svg")
+
+
+def notices(gui):
     registry = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/src"
     desktop, core = graph(True), graph(False)
+    if not any(name == "gpui-kit-assets" for name, _ in desktop):
+        raise ValueError("Missing GPUI icon source")
     output = ["Windows x64. Cargo dependencies (including build dependencies).",
               "Project sources: https://github.com/gugglegum/kilogram-messenger",
               "Local Kilogram crates are covered by LICENSE.", ""]
@@ -43,6 +56,8 @@ def notices():
         info = tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8"))["package"]
         files = [f for f in folder.iterdir() if f.is_file() and
                  f.name.lower().startswith(("licen", "copying", "notice", "copyright", "unlicense"))]
+        if name == "gpui-kit-assets":
+            check_icons(gui, folder)
         if name == "sqlcipher-src":
             files += [folder / "sqlcipher/LICENSE-sqlcipher", folder / "sqlcipher/LICENSE-libtomcrypt"]
         if name == "openssl-src":
@@ -104,7 +119,7 @@ def main():
                          "LICENSE": ROOT / "LICENSE",
                          "LICENSE-LUCIDE": APP / "LICENSE-LUCIDE"}.items():
         files[name] = source.read_bytes()
-    files["THIRD-PARTY.txt"] = notices()
+    files["THIRD-PARTY.txt"] = notices(files["Kilogram.exe"])
     for side in ("A", "B"):
         files[f"Local-{side}.cmd"] = (
             '@echo off\r\nstart "" "%~dp0Kilogram.exe" --local-profile '
