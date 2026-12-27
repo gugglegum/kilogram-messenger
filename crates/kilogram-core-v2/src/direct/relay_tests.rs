@@ -237,6 +237,15 @@ async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Res
     a.next(|e| matches!(e,Event::Connecting{scope:s} if s==&scope))
         .await?;
     b.next(|e| matches!(e,Event::Incoming{item,scope:s} if s==&scope && item.request==request && item.number==2 && item.event_id==event_id && item.text=="offline")).await?;
+    // Completing Push publishes the exact in-memory receipt before the
+    // recovered route. Neither event may be replaced by another dial.
+    ensure!(
+        matches!(
+            a.rx.recv().await,
+            Some(Event::Buffered { scope: s, number: 2 }) if s == scope
+        ),
+        "expected the second message's receipt on the first attempt"
+    );
     ensure!(
         matches!(
             a.rx.recv().await,
@@ -372,7 +381,7 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
             );
             node.network_changed(true, &mut events)?;
             node.refine_network()?;
-            ensure!(node.peers[&scope].saved == Some((1, 6)) && !node.peers[&scope].probe);
+            ensure!(node.peers[&scope].saved == Some((1, 6)) && node.peers[&scope].probe.is_none());
             let peer = node.peers.get_mut(&scope).context("no peer")?;
             // A failed receipt restores its in-flight prefix ahead of
             // concurrent arrivals. No message debt or periodic idle wake.
@@ -401,7 +410,7 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
             }
             node.refine_network()?;
             let peer = node.peers.get_mut(&scope).context("no peer")?;
-            ensure!(matches!(peer.receipt_retry, delivery::ReceiptRetry::Ready));
+            ensure!(matches!(peer.receipt_retry, delivery::BoundedRetry::Ready));
             peer.saved = None;
             node.selected = Some((scope, 1));
             node.network_changed(true, &mut events)?;
@@ -414,12 +423,14 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
             ensure!(serial == node.network_epoch && events.is_empty() && jobs.len() == 1);
             let peer = node.peers.get_mut(&scope).context("no peer")?;
             ensure!(
-                matches!(peer.flight, Some(Flight::Probe)) && peer.probe && peer.cancel.is_some()
+                matches!(peer.flight, Some(Flight::Probe(_)))
+                    && peer.probe.is_some()
+                    && peer.cancel.is_some()
             );
             peer.prioritize_work();
             ensure!(
-                matches!(peer.flight, Some(Flight::Probe))
-                    && !peer.probe
+                matches!(peer.flight, Some(Flight::Probe(_)))
+                    && peer.probe.is_none()
                     && peer.expedite.is_none()
                     && peer.cancel.is_some()
             );
@@ -434,7 +445,7 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
             ensure!(
                 events.is_empty()
                     && peer.flight.is_none()
-                    && !peer.probe
+                    && peer.probe.is_none()
                     && peer.backoff == 0
                     && peer.retry.is_none()
             );
@@ -531,7 +542,7 @@ async fn interrupted(network: Network) -> Result<()> {
         let mut stalled = None;
         if number == 4 {
             a.schedule(Some(ea), &mut jobs, &mut out)?;
-            ensure!(matches!(a.peers[&id].flight, Some(Flight::Probe)));
+            ensure!(matches!(a.peers[&id].flight, Some(Flight::Probe(_))));
             stalled = Some(eb.accept().await.context("probe handshake")?);
             phase("test_probe_held_before_send");
         }
@@ -738,6 +749,122 @@ fn direct_stalled_greeting_reply_and_dial() -> Result<()> {
 #[ignore = "integration"]
 fn direct_saved_retry_after_failed_dial() -> Result<()> {
     isolated(receipt_retry)
+}
+
+#[test]
+#[ignore = "integration"]
+fn direct_idle_handover_retries_without_a_message() -> Result<()> {
+    isolated(idle_handover)
+}
+
+async fn idle_handover(network: Network) -> Result<()> {
+    let area = tempfile::tempdir()?;
+    let (left, right) = (area.path().join("a"), area.path().join("b"));
+    let scope = establish(&left, &right, network).await?;
+    let id = parse(&scope)?;
+    let (mut a, sa) = device::open(&left, false, network, true).await?;
+    let (mut b, sb) = device::open(&right, false, network, true).await?;
+    let ea = sa.endpoint().context("missing a")?;
+    let eb = sb.endpoint().context("missing b")?;
+    tokio::join!(ea.online(), eb.online());
+    let mut jobs = JoinSet::new();
+    let mut events = vec![];
+    let mut incoming = vec![];
+    a.control(
+        Command::Select {
+            scope: scope.clone(),
+        },
+        false,
+        Some(ea),
+        &mut jobs,
+        &mut events,
+    )?;
+    a.schedule(Some(ea), &mut jobs, &mut events)?;
+    let warm = eb.accept().await.context("initial greeting")?.await?;
+    answer(&warm, &mut b, &mut incoming).await?;
+    a.complete(
+        jobs.join_next().await.context("initial reply")??,
+        &mut events,
+    )?;
+    ensure!(a.peers[&id].routes.reachable());
+    a.network_changed(false, &mut events)?;
+    a.network_changed(true, &mut events)?;
+    a.schedule(Some(ea), &mut jobs, &mut events)?;
+    ensure!(matches!(a.peers[&id].flight, Some(Flight::Probe(_))));
+    eb.accept().await.context("first probe")?.refuse();
+    let failed = jobs.join_next().await.context("no failure")??;
+    ensure!(failed.result.is_err());
+    a.complete(failed, &mut events)?;
+    ensure!(!a.peers[&id].routes.reachable());
+    events.clear();
+    // Nothing else happens on either side. The owner needs a wake-up of its own.
+    let at = a
+        .schedule(Some(ea), &mut jobs, &mut events)?
+        .context("idle chat stranded after failed handover probe")?;
+    ensure!(jobs.is_empty() && events.is_empty());
+    tokio::time::sleep_until(at.into()).await;
+    a.schedule(Some(ea), &mut jobs, &mut events)?;
+    ensure!(matches!(a.peers[&id].flight, Some(Flight::Probe(_))));
+    let recovered = eb.accept().await.context("retry")?.await?;
+    let body = answer(&recovered, &mut b, &mut incoming).await?;
+    ensure!(matches!(
+        decode::<Packet>(&body)?,
+        Packet::Chat {
+            action: Action::Hello,
+            ..
+        }
+    ));
+    a.complete(
+        jobs.join_next().await.context("retry response")??,
+        &mut events,
+    )?;
+    ensure!(matches!(
+        events.as_slice(),
+        [Event::Connecting { .. }, Event::Path { kind: "relay", .. }]
+    ));
+    ensure!(a.peers[&id].routes.reachable() && b.peers[&id].routes.reachable());
+    ensure!(a.schedule(Some(ea), &mut jobs, &mut events)?.is_none() && jobs.is_empty());
+    // Fail the next batch without sleeping through the backoffs. A permanently
+    // unavailable peer must not turn a handover into a periodic presence poll.
+    a.network_changed(true, &mut events)?;
+    for delay in [1, 2, 4, 0] {
+        let peer = a.peers.get_mut(&id).context("contact")?;
+        peer.flight = Some(Flight::Probe(peer.probe.take().context("missing probe")?));
+        let now = Instant::now();
+        a.complete(
+            Outcome {
+                scope: Some(id),
+                serial: a.network_epoch,
+                result: Err(anyhow::anyhow!("simulated offline")),
+            },
+            &mut events,
+        )?;
+        let next = a.schedule(Some(ea), &mut jobs, &mut events)?;
+        ensure!(jobs.is_empty());
+        if delay == 0 {
+            ensure!(next.is_none() && a.peers[&id].probe.is_none());
+        } else {
+            let delay = Duration::from_secs(delay);
+            ensure!(next.is_some_and(|t| t >= now + delay && t <= Instant::now() + delay));
+        }
+    }
+    a.refine_network()?;
+    ensure!(a.peers[&id].probe.is_some());
+    let view = a.selected.context("missing view")?.1;
+    a.control(
+        Command::LeaveView { view },
+        false,
+        Some(ea),
+        &mut jobs,
+        &mut events,
+    )?;
+    ensure!(a.schedule(Some(ea), &mut jobs, &mut events)?.is_none() && jobs.is_empty());
+    ensure!(a.peers[&id].probe.is_none());
+    a.shutdown(None, false).await?;
+    b.shutdown(None, false).await?;
+    drop((warm, recovered, a, b));
+    tokio::try_join!(sa.close(), sb.close())?;
+    Ok(())
 }
 
 fn isolated<F: Future<Output = Result<()>>>(test: impl FnOnce(Network) -> F) -> Result<()> {

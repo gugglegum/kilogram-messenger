@@ -350,7 +350,7 @@ struct Peer {
     signature: Vec<u8>,
     verified: Option<Vec<u8>>,
     hello: bool,
-    probe: bool,
+    probe: Option<delivery::BoundedRetry>,
     handover: Option<Instant>,
     flight: Option<Flight>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
@@ -365,7 +365,7 @@ struct Peer {
     skip: u64,
     retry_buffer: Option<Instant>,
     saved: Option<(u64, u64)>,
-    receipt_retry: delivery::ReceiptRetry,
+    receipt_retry: delivery::BoundedRetry,
     seen: Option<u64>,
     read: delivery::ReadProgress,
 }
@@ -373,7 +373,7 @@ struct Peer {
 #[derive(Clone, Copy)]
 enum Flight {
     Superseded,
-    Probe,
+    Probe(delivery::BoundedRetry),
     Hello,
     Push(u64),
     Saved(u64, u64),

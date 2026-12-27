@@ -4,11 +4,11 @@ fn grant(scope: Id, transcript: Id, from: DeviceId, to: DeviceId) -> Result<Id> 
     digest(&("kg.direct.v2.mutual-consent.1", scope, transcript, from, to))
 }
 
-// Receipt notifications have no outbox debt of their own. Keep one range
-// per peer, try three times, then wait for actual activity. If the receiver
-// exits, the original sender's durable replay still obtains Stored.
+// One bounded retry schedule per pending receipt, read or handover probe.
+// After three retries wait for actual activity. Only the durable outbox
+// keeps retrying beyond this point.
 #[derive(Clone, Copy, Default)]
-pub(super) enum ReceiptRetry {
+pub(super) enum BoundedRetry {
     #[default]
     Ready,
     Waiting {
@@ -18,7 +18,7 @@ pub(super) enum ReceiptRetry {
     Parked,
 }
 
-impl ReceiptRetry {
+impl BoundedRetry {
     fn failed(self, now: Instant) -> Self {
         let attempt = match self {
             Self::Ready => 1,
@@ -49,7 +49,7 @@ impl ReceiptRetry {
 pub(super) struct ReadProgress {
     local: Option<(u64, Id)>,
     pending: bool,
-    retry: ReceiptRetry,
+    retry: BoundedRetry,
     next: Option<Instant>,
     pub(super) remote: u64,
     dirty: bool,
@@ -65,7 +65,7 @@ impl ReadProgress {
 
     fn replay(&mut self) {
         self.pending = self.local.is_some();
-        self.retry = ReceiptRetry::Ready;
+        self.retry = BoundedRetry::Ready;
     }
 
     fn due(&mut self, now: Instant, wake: &mut impl FnMut(Instant)) -> Option<(Flight, Action)> {
@@ -111,7 +111,7 @@ impl Peer {
             signature,
             verified: None,
             hello: true,
-            probe: false,
+            probe: None,
             handover: None,
             flight: None,
             cancel: None,
@@ -124,7 +124,7 @@ impl Peer {
             skip: 0,
             retry_buffer: None,
             saved: None,
-            receipt_retry: ReceiptRetry::Ready,
+            receipt_retry: BoundedRetry::Ready,
             seen: None,
             read: ReadProgress::default(),
         })
@@ -144,7 +144,7 @@ impl Peer {
             self.supersede();
             self.read.replay();
         }
-        self.probe = false;
+        self.probe = None;
         if let Some(tx) = self.expedite.take() {
             let _ = tx.send(true);
         }
@@ -210,8 +210,8 @@ impl Peer {
             }
             let first = self.saved.map_or(before + 1, |r| r.0);
             self.saved = Some((first, last));
-            if matches!(self.receipt_retry, ReceiptRetry::Parked) {
-                self.receipt_retry = ReceiptRetry::Ready;
+            if matches!(self.receipt_retry, BoundedRetry::Parked) {
+                self.receipt_retry = BoundedRetry::Ready;
             }
             self.prioritize_work();
             events.push(Event::Persisted {
@@ -242,7 +242,7 @@ impl Peer {
                 self.retry_buffer = None;
                 self.retry = None;
                 self.backoff = 0;
-                self.receipt_retry = ReceiptRetry::Ready;
+                self.receipt_retry = BoundedRetry::Ready;
                 self.read.replay();
                 Ok(Reply::Ready)
             }
@@ -344,6 +344,19 @@ impl Peer {
             .map(Dialog::debt)
             .transpose()?
             .unwrap_or(0);
+        if let Flight::Probe(attempt) = flight
+            && debt == 0
+            && self.saved.is_none()
+            && !self.routes.reachable()
+            && self.probe.is_none()
+        {
+            // An interface can appear before its route is usable. An explicit
+            // network refinement during this dial already queued a fresh probe.
+            let next = attempt.failed(Instant::now());
+            if !matches!(next, BoundedRetry::Parked) {
+                self.probe = Some(next);
+            }
+        }
         if debt != 0 || (!self.active && self.backoff < 3) {
             self.retry = Some(Instant::now() + Duration::from_secs(1 << self.backoff.min(4)));
             self.backoff = self.backoff.saturating_add(1);
@@ -354,13 +367,21 @@ impl Peer {
         Ok(())
     }
 
-    fn action(&mut self, receipt_due: bool) -> Result<Option<(Flight, Action)>> {
+    fn action(
+        &mut self,
+        receipt_due: bool,
+        now: Instant,
+        wake: &mut impl FnMut(Instant),
+    ) -> Result<Option<(Flight, Action)>> {
         if self.hello {
             self.hello = false;
             return Ok(Some((Flight::Hello, Action::Hello)));
         }
-        if std::mem::take(&mut self.probe) {
-            return Ok(Some((Flight::Probe, Action::Hello)));
+        if let Some(attempt) = self.probe
+            && attempt.due(now, wake)
+        {
+            self.probe = None;
+            return Ok(Some((Flight::Probe(attempt), Action::Hello)));
         }
         let Some(owner) = self.owner.as_ref() else {
             return Ok(None);
@@ -394,8 +415,8 @@ impl Peer {
 
     fn finish(&mut self, flight: Flight, reply: Reply, events: &mut Vec<Event>) -> Result<()> {
         match (flight, reply) {
-            (Flight::Hello | Flight::Probe | Flight::Saved(..), Reply::Ready) => {}
-            (Flight::Read, Reply::Ready) => self.read.retry = ReceiptRetry::Ready,
+            (Flight::Hello | Flight::Probe(_) | Flight::Saved(..), Reply::Ready) => {}
+            (Flight::Read, Reply::Ready) => self.read.retry = BoundedRetry::Ready,
             (Flight::Push(n), Reply::Stored(proof)) => {
                 ensure!(proof.number == n, "unexpected proof");
                 let owner = self.owner.as_mut().context("missing dialog")?;
@@ -428,7 +449,7 @@ impl Peer {
         self.backoff = 0;
         self.retry = None;
         // A verified response gives us a live link for pending proofs.
-        self.receipt_retry = ReceiptRetry::Ready;
+        self.receipt_retry = BoundedRetry::Ready;
         Ok(())
     }
 }
@@ -458,6 +479,7 @@ impl Node {
                 let reply = peer.incoming(&self.database, &self.signer, action, events)?;
                 if self.online {
                     events.extend(peer.routes.received(scope, link, hello));
+                    peer.probe = None;
                 }
                 Ok(Response::Chat {
                     signature: peer.signature.clone(),
@@ -503,12 +525,12 @@ impl Node {
         }
         use transport::Completion;
         if let Ok(Completion::Primed(conn, greeting)) = outcome.result {
-            ensure!(peer.active && matches!(flight, Flight::Hello | Flight::Probe));
+            ensure!(peer.active && matches!(flight, Flight::Hello | Flight::Probe(_)));
             // No authenticated application response yet. Don't publish a
             // route, mark anything delivered, or discard a pending receipt.
             peer.link = Some(conn);
             peer.greeting = Some(greeting);
-            peer.probe = false;
+            peer.probe = None;
             return Ok(());
         }
         if !peer.active
@@ -529,10 +551,7 @@ impl Node {
         {
             events.extend(peer.routes.sent(id, Some(&link)));
             peer.link = Some(link);
-            // A hint during this probe only permits another try on failure.
-            if matches!(flight, Flight::Probe) {
-                peer.probe = false;
-            }
+            peer.probe = None;
             peer.handover = None;
         } else {
             phase("exchange_failed");
@@ -552,16 +571,16 @@ impl Node {
             if !peer.active {
                 continue;
             }
-            peer.receipt_retry = ReceiptRetry::Ready;
+            peer.receipt_retry = BoundedRetry::Ready;
             if peer.read.pending {
-                peer.read.retry = ReceiptRetry::Ready;
+                peer.read.retry = BoundedRetry::Ready;
             }
             if peer.retry.take().is_some() {
                 peer.backoff = 0;
             }
             if self.selected.is_some_and(|(id, _)| id == scope)
                 && !peer.routes.reachable()
-                && matches!(peer.flight, None | Some(Flight::Probe))
+                && matches!(peer.flight, None | Some(Flight::Probe(_)))
                 && !peer.hello
                 && peer.saved.is_none()
                 && peer
@@ -572,7 +591,7 @@ impl Node {
                     .unwrap_or(0)
                     == 0
             {
-                peer.probe = true;
+                peer.probe = Some(BoundedRetry::Ready);
             }
         }
         Ok(())
@@ -589,7 +608,7 @@ impl Node {
             peer.cancel = None;
             peer.expedite = None;
             peer.greeting = None;
-            peer.probe = false;
+            peer.probe = None;
             peer.handover = online.then(Instant::now);
             peer.link = None;
             if peer.active {
@@ -598,7 +617,7 @@ impl Node {
             }
             peer.backoff = 0;
             peer.retry = None;
-            peer.receipt_retry = ReceiptRetry::Ready;
+            peer.receipt_retry = BoundedRetry::Ready;
             peer.skip = 0;
             peer.retry_buffer = None;
             // Push is still in the durable outbox. Hello and Saved were
@@ -628,7 +647,7 @@ impl Node {
                     .unwrap_or(0)
                     == 0
             {
-                peer.probe = true;
+                peer.probe = Some(BoundedRetry::Ready);
             }
         }
         Ok(())
@@ -659,6 +678,10 @@ impl Node {
             }
         }
         for (&scope, peer) in &mut self.peers {
+            // A deferred handover retry belongs only to the open chat.
+            if self.selected.is_none_or(|(id, _)| id != scope) {
+                peer.probe = None;
+            }
             if let Some(owner) = peer.owner.as_mut()
                 && let Some(deadline) = owner.deadline()
             {
@@ -697,17 +720,18 @@ impl Node {
                 peer.retry_buffer = None;
             }
             if jobs.len() < 12
-                && let Some((flight, action)) = peer.action(receipt_due)?.or_else(|| {
-                    if peer.active && peer.verified.is_some() {
-                        peer.read.due(now, &mut wake)
-                    } else {
-                        None
-                    }
-                })
+                && let Some((flight, action)) =
+                    peer.action(receipt_due, now, &mut wake)?.or_else(|| {
+                        if peer.active && peer.verified.is_some() {
+                            peer.read.due(now, &mut wake)
+                        } else {
+                            None
+                        }
+                    })
             {
                 phase(match flight {
                     Flight::Read => "read",
-                    Flight::Probe => "probe",
+                    Flight::Probe(_) => "probe",
                     Flight::Hello => "hello",
                     Flight::Saved(..) => "receipt",
                     Flight::Push(..) => "message",
@@ -733,7 +757,8 @@ impl Node {
                 let (cancel, cancelled) = tokio::sync::oneshot::channel();
                 peer.cancel = Some(cancel);
                 let greeting = peer.greeting.take();
-                let priority = if peer.active && matches!(flight, Flight::Hello | Flight::Probe) {
+                let priority = if peer.active && matches!(flight, Flight::Hello | Flight::Probe(_))
+                {
                     let (tx, rx) = tokio::sync::watch::channel(false);
                     peer.expedite = Some(tx);
                     // A restart may already have durable work before the
