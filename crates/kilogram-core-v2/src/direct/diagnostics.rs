@@ -1,0 +1,398 @@
+//! Opt-in two-machine transport check. No profile, saved keys, address arguments,
+//! gateway mappings or chat protocol. Exchange the temporary public IDs over
+//! a trusted channel before allowing the first handshake.
+use super::*;
+use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr, Watcher};
+use serde_json::json;
+use std::{
+    io::{BufRead, Read, Write},
+    net::SocketAddr,
+};
+use tokio::time::{sleep_until, timeout};
+
+const CHECK: &[u8] = b"kilogram/direct/v2/path-check/1";
+const WAIT: Duration = Duration::from_secs(10);
+const STAGES: [&str; 5] = ["home", "known_home", "known_external", "mobile", "back"];
+
+fn secret() -> Result<SecretKey> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *bytes).map_err(|_| anyhow::anyhow!("random unavailable"))?;
+    Ok(SecretKey::from_bytes(&bytes))
+}
+
+fn emit(value: serde_json::Value) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{value}")?;
+    out.flush()?;
+    Ok(())
+}
+
+pub fn run(role: &str) -> Result<()> {
+    ensure!(matches!(role, "listen" | "dial"), "bad role");
+    let listener = role == "listen";
+    // A fresh identity per dial keeps Iroh's peer cache from helping an
+    // ostensibly cold attempt. One pinned listener keeps its UDP sockets.
+    let keys: Vec<_> = (0..if listener { 1 } else { STAGES.len() })
+        .map(|_| secret())
+        .collect::<Result<_>>()?;
+    let ids: Vec<_> = keys.iter().map(|k| encode(k.public().as_bytes())).collect();
+    emit(json!({"ids":ids}))?;
+    let (tx, mut rx) = mpsc::channel(4);
+    std::thread::spawn(move || {
+        let mut input = std::io::stdin().lock();
+        loop {
+            let mut line = String::new();
+            if !matches!(input.by_ref().take(513).read_line(&mut line), Ok(1..=512))
+                || tx.blocking_send(line.trim().to_owned()).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        timeout(Duration::from_secs(1800), async move {
+            let line = rx.recv().await.context("missing peer")?;
+            let peers: Vec<_> = line
+                .split_ascii_whitespace()
+                .map(|s| Ok(EndpointId::from_bytes(&parse::<32>(s)?)?))
+                .collect::<Result<_>>()?;
+            ensure!(
+                peers.len() == if listener { STAGES.len() } else { 1 },
+                "wrong peer count"
+            );
+            if listener {
+                listen(keys[0].clone(), peers, rx).await
+            } else {
+                dial(keys, peers[0], rx).await
+            }
+        })
+        .await?
+    })
+}
+
+async fn gateway(stage: &str) -> Result<()> {
+    // No local port is supplied. probe() only asks for service availability.
+    let client = portmapper::Client::default();
+    let value = match timeout(Duration::from_secs(6), client.probe()).await {
+        Ok(Ok(Ok(p))) => json!({"pcp":p.pcp,"pmp":p.nat_pmp,"upnp":p.upnp}),
+        Ok(Ok(Err(portmapper::ProbeError::NoGateway { .. }))) => json!({"error":"no_gateway"}),
+        Ok(Ok(Err(portmapper::ProbeError::Ipv6Gateway { .. }))) => json!({"error":"v6_gateway"}),
+        Err(_) => json!({"error":"timeout"}),
+        _ => json!({"error":"probe_unavailable"}),
+    };
+    emit(json!({"stage":stage,"gateway":value}))
+}
+
+fn snapshot(
+    ep: &Endpoint,
+    stage: &str,
+    at: Instant,
+    conn: Option<&Connection>,
+    kind: &str,
+) -> Result<()> {
+    let m = &ep.metrics().socket;
+    let r = ep.net_report().get().map(|r| {
+        json!({
+            "udp4":r.udp_v4,"udp6":r.udp_v6,
+            "varies4":r.mapping_varies_by_dest_ipv4,"varies6":r.mapping_varies_by_dest_ipv6,
+            "observed4":r.global_v4.is_some(),"observed6":r.global_v6.is_some(),
+        })
+    });
+    let addresses = ep.addr();
+    let path = conn.and_then(|c| {
+        c.paths()
+            .iter()
+            .find(|p| p.is_selected())
+            .map(|p| match p.remote_addr() {
+                TransportAddr::Ip(a) if a.is_ipv4() => "ipv4",
+                TransportAddr::Ip(_) => "ipv6",
+                TransportAddr::Relay(_) => "relay",
+                _ => "other",
+            })
+    });
+    let private = conn.and_then(|c| {
+        c.paths().iter().find_map(|p| match p.remote_addr() {
+            TransportAddr::Ip(SocketAddr::V4(a)) if p.is_selected() => Some(a.ip().is_private()),
+            _ => None,
+        })
+    });
+    emit(json!({
+        "stage":stage,"ms":at.elapsed().as_millis(),"event":kind,"path":path,"report":r,
+        "private4":private,
+        "ips4":addresses.ip_addrs().filter(|a| a.is_ipv4()).count(),
+        "ips6":addresses.ip_addrs().filter(|a| a.is_ipv6()).count(),
+        "hp":m.holepunch_attempts.get(),"direct":m.paths_direct.get(),
+        "relay":m.paths_relay.get(),"ever_direct":m.num_conns_direct.get(),
+        "reports":ep.metrics().net_report.reports.get()
+    }))
+}
+
+// A public hint is accepted only from the pinned test computer over QUIC.
+// Never carry a LAN address to another network. Hints live only in this run.
+fn external(a: &SocketAddr) -> bool {
+    a.port() >= 1024
+        && match a.ip() {
+            std::net::IpAddr::V4(ip) => {
+                let [x, y, z, _] = ip.octets();
+                !ip.is_private()
+                    && !ip.is_loopback()
+                    && !ip.is_link_local()
+                    && !ip.is_documentation()
+                    && x > 0
+                    && x < 224
+                    && !(x == 100 && (64..=127).contains(&y))
+                    && !(x == 198 && (18..=19).contains(&y))
+                    && !(x == 192 && y == 0 && z == 0)
+            }
+            std::net::IpAddr::V6(ip) => {
+                ip.segments()[0] >> 13 == 1
+                    && !ip.is_unicast_link_local()
+                    && !ip.segments().starts_with(&[0x2001, 0xdb8])
+            }
+        }
+}
+
+#[test]
+fn direct_public_hint_excludes_local_and_shared_space() -> Result<()> {
+    for candidate in [
+        "0.0.0.0:4000",
+        "10.1.2.3:4000",
+        "100.64.0.1:4000",
+        "100.127.255.255:4000",
+        "127.0.0.1:4000",
+        "169.254.1.2:4000",
+        "172.20.1.2:4000",
+        "192.168.1.1:4000",
+        "192.0.2.1:4000",
+        "239.255.255.250:1900",
+        "255.255.255.255:4000",
+        "1.1.1.1:53",
+        "[::1]:4000",
+        "[fd00::1]:4000",
+        "[fe80::1]:4000",
+        "[::ffff:192.168.1.1]:4000",
+        "[2001:db8::1]:4000",
+    ] {
+        ensure!(!external(&candidate.parse()?));
+    }
+    // Classification only. These literals never become dial targets.
+    ensure!(external(&"1.1.1.1:4000".parse()?));
+    ensure!(external(&"[2606:4700:4700::1111]:4000".parse()?));
+    Ok(())
+}
+
+async fn serve(ep: &Endpoint, c: Connection, stage: &str, at: Instant) -> Result<()> {
+    ensure!(c.alpn() == CHECK);
+    snapshot(ep, stage, at, Some(&c), "accept")?;
+    for _ in 0..6 {
+        let Ok((mut send, mut recv)) = c.accept_bi().await else {
+            break;
+        };
+        timeout(WAIT, async {
+            ensure!(recv.read_to_end(1).await? == [1]);
+            let (mut v4, mut v6) = (None, None);
+            if stage == "home"
+                && let Some(r) = ep.net_report().get()
+            {
+                v4 = r.global_v4.map(SocketAddr::V4).filter(external);
+                v6 = r.global_v6.map(SocketAddr::V6).filter(external);
+            }
+            let bytes = postcard::to_allocvec(&(1u8, v4, v6))?;
+            send.write_all(&bytes).await?;
+            send.finish()?;
+            snapshot(ep, stage, at, Some(&c), "reply")
+        })
+        .await??;
+    }
+    Ok(())
+}
+
+async fn listen(
+    key: SecretKey,
+    peers: Vec<EndpointId>,
+    mut rx: mpsc::Receiver<String>,
+) -> Result<()> {
+    let ep = transport::builder(key, CHECK)
+        .relay_mode(Network::internet().relay_mode())
+        .bind()
+        .await?;
+    let start = Instant::now();
+    let mut jobs = JoinSet::new();
+    gateway("listen").await?;
+    let _ = timeout(WAIT, ep.online()).await;
+    snapshot(&ep, "listen", start, None, "ready")?;
+    loop {
+        tokio::select! {
+            _=rx.recv()=>break,
+            entry=ep.accept(), if jobs.len()<6 =>{
+                let entry=entry.context("closed")?;
+                let ep=ep.clone();
+                let peers=peers.clone();
+                jobs.spawn(async move{
+                    let c=timeout(WAIT,async{entry.await}).await??;
+                    let i=peers.iter().position(|id|*id==c.remote_id()).context("unrecognised peer")?;
+                    timeout(Duration::from_secs(95),serve(&ep,c,STAGES[i],start)).await?
+                });
+            }
+            Some(done)=jobs.join_next(), if !jobs.is_empty()=>{
+                if done?.is_err(){emit(json!({"event":"accept_error"}))?;}
+            }
+        }
+    }
+    jobs.shutdown().await;
+    snapshot(&ep, "listen", start, None, "end")?;
+    ep.close().await;
+    Ok(())
+}
+
+#[derive(Default)]
+struct Hints {
+    local: Option<SocketAddr>,
+    external: Vec<SocketAddr>,
+}
+
+async fn sample(c: &Connection, stage: &str, hints: &mut Hints) -> Result<()> {
+    let (mut send, mut recv) = c.open_bi().await?;
+    send.write_all(&[1]).await?;
+    send.finish()?;
+    let data = recv.read_to_end(96).await?;
+    let (ack, v4, v6): (u8, Option<SocketAddr>, Option<SocketAddr>) = postcard::from_bytes(&data)?;
+    ensure!(ack == 1);
+    if stage == "home" {
+        hints.external = [v4, v6].into_iter().flatten().filter(external).collect();
+        hints.local = c.paths().iter().find_map(|p| match p.remote_addr() {
+            TransportAddr::Ip(a) if p.is_selected() => Some(*a),
+            _ => None,
+        });
+    }
+    Ok(())
+}
+
+async fn check(key: SecretKey, other: EndpointId, stage: &str, hints: &mut Hints) -> Result<bool> {
+    let known = stage.starts_with("known_");
+    let builder = transport::builder(key, CHECK);
+    let (ep, addr) = if known {
+        let targets = if stage == "known_home" {
+            hints.local.into_iter().collect::<Vec<_>>()
+        } else {
+            hints.external.clone()
+        };
+        if targets.is_empty() {
+            emit(json!({"stage":stage,"event":"no_hint"}))?;
+            return Ok(false);
+        }
+        let ep = builder.clear_relay_transports().bind().await?;
+        (
+            ep,
+            EndpointAddr::from_parts(other, targets.into_iter().map(TransportAddr::Ip)),
+        )
+    } else {
+        let net = Network::internet();
+        let ep = builder.relay_mode(net.relay_mode()).bind().await?;
+        (ep, transport::via_relays(other, net))
+    };
+    let start = Instant::now();
+    if !known {
+        if stage != "back" {
+            gateway(stage).await?;
+        }
+        let _ = timeout(WAIT, ep.online()).await;
+    }
+    snapshot(&ep, stage, start, None, "dial")?;
+    let result = measure(&ep, addr, stage, hints, start).await;
+    ep.close().await;
+    result
+}
+
+async fn measure(
+    ep: &Endpoint,
+    addr: EndpointAddr,
+    stage: &str,
+    hints: &mut Hints,
+    start: Instant,
+) -> Result<bool> {
+    let other = addr.id;
+    let known = stage.starts_with("known_");
+    let c = match timeout(WAIT, ep.connect(addr, CHECK)).await {
+        Ok(Ok(c)) => c,
+        err => {
+            let reason = if err.is_err() {
+                "timeout"
+            } else {
+                "dial_error"
+            };
+            snapshot(ep, stage, start, None, reason)?;
+            return Ok(false);
+        }
+    };
+    ensure!(c.remote_id() == other && c.alpn() == CHECK);
+    if known {
+        ensure!(transport::selected(&c) == "direct");
+    }
+    snapshot(ep, stage, start, Some(&c), "connected")?;
+    let delays: &[u64] = match stage {
+        "mobile" => &[0, 3, 12, 30, 50],
+        "home" | "back" => &[0, 2, 6],
+        _ => &[0],
+    };
+    let connected = tokio::time::Instant::now();
+    for n in delays {
+        sleep_until(connected + Duration::from_secs(*n)).await;
+        if !matches!(timeout(WAIT, sample(&c, stage, hints)).await, Ok(Ok(()))) {
+            snapshot(ep, stage, start, Some(&c), "echo_error")?;
+            return Ok(false);
+        }
+        snapshot(ep, stage, start, Some(&c), "echo")?;
+    }
+    if known {
+        ensure!(ep.metrics().socket.paths_relay.get() == 0 && transport::selected(&c) == "direct");
+    }
+    if stage == "home" {
+        let same_v4 = ep
+            .net_report()
+            .get()
+            .and_then(|r| r.global_v4)
+            .and_then(|ours| {
+                hints.external.iter().find_map(|a| match a {
+                    SocketAddr::V4(theirs) => Some(ours.ip() == theirs.ip()),
+                    _ => None,
+                })
+            });
+        emit(json!({
+            "stage": stage, "known": hints.local.is_some(),
+            "external": hints.external.len(), "same_egress4": same_v4
+        }))?;
+    }
+    c.close(0u32.into(), b"done");
+    Ok(true)
+}
+
+async fn dial(
+    keys: Vec<SecretKey>,
+    other: EndpointId,
+    mut rx: mpsc::Receiver<String>,
+) -> Result<()> {
+    let mut hints = Hints::default();
+    for (phase, main, extra) in [
+        ("home", 0, Some(1)),
+        ("mobile", 3, Some(2)),
+        ("back", 4, None),
+    ] {
+        let command = rx.recv().await.context("missing stage")?;
+        if command == "stop" {
+            return Ok(());
+        }
+        ensure!(command == phase, "stage out of order");
+        let ok = check(keys[main].clone(), other, phase, &mut hints).await?;
+        let direct = if let Some(index) = extra {
+            Some(check(keys[index].clone(), other, STAGES[index], &mut hints).await?)
+        } else {
+            None
+        };
+        emit(json!({"completed":phase,"ok":ok,"known_ok":direct}))?;
+    }
+    Ok(())
+}

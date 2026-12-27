@@ -1,6 +1,6 @@
 # Личные сообщения между самостоятельными процессами
 
-[Windows MVP](windows-mvp.md) · [SQLCipher](sqlcipher.md) · [Проверки](verification.md)
+[Windows MVP](windows-mvp.md) · [SQLCipher](sqlcipher.md) · [Проверки](verification.md) · [Прямая связь и NAT на двух ПК](direct-connectivity.md)
 
 ## Граница этапа 3
 

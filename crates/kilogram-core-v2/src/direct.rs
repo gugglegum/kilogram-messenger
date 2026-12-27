@@ -15,6 +15,8 @@ mod control;
 mod delivery;
 mod desktop;
 mod device;
+#[cfg(feature = "direct-diagnostics")]
+pub mod diagnostics;
 use std::net::Ipv4Addr;
 mod pair;
 #[cfg(all(test, feature = "direct-tests"))]

@@ -9,6 +9,12 @@ fn main() -> anyhow::Result<()> {
     };
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().context("expected create or open")?;
+    #[cfg(feature = "direct-diagnostics")]
+    if mode == "link-check" {
+        let role = args.next().context("expected listen or dial")?;
+        ensure!(args.next().is_none(), "unexpected arguments");
+        return kilogram_core_v2::direct::diagnostics::run(role.to_str().unwrap_or_default());
+    }
     let path = PathBuf::from(args.next().context("expected a profile directory")?);
     let network = match args.next() {
         None if mode == "resume" => Network::resume(&path)?,

@@ -8,7 +8,8 @@ license.workspace = true
 publish = false
 
 [features]
-direct-tests = ["direct", "dep:iroh-relay"]
+direct-tests = ["direct-diagnostics", "dep:iroh-relay"]
+direct-diagnostics = ["direct", "iroh/unstable-net-report", "dep:portmapper"]
 direct = ["dep:ipconfig", "dep:windows", "dep:futures-core", "dep:netdev", "sqlcipher", "dep:iroh", "dep:tokio", "dep:base64"]
 sqlcipher = ["dep:rusqlite", "dep:getrandom", "dep:serde_json", "dep:stellar-agent-windows-identity"]
 experimental-store = ["dep:chacha20poly1305", "dep:getrandom", "dep:serde_json"]
@@ -54,6 +55,7 @@ ipconfig = { version = "=0.3.4", optional = true, default-features = false }
 windows = { version = "=0.62.2", optional = true, features = ["Networking_Connectivity"] }
 iroh-relay = { version = "=1.1.0", optional = true, default-features = false, features = ["server", "tls-ring"] }
 netdev = { version = "=0.45.1", optional = true }
+portmapper = { version = "=0.19.3", optional = true }
 stellar-agent-windows-identity = { version = "=0.1.0-alpha.6", optional = true }
 
 [dev-dependencies]

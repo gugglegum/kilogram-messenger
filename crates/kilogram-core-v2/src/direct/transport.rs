@@ -62,16 +62,25 @@ pub(super) struct Outcome {
     pub result: Result<Completion>,
 }
 
+pub(super) fn builder(key: iroh::SecretKey, alpn: &[u8]) -> iroh::endpoint::Builder {
+    Endpoint::builder(presets::Minimal)
+        .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .clear_address_lookup()
+        .secret_key(key)
+        .alpns(vec![alpn.to_vec()])
+}
+
+pub(super) fn via_relays(id: iroh::EndpointId, network: Network) -> EndpointAddr {
+    let relays = network.relay_mode().relay_map().urls::<Vec<_>>();
+    EndpointAddr::from_parts(id, relays.into_iter().map(iroh::TransportAddr::Relay))
+}
+
 pub(super) async fn bind(
     key: iroh::SecretKey,
     network: Network,
     port: u16,
 ) -> Result<(Endpoint, u16)> {
-    let builder = Endpoint::builder(presets::Minimal)
-        .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
-        .clear_address_lookup()
-        .secret_key(key)
-        .alpns(vec![ALPN.to_vec()]);
+    let builder = builder(key, ALPN);
     if network.uses_relay() {
         ensure!(port == 0 || port == 1, "wrong internet profile");
         #[cfg(all(test, feature = "direct-tests"))]
@@ -177,8 +186,7 @@ async fn connect(
     let id = iroh::EndpointId::from_bytes(&route.endpoint)?;
     let addr = if route.ip.is_unspecified() {
         ensure!(route.port == 1, "wrong route kind");
-        let relays = network.relay_mode().relay_map().urls::<Vec<_>>();
-        EndpointAddr::from_parts(id, relays.into_iter().map(iroh::TransportAddr::Relay))
+        via_relays(id, network)
     } else {
         EndpointAddr::new(id).with_ip_addr(SocketAddr::from((route.ip, route.port)))
     };

@@ -3720,6 +3720,7 @@ dependencies = [
  "iroh-relay",
  "kilogram-identity",
  "netdev 0.45.1",
+ "portmapper",
  "postcard",
  "rcgen",
  "redb",
