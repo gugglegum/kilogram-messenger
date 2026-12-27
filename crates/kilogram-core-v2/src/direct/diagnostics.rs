@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::time::{sleep_until, timeout};
 
-const CHECK: &[u8] = b"kilogram/direct/v2/path-check/1";
+const CHECK: &[u8] = b"kilogram/direct/v2/path-check/2";
 const WAIT: Duration = Duration::from_secs(10);
 const STAGES: [&str; 5] = ["home", "known_home", "known_external", "mobile", "back"];
 
@@ -187,12 +187,16 @@ fn direct_public_hint_excludes_local_and_shared_space() -> Result<()> {
 async fn serve(ep: &Endpoint, c: Connection, stage: &str, at: Instant) -> Result<()> {
     ensure!(c.alpn() == CHECK);
     snapshot(ep, stage, at, Some(&c), "accept")?;
-    for _ in 0..6 {
+    let mut receipts = JoinSet::new();
+    for _ in 0..5 {
         let Ok((mut send, mut recv)) = c.accept_bi().await else {
             break;
         };
         timeout(WAIT, async {
-            ensure!(recv.read_to_end(1).await? == [1]);
+            let request = recv.read_to_end(1).await?;
+            ensure!(matches!(request.as_slice(), [1..=5]));
+            let seq = request[0];
+            emit(json!({"stage":stage,"event":"request","seq":seq,"ms":at.elapsed().as_millis()}))?;
             let (mut v4, mut v6) = (None, None);
             if stage == "home"
                 && let Some(r) = ep.net_report().get()
@@ -200,12 +204,29 @@ async fn serve(ep: &Endpoint, c: Connection, stage: &str, at: Instant) -> Result
                 v4 = r.global_v4.map(SocketAddr::V4).filter(external);
                 v6 = r.global_v6.map(SocketAddr::V6).filter(external);
             }
-            let bytes = postcard::to_allocvec(&(1u8, v4, v6))?;
+            let bytes = postcard::to_allocvec(&(seq, v4, v6))?;
             send.write_all(&bytes).await?;
             send.finish()?;
-            snapshot(ep, stage, at, Some(&c), "reply")
+            snapshot(ep, stage, at, Some(&c), "reply")?;
+            // Observe transport acknowledgment independently. Waiting here
+            // would delay accepting the next stream if a reply went missing.
+            let stage = stage.to_owned();
+            receipts.spawn(async move {
+                let result = match timeout(WAIT, send.stopped()).await {
+                    Ok(Ok(None)) => "acked",
+                    Ok(Ok(Some(_))) => "stopped",
+                    Ok(Err(_)) => "lost",
+                    Err(_) => "timeout",
+                };
+                emit(json!({"stage":stage,"event":"transport","seq":seq,
+                    "result":result,"ms":at.elapsed().as_millis()}))
+            });
+            Ok::<_, anyhow::Error>(())
         })
         .await??;
+    }
+    while let Some(record) = receipts.join_next().await {
+        record??;
     }
     Ok(())
 }
@@ -254,13 +275,23 @@ struct Hints {
     external: Vec<SocketAddr>,
 }
 
-async fn sample(c: &Connection, stage: &str, hints: &mut Hints) -> Result<()> {
+async fn sample(
+    c: &Connection,
+    stage: &str,
+    hints: &mut Hints,
+    seq: u8,
+    phase: &mut &'static str,
+) -> Result<()> {
     let (mut send, mut recv) = c.open_bi().await?;
-    send.write_all(&[1]).await?;
+    *phase = "write";
+    send.write_all(&[seq]).await?;
+    *phase = "finish";
     send.finish()?;
+    *phase = "read";
     let data = recv.read_to_end(96).await?;
+    *phase = "validate";
     let (ack, v4, v6): (u8, Option<SocketAddr>, Option<SocketAddr>) = postcard::from_bytes(&data)?;
-    ensure!(ack == 1);
+    ensure!(ack == seq);
     if stage == "home" {
         hints.external = [v4, v6].into_iter().flatten().filter(external).collect();
         hints.local = c.paths().iter().find_map(|p| match p.remote_addr() {
@@ -339,13 +370,27 @@ async fn measure(
         _ => &[0],
     };
     let connected = tokio::time::Instant::now();
-    for n in delays {
+    let mut complete = true;
+    for (seq, n) in (1u8..).zip(delays) {
         sleep_until(connected + Duration::from_secs(*n)).await;
-        if !matches!(timeout(WAIT, sample(&c, stage, hints)).await, Ok(Ok(()))) {
-            snapshot(ep, stage, start, Some(&c), "echo_error")?;
+        let mut phase = "open";
+        let tick = Instant::now();
+        let event = match timeout(WAIT, sample(&c, stage, hints, seq, &mut phase)).await {
+            Ok(Ok(())) => "echo",
+            Ok(Err(_)) => "echo_error",
+            Err(_) => "echo_timeout",
+        };
+        emit(
+            json!({"stage":stage, "event":"trial", "seq":seq, "phase":phase,
+            "result":event, "ms":start.elapsed().as_millis(),"elapsed_ms":tick.elapsed().as_millis()}),
+        )?;
+        snapshot(ep, stage, start, Some(&c), event)?;
+        complete &= event == "echo";
+        // Keep the mobile observation window, but never turn a failed
+        // exchange into a pass. Each sample has its own stream and number.
+        if !complete && stage != "mobile" {
             return Ok(false);
         }
-        snapshot(ep, stage, start, Some(&c), "echo")?;
     }
     if known {
         ensure!(ep.metrics().socket.paths_relay.get() == 0 && transport::selected(&c) == "direct");
@@ -367,7 +412,7 @@ async fn measure(
         }))?;
     }
     c.close(0u32.into(), b"done");
-    Ok(true)
+    Ok(complete)
 }
 
 async fn dial(
