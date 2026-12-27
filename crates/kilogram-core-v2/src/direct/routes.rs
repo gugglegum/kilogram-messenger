@@ -58,6 +58,37 @@ pub(super) struct Routes {
     shown: Option<&'static str>,
 }
 
+fn preferred_path(
+    outgoing: Option<&'static str>,
+    incoming: impl FnOnce() -> Option<&'static str>,
+) -> &'static str {
+    // During migration a QUIC connection can outlive its selected path.
+    // Keep "unknown" only if neither authenticated link knows a route.
+    match outgoing {
+        Some("unknown") | None => incoming().or(outgoing).unwrap_or("unavailable"),
+        Some(path) => path,
+    }
+}
+
+#[test]
+fn direct_handover_prefers_a_selected_path() {
+    for path in ["direct", "relay"] {
+        assert_eq!(preferred_path(Some("unknown"), || Some(path)), path);
+        assert_eq!(preferred_path(None, || Some(path)), path);
+        assert_eq!(
+            preferred_path(Some(path), || panic!("already selected")),
+            path
+        );
+    }
+    assert_eq!(preferred_path(Some("unknown"), || None), "unknown");
+    assert_eq!(
+        preferred_path(Some("unknown"), || Some("unknown")),
+        "unknown"
+    );
+    assert_eq!(preferred_path(None, || Some("unknown")), "unknown");
+    assert_eq!(preferred_path(None, || None), "unavailable");
+}
+
 impl Routes {
     fn change(&mut self, scope: Id, kind: &'static str) -> Option<Event> {
         if self.shown == Some(kind) {
@@ -116,12 +147,9 @@ impl Routes {
     fn refresh(&mut self, scope: Id) -> Option<Event> {
         // Prefer the connection used for sends. The accepted connection can
         // stay alive independently, even when our last dial failed.
-        let kind = self
-            .outgoing
-            .as_ref()
-            .and_then(Watch::current)
-            .or_else(|| self.incoming.as_ref().and_then(Watch::current))
-            .unwrap_or("unavailable");
+        let kind = preferred_path(self.outgoing.as_ref().and_then(Watch::current), || {
+            self.incoming.as_ref().and_then(Watch::current)
+        });
         self.change(scope, kind)
     }
 

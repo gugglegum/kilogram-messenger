@@ -68,6 +68,7 @@ Integration,Direct,direct::pair::tests::direct_handshake_binds_ticket_endpoint_a
 Fast,Direct,direct::connect::tests::direct_network_boundaries_and_offline,network policy without sockets
 Integration,Direct,direct::pair::tests::direct_callback_requires_exact_respondent,stale response and valid signed substitute
 Fast,Direct,direct::transport::tests::direct_handover_ready_only_before_payload,controlled pending dial and late relay readiness without sockets
+Fast,Direct,direct::routes::direct_handover_prefers_a_selected_path,route display when an outgoing connection has lost its path without closing
 Integration,Direct,direct::transport::tests::direct_return_connection_carries_original_proposal,one callback between two loopback endpoints
 Integration,Direct,direct::relay_tests::direct_relay_only_pair_post_reopen_reverse,isolated relay with interface refinements and offline replay in both directions
 Integration,Direct,direct::sockets::direct_outage_release_before_same_identity_rebind,loopback relay with a held old handle and immediate return during retirement
