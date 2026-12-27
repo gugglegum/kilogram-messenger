@@ -35,9 +35,10 @@ cargo build --locked --offline --profile verification --jobs 1 -p kilogram-core-
 .\scripts\test-core-v2.ps1 -Direct -Mode Full
 python -B scripts/test-direct-v2.py --case full
 python -B scripts/test-direct-v2.py --case consent
+python -B scripts/test-direct-v2.py --case duplex
 ```
 
-[Сценарий](../../scripts/test-direct-v2.py) работает с постоянным target/verification/kilogram-direct-v2.exe. Для короткой проверки есть --case smoke. Вручную запустить в двух терминалах этот EXE с аргументами `create NEW_DIRECTORY`, каждый со своим каталогом. При следующем запуске использовать `open EXISTING_DIRECTORY`.
+[Сценарий](../../scripts/test-direct-v2.py) работает с постоянным target/verification/kilogram-direct-v2.exe. Для короткой проверки есть --case smoke. В duplex два процесса работают с временными профилями. Тест задерживает уведомление о предыдущей доставке на стороне управляющей программы. Входящий текст проходит проверку и сохранение, ответ уходит до разбора старой квитанции. После её возврата сверяются результаты по запросу, номеру и событию, а также обе очереди. В полевом сценарии используйте answer для каждой пары, затем verify_receipts для всего набора, включая незакрытые при запуске отправки. Отдельный срок ожидания входящего сообщения не увеличивает сроки команд и сетевых попыток. Вручную запустить в двух терминалах этот EXE с аргументами `create NEW_DIRECTORY`, каждый со своим каталогом. При следующем запуске использовать `open EXISTING_DIRECTORY`.
 
 1. На первом отправить строку `{"op":"invite"}`. На втором отправить `{"op":"join","ticket":"..."}` с точным ticket из invitation.
 2. Сравнить коды compare. При совпадении на каждом отправить `{"op":"confirm","code":"..."}`. Дождаться paired. До подтверждения можно применить cancel. Для незавершённого местного согласия есть waiting и forget_pending с точным scope.

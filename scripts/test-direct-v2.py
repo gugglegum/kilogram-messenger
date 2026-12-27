@@ -26,9 +26,9 @@ def require(condition, message):
 
 
 class Client:
-    def __init__(self, path, create, running):
+    def __init__(self, path, create, running, *, inbox=None):
         self.path = path
-        self.queue = queue.Queue()
+        self.queue = queue.Queue() if inbox is None else inbox
         self.view = 0
         self.pending = []
         self.received = []
@@ -57,8 +57,8 @@ class Client:
         self.process.stdin.write(data + b"\n")
         self.process.stdin.flush()
 
-    def wait(self, name, **expected):
-        deadline = time.monotonic() + TIMEOUT
+    def wait(self, name, *, timeout=None, **expected):
+        deadline = time.monotonic() + (TIMEOUT if timeout is None else timeout)
         while True:
             for pos, event in enumerate(self.pending):
                 if event["event"] == name and all(event.get(k) == v for k, v in expected.items()):
@@ -104,6 +104,35 @@ class Client:
         self.process.stdin.close()
         self.process.stdout.close()
         print("crashed" if crash else "closed", self.path.name, code, flush=True)
+
+
+def answer(client, scope, expected, reply, *, timeout=None):
+    """Persist and answer immediately. Older outgoing ACKs may still be missing."""
+    item = client.wait("incoming", scope=scope, timeout=timeout)["item"]
+    require((item["number"], item["request"], item["text"]) == expected, "wrong incoming")
+    client.call("flush", scope=scope)
+    client.wait("persisted", scope=scope, through=item["number"])
+    number, key, text = reply
+    result = client.call("send", "sent", scope=scope, request=key, text=text)
+    require((result["scope"], result["number"], result["request"]) == (scope, number, key),
+            "wrong reply")
+    return result
+
+
+def verify_receipts(client, scope, sent, *, timeout=None):
+    """Check all pending notifications and exact durable results after the exchange."""
+    outstanding = {row["number"] for row in sent if not row["delivered"]}
+    deadline = time.monotonic() + (TIMEOUT if timeout is None else timeout)
+    while outstanding:
+        ack = client.wait("delivered", scope=scope, timeout=max(0, deadline - time.monotonic()))
+        covered = {n for n in outstanding if ack["first"] <= n <= ack["last"]}
+        require(covered, "unexpected delivery range")
+        outstanding -= covered
+    for row in sent:
+        status = client.call("status", "sent", scope=scope, request=row["request"])
+        require(row["scope"] == scope and status["delivered"] and
+                all(status[k] == row[k] for k in ("scope", "request", "number", "event_id")),
+                "unconfirmed or mismatched send")
 
 
 def confirm_pair(a, b, checks=False, restart=None):
@@ -221,8 +250,7 @@ def desktop(a, b, start):
     require(card(b)["unread"] == 0 and not a.status(scope, 1)["delivered"], "seen forced receipt")
     require(page(b, query="ВТо") == [0] and page(b)[0]["item"] == item, "missing RAM row")
     b.post(scope, 2, "reply")
-    a.wait("delivered", last=1)
-    reply = a.wait("incoming")["item"]
+    reply = a.wait("incoming", scope=scope)["item"]
     require(a.select(scope)["draft"] == "", "draft survived successful send")
     require(card(a)["divider"] == 1, "wrong unread position")
     ui(a, "park", "error", scope=scope, view=a.view, draft="bad",
@@ -231,6 +259,7 @@ def desktop(a, b, start):
        anchor=[0, item["event_id"], 7.5])
     require(page(a, 1, 1)[0]["item"] == reply, "bad keyset page")
     require(not b.status(scope, 2)["delivered"], "premature proof")
+    verify_receipts(a, scope, [original])
     a.close(finish=True)
     b.wait("delivered", last=1)
     require(b.status(scope, 2)["delivered"], "no final receipt")
@@ -249,10 +278,62 @@ def desktop(a, b, start):
     b.close(finish=True)
 
 
+class HoldFirstReceipt(queue.Queue):
+    """Delay only the harness notification. Both real workers run unmodified."""
+
+    def __init__(self):
+        super().__init__()
+        self.held = queue.Queue()
+
+    def put(self, event, *args, **kwargs):
+        if event and event["event"] == "delivered" and event["first"] == event["last"] == 1:
+            self.held.put(event)
+        else:
+            super().put(event, *args, **kwargs)
+
+    def release(self, scope):
+        event = self.held.get(timeout=TIMEOUT)
+        require(event["scope"] == scope, "wrong withheld receipt")
+        super().put(event)
+
+
+def duplex(root, running):
+    inbox = HoldFirstReceipt()
+    a = Client(root / "a", True, running, inbox=inbox)
+    b = Client(root / "b", True, running)
+    require(a.ready["ip"] == b.ready["ip"] == "127.0.0.1", "unexpected network")
+    a, scope, _ = confirm_pair(a, b)
+    old = a.post(scope, 1, "old")
+    require(b.wait("incoming", scope=scope)["item"]["event_id"] == old["event_id"], "wrong old")
+    # The driver cannot observe the first confirmation before the new
+    # round trip completes, regardless of when the worker produces it.
+    b.call("flush", scope=scope)
+    b.wait("persisted", scope=scope, through=1)
+    first = b.post(scope, 2, "fresh")
+    reply = answer(a, scope, (1, request(2), "fresh"), (2, request(3), "response"))
+    item = b.wait("incoming", scope=scope)["item"]
+    require(item["event_id"] == reply["event_id"] and item["text"] == "response", "wrong reply")
+    b.call("flush", scope=scope)
+    b.wait("persisted", scope=scope, through=2)
+    verify_receipts(b, scope, [first])
+    print("new input and reply persisted before releasing old notification")
+    inbox.release(scope)
+    verify_receipts(a, scope, [old, reply])
+    for peer in (a, b):
+        cards = peer.call("cards", "cards", more=False)["rows"]
+        require(len(cards) == 1 and cards[0]["scope"] == scope and
+                cards[0]["total"] == 3 and cards[0]["debt"] == 0, "unfinished exchange")
+        peer.close()
+    print("verified old and new receipts, both queues empty")
+
+
 def run(root, running, case):
     def start(name, first=False):
         return Client(root / name, first, running)
 
+    if case == "duplex":
+        duplex(root, running)
+        return
     a, b = start("a", True), start("b", True)
     require(a.ready["device"] != b.ready["device"] and a.ready["endpoint"] != b.ready["endpoint"],
             "shared identity")
@@ -359,7 +440,7 @@ def run(root, running, case):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--case", required=True, choices=["smoke", "consent", "desktop", "full"])
+    parser.add_argument("--case", required=True, choices=["smoke", "consent", "desktop", "duplex", "full"])
     args = parser.parse_args()
     require(os.name == "nt", "Windows DPAPI required")
     print("image", hashlib.sha256(EXE.read_bytes()).hexdigest(), flush=True)
