@@ -18,10 +18,21 @@ impl Drop for Subscription {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Change {
+    Down,
+    Up,
+    Replaced,
+    Gateway,
+    Profile,
+}
+
 pub(super) struct Monitor {
     pub initial: bool,
-    changes: mpsc::Receiver<bool>,
+    changes: mpsc::Receiver<Change>,
     task: Option<JoinHandle<()>>,
+    #[cfg(all(test, feature = "direct-tests"))]
+    pub(super) retiring: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Drop for Monitor {
@@ -61,23 +72,26 @@ impl Monitor {
                     (None, Some(next)) => {
                         let online = next.online();
                         last = Some(next);
-                        Some(online)
+                        Some(if online { Change::Up } else { Change::Down })
                     }
                     // A failed read cannot invalidate a live route or leave
                     // a previously suspended transport permanently parked.
                     (Some(old), None) if !old.online() => {
                         last = None;
-                        Some(true)
+                        Some(Change::Up)
                     }
                     (_, None) => None,
                 };
                 phase(match update {
-                    Some(false) => "network_down",
-                    Some(true) => "network_available",
+                    Some(Change::Down) => "network_down",
+                    Some(Change::Up) => "network_available",
+                    Some(Change::Replaced) => "network_replaced",
+                    Some(Change::Gateway) => "network_gateway",
+                    Some(Change::Profile) => "network_profile",
                     None => "network_unchanged",
                 });
-                if let Some(online) = update
-                    && tx.send(online).await.is_err()
+                if let Some(change) = update
+                    && tx.send(change).await.is_err()
                 {
                     return;
                 }
@@ -87,22 +101,24 @@ impl Monitor {
             initial,
             changes,
             task: Some(task),
+            #[cfg(all(test, feature = "direct-tests"))]
+            retiring: None,
         })
     }
 
-    pub async fn next(slot: &mut Option<Self>) -> bool {
+    pub async fn next(slot: &mut Option<Self>) -> Change {
         let Some(monitor) = slot else {
             return std::future::pending().await;
         };
-        if let Some(online) = monitor.changes.recv().await {
-            return online;
+        if let Some(change) = monitor.changes.recv().await {
+            return change;
         }
         *slot = None;
-        true
+        Change::Up
     }
 
     #[cfg(all(test, feature = "direct-tests"))]
-    pub fn simulated() -> (mpsc::Sender<bool>, Self) {
+    pub fn simulated() -> (mpsc::Sender<Change>, Self) {
         let (tx, changes) = mpsc::channel(4);
         (
             tx,
@@ -110,6 +126,7 @@ impl Monitor {
                 initial: true,
                 changes,
                 task: None,
+                retiring: None,
             },
         )
     }

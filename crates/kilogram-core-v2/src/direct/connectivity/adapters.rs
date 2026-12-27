@@ -1,5 +1,6 @@
 //! Classify effective networks without probing a gateway or consulting DNS.
 //! All identifiers stay in memory. An inventory is only a wake-up hint.
+use super::Change;
 use ipconfig::{IfType, OperStatus};
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -93,22 +94,42 @@ impl Snapshot {
 
     // Do not tear down working sessions when NCSI fills in the profile
     // late, a secondary address rotates, or another adapter appears.
-    pub(super) fn update(&mut self, mut next: Self) -> Option<bool> {
+    pub(super) fn update(&mut self, mut next: Self) -> Option<Change> {
         let shared = !self.paths.is_disjoint(&next.paths);
         let replaced = matches!((self.preferred, next.preferred),
             (Some((a, old)), Some((b, new))) if a == b && old != new);
         if shared && next.preferred.is_none() {
             next.preferred = self.preferred;
         }
-        let changed = self.online() != next.online() || (next.online() && (!shared || replaced));
-        let online = next.online();
-        if shared && !replaced {
+        let change = if !next.online() {
+            self.online().then_some(Change::Down)
+        } else if !self.online() {
+            Some(Change::Up)
+        } else if shared {
             // A -> A+B -> B is still a handover when the original path
             // disappears. Don't promote a secondary just by observing it.
             next.paths.retain(|p| self.paths.contains(p));
-        }
+            replaced.then_some(Change::Profile)
+        } else {
+            // DHCP sometimes publishes the on-link address before its gateway.
+            // Promote the same interface/address without dropping a pending
+            // exchange. Two *known*, distinct gateways still replace the path.
+            let added_gateway = next.paths.iter().any(|p| {
+                p.gateway.is_some()
+                    && self.paths.contains(&Path {
+                        adapter: p.adapter.clone(),
+                        source: p.source,
+                        gateway: None,
+                    })
+            });
+            Some(if added_gateway {
+                Change::Gateway
+            } else {
+                Change::Replaced
+            })
+        };
         *self = next;
-        changed.then_some(online)
+        change
     }
 
     pub(super) fn read() -> Option<Self> {
@@ -192,9 +213,9 @@ mod tests {
         assert!(!virtual_driver("USB Ethernet"));
         let mut observed = inventory(true, HOME);
         assert!(observed.online());
-        assert_eq!(observed.update(inventory(false, HOME)), Some(false));
+        assert_eq!(observed.update(inventory(false, HOME)), Some(Change::Down));
         assert_eq!(observed.update(inventory(false, HOME)), None);
-        assert_eq!(observed.update(inventory(true, HOME)), Some(true));
+        assert_eq!(observed.update(inventory(true, HOME)), Some(Change::Up));
         let mut late = inventory(true, HOME);
         late.preferred = Some((9, 42));
         late.insert("wifi", "2001:db8::100".parse()?, Some("fe80::1".parse()?));
@@ -202,13 +223,25 @@ mod tests {
         assert_eq!(observed.update(inventory(true, HOME)), None);
         let mut other = inventory(true, HOME);
         other.preferred = Some((9, 43));
-        assert_eq!(observed.update(other), Some(true));
-        assert_eq!(observed.update(inventory(true, PHONE)), Some(true));
+        assert_eq!(observed.update(other), Some(Change::Profile));
+        assert_eq!(
+            observed.update(inventory(true, PHONE)),
+            Some(Change::Replaced)
+        );
 
         let mut both = inventory(true, PHONE);
         both.insert("wifi", V4, Some(HOME));
         assert_eq!(observed.update(both), None);
-        assert_eq!(observed.update(inventory(true, HOME)), Some(true));
+        assert_eq!(
+            observed.update(inventory(true, HOME)),
+            Some(Change::Replaced)
+        );
+
+        let mut dhcp = Snapshot::default();
+        dhcp.insert("wifi", V4, None);
+        assert_eq!(dhcp.update(inventory(true, HOME)), Some(Change::Gateway));
+        assert_eq!(dhcp.update(inventory(true, HOME)), None);
+        assert_eq!(dhcp.update(inventory(true, PHONE)), Some(Change::Replaced));
 
         let mut lan = Snapshot::default();
         lan.add(
@@ -241,7 +274,10 @@ mod tests {
         };
         let mut v6 = ipv6("2001:db8::1".parse()?)?;
         assert_eq!(v6.update(ipv6("2001:db8::2".parse()?)?), None);
-        assert_eq!(v6.update(ipv6("2001:db8:0:1::1".parse()?)?), Some(true));
+        assert_eq!(
+            v6.update(ipv6("2001:db8:0:1::1".parse()?)?),
+            Some(Change::Replaced)
+        );
         Ok(())
     }
 }

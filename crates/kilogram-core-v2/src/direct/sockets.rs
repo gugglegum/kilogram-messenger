@@ -4,6 +4,11 @@ use super::*;
 
 const GRACE: Duration = Duration::from_secs(2);
 
+pub(super) enum Step {
+    Progress,
+    Retiring,
+}
+
 pub(super) struct Sockets {
     network: Network,
     key: iroh::SecretKey,
@@ -51,7 +56,7 @@ impl Sockets {
 
     // Only one close or bind at a time, independently of local commands.
     // Every await below is cancel-safe when the owner's select picks another arm.
-    pub async fn step(&mut self, online: bool) -> Result<()> {
+    pub async fn step(&mut self, online: bool) -> Result<Step> {
         if let Some(done) = self.transition.join_next().await {
             match done? {
                 Ok(endpoint) => {
@@ -71,7 +76,7 @@ impl Sockets {
                 }
                 Err(_) => self.at = None,
             }
-            return Ok(());
+            return Ok(Step::Progress);
         }
         if self.active.is_some() == online {
             return std::future::pending().await;
@@ -82,10 +87,20 @@ impl Sockets {
         }
         if let Some(ep) = self.active.take() {
             phase("transport_closing");
+            // The interface stayed down through GRACE. Do NOT start and
+            // then cancel Endpoint::close: Iroh 1.1.0 sets at_close_start
+            // before waiting for QUIC drain, disabling its drop fallback.
+            // Instead release the last handle on this lost network. Only
+            // the owner can initiate this path, after suspending the queue.
+            let released = ep.closed();
+            drop(ep);
             self.transition.spawn(async move {
-                ep.close().await;
+                // In the absence of a close call this can only be signalled
+                // by EndpointInner::drop. Never bind a competing identity.
+                released.await;
                 Ok(None)
             });
+            return Ok(Step::Retiring);
         } else {
             phase("transport_binding");
             let network = self.network;
@@ -95,7 +110,7 @@ impl Sockets {
                 Ok(Some(ep))
             });
         }
-        Ok(())
+        Ok(Step::Progress)
     }
 
     pub async fn close(mut self) -> Result<()> {
@@ -116,4 +131,57 @@ pub(super) async fn accept(endpoint: Option<&Endpoint>) -> Option<iroh::endpoint
         Some(ep) => ep.accept().await,
         None => std::future::pending().await,
     }
+}
+
+#[cfg(all(test, feature = "direct-tests"))]
+#[test]
+#[ignore = "integration"]
+fn direct_outage_release_before_same_identity_rebind() -> Result<()> {
+    use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut config = ServerConfig::default();
+            config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+            let relay = Server::spawn(config).await?;
+            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                let mut network = Network::internet();
+                let addr = relay.http_addr().context("missing listener")?;
+                ensure!(addr.ip().is_loopback());
+                network.relay_port = Some(addr.port());
+                let key = iroh::SecretKey::from_bytes(&[71; 32]);
+                let id = key.public();
+                let (mut owner, _) = Sockets::open(key, network, 0, true).await?;
+                let held = owner.endpoint().context("initial bind")?.clone();
+                held.online().await;
+                let gone = held.closed();
+                owner.changed(false);
+                // Advance only our own deadline. Return while another job
+                // still has a handle to the old, live Iroh endpoint.
+                owner.at = Some(Instant::now());
+                ensure!(matches!(owner.step(false).await?, Step::Retiring));
+                owner.changed(true);
+                tokio::task::yield_now().await;
+                tokio::select! {
+                    biased;
+                    _ = owner.step(true) => anyhow::bail!("early bind"),
+                    _ = std::future::ready(()) => {}
+                }
+                ensure!(owner.endpoint().is_none() && !held.is_closed());
+                drop(held);
+                gone.await;
+                owner.step(true).await?;
+                ensure!(owner.endpoint().is_none());
+                owner.step(true).await?;
+                owner.step(true).await?;
+                let ep = owner.endpoint().context("missing replacement")?;
+                ensure!(ep.id() == id);
+                ep.online().await;
+                owner.close().await
+            })
+            .await;
+            relay.shutdown().await?;
+            result.context("Iroh rebind timed out")?
+        })
 }

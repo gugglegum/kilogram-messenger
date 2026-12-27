@@ -72,10 +72,30 @@ impl Routes {
         })
     }
 
-    pub(super) fn invalidate(&mut self, scope: Id) -> Option<Event> {
+    pub(super) fn invalidate(
+        &mut self,
+        scope: Id,
+        disconnected: bool,
+        redial: bool,
+    ) -> Option<Event> {
+        if disconnected {
+            // Give established QUIC connections the whole outage grace period
+            // to notify the other side. Neither close nor timeouts imply ACK.
+            for watch in [&self.incoming, &self.outgoing].into_iter().flatten() {
+                if let Some(conn) = watch.link.upgrade() {
+                    conn.close(0u32.into(), b"offline");
+                }
+            }
+        }
         self.outgoing = None;
         self.incoming = None;
-        self.change(scope, "unavailable")
+        // A genuine live-to-live switch restarts selected work. Never
+        // insert a false offline transition between two attempts.
+        self.change(scope, if redial { "connecting" } else { "unavailable" })
+    }
+
+    pub(super) fn reachable(&self) -> bool {
+        matches!(self.shown, Some("direct" | "relay"))
     }
 
     pub(super) fn starting(&mut self, scope: Id) -> Option<Event> {

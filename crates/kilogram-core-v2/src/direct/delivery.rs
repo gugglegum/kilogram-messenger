@@ -356,8 +356,12 @@ impl Node {
                 .is_ok()
             && peer.finish(flight, reply, events).is_ok()
         {
-            events.extend(peer.routes.sent(id, Some(&link.conn)));
+            events.extend(peer.routes.sent(id, Some(&link)));
             peer.link = Some(link);
+            // A hint during this probe only permits another try on failure.
+            if matches!(flight, Flight::Probe) {
+                peer.probe = false;
+            }
             peer.handover = None;
         } else {
             phase("exchange_failed");
@@ -366,7 +370,41 @@ impl Node {
         Ok(())
     }
 
+    // A refinement is not a disconnect. Keep live streams and outstanding
+    // proofs, wake backed-off work, and fold hints during one open-chat
+    // probe into one fallback. User work still preempts that fallback.
+    pub(super) fn refine_network(&mut self) -> Result<()> {
+        if !self.online {
+            return Ok(());
+        }
+        for (&scope, peer) in &mut self.peers {
+            if !peer.active {
+                continue;
+            }
+            if peer.retry.take().is_some() {
+                peer.backoff = 0;
+            }
+            if self.selected.is_some_and(|(id, _)| id == scope)
+                && !peer.routes.reachable()
+                && matches!(peer.flight, None | Some(Flight::Probe))
+                && !peer.hello
+                && peer.saved.is_none()
+                && peer
+                    .owner
+                    .as_ref()
+                    .map(Dialog::debt)
+                    .transpose()?
+                    .unwrap_or(0)
+                    == 0
+            {
+                peer.probe = true;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn network_changed(&mut self, online: bool, events: &mut Vec<Event>) -> Result<()> {
+        let replaced = self.online && online;
         self.online = online;
         self.network_epoch = self
             .network_epoch
@@ -378,7 +416,8 @@ impl Node {
             peer.handover = online.then(Instant::now);
             peer.link = None;
             if peer.active {
-                events.extend(peer.routes.invalidate(scope));
+                let redial = replaced && self.selected.is_some_and(|(id, _)| id == scope);
+                events.extend(peer.routes.invalidate(scope, !online, redial));
             }
             peer.backoff = 0;
             peer.retry = None;

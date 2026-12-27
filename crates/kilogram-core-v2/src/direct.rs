@@ -10,7 +10,7 @@ use tokio::{sync::mpsc, task::JoinSet};
 use transport::{Action, Outcome, Packet, Reply, RequestIn, Response};
 
 mod connectivity;
-use connectivity::Monitor;
+use connectivity::{Change, Monitor};
 mod control;
 mod delivery;
 mod desktop;
@@ -344,7 +344,7 @@ struct Peer {
     handover: Option<Instant>,
     flight: Option<Flight>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
-    link: Option<transport::Link>,
+    link: Option<Connection>,
     routes: routes::Routes,
     retry: Option<Instant>,
     backoff: u32,
@@ -483,11 +483,36 @@ async fn run_watched(
                 done=serving.join_next(), if !serving.is_empty()=>{
                     if let Some(done)=done{let _=done?;}
                 }
-                online=Monitor::next(&mut monitor)=>{
-                    sockets.changed(online);
-                    node.network_changed(online,&mut events)?;
+                change=Monitor::next(&mut monitor)=>{
+                    match change {
+                        Change::Profile | Change::Gateway => node.refine_network()?,
+                        other => {
+                            let online = other != Change::Down;
+                            sockets.changed(online);
+                            node.network_changed(online,&mut events)?;
+                        }
+                    }
                 }
-                ready=sockets.step(node.online)=>ready?,
+                ready=sockets.step(node.online)=>{
+                    if let sockets::Step::Retiring = ready? {
+                        // Only Internet mode has a network monitor. Stop all
+                        // owners of old handles before the next bind. A stale
+                        // request must not reattach the invalidated route.
+                        #[cfg(all(test, feature = "direct-tests"))]
+                        if let Some(notify) = monitor.as_mut().and_then(|m| m.retiring.take()) {
+                            let _ = notify.send(());
+                        }
+                        outbound.shutdown().await;
+                        callbacks.shutdown().await;
+                        serving.shutdown().await;
+                        while incoming.try_recv().is_ok() {}
+                        while connections.try_recv().is_ok() {}
+                        if matches!(node.pairing,Pairing::Joining(..)) {
+                            node.pairing=Pairing::Idle;
+                            events.push(Event::JoinFailed);
+                        }
+                    }
+                }
                 event=node.route_change()=>events.push(event),
                 Some(request)=incoming.recv()=>{
                     let RequestIn{link,packet,response}=request;

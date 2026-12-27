@@ -7,7 +7,8 @@ struct Client {
     tx: mpsc::Sender<Command>,
     rx: mpsc::Receiver<Event>,
     relayed: bool,
-    network: mpsc::Sender<bool>,
+    network: mpsc::Sender<Change>,
+    retiring: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl Client {
@@ -54,13 +55,16 @@ fn client(
     assert!(network.relay_port.is_some());
     let (tx, cmds) = mpsc::channel(10);
     let (out, rx) = mpsc::channel(32);
-    let (changes, monitor) = Monitor::simulated();
+    let (changes, mut monitor) = Monitor::simulated();
+    let (notify, retiring) = tokio::sync::oneshot::channel();
+    monitor.retiring = Some(notify);
     (
         Client {
             tx,
             rx,
             relayed: false,
             network: changes,
+            retiring,
         },
         run_watched(
             dir,
@@ -175,7 +179,7 @@ async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Res
     }
     // With both connections still healthy, a local interface loss must
     // immediately clear the badge and prevent dials, but allow durable Send.
-    a.network.send(false).await?;
+    a.network.send(Change::Down).await?;
     a.next(|e| matches!(e, Event::Unavailable{scope:s} if s == &scope))
         .await?;
     let request = encode(&[8; 16]);
@@ -204,8 +208,8 @@ async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Res
         matches!(a.rx.recv().await, Some(Event::Sent{event_id:id, delivered:false,..}) if id==event_id)
     );
     if long_loss {
-        // Both directions were authenticated. The peer must observe a real
-        // close after the grace period, without a test sleep or a new message.
+        // Observe an explicit QUIC close at the peer and race the return
+        // with actual retirement. No sleep or second application send.
         b.next(|e| matches!(e,Event::Unavailable{scope:s} if s==&scope))
             .await?;
         a.send(Command::Status {
@@ -216,13 +220,22 @@ async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Res
         ensure!(
             matches!(a.rx.recv().await, Some(Event::Sent{event_id:id, delivered:false,..}) if id==event_id)
         );
+        (&mut a.retiring).await?;
     }
-    a.network.send(true).await?;
+    a.network.send(Change::Up).await?;
+    // NCSI and gateway info can arrive while a real encrypted push is pending.
+    a.network.send(Change::Profile).await?;
+    a.network.send(Change::Gateway).await?;
     a.next(|e| matches!(e,Event::Connecting{scope:s} if s==&scope))
         .await?;
     b.next(|e| matches!(e,Event::Incoming{item,scope:s} if s==&scope && item.request==request && item.number==2 && item.event_id==event_id && item.text=="offline")).await?;
-    a.next(|e| matches!(e, Event::Path{scope:s,kind:"relay"} if s==&scope))
-        .await?;
+    ensure!(
+        matches!(
+            a.rx.recv().await,
+            Some(Event::Path { scope: s, kind: "relay" }) if s == scope
+        ),
+        "second connect, invalidation or unexpected send result"
+    );
     b.send(Command::Flush {
         scope: scope.clone(),
     })
@@ -350,15 +363,24 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
                 events.is_empty() && matches!(node.peers[&scope].flight, Some(Flight::Saved(1, 3)))
             );
             node.network_changed(true, &mut events)?;
-            ensure!(node.peers[&scope].saved == Some((1, 6)));
+            node.refine_network()?;
+            ensure!(node.peers[&scope].saved == Some((1, 6)) && !node.peers[&scope].probe);
             let peer = node.peers.get_mut(&scope).context("no peer")?;
             peer.saved = None;
             peer.hello = false;
             node.selected = Some((scope, 1));
             node.network_changed(true, &mut events)?;
             node.schedule(ep.endpoint(), &mut jobs, &mut events)?;
+            let serial = node.network_epoch;
+            events.clear();
+            node.refine_network()?;
+            node.refine_network()?;
+            node.schedule(ep.endpoint(), &mut jobs, &mut events)?;
+            ensure!(serial == node.network_epoch && events.is_empty() && jobs.len() == 1);
             let peer = node.peers.get_mut(&scope).context("no peer")?;
-            ensure!(matches!(peer.flight, Some(Flight::Probe)));
+            ensure!(
+                matches!(peer.flight, Some(Flight::Probe)) && peer.probe && peer.cancel.is_some()
+            );
             peer.prioritize_work();
             ensure!(matches!(peer.flight, Some(Flight::Superseded)));
             let cancelled = jobs.join_next().await.context("no cancelled probe")??;
@@ -369,9 +391,25 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
             ensure!(
                 events.is_empty()
                     && peer.flight.is_none()
+                    && !peer.probe
                     && peer.backoff == 0
                     && peer.retry.is_none()
             );
+            // The profile is still online. A real gateway replacement
+            // invalidates old work but must not flash Offline mid-probe.
+            node.network_changed(true, &mut events)?;
+            node.schedule(ep.endpoint(), &mut jobs, &mut events)?;
+            ensure!(events.is_empty() && jobs.len() == 1);
+            let epoch = node.network_epoch;
+            node.network_changed(true, &mut events)?;
+            let previous = jobs.join_next().await.context("missing old probe")??;
+            ensure!(previous.result.is_err() && epoch != node.network_epoch);
+            node.complete(previous, &mut events)?;
+            node.schedule(ep.endpoint(), &mut jobs, &mut events)?;
+            ensure!(events.is_empty() && jobs.len() == 1);
+            node.network_changed(false, &mut events)?;
+            ensure!(matches!(events.as_slice(), [Event::Unavailable { .. }]));
+            jobs.shutdown().await;
             ep.close().await?;
             Ok(())
         })

@@ -50,50 +50,10 @@ pub(super) struct RequestIn {
     pub response: oneshot::Sender<Response>,
 }
 
-/// Only a freshly established, relay-first connection has a grace period.
-/// Start the clock at connection establishment, not when a user types.
-pub(super) struct Link {
-    pub conn: Connection,
-    direct_until: Option<tokio::time::Instant>,
-}
-
-impl Link {
-    fn new(conn: Connection) -> Self {
-        let direct_until = (selected(&conn) == "relay")
-            .then(|| tokio::time::Instant::now() + Duration::from_secs(1));
-        Self { conn, direct_until }
-    }
-
-    async fn prefer_direct(&mut self) {
-        use futures_core::Stream;
-        let Some(until) = self.direct_until.take() else {
-            return;
-        };
-        if until <= tokio::time::Instant::now() {
-            return;
-        }
-        // Subscribe first so an upgrade during setup is never missed. On
-        // timeout we use the normal authenticated fallback; the caller checks
-        // the selected path again before opening a stream.
-        let mut events = self.conn.path_events();
-        let _ = tokio::time::timeout_at(until, async {
-            while selected(&self.conn) == "relay" {
-                if std::future::poll_fn(|cx| std::pin::Pin::new(&mut events).poll_next(cx))
-                    .await
-                    .is_none()
-                {
-                    break;
-                }
-            }
-        })
-        .await;
-    }
-}
-
 pub(super) struct Outcome {
     pub scope: Option<Id>,
     pub serial: u64,
-    pub result: Result<(Link, Response)>,
+    pub result: Result<(Connection, Response)>,
 }
 
 pub(super) async fn bind(
@@ -243,7 +203,7 @@ pub(super) async fn join(
     route: Route,
     p: pair::Proposal,
     reverse: Option<oneshot::Receiver<Connection>>,
-) -> Result<(Link, Response)> {
+) -> Result<(Connection, Response)> {
     let Some(reverse) = reverse else {
         return exchange(ep, network, route, None, Packet::Join(p), false).await;
     };
@@ -257,15 +217,7 @@ pub(super) async fn join(
             }
         })=>result?,
     };
-    exchange(
-        ep,
-        network,
-        route,
-        Some(Link::new(conn)),
-        Packet::Join(p),
-        false,
-    )
-    .await
+    exchange(ep, network, route, Some(conn), Packet::Join(p), false).await
 }
 
 pub(super) async fn connect_back(
@@ -354,26 +306,19 @@ pub(super) async fn exchange(
     ep: Endpoint,
     network: Network,
     route: Route,
-    link: Option<Link>,
+    link: Option<Connection>,
     packet: Packet,
     handover: bool,
-) -> Result<(Link, Response)> {
+) -> Result<(Connection, Response)> {
     timeout(WAIT, async {
         let id = iroh::EndpointId::from_bytes(&route.endpoint)?;
-        let mut link = match link {
-            Some(link) if link.conn.close_reason().is_none() => link,
-            _ => Link::new(connect(&ep, network, route, handover).await?),
+        // Iroh can upgrade the same connection in the background. Do not
+        // hold the first payload on an already authenticated usable path.
+        let link = match link {
+            Some(link) if link.close_reason().is_none() => link,
+            _ => connect(&ep, network, route, handover).await?,
         };
-        if matches!(
-            packet,
-            Packet::Chat {
-                action: Action::Push(_),
-                ..
-            }
-        ) {
-            link.prefer_direct().await;
-        }
-        let conn = &link.conn;
+        let conn = &link;
         ensure!(
             conn.alpn() == ALPN && conn.remote_id() == id,
             "wrong connection"
@@ -511,7 +456,7 @@ mod tests {
                     let (tx, rx) = oneshot::channel();
                     ensure!(tx.send(conn).is_ok());
                     let (link, reply) = join(eb.clone(), net, route, p, Some(rx)).await?;
-                    ensure!(selected(&link.conn) == "direct" && link.direct_until.is_none());
+                    ensure!(selected(&link) == "direct");
                     let Response::Answer(answer) = reply else {
                         anyhow::bail!("wrong answer")
                     };
