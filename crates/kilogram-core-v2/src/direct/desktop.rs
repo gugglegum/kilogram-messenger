@@ -61,7 +61,7 @@ impl Node {
                     };
                     rows.push(json!({"scope":encode(&card.scope),"peer":card.peer.to_string(),"name":info.name,"draft":info.draft,
                        "pinned":info.pinned,"last":info.last,"anchor":info.anchor,"divider":divider,"unread":unread,
-                       "incoming":incoming,"total":incoming+card.outgoing.number,"debt":card.outstanding}));
+                       "incoming":incoming,"peer_read":peer.read.remote,"total":incoming+card.outgoing.number,"debt":card.outstanding}));
                 }
                 Ok(Event::Cards { rows })
             }
@@ -94,7 +94,9 @@ impl Node {
                 if let Some(owner) = peer.owner.as_mut() {
                     apply_seen(owner, &mut peer.seen)?;
                 }
-                self.database.park(id, anchor, &draft)?;
+                self.database
+                    .park(id, anchor, &draft, peer.read.changed())?;
+                peer.read.stored();
                 Ok(Event::Updated)
             }
             Command::Seen {
@@ -103,6 +105,7 @@ impl Node {
                 number,
                 event_id,
             } => {
+                let event = parse(&event_id)?;
                 ensure!(
                     self.exposed
                         .as_ref()
@@ -136,6 +139,7 @@ impl Node {
                 } else {
                     peer.seen = Some(number);
                 }
+                peer.read.advance(number, event);
                 Ok(Event::Updated)
             }
             Command::Page {

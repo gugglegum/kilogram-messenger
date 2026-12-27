@@ -98,6 +98,7 @@ impl Messenger {
             let key = &event.keystroke;
             let m = &key.modifiers;
             if handle == window.window_handle()
+                && !m.control
                 && !m.shift
                 && !m.alt
                 && !m.platform

@@ -18,6 +18,7 @@ pub(super) enum Action {
     Hello,
     Push(Envelope),
     Saved(RangeReceipt),
+    Read { through: u64, event: Id },
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Reply {
@@ -342,6 +343,10 @@ async fn receive(conn: &Connection, network: Network, tx: &mpsc::Sender<RequestI
                 action: Action::Saved(_),
                 ..
             } => "incoming_receipt",
+            Packet::Chat {
+                action: Action::Read { .. },
+                ..
+            } => "incoming_read",
             Packet::Chat {
                 action: Action::Push(_),
                 ..

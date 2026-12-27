@@ -247,7 +247,10 @@ def desktop(a, b, start):
     item = b.wait("incoming")["item"]
     require(item["event_id"] == original["event_id"], "wrong original")
     a.wait("buffered", scope=scope, number=1)
+    require(card(a)["peer_read"] == 0, "buffered means read")
     ui(b, "seen", scope=scope, view=b.view, number=1, event_id=item["event_id"])
+    a.wait("peer_read", scope=scope, through=1)
+    require(card(a)["peer_read"] == 1 and card(a)["debt"] == 1, "read settled the outbox")
     require(card(b)["unread"] == 0 and not a.status(scope, 1)["delivered"], "seen forced receipt")
     require(page(b, query="ВТо") == [0] and page(b)[0]["item"] == item, "missing RAM row")
     b.post(scope, 2, "reply")
@@ -282,6 +285,7 @@ def desktop(a, b, start):
     b.call("flush", scope=scope)
     a.wait("delivered", scope=scope, last=3)
     middle, last = (r["item"] for r in page(b, 2, 2))
+    require(card(a)["peer_read"] == 1, "storage or reopening advanced peer read")
     require(card(b)["unread"] == 2, "measurement marked as read")
     stale = b.view
     b.select(scope)
@@ -290,7 +294,10 @@ def desktop(a, b, start):
     page(b)
     ui(b, "seen", "error", scope=scope, view=stale, number=2, event_id=middle["event_id"])
     ui(b, "seen", "error", scope=scope, view=b.view, number=2, event_id=last["event_id"])
+    require(card(a)["peer_read"] == 1, "search or stale read notified sender")
     ui(b, "seen", scope=scope, view=b.view, number=2, event_id=middle["event_id"])
+    a.wait("peer_read", scope=scope, through=2)
+    require(card(a)["peer_read"] == 2, "partial read was not reported")
     details = card(b)
     require((details["unread"], details["incoming"], details["divider"]) == (1, 3, 3),
             "partial scroll skipped unread messages")
@@ -302,9 +309,13 @@ def desktop(a, b, start):
     require(page(b)[-1]["item"] == last, "last unread changed")
     ui(b, "seen", scope=scope, view=b.view, number=3, event_id=last["event_id"])
     require(card(b)["unread"] == 0, "tail unread")
+    a.wait("peer_read", scope=scope, through=3)
     ui(b, "seen", "error", scope=scope, view=b.view, number=2, event_id=middle["event_id"])
     a.close(finish=True)
     b.close(finish=True)
+    a = start("a")
+    require(card(a)["peer_read"] == 3, "peer read lost while contact offline")
+    a.close()
 
 
 class HoldFirstReceipt(queue.Queue):

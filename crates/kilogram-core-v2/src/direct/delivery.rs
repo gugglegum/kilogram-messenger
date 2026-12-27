@@ -43,6 +43,57 @@ impl ReceiptRetry {
     }
 }
 
+// A read is a cumulative display hint from the authenticated peer, never
+// a durable receipt. Keep one pending boundary, including the unsaved tail.
+#[derive(Default)]
+pub(super) struct ReadProgress {
+    local: Option<(u64, Id)>,
+    pending: bool,
+    retry: ReceiptRetry,
+    next: Option<Instant>,
+    pub(super) remote: u64,
+    dirty: bool,
+}
+
+impl ReadProgress {
+    pub(super) fn advance(&mut self, n: u64, event: Id) {
+        if self.local.is_none_or(|(last, _)| n > last) {
+            self.local = Some((n, event));
+            self.replay();
+        }
+    }
+
+    fn replay(&mut self) {
+        self.pending = self.local.is_some();
+        self.retry = ReceiptRetry::Ready;
+    }
+
+    fn due(&mut self, now: Instant, wake: &mut impl FnMut(Instant)) -> Option<(Flight, Action)> {
+        let (through, event) = self.local?;
+        if !self.pending || !self.retry.due(now, wake) {
+            return None;
+        }
+        if let Some(at) = self.next
+            && at > now
+        {
+            wake(at);
+            return None;
+        }
+        self.pending = false;
+        // First view is immediate. Merge subsequent scroll frames without polling.
+        self.next = Some(now + Duration::from_millis(180));
+        Some((Flight::Read, Action::Read { through, event }))
+    }
+
+    pub(super) fn changed(&self) -> Option<u64> {
+        self.dirty.then_some(self.remote)
+    }
+
+    pub(super) fn stored(&mut self) {
+        self.dirty = false;
+    }
+}
+
 impl Peer {
     pub(super) fn new(contact: Contact, active: bool, signer: &DeviceIdentity) -> Result<Self> {
         let signature = signer
@@ -75,6 +126,7 @@ impl Peer {
             saved: None,
             receipt_retry: ReceiptRetry::Ready,
             seen: None,
+            read: ReadProgress::default(),
         })
     }
 
@@ -87,6 +139,11 @@ impl Peer {
     // end. Preserve its write and the dial, but let a checked contact open
     // the next stream without waiting for Ready. Never bypass consent.
     pub(super) fn prioritize_work(&mut self) {
+        // A delayed read response cannot hold a user send or a saved proof.
+        if matches!(self.flight, Some(Flight::Read)) {
+            self.supersede();
+            self.read.replay();
+        }
         self.probe = false;
         if let Some(tx) = self.expedite.take() {
             let _ = tx.send(true);
@@ -101,6 +158,7 @@ impl Peer {
         events: &mut Vec<Event>,
     ) -> Result<()> {
         let c = self.contact;
+        let first = self.verified.is_none();
         if self.verified.as_ref() != Some(&proof) {
             c.remote.device.verify(
                 &grant(c.scope, c.transcript, c.remote.device, local.device_id())?,
@@ -115,6 +173,9 @@ impl Peer {
                 scope: encode(&c.scope),
                 peer: c.remote.device.to_string(),
             });
+        }
+        if first && let Some((number, event)) = db.local_read(c.scope)? {
+            self.read.advance(number, event);
         }
         Ok(())
     }
@@ -182,6 +243,7 @@ impl Peer {
                 self.retry = None;
                 self.backoff = 0;
                 self.receipt_retry = ReceiptRetry::Ready;
+                self.read.replay();
                 Ok(Reply::Ready)
             }
             Action::Push(wire) => {
@@ -214,6 +276,15 @@ impl Peer {
                 }
                 self.flushed(saved, events)?;
                 Ok(ack.map_or(Reply::Buffered, Reply::Stored))
+            }
+            Action::Read { through, event } => {
+                if through > self.read.remote {
+                    db.check_peer_read(self.contact.scope, through, event)?;
+                    self.read.remote = through;
+                    self.read.dirty = true;
+                    events.push(Event::PeerRead { scope, through });
+                }
+                Ok(Reply::Ready)
             }
             Action::Saved(proof) => {
                 let first = proof.bounds.first;
@@ -249,6 +320,11 @@ impl Peer {
     }
 
     fn fail(&mut self, flight: Flight, events: &mut Vec<Event>) -> Result<()> {
+        if matches!(flight, Flight::Read) {
+            self.read.pending = true;
+            self.read.retry = self.read.retry.failed(Instant::now());
+            return Ok(());
+        }
         self.link = None;
         events.extend(self.routes.sent(self.contact.scope, None));
         if let Flight::Saved(first, last) = flight {
@@ -319,6 +395,7 @@ impl Peer {
     fn finish(&mut self, flight: Flight, reply: Reply, events: &mut Vec<Event>) -> Result<()> {
         match (flight, reply) {
             (Flight::Hello | Flight::Probe | Flight::Saved(..), Reply::Ready) => {}
+            (Flight::Read, Reply::Ready) => self.read.retry = ReceiptRetry::Ready,
             (Flight::Push(n), Reply::Stored(proof)) => {
                 ensure!(proof.number == n, "unexpected proof");
                 let owner = self.owner.as_mut().context("missing dialog")?;
@@ -476,6 +553,9 @@ impl Node {
                 continue;
             }
             peer.receipt_retry = ReceiptRetry::Ready;
+            if peer.read.pending {
+                peer.read.retry = ReceiptRetry::Ready;
+            }
             if peer.retry.take().is_some() {
                 peer.backoff = 0;
             }
@@ -523,6 +603,9 @@ impl Node {
             peer.retry_buffer = None;
             // Push is still in the durable outbox. Hello and Saved were
             // removed by action(), so put them back before rescheduling.
+            if peer.read.pending || matches!(peer.flight, Some(Flight::Read)) {
+                peer.read.replay();
+            }
             match peer.flight.take() {
                 Some(Flight::Saved(first, last)) => {
                     peer.restore_saved(first, last);
@@ -614,9 +697,16 @@ impl Node {
                 peer.retry_buffer = None;
             }
             if jobs.len() < 12
-                && let Some((flight, action)) = peer.action(receipt_due)?
+                && let Some((flight, action)) = peer.action(receipt_due)?.or_else(|| {
+                    if peer.active && peer.verified.is_some() {
+                        peer.read.due(now, &mut wake)
+                    } else {
+                        None
+                    }
+                })
             {
                 phase(match flight {
+                    Flight::Read => "read",
                     Flight::Probe => "probe",
                     Flight::Hello => "hello",
                     Flight::Saved(..) => "receipt",
@@ -634,7 +724,11 @@ impl Node {
                 };
                 let route = peer.contact.remote;
                 let ep = ep.clone();
-                let link = peer.link.take();
+                let link = if matches!(flight, Flight::Read) {
+                    peer.link.clone()
+                } else {
+                    peer.link.take()
+                };
                 let network = self.network;
                 let (cancel, cancelled) = tokio::sync::oneshot::channel();
                 peer.cancel = Some(cancel);
@@ -722,6 +816,26 @@ impl Node {
             {
                 continue;
             }
+            // Finish may arrive during the scroll-coalescing interval. Share
+            // the existing bounded close window and never delay local saving.
+            if jobs.len() < 11
+                && (peer.read.pending || matches!(peer.flight, Some(Flight::Read)))
+                && let Some((through, event)) = peer.read.local
+                && let Some(link) = peer.link.clone()
+            {
+                let packet = Packet::Chat {
+                    scope,
+                    signature: peer.signature.clone(),
+                    action: Action::Read { through, event },
+                };
+                let ep = endpoint.clone();
+                let network = self.network;
+                let route = peer.contact.remote;
+                jobs.spawn(async move {
+                    let _ =
+                        transport::exchange(ep, network, route, Some(link), packet, false).await;
+                });
+            }
             let (Ok(before), Ok(saved)) = (before, owner.frontier()) else {
                 continue;
             };
@@ -752,6 +866,14 @@ impl Node {
             jobs.spawn(async move {
                 let _ = transport::exchange(ep, network, route, None, packet, false).await;
             });
+        }
+        let reads: Vec<_> = self
+            .peers
+            .iter()
+            .filter_map(|(&scope, peer)| peer.read.changed().map(|n| (scope, n)))
+            .collect();
+        if let Err(e) = self.database.save_peer_reads(&reads) {
+            result = Err(e);
         }
         let _ = tokio::time::timeout(Duration::from_millis(1200), async {
             while jobs.join_next().await.is_some() {}

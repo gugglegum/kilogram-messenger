@@ -294,6 +294,10 @@ pub enum Event {
         event_id: String,
         delivered: bool,
     },
+    PeerRead {
+        scope: String,
+        through: u64,
+    },
     Buffered {
         scope: String,
         number: u64,
@@ -363,6 +367,7 @@ struct Peer {
     saved: Option<(u64, u64)>,
     receipt_retry: delivery::ReceiptRetry,
     seen: Option<u64>,
+    read: delivery::ReadProgress,
 }
 
 #[derive(Clone, Copy)]
@@ -372,6 +377,7 @@ enum Flight {
     Hello,
     Push(u64),
     Saved(u64, u64),
+    Read,
 }
 
 impl Node {

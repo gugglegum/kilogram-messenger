@@ -31,13 +31,14 @@ impl WindowsProfile {
     }
 
     // Only the route directory is needed for startup. No session or text.
-    pub(crate) fn routes(&self) -> Result<Vec<(Contact, bool, bool)>> {
+    pub(crate) fn routes(&self) -> Result<Vec<(Contact, bool, bool, u64)>> {
         let db = &self.database.0;
         db.check()?;
         let mut stmt = db.db.prepare(
             "SELECT c.scope,c.peer,c.endpoint,c.port,c.transcript,c.pending IS NULL,
-            EXISTS(SELECT 1 FROM outbox o WHERE o.dialog=d.id),c.ip
-            FROM contacts c LEFT JOIN dialogs d ON d.scope=c.scope",
+            EXISTS(SELECT 1 FROM outbox o WHERE o.dialog=d.id),c.ip, p.through
+            FROM contacts c LEFT JOIN dialogs d ON d.scope=c.scope
+            LEFT JOIN peer_reads p ON p.scope=c.scope",
         )?;
         let mut rows = stmt.query([])?;
         let mut items = Vec::new();
@@ -56,9 +57,56 @@ impl WindowsProfile {
                 },
                 r.get(5)?,
                 r.get(6)?,
+                r.get::<_, Option<[u8; 8]>>(8)?
+                    .map(u64::from_be_bytes)
+                    .unwrap_or_default(),
             ));
         }
         Ok(items)
+    }
+
+    // Resolve only the saved incoming boundary, and only on a live contact.
+    pub(crate) fn local_read(&self, scope: Id) -> Result<Option<(u64, Id)>> {
+        let db = &self.database.0;
+        db.check()?;
+        let (raw, event): ([u8; 8], Option<Id>) = db.db.query_row(
+            "SELECT d.read_through,m.event FROM dialogs d
+             LEFT JOIN messages m ON m.dialog=d.id AND m.outgoing=0 AND m.n=d.read_through
+             WHERE d.scope=?",
+            [scope],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let n = u64::from_be_bytes(raw);
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(Some((n, event.context("missing read boundary")?)))
+    }
+
+    pub(crate) fn check_peer_read(&self, scope: Id, through: u64, event: Id) -> Result<()> {
+        let db = &self.database.0;
+        db.check()?;
+        let matches: bool = db.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dialogs d JOIN messages m ON m.dialog=d.id
+             WHERE d.scope=? AND m.outgoing=1 AND m.n=? AND m.event=?)",
+            params![scope, through.to_be_bytes(), event],
+            |r| r.get(0),
+        )?;
+        ensure!(through != 0 && matches, "wrong read boundary");
+        Ok(())
+    }
+
+    pub(crate) fn save_peer_reads(&self, reads: &[(Id, u64)]) -> Result<()> {
+        if reads.is_empty() {
+            return Ok(());
+        }
+        self.database.0.atomic(|tx| {
+            for &(scope, through) in reads {
+                save_peer_read(tx, scope, through)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub(crate) fn activate(&self, identity: &DeviceIdentity, c: Contact) -> Result<()> {
@@ -219,6 +267,7 @@ impl WindowsProfile {
         scope: Id,
         anchor: Option<(u64, Id, f32)>,
         draft: &str,
+        peer_read: Option<u64>,
     ) -> Result<()> {
         ensure!(draft.len() <= MAX_TEXT, "draft too long");
         self.database.0.atomic(|tx| {
@@ -235,6 +284,9 @@ impl WindowsProfile {
                 )?;
                 ensure!(stored == event, "wrong message");
             }
+            if let Some(through) = peer_read {
+                save_peer_read(tx, scope, through)?;
+            }
             let bytes = anchor.map(|a| postcard::to_allocvec(&a)).transpose()?;
             let changed = tx.execute(
                 "UPDATE contacts SET draft=?,anchor=? WHERE scope=? AND pending IS NULL",
@@ -245,4 +297,14 @@ impl WindowsProfile {
         })?;
         Ok(())
     }
+}
+
+fn save_peer_read(tx: &Transaction<'_>, scope: Id, through: u64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO peer_reads(scope,through) VALUES(?,?)
+         ON CONFLICT(scope) DO UPDATE SET through=excluded.through
+         WHERE peer_reads.through < excluded.through",
+        params![scope, through.to_be_bytes()],
+    )?;
+    Ok(())
 }

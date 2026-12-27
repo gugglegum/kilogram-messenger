@@ -259,6 +259,7 @@ impl Messenger {
         let c = &mut self.chats[id];
         let last = &row["last"];
         c.incoming = num(&row["incoming"]) as u64;
+        c.peer_read = c.peer_read.max(num(&row["peer_read"]) as u64);
         c.rank = num(&last[1]);
         c.last = last.is_array().then(|| {
             message(
@@ -498,6 +499,11 @@ impl Messenger {
                 self.live.paths.insert(scope,kind);
             }
             "incoming"=>self.cards(),
+            "peer_read"=>{
+                if let Some(c)=self.chats.iter_mut().find(|c|msg["scope"]==c.scope){
+                    c.peer_read=c.peer_read.max(num(&msg["through"]) as u64);
+                }
+            }
             "buffered"=>{
                 if let Some(c)=self.chats.iter_mut().find(|c|msg["scope"]==c.scope){
                     c.buffered=c.buffered.max(num(&msg["number"]) as u64);

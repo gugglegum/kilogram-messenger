@@ -38,6 +38,7 @@ pub struct Chat {
     pub incoming: u64,
     // Volatile, per-conversation acknowledgement of an ordered push.
     pub buffered: u64,
+    pub peer_read: u64,
     pub rank: usize,
     pub last: Option<Message>,
     pub saved: Option<(usize, f32)>,
@@ -66,7 +67,8 @@ impl Chat {
     }
     pub fn status_icon(&self, m: &Message) -> &'static str {
         match m.state {
-            State::Delivered => "check-check",
+            _ if m.mine() && m.number > 0 && m.number <= self.peer_read => "check-check",
+            State::Delivered => "check",
             State::Waiting if m.number > 0 && m.number <= self.buffered => "check",
             _ => "clock",
         }
@@ -134,8 +136,8 @@ pub enum Motion {
 
 pub fn motion(key: &str, ctrl: bool, editing: bool) -> Option<Motion> {
     match key {
-        "home" if ctrl || !editing => Some(Motion::Home),
-        "end" if ctrl || !editing => Some(Motion::End),
+        "home" if !ctrl && !editing => Some(Motion::Home),
+        "end" if !ctrl && !editing => Some(Motion::End),
         "pageup" | "pagedown" if !ctrl => {
             Some(Motion::Scroll(if key == "pageup" { -1 } else { 1 }, true))
         }
@@ -155,8 +157,10 @@ mod tests {
             assert_eq!(motion(key, false, true), None);
             assert!(motion(key, false, false).is_some());
         }
-        assert_eq!(motion("end", true, true), Some(Motion::End));
-        assert_eq!(motion("home", true, false), Some(Motion::Home));
+        for key in ["home", "end"] {
+            assert_eq!(motion(key, true, true), None);
+            assert_eq!(motion(key, true, false), None);
+        }
         assert_eq!(
             motion("pageup", false, false),
             Some(Motion::Scroll(-1, true))
@@ -188,7 +192,7 @@ mod tests {
         assert_eq!(page.0.len(), WINDOW);
     }
     #[test]
-    fn only_durable_matching_outbound_changes_state() {
+    fn storage_and_peer_read_are_independent() {
         let row = |number, state| Message {
             number,
             state,
@@ -213,7 +217,13 @@ mod tests {
         assert_eq!(c.status_icon(&c.rows[2]), "clock");
         c.delivered(10, 10);
         c.delivered(10, 10);
+        assert_eq!(c.status_icon(&c.rows[0]), "check");
+        c.peer_read = 10;
         assert_eq!(c.status_icon(&c.rows[0]), "check-check");
+        assert_eq!(c.status_icon(&c.rows[2]), "clock");
+        c.peer_read = 11;
+        assert_eq!(c.status_icon(&c.rows[2]), "check-check");
+        assert_eq!(c.rows[2].state, State::Waiting);
         c.incoming = 12;
         c.unread = 4;
         assert!(!c.unread_incoming(&c.rows[2]));

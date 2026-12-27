@@ -267,6 +267,7 @@ impl Node {
                 result?;
                 if let Some(peer) = self.peers.get_mut(&id) {
                     peer.seen = None;
+                    peer.read.advance(number, parse(&event_id)?);
                 }
                 Ok(Event::Updated)
             }

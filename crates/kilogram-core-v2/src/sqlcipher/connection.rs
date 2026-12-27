@@ -25,15 +25,16 @@ fn initialize(db: &mut Connection, local: DeviceId) -> Result<()> {
         "INSERT INTO profile VALUES(1,?,?)",
         params![postcard::to_allocvec(&local)?, schema_digest(&tx)?],
     )?;
+    install_peer_reads(&tx)?;
     tx.commit()?;
     Ok(())
 }
 
-fn validate(db: &Connection, local: DeviceId) -> Result<()> {
+fn validate(db: &Connection, local: DeviceId) -> Result<i64> {
     let app: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        (app, version) == (1262965298, 3),
+        app == 1262965298 && matches!(version, 3 | 4),
         "not a supported Kilogram profile"
     );
     let (device, schema): (Vec<u8>, Id) = db.query_row(
@@ -43,6 +44,32 @@ fn validate(db: &Connection, local: DeviceId) -> Result<()> {
     )?;
     ensure!(decode::<DeviceId>(&device)? == local, "wrong local device");
     ensure!(schema_digest(db)? == schema, "profile schema changed");
+    let has_reads: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='peer_reads')",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(has_reads == (version == 4), "profile version mismatch");
+    Ok(version)
+}
+
+// Both paths start with the checked v3 schema. Only a small projection
+// is added. No scan or rewrite of messages, sessions, proofs or the outbox.
+fn install_peer_reads(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE peer_reads (
+            scope BLOB PRIMARY KEY REFERENCES contacts(scope),
+            through BLOB NOT NULL CHECK(length(through)=8)
+        ) STRICT, WITHOUT ROWID;
+        PRAGMA user_version=4;",
+    )?;
+    ensure!(
+        tx.execute(
+            "UPDATE profile SET schema_digest=? WHERE id=1",
+            [schema_digest(tx)?]
+        )? == 1,
+        "missing profile"
+    );
     Ok(())
 }
 
@@ -126,7 +153,13 @@ impl Database {
         db.execute_batch("PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576;")?;
         if create {
             initialize(&mut db, local)?;
-            validate(&db, local)?;
+            ensure!(validate(&db, local)? == 4);
+        } else if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 3 {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure!(validate(&tx, local)? == 3);
+            install_peer_reads(&tx)?;
+            ensure!(validate(&tx, local)? == 4);
+            tx.commit()?;
         }
         Ok(Self(Rc::new(Shared {
             db,

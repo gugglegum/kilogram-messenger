@@ -92,13 +92,14 @@ pub(super) async fn open(
         port: bound,
     };
     let mut peers = BTreeMap::new();
-    for (contact, active, debt) in database.routes()? {
+    for (contact, active, debt, peer_read) in database.routes()? {
         contact.remote.check(local)?;
         ensure!(
             network.compatible(contact.remote.ip, contact.remote.port),
             "contact address not permitted"
         );
         let mut peer = Peer::new(contact, active, &signer)?;
+        peer.read.remote = peer_read;
         if debt {
             peer.open(&database, &signer)?;
         }
