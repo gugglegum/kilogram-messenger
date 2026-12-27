@@ -107,7 +107,7 @@ def main():
     files["THIRD-PARTY.txt"] = notices()
     for side in ("A", "B"):
         files[f"Local-{side}.cmd"] = (
-            '@echo off\r\nstart "" "%~dp0Kilogram.exe" --profile '
+            '@echo off\r\nstart "" "%~dp0Kilogram.exe" --local-profile '
             f'"%LOCALAPPDATA%\\Kilogram\\Local-{side}"\r\n').encode("ascii")
     manifest["sha256"] = {name: digest(raw) for name, raw in files.items()}
     files["SHA256.json"] = json.dumps(manifest, indent=2).encode("utf-8")

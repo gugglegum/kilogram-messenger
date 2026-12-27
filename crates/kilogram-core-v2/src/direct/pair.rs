@@ -29,6 +29,7 @@ pub(super) struct Invitation {
     account: Account,
     hash: Id,
     expires: u64,
+    returning: Option<Id>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,7 +99,43 @@ impl Review {
     }
 }
 
+impl Proposal {
+    pub(super) fn route(&self) -> Route {
+        self.route
+    }
+    pub fn response(&self) -> Result<String> {
+        Ok(encode(&postcard::to_allocvec(self)?))
+    }
+
+    fn validate(&self, local: DeviceId, hash: Id) -> Result<Id> {
+        ensure!(self.ticket == hash, "wrong invitation");
+        self.route.check(local)?;
+        let challenge = digest(&(PROPOSAL, hash, self.route, &self.first))?;
+        self.route.device.verify(&challenge, &self.signature)?;
+        Ok(challenge)
+    }
+}
+
 impl Invitation {
+    /// An out-of-band response can start one return connection. It cannot
+    /// consume the one-time key, approve a contact or substitute for QUIC.
+    pub fn return_route(&self, local: DeviceId, text: &str) -> Result<(Route, Id)> {
+        ensure!(
+            self.returning.is_none() && now()? < self.expires && text.len() <= 2048,
+            "invalid return code"
+        );
+        let p: Proposal = decode(&unpack(text)?)?;
+        Ok((p.route, p.validate(local, self.hash)?))
+    }
+
+    pub fn expect_return(&mut self, challenge: Id) {
+        self.returning = Some(challenge);
+    }
+
+    pub fn awaiting(&self, challenge: Id) -> bool {
+        self.returning == Some(challenge)
+    }
+
     pub fn issue(local: Route, signer: &DeviceIdentity) -> Result<(Self, String)> {
         let mut account = Account::new();
         account.generate_one_time_keys(1);
@@ -125,6 +162,7 @@ impl Invitation {
             Self {
                 account,
                 hash,
+                returning: None,
                 expires: created + VALID_FOR,
             },
             ticket,
@@ -145,10 +183,12 @@ impl Invitation {
             p.ticket == self.hash && now()? < self.expires,
             "inactive invitation"
         );
-        p.route.check(signer.device_id())?;
         ensure!(p.route.endpoint == endpoint, "wrong peer connection");
-        let challenge = digest(&(PROPOSAL, self.hash, p.route, &p.first))?;
-        p.route.device.verify(&challenge, &p.signature)?;
+        let challenge = p.validate(signer.device_id(), self.hash)?;
+        ensure!(
+            self.returning.is_none_or(|expected| expected == challenge),
+            "different respondent"
+        );
         let OlmMessage::PreKey(first) = OlmMessage::from_parts(0, &p.first)? else {
             anyhow::bail!("missing prekey")
         };
@@ -181,6 +221,11 @@ impl Invitation {
 }
 
 impl Joining {
+    pub(super) fn matches_reverse(&self, network: Network, c: &Connection) -> bool {
+        c.remote_id().as_bytes() == &self.route.endpoint
+            && transport::matches_route(network, c, self.route)
+    }
+
     pub fn begin(
         local: Route,
         signer: &DeviceIdentity,
@@ -303,6 +348,37 @@ mod tests {
         let (_, _, p) = Joining::begin(rb, &b, &text)?;
         invite.expires = 0;
         assert!(invite.receive(&a, rb.endpoint, p).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "integration"]
+    fn direct_callback_requires_exact_respondent() -> Result<()> {
+        let a = DeviceIdentity::generate()?;
+        let b = DeviceIdentity::generate()?;
+        let (ra, rb) = (route(&a, 1), route(&b, 2));
+        let (mut invite, text) = Invitation::issue(ra, &a)?;
+        let (join, _, p) = Joining::begin(rb, &b, &text)?;
+        let reply = p.response()?;
+        let (other, _) = Invitation::issue(ra, &a)?;
+        assert!(other.return_route(ra.device, &reply).is_err());
+        let (_, _, mut changed) = Joining::begin(rb, &b, &text)?;
+        changed.signature[0] ^= 1;
+        assert!(
+            invite
+                .return_route(ra.device, &changed.response()?)
+                .is_err()
+        );
+        let (r, proof) = invite.return_route(ra.device, &reply)?;
+        assert_eq!(r.endpoint, rb.endpoint);
+        invite.expect_return(proof);
+        assert!(invite.return_route(ra.device, &reply).is_err());
+        let (_, _, fresh) = Joining::begin(rb, &b, &text)?;
+        assert!(invite.receive(&a, rb.endpoint, fresh).is_err());
+        let (left, answer) = invite.receive(&a, rb.endpoint, p)?;
+        let right = join.finish(rb.device, answer)?;
+        assert_eq!(left.code(), right.code());
+        assert_eq!(left.contact.scope, right.contact.scope);
         Ok(())
     }
 }

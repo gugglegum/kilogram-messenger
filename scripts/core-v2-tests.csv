@@ -65,3 +65,7 @@ Integration,WindowsSqlCipher,sqlcipher::tests::sql_dpapi_roundtrip_and_lost_key,
 Integration,SqlCipher,sqlcipher::tests::sql_unknown_fences_entire_profile,2 dialogs with lost commit response after real COMMIT
 Fast,Direct,direct::pair::tests::direct_routes_require_explicit_private_addresses,local address policy without sockets
 Integration,Direct,direct::pair::tests::direct_handshake_binds_ticket_endpoint_and_answer,one in-memory pair with proposal and reply substitution controls
+Fast,Direct,direct::connect::tests::direct_network_boundaries_and_offline,network policy without sockets
+Integration,Direct,direct::pair::tests::direct_callback_requires_exact_respondent,stale response and valid signed substitute
+Integration,Direct,direct::transport::tests::direct_return_connection_carries_original_proposal,one callback between two loopback endpoints
+Integration,Direct,direct::relay_tests::direct_relay_only_pair_post_reopen_reverse,isolated loopback relay with direct UDP disabled and two fresh SQLCipher profiles

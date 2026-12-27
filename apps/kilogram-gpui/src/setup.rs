@@ -2,8 +2,8 @@ use super::*;
 
 #[derive(Clone, Copy)]
 enum Step {
-    Toggle,
     Start,
+    ConnectBack,
     Invite,
     Join,
     Copy,
@@ -18,11 +18,11 @@ impl Messenger {
         self.popup = None;
         self.live.error = None;
         self.live.copied = false;
-        for i in [2, 3] {
-            self.live.fields[i].update(cx, |field, cx| field.set_value("", w, cx));
+        for input in &self.live.fields {
+            input.update(cx, |field, cx| field.set_value("", w, cx));
         }
         self.live.flow = self.live.pending.clone().map_or(Flow::Pair, Flow::Waiting);
-        self.live.fields[2].update(cx, |field, cx| field.focus(w, cx));
+        self.live.fields[1].update(cx, |field, cx| field.focus(w, cx));
         cx.notify();
     }
     pub fn back_setup(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -30,7 +30,7 @@ impl Messenger {
             return;
         }
         match &self.live.flow {
-            Flow::Offer(_) | Flow::Joining | Flow::Compare(_) => {
+            Flow::Offer(_) | Flow::Joining(_) | Flow::CallingBack | Flow::Compare(_) => {
                 self.live.block = self.ask(json!({"op":"cancel"}), Wait::Pair)
             }
             Flow::Pair | Flow::Waiting(_) => {
@@ -50,37 +50,19 @@ impl Messenger {
         self.live.error = None;
         let field = |i: usize| self.live.fields[i].read(cx).value().trim().to_owned();
         match step {
-            Step::Toggle => self.live.local = !self.live.local,
-            Step::Start => {
-                let lan = if self.live.local {
-                    None
-                } else {
-                    let [Ok(ip), Ok(other)] =
-                        [field(0), field(1)].map(|s| s.parse::<std::net::Ipv4Addr>())
-                    else {
-                        self.alert(
-                            "Введите два адреса IPv4, например 192.168.1.10 и 192.168.1.20.",
-                            cx,
-                        );
-                        return;
-                    };
-                    if !ip.is_private()
-                        || !other.is_private()
-                        || ip == other
-                        || [ip, other]
-                            .iter()
-                            .any(|ip| matches!(ip.octets()[3], 0 | 255))
-                    {
-                        self.alert("Нужны разные частные адреса компьютеров в одной сети.", cx);
-                        return;
-                    }
-                    Some((ip.to_string(), other.to_string()))
-                };
-                self.launch(worker::Start::Create(lan), w, cx);
+            Step::Start => self.launch(worker::Start::Create, w, cx),
+            Step::ConnectBack => {
+                let response = field(0);
+                if response.is_empty() || response.len() > 2048 {
+                    self.alert("Вставьте ответ собеседника целиком.", cx);
+                    return;
+                }
+                self.live.block =
+                    self.ask(json!({"op":"connect_back","response":response}), Wait::Pair);
             }
             Step::Invite => self.live.block = self.ask(json!({"op":"invite"}), Wait::Pair),
             Step::Join => {
-                let ticket = field(2);
+                let ticket = field(1);
                 if ticket.is_empty() || ticket.len() > 8192 {
                     self.alert("Вставьте полное приглашение с другого устройства.", cx);
                     return;
@@ -88,14 +70,14 @@ impl Messenger {
                 self.live.block = self.ask(json!({"op":"join","ticket":ticket}), Wait::Pair);
             }
             Step::Copy => {
-                if let Flow::Offer(ticket) = &self.live.flow {
+                if let Flow::Offer(ticket) | Flow::Joining(Some(ticket)) = &self.live.flow {
                     cx.write_to_clipboard(ClipboardItem::new_string(ticket.clone()));
                     self.live.copied = true;
                 }
             }
             Step::Confirm => {
                 if let Flow::Compare(code) = &self.live.flow {
-                    let name = field(3);
+                    let name = field(2);
                     if name.is_empty() || name.chars().count() > 48 {
                         self.alert("Введите имя собеседника до 48 знаков.", cx);
                         return;
@@ -187,26 +169,36 @@ impl Messenger {
         let close = || button("cancel", "Назад", Step::Cancel, false);
         let body = column().gap(px(12.)).w_full();
         let body=match &self.live.flow {
-            Flow::Setup=>body.child(title("Начать общение"))
-                .child(hint(if self.live.local{"Для двух профилей на этом компьютере. Подключение с других устройств отключено."}else{"Укажите адреса из ipconfig. На втором ПК введите их в обратном порядке. Адреса закрепляются за профилем."}))
-                .when(!self.live.local,|s|s.child(field(0,"Этот компьютер")).child(field(1,"Второй компьютер")))
-                .child(button("create-profile","Создать профиль",Step::Start,true))
-                 .when(self.live.custom, |s| s.child(button("mode",if self.live.local{"Использовать два компьютера"}else{"Проверить на одном компьютере"},Step::Toggle,false))),
+            Flow::Setup if worker::local_test()=>body.child(title("Проверка на одном ПК"))
+                .child(hint("Этот тестовый профиль работает только на вашем компьютере."))
+                .child(button("start","Начать общение",Step::Start,true)),
+            Flow::Setup=>body.child(title("Личные сообщения"))
+                .child(hint("Переписка хранится на ваших устройствах и защищена сквозным шифрованием."))
+                .child(hint("Kilogram подключается автоматически. Если прямой связи нет, зашифрованные сообщения передаются через узлы Iroh (n0)."))
+                .child(hint("При подключении эти узлы видят сетевые адреса и идентификаторы устройств."))
+                .child(button("start","Начать общение",Step::Start,true)),
             Flow::Starting=>body.child(title("Открываем профиль…")),
             Flow::Pair=>body.child(title("Новый чат")).child(hint("Создайте приглашение на одном компьютере и вставьте его на другом."))
                 .child(button("invite","Создать приглашение",Step::Invite,true))
-                .child(field(2,"Вставьте приглашение")).child(button("join","Принять приглашение",Step::Join,false)).child(close()),
+                .child(field(1,"Вставьте приглашение")).child(button("join","Принять приглашение",Step::Join,false)).child(close()),
             Flow::Offer(_)=>body.child(title("Приглашение готово"))
-                .child(hint("Передайте его собеседнику лично. Оно действует 10 минут. Оставьте это окно открытым до появления кода."))
+                .child(hint(if self.live.nearby{"Передайте приглашение лично. Оно содержит адрес в домашней сети и действует 10 минут."}else{"Передайте приглашение лично. Оно действует 10 минут. Оставьте это окно открытым."}))
                 .child(button("copy-ticket",if self.live.copied{"Скопировано · копировать ещё раз"}else{"Копировать приглашение"},Step::Copy,true))
+                .when(self.live.nearby,|s| s.child(hint("Если кода сверки пока нет, попросите собеседника прислать ответ и вставьте его сюда."))
+                    .child(field(0,"Ответ на приглашение"))
+                    .child(button("reverse","Подключиться в ответ",Step::ConnectBack,false)))
                 .child(button("cancel","Отменить приглашение",Step::Cancel,false)),
-            Flow::Joining=>body.child(title("Подключаемся…")).child(close()),
+            Flow::Joining(Some(_))=>body.child(title("Подключаемся…"))
+                .child(hint("Если код сверки не появился, передайте ответ тому, кто создал приглашение. В ответе есть адрес этого ПК в домашней сети. Оставьте окно открытым."))
+                .child(button("copy-response",if self.live.copied{"Скопировано · копировать ещё раз"}else{"Копировать ответ"},Step::Copy,true))
+                .child(close()),
+            Flow::Joining(None) | Flow::CallingBack=>body.child(title("Подключаемся…")).child(close()),
             Flow::Compare(code)=>{
                 let text=code.as_bytes().chunks(4).map(|p|String::from_utf8_lossy(p).to_uppercase()).collect::<Vec<_>>().join(" ");
                 body.child(title("Сверьте код"))
                     .child(hint("Сравните все шесть групп на обоих экранах лично или по телефону. При любом отличии отмените знакомство."))
                     .child(div().p(px(12.)).rounded_lg().bg(p.field).font_family("Consolas").text_size(px(19.)).text_color(p.accent).child(text))
-                    .child(field(3,"Имя собеседника")).child(button("confirm","Коды совпадают",Step::Confirm,true))
+                    .child(field(2,"Имя собеседника")).child(button("confirm","Коды совпадают",Step::Confirm,true))
                     .child(button("reject","Отменить",Step::Cancel,false))
             }
             Flow::Waiting(_)=>body.child(title("Ждём подтверждения"))

@@ -9,7 +9,8 @@ pub enum Flow {
     Ready,
     Pair,
     Offer(String),
-    Joining,
+    Joining(Option<String>),
+    CallingBack,
     Compare(String),
     Waiting(String),
     Closing,
@@ -35,9 +36,9 @@ pub struct Live {
     pub path: Option<std::path::PathBuf>,
     pub flow: Flow,
     pub error: Option<String>,
-    pub fields: [Entity<InputState>; 4],
-    pub local: bool,
-    pub custom: bool,
+    pub fields: [Entity<InputState>; 3],
+    pub nearby: bool,
+    pub paths: BTreeMap<String, String>,
     pub address: String,
     pub block: bool,
     pub view: u64,
@@ -70,8 +71,7 @@ impl Live {
     pub fn new(w: &mut Window, cx: &mut Cx) -> Self {
         let path = worker::profile();
         let fields = [
-            "IPv4 этого компьютера",
-            "IPv4 второго компьютера",
+            "Ответ на приглашение",
             "Приглашение",
             "Имя собеседника на этом ПК",
         ]
@@ -83,8 +83,8 @@ impl Live {
             view: 0,
             port: None,
             requests: Default::default(),
-            local: false,
-            custom: std::env::args_os().nth(1).is_some(),
+            nearby: false,
+            paths: BTreeMap::new(),
             error: None,
             address: String::new(),
             block: false,
@@ -461,7 +461,7 @@ impl Messenger {
                     w.remove_window();return;
                 }
                 let message=match self.live.flow{
-                    Flow::Starting=>"Не удалось открыть профиль. Проверьте адрес этого ПК, второй EXE в папке и отсутствие другой копии с тем же профилем.",
+                    Flow::Starting=>"Не удалось открыть профиль. Проверьте подключение к сети, наличие второго EXE и не открыт ли уже этот профиль.",
                     Flow::Closing=>"Ядро не подтвердило сохранение. После повторного запуска проверьте историю.",
                     _=>"Соединение с ядром прервано. Откройте Kilogram заново и проверьте историю перед повторной отправкой.",
                 };
@@ -470,7 +470,14 @@ impl Messenger {
             }
             _ if self.live.flow==Flow::Closing=>return,
             "opened"=>{
-                self.live.address=format!("{}:{}  →  {}",string(&msg["ip"]),num(&msg["port"]),string(&msg["peer_ip"]));
+                self.live.nearby=msg["mode"]=="nearby";
+                self.live.address=match msg["mode"].as_str(){
+                    Some("nearby")=>"Домашняя сеть · напрямую".into(),
+                    Some("offline")=>"Нет подключения к домашней сети".into(),
+                    Some("internet")=>String::new(),
+                    Some("local")=>"Только этот компьютер".into(),
+                    _=>"Тестовый профиль локальной сети".into(),
+                };
                 self.live.flow=Flow::Ready;
                 self.ask(json!({"op":"waiting"}),Wait::Init);
                 self.cards();
@@ -484,6 +491,13 @@ impl Messenger {
                     self.closing(w,cx);
                 }
             }
+            "path"=>{
+                let scope=string(&msg["scope"]);
+                let kind=string(&msg["kind"]);
+                if self.live.paths.get(&scope)==Some(&kind){return}
+                self.live.paths.insert(scope,kind);
+            }
+            "unavailable"=>{self.live.paths.remove(&string(&msg["scope"]));}
             "incoming"=>self.cards(),
             "delivered"=>{
                 if let Some(c)=self.chats.iter_mut().find(|c|msg["scope"]==c.scope){
@@ -494,11 +508,15 @@ impl Messenger {
             "compare"=>{
                 self.live.flow=Flow::Compare(string(&msg["code"]));
                 self.live.error=None;
-                self.live.fields[3].update(cx,|field,cx|field.focus(w,cx));
+                self.live.fields[2].update(cx,|field,cx|field.focus(w,cx));
             }
-            "expired"|"join_failed"=>{
+            "expired"=>{
                 self.live.flow=Flow::Pair;
-                self.alert("Время истекло или соединение недоступно. Проверьте адреса и создайте новое приглашение.",cx);
+                self.alert("Срок приглашения истёк. Создайте новое.",cx);
+            }
+            "join_failed"=>{
+                self.live.flow=Flow::Pair;
+                self.alert(if self.live.nearby {"Не удалось связаться напрямую. Убедитесь, что оба ПК в одной сети. При новом знакомстве передайте ответ на приглашение."} else {"Соединение не установлено. Проверьте сеть и убедитесь, что второй клиент открыт."},cx);
             }
             "paired"=>{
                 let scope=string(&msg["scope"]);
@@ -557,7 +575,16 @@ impl Messenger {
                 Wait::Pair => match a["reason"].as_str() {
                     Some("already known") => "Этот контакт уже добавлен.",
                     Some("address not permitted") => {
-                        "Адрес приглашения отличается от адреса второго ПК."
+                        "Приглашение несовместимо с этим профилем. Проверьте версию приложения на обоих устройствах."
+                    }
+                    Some("expired invitation") => {
+                        "Срок приглашения истёк или часы устройств не совпадают."
+                    }
+                    Some("no suitable local network") => {
+                        "Подключите Wi-Fi или Ethernet и откройте профиль заново."
+                    }
+                    Some("wrong invitation" | "invalid return code") => {
+                        "Этот ответ не подходит. Проверьте приглашение или создайте новое."
                     }
                     Some("invalid alias") => "Введите имя до 48 знаков.",
                     _ => {
@@ -588,7 +615,12 @@ impl Messenger {
                 self.live.error = None;
                 match kind {
                     "invitation" => self.live.flow = Flow::Offer(string(&a["ticket"])),
-                    "joining" => self.live.flow = Flow::Joining,
+                    "joining" => {
+                        self.live.flow = Flow::Joining(a["response"].as_str().map(String::from))
+                    }
+                    "updated" if matches!(self.live.flow, Flow::Offer(_)) => {
+                        self.live.flow = Flow::CallingBack
+                    }
                     "confirmed" => {
                         let s = string(&a["scope"]);
                         self.live.pending = Some(s.clone());

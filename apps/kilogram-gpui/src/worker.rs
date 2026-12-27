@@ -9,13 +9,20 @@ use std::{
     thread,
 };
 
+#[derive(Clone, Copy)]
 pub enum Start {
     Resume,
-    Create(Option<(String, String)>),
+    Create,
 }
 pub struct Port {
     pub send: SyncSender<Value>,
     pub events: async_channel::Receiver<Value>,
+}
+
+pub fn local_test() -> bool {
+    std::env::args_os()
+        .nth(1)
+        .is_some_and(|flag| flag == "--local-profile")
 }
 
 pub fn profile() -> Option<PathBuf> {
@@ -24,7 +31,9 @@ pub fn profile() -> Option<PathBuf> {
         None => PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
             .join("Kilogram")
             .join("Direct-v2"),
-        Some(flag) if flag == "--profile" => PathBuf::from(args.next()?),
+        Some(flag) if flag == "--profile" || flag == "--local-profile" => {
+            PathBuf::from(args.next()?)
+        }
         _ => return None,
     };
     (path.is_absolute() && args.next().is_none()).then_some(path)
@@ -46,15 +55,18 @@ pub fn launch(path: PathBuf, mode: Start) -> std::io::Result<Port> {
                 }
                 match mode {
                     Start::Resume => {
-                        cmd.arg("resume").arg(path);
+                        // Even an accidentally reused Internet profile must not start
+                        // networking from a local-only launcher.
+                        cmd.arg(if local_test() { "open" } else { "resume" })
+                            .arg(path);
                     }
-                    Start::Create(lan) => {
+                    Start::Create => {
                         if let Some(parent) = path.parent() {
                             std::fs::create_dir_all(parent)?;
                         }
                         cmd.arg("create").arg(path);
-                        if let Some((ip, other)) = lan {
-                            cmd.args(["--lan", &ip, &other]);
+                        if !local_test() {
+                            cmd.arg("--internet");
                         }
                     }
                 }

@@ -318,7 +318,11 @@ impl Messenger {
                         .truncate()
                         .text_size(px(13.5))
                         .text_color(p.muted)
-                        .child("Сквозное шифрование"),
+                        .child(match self.live.paths.get(&c.scope).map(String::as_str) {
+                            Some("direct") => "Сквозное шифрование · напрямую",
+                            Some("relay") => "Сквозное шифрование · через ретранслятор",
+                            _ => "Сквозное шифрование",
+                        }),
                 ),
         )
         .child(tool(

@@ -23,6 +23,7 @@ impl Peer {
             hello: true,
             flight: None,
             link: None,
+            last_path: None,
             retry: None,
             backoff: 0,
             skip: 0,
@@ -168,6 +169,7 @@ impl Peer {
 
     fn fail(&mut self, events: &mut Vec<Event>) -> Result<()> {
         self.link = None;
+        self.last_path = None;
         self.skip = 0;
         self.retry_buffer = None;
         // A receipt notification may be lost. The sender retains the
@@ -291,8 +293,9 @@ impl Node {
 
     pub(super) fn complete(&mut self, outcome: Outcome, events: &mut Vec<Event>) -> Result<()> {
         let Some(id) = outcome.scope else {
-            if matches!(self.pairing,Pairing::Joining(serial,_) if serial==outcome.serial) {
-                let Pairing::Joining(_, join) = std::mem::replace(&mut self.pairing, Pairing::Idle)
+            if matches!(self.pairing,Pairing::Joining(serial,_,_) if serial==outcome.serial) {
+                let Pairing::Joining(_, join, _) =
+                    std::mem::replace(&mut self.pairing, Pairing::Idle)
                 else {
                     anyhow::bail!("invalid admission state")
                 };
@@ -326,6 +329,14 @@ impl Node {
                 .is_ok()
             && peer.finish(flight, reply, events).is_ok()
         {
+            let kind = transport::selected(&link);
+            if peer.last_path != Some(kind) {
+                peer.last_path = Some(kind);
+                events.push(Event::Path {
+                    scope: encode(&id),
+                    kind,
+                });
+            }
             peer.link = Some(link);
         } else {
             peer.fail(events)?;
@@ -344,7 +355,7 @@ impl Node {
         let mut wake = |at| next = Some(next.map_or(at, |n: Instant| n.min(at)));
         let expires = match &self.pairing {
             Pairing::Idle => None,
-            Pairing::Joining(_, j) => Some(j.expires),
+            Pairing::Joining(_, j, _) => Some(j.expires),
             Pairing::Offering(i) => Some(i.expires()),
             Pairing::Checking(r) => Some(r.expires),
         };
@@ -368,6 +379,12 @@ impl Node {
                 } else {
                     wake(deadline);
                 }
+            }
+            if !self
+                .network
+                .allows(peer.contact.remote.ip, peer.contact.remote.port)
+            {
+                continue;
             }
             if peer.flight.is_some() {
                 continue;
@@ -395,11 +412,12 @@ impl Node {
                 let route = peer.contact.remote;
                 let ep = ep.clone();
                 let link = peer.link.take();
+                let network = self.network;
                 jobs.spawn(async move {
                     Outcome {
                         scope: Some(scope),
                         serial: 0,
-                        result: transport::exchange(ep, route, link, packet).await,
+                        result: transport::exchange(ep, network, route, link, packet).await,
                     }
                 });
             }
@@ -430,7 +448,13 @@ impl Node {
                 result = Err(e);
                 continue;
             }
-            if !finish || peer.verified.is_none() || jobs.len() >= 12 {
+            if !finish
+                || !self
+                    .network
+                    .allows(peer.contact.remote.ip, peer.contact.remote.port)
+                || peer.verified.is_none()
+                || jobs.len() >= 12
+            {
                 continue;
             }
             let (Ok(before), Ok(saved)) = (before, owner.frontier()) else {
@@ -458,9 +482,10 @@ impl Node {
                 action: Action::Saved(proof),
             };
             let ep = endpoint.clone();
+            let network = self.network;
             let route = peer.contact.remote;
             jobs.spawn(async move {
-                let _ = transport::exchange(ep, route, None, packet).await;
+                let _ = transport::exchange(ep, network, route, None, packet).await;
             });
         }
         let _ = tokio::time::timeout(Duration::from_millis(1200), async {

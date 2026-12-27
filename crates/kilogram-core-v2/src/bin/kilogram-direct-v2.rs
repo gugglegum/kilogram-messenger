@@ -13,6 +13,8 @@ fn main() -> anyhow::Result<()> {
     let network = match args.next() {
         None if mode == "resume" => Network::resume(&path)?,
         None => Network::local(),
+        Some(flag) if mode != "resume" && flag == "--nearby" => Network::nearby()?,
+        Some(flag) if mode != "resume" && flag == "--internet" => Network::internet(),
         Some(flag) if mode != "resume" && flag == "--lan" => {
             let mut address = || -> anyhow::Result<_> {
                 Ok(args
@@ -24,11 +26,11 @@ fn main() -> anyhow::Result<()> {
             };
             Network::lan(address()?, address()?)?
         }
-        _ => anyhow::bail!("expected --lan LOCAL_IPV4 PEER_IPV4"),
+        _ => anyhow::bail!("expected --nearby, --internet or --lan LOCAL_IPV4 PEER_IPV4"),
     };
     ensure!(
         (mode == "create" || mode == "open" || mode == "resume") && args.next().is_none(),
-        "usage: kilogram-direct-v2 create|open|resume DIRECTORY [--lan LOCAL_IPV4 PEER_IPV4]"
+        "usage: kilogram-direct-v2 create|open|resume DIRECTORY [--nearby|--internet|--lan LOCAL_IPV4 PEER_IPV4]"
     );
     let (tx, rx) = tokio::sync::mpsc::channel::<Command>(16);
     std::thread::Builder::new()

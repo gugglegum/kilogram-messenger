@@ -15,6 +15,8 @@ mod desktop;
 mod device;
 use std::net::Ipv4Addr;
 mod pair;
+#[cfg(all(test, feature = "direct-tests"))]
+mod relay_tests;
 mod transport;
 
 fn encode(bytes: &[u8]) -> String {
@@ -29,31 +31,8 @@ fn parse<const N: usize>(s: &str) -> Result<[u8; N]> {
         .map_err(|_| anyhow::anyhow!("wrong identifier length"))
 }
 
-/// Only callers can choose a private interface and its allowed counterpart.
-/// A received ticket cannot change the network policy.
-#[derive(Clone, Copy)]
-pub struct Network {
-    bind: Ipv4Addr,
-    peer: Ipv4Addr,
-}
-impl Network {
-    pub fn local() -> Self {
-        Self {
-            bind: Ipv4Addr::LOCALHOST,
-            peer: Ipv4Addr::LOCALHOST,
-        }
-    }
-    pub fn lan(bind: Ipv4Addr, peer: Ipv4Addr) -> Result<Self> {
-        ensure!(
-            bind.is_private()
-                && peer.is_private()
-                && bind != peer
-                && !matches!(peer.octets()[3], 0 | 255),
-            "two different private IPv4 addresses required"
-        );
-        Ok(Self { bind, peer })
-    }
-}
+mod connect;
+pub use connect::Network;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct Route {
@@ -111,6 +90,9 @@ pub enum Command {
         event_id: String,
     },
     Invite,
+    ConnectBack {
+        response: String,
+    },
     Join {
         ticket: String,
     },
@@ -217,7 +199,12 @@ pub enum Event {
         start: u64,
         rows: Vec<serde_json::Value>,
     },
+    Path {
+        scope: String,
+        kind: &'static str,
+    },
     Opened {
+        mode: &'static str,
         peer_ip: Ipv4Addr,
         ip: Ipv4Addr,
         device: String,
@@ -228,7 +215,9 @@ pub enum Event {
         ticket: String,
         expires: u64,
     },
-    Joining,
+    Joining {
+        response: Option<String>,
+    },
     JoinFailed,
     Compare {
         peer: String,
@@ -296,7 +285,11 @@ pub enum Event {
 enum Pairing {
     Idle,
     Offering(pair::Invitation),
-    Joining(u64, pair::Joining),
+    Joining(
+        u64,
+        pair::Joining,
+        Option<tokio::sync::oneshot::Sender<Connection>>,
+    ),
     Checking(pair::Review),
 }
 
@@ -307,6 +300,7 @@ struct Node {
     signer: DeviceIdentity,
     peers: BTreeMap<Id, Peer>,
     pairing: Pairing,
+    connect_back: Option<(Route, Id)>,
     selected: Option<(Id, u64)>,
     exposed: Option<(u64, String)>,
     cards: Option<sqlcipher::Cards>,
@@ -322,6 +316,7 @@ struct Peer {
     hello: bool,
     flight: Option<Flight>,
     link: Option<Connection>,
+    last_path: Option<&'static str>,
     retry: Option<Instant>,
     backoff: u32,
     // Speculative delivery progress belongs to this process only.
@@ -360,12 +355,15 @@ pub async fn run(
 ) -> Result<()> {
     let (mut node, endpoint) = device::open(path, create, network).await?;
     let mut serving = JoinSet::new();
+    let mut callbacks = JoinSet::new();
     let mut outbound = JoinSet::new();
     let (tx, mut incoming) = mpsc::channel(32);
+    let (links, mut connections) = mpsc::channel::<Connection>(32);
     let mut finish = false;
     let result = async {
         emit(Event::Opened {
-            ip: network.bind,
+            mode: network.name(),
+            ip: network.local_ip(),
             peer_ip:network.peer,
             device: node.local.device.to_string(),
             endpoint: encode(&node.local.endpoint),
@@ -386,16 +384,45 @@ pub async fn run(
                         Command::Ui{serial,body}=>(Some(serial),*body),
                         body=>(None,body)
                     };
-                    let answer=node.control(body,serial.is_some(),&endpoint,&mut outbound,&mut events)
-                        .unwrap_or_else(|err|Event::Error{reason:err.to_string()});
+                    let cancelling=matches!(body,Command::Cancel);
+                    let answer=if matches!(body,Command::ConnectBack{..}) && !callbacks.is_empty() {
+                        Event::Error { reason:"busy".into() }
+                    } else {
+                        node.control(body,serial.is_some(),&endpoint,&mut outbound,&mut events)
+                            .unwrap_or_else(|err|Event::Error{reason:err.to_string()})
+                    };
+                    if let Some((route,challenge))=node.connect_back.take() {
+                        let call=transport::connect_back(endpoint.clone(),route,network,tx.clone());
+                        callbacks.spawn(async move { let _=call.await; challenge });
+                    }
+                    if cancelling && matches!(answer,Event::Cancelled) {
+                        callbacks.abort_all();
+                    }
                     emit(match serial {
                         Some(serial)=>Event::Result{serial,response:Box::new(answer)},
                         None=>answer,
                     })?;
                 }
+                Some(result)=callbacks.join_next(), if !callbacks.is_empty()=>{
+                    match result {
+                        Ok(id) if matches!(&node.pairing,Pairing::Offering(i) if i.awaiting(id))=>{
+                            node.pairing=Pairing::Idle;
+                            events.push(Event::JoinFailed);
+                        }
+                        Err(e) if !e.is_cancelled()=>return Err(e.into()),
+                        _=>{}
+                    }
+                }
                 request=endpoint.accept(), if serving.len()<32=>{
                     let request=request.context("endpoint stopped")?;
-                    serving.spawn(transport::accept(request,network.peer,tx.clone()));
+                    serving.spawn(transport::accept(request,network,tx.clone(),links.clone()));
+                }
+                Some(conn)=connections.recv()=>{
+                    if let Pairing::Joining(_,join,slot)=&mut node.pairing
+                        && join.matches_reverse(network, &conn)
+                        && let Some(sender)=slot.take(){
+                        let _=sender.send(conn);
+                    }
                 }
                 done=serving.join_next(), if !serving.is_empty()=>{
                     if let Some(done)=done{let _=done?;}
@@ -432,6 +459,7 @@ pub async fn run(
     }
     .await;
     outbound.shutdown().await;
+    callbacks.shutdown().await;
     serving.shutdown().await;
     let flush = node.shutdown(&endpoint, finish).await;
     endpoint.close().await;

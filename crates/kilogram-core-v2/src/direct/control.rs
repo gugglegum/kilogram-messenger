@@ -2,7 +2,10 @@ use super::*;
 
 impl Node {
     fn check_new(&self, remote: Route) -> Result<()> {
-        ensure!(remote.ip == self.network.peer, "address not permitted");
+        ensure!(
+            self.network.allows(remote.ip, remote.port) && remote.endpoint != self.local.endpoint,
+            "address not permitted"
+        );
         ensure!(
             !self
                 .peers
@@ -61,6 +64,10 @@ impl Node {
         match command {
             Command::Invite => {
                 ensure!(matches!(self.pairing, Pairing::Idle), "pairing in progress");
+                ensure!(
+                    self.network.name() != "offline",
+                    "no suitable local network"
+                );
                 let (invite, ticket) = pair::Invitation::issue(self.local, &self.signer)?;
                 let expires = invite.expires();
                 self.pairing = Pairing::Offering(invite);
@@ -72,16 +79,36 @@ impl Node {
                 let (join, route, p) = pair::Joining::begin(self.local, &self.signer, &ticket)?;
                 self.check_new(route)?;
                 let serial = self.serial()?;
-                self.pairing = Pairing::Joining(serial, join);
+                let (response, sender, reverse) = if self.network.nearby_active() {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    (Some(p.response()?), Some(tx), Some(rx))
+                } else {
+                    (None, None, None)
+                };
+                self.pairing = Pairing::Joining(serial, join, sender);
                 let ep = ep.clone();
+                let network = self.network;
                 jobs.spawn(async move {
                     Outcome {
                         scope: None,
                         serial,
-                        result: transport::exchange(ep, route, None, Packet::Join(p)).await,
+                        result: transport::join(ep, network, route, p, reverse).await,
                     }
                 });
-                Ok(Event::Joining)
+                Ok(Event::Joining { response })
+            }
+            Command::ConnectBack { response } => {
+                ensure!(self.network.nearby_active(), "local network required");
+                let Pairing::Offering(invite) = &self.pairing else {
+                    anyhow::bail!("no invitation")
+                };
+                let (route, challenge) = invite.return_route(self.local.device, &response)?;
+                self.check_new(route)?;
+                if let Pairing::Offering(invite) = &mut self.pairing {
+                    invite.expect_return(challenge);
+                    self.connect_back = Some((route, challenge));
+                }
+                Ok(Event::Updated)
             }
             Command::Cancel => {
                 ensure!(!matches!(self.pairing, Pairing::Idle), "no pairing");
@@ -281,12 +308,12 @@ impl Node {
         p: pair::Proposal,
         events: &mut Vec<Event>,
     ) -> Result<Response> {
+        self.check_new(p.route())?;
         let Pairing::Offering(invite) = &mut self.pairing else {
             anyhow::bail!("no open invitation")
         };
         let (review, answer) = invite.receive(&self.signer, endpoint, p)?;
         self.pairing = Pairing::Idle;
-        self.check_new(review.contact.remote)?;
         events.push(review.event());
         self.pairing = Pairing::Checking(review);
         Ok(Response::Answer(answer))

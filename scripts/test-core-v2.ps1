@@ -132,7 +132,7 @@ $build = @{
 }
 $build.CargoFeatures = @('experimental-store')
 if ($SqlCipher) { $build.CargoFeatures = @('sqlcipher') }
-if ($Direct) { $build.CargoFeatures = @('direct') }
+if ($Direct) { $build.CargoFeatures = @('direct-tests') }
 if ($RedbControl) { $build.CargoFeatures += 'redb-control' }
 $process = [Diagnostics.Process]::GetCurrentProcess()
 $priority = $process.PriorityClass

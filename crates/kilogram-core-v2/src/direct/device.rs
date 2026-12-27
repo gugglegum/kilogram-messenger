@@ -26,11 +26,7 @@ impl Network {
         let ip = &bytes[PREFIX.len() + 66..];
         let bind = Ipv4Addr::from(<[u8; 4]>::try_from(&ip[..4])?);
         let peer = Ipv4Addr::from(<[u8; 4]>::try_from(&ip[4..])?);
-        if bind == Ipv4Addr::LOCALHOST && bind == peer {
-            Ok(Self::local())
-        } else {
-            Self::lan(bind, peer)
-        }
+        Self::restore(bind, peer)
     }
 }
 
@@ -60,7 +56,7 @@ pub(super) async fn open(path: &Path, create: bool, network: Network) -> Result<
         )
     };
     let local = signer.device_id();
-    let (ep, bound) = transport::bind(key, network.bind, port).await?;
+    let (ep, bound) = transport::bind(key, network, port).await?;
     ensure!(port == 0 || port == bound, "port changed");
     let database = if create {
         WindowsProfile::create(path, local)?
@@ -85,7 +81,7 @@ pub(super) async fn open(path: &Path, create: bool, network: Network) -> Result<
         out.sync_all()?;
     }
     let route = Route {
-        ip: network.bind,
+        ip: network.local_ip(),
         device: local,
         endpoint: *ep.id().as_bytes(),
         port: bound,
@@ -94,7 +90,7 @@ pub(super) async fn open(path: &Path, create: bool, network: Network) -> Result<
     for (contact, active, debt) in database.routes()? {
         contact.remote.check(local)?;
         ensure!(
-            contact.remote.ip == network.peer,
+            network.compatible(contact.remote.ip, contact.remote.port),
             "contact address not permitted"
         );
         let mut peer = Peer::new(contact, active, &signer)?;
@@ -111,6 +107,7 @@ pub(super) async fn open(path: &Path, create: bool, network: Network) -> Result<
             signer,
             peers,
             pairing: Pairing::Idle,
+            connect_back: None,
             selected: None,
             exposed: None,
             serial: 0,
