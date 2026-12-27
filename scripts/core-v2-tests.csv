@@ -63,3 +63,5 @@ Integration,SqlCipher,sqlcipher::tests::sql_swapped_rows_and_sessions,2 generati
 Integration,SqlCipher,sqlcipher::tests::sql_restart_unclosed,stable child exits without destructors after 2 messages
 Integration,WindowsSqlCipher,sqlcipher::tests::sql_dpapi_roundtrip_and_lost_key,1 disposable user-scoped key and one message
 Integration,SqlCipher,sqlcipher::tests::sql_unknown_fences_entire_profile,2 dialogs with lost commit response after real COMMIT
+Fast,Direct,direct::pair::tests::direct_routes_require_explicit_private_addresses,local address policy without sockets
+Integration,Direct,direct::pair::tests::direct_handshake_binds_ticket_endpoint_and_answer,one in-memory pair with proposal and reply substitution controls

@@ -1,0 +1,313 @@
+"""Local Direct v2 acceptance. Control only via stdin/stdout of the stable binary."""
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+EXE = ROOT / "target/verification/kilogram-direct-v2.exe"
+TIMEOUT = 28
+
+
+def request(n):
+    return base64.urlsafe_b64encode(n.to_bytes(16, "big")).decode().rstrip("=")
+
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+class Client:
+    def __init__(self, path, create, running):
+        self.path = path
+        self.queue = queue.Queue()
+        self.view = 0
+        self.pending = []
+        self.received = []
+        self.process = subprocess.Popen(
+            [EXE, "create" if create else "open", path],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        running.append(self)
+        self.thread = threading.Thread(target=self.reader, daemon=True)
+        self.thread.start()
+        self.ready = self.wait("opened")
+        print("started", path.name, self.process.pid, self.ready["port"], flush=True)
+
+    def reader(self):
+        try:
+            for line in self.process.stdout:
+                self.queue.put(json.loads(line))
+        finally:
+            self.queue.put(None)
+
+    def send(self, op, **args):
+        if op in ("draft","history","read","leave_view","send"):
+            args.setdefault("view", self.view)
+        data = json.dumps(dict(op=op, **args), ensure_ascii=False).encode("utf-8")
+        self.process.stdin.write(data + b"\n")
+        self.process.stdin.flush()
+
+    def wait(self, name, **expected):
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            for pos, event in enumerate(self.pending):
+                if event["event"] == name and all(event.get(k) == v for k, v in expected.items()):
+                    return self.pending.pop(pos)
+            try:
+                event = self.queue.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty as err:
+                raise TimeoutError((self.path.name, name, [e["event"] for e in self.pending])) from err
+            require(event is not None, f"{self.path.name} closed before {name}")
+            if event["event"] == "error" and name != "error":
+                raise RuntimeError((self.path.name, name, event))
+            if event["event"] == "incoming":
+                self.received.append(event["item"]["event_id"])
+            self.pending.append(event)
+
+    def call(self, op, result="updated", **args):
+        self.send(op, **args)
+        return self.wait(result)
+
+    def select(self, scope):
+        event = self.call("select", "selected", scope=scope)
+        self.view = event["view"]
+        return event
+
+    def post(self, scope, n, text):
+        return self.call("send", "sent", scope=scope, request=request(n), text=text)
+
+    def status(self, scope, n):
+        return self.call("status", "sent", scope=scope, request=request(n))
+
+    def history(self, scope, outgoing, **args):
+        return self.call("history", "history", scope=scope, outgoing=outgoing, limit=16, **args)
+
+    def close(self, crash=False):
+        if crash:
+            self.process.kill()
+        else:
+            self.call("stop", "stopped")
+        code = self.process.wait(timeout=10)
+        require((code != 0) == crash, "unexpected process exit")
+        self.thread.join(timeout=2)
+        require(not self.thread.is_alive(), "reader did not reach EOF")
+        self.process.stdin.close()
+        self.process.stdout.close()
+        print("crashed" if crash else "closed", self.path.name, code, flush=True)
+
+
+def confirm_pair(a, b, checks=False, restart=None):
+    if checks:
+        bad = a.call("invite", "invitation")["ticket"]
+        damaged = bad[:25] + ("A" if bad[25] != "A" else "B") + bad[26:]
+        b.call("join", "error", ticket=damaged)
+        a.call("cancel", "cancelled")
+        b.call("join", "joining", ticket=bad)
+        b.wait("join_failed")
+    ticket = a.call("invite", "invitation")["ticket"]
+    b.call("join", "joining", ticket=ticket)
+    left = a.wait("compare", peer=b.ready["device"])
+    right = b.wait("compare", peer=a.ready["device"])
+    require(left["code"] == right["code"], "comparison mismatch")
+    if checks:
+        a.call("confirm", "error", code="wrong")
+    scope = a.call("confirm", "confirmed", code=left["code"])["scope"]
+    if checks:
+        require(not a.call("list", "chats")["chats"], "single consent exposed a chat")
+        require(a.call("waiting","waiting")["pending"] == [[scope,b.ready["device"]]], "missing pending")
+        a.call("select", "error", scope=scope)
+        original = a.ready
+        a.close()
+        a = restart()
+        require(a.ready == original, "A identity changed between consents")
+        require(a.call("waiting","waiting")["pending"] == [[scope,b.ready["device"]]], "lost pending")
+    require(scope == b.call("confirm", "confirmed", code=right["code"])["scope"], "scope mismatch")
+    a.wait("paired", scope=scope)
+    b.wait("paired", scope=scope)
+    a.select(scope)
+    b.select(scope)
+    return a, scope, ticket
+
+
+def transfer(a, b, scope, n, text, number):
+    original = a.post(scope, n, text)
+    require(original["number"] == number, "unexpected ordinal")
+    incoming = b.wait("incoming", scope=scope)["item"]
+    require(incoming["event_id"] == original["event_id"] and incoming["text"] == text, "wrong incoming")
+    require(not a.status(scope, n)["delivered"], "premature receipt")
+    b.call("flush", scope=scope)
+    b.wait("persisted", scope=scope, through=number)
+    a.wait("delivered", scope=scope, last=number)
+    require(a.status(scope, n)["delivered"], "missing delivery proof")
+    return incoming
+
+
+def cancelled_review(a, b):
+    ticket = a.call("invite", "invitation")["ticket"]
+    b.call("join", "joining", ticket=ticket)
+    offer = a.wait("compare")
+    other = b.wait("compare")
+    require(offer["code"] == other["code"], "wrong comparison")
+    old = a.call("confirm", "confirmed", code=offer["code"])["scope"]
+    b.call("cancel", "cancelled")
+    b.call("confirm", "error", code=other["code"])
+    a.call("forget_pending", "cancelled", scope=old)
+    require(a.call("waiting", "waiting")["pending"] == [], "withdrawal failed")
+    a, scope, _ = confirm_pair(a, b)
+    require(scope != old, "reused pending scope")
+    a.call("select", "error", scope=old)
+    require([card["scope"] for card in a.call("list", "chats")["chats"]] == [scope],
+            "late activation after cancellation")
+    original = a.post(scope, 1, "read while buffered")
+    b.wait("incoming", scope=scope)
+    old_view = b.view
+    b.call("leave_view")
+    selected = b.select(scope)
+    require(selected["buffered"][0]["event_id"] == original["event_id"], "lost preview")
+    b.call("read", "error", view=old_view, scope=scope, number=1, event_id=original["event_id"])
+    require(not a.status(scope, 1)["delivered"], "stale Read flushed the message")
+    b.call("read", scope=scope, number=1, event_id=original["event_id"])
+    b.wait("persisted", scope=scope, through=1)
+    a.wait("delivered", scope=scope, last=1)
+    require(b.call("list", "chats")["chats"][0]["unread"] == 0, "missing read")
+    require(a.status(scope, 1)["delivered"], "missing ACK after explicit Read")
+    a.close()
+    b.close()
+
+
+def run(root, running, case):
+    def start(name, first=False):
+        return Client(root / name, first, running)
+
+    a, b = start("a", True), start("b", True)
+    require(a.ready["device"] != b.ready["device"] and a.ready["endpoint"] != b.ready["endpoint"],
+            "shared identity")
+    require(a.ready["ip"] == b.ready["ip"] == "127.0.0.1", "unexpected network")
+    if case == "consent":
+        cancelled_review(a,b)
+        return
+    a, scope, ticket = confirm_pair(a, b, case == "full", lambda: start("a"))
+    first = transfer(a, b, scope, 1, "Автомобилем до дома", 1)
+    if case == "smoke":
+        a.close()
+        b.close()
+        return
+    print("verified independent keys, rejected mutation and cancellation, mutual confirmation")
+    a.call("forget_pending","error",scope=scope)
+    a.post(scope, 1, first["text"])
+    a.call("send", "error", scope=scope, request=request(1), text="changed")
+    b.call("read", "error", scope=scope, number=1, event_id=request(1))
+    b.select(scope)
+    b.call("read","error",scope=scope, number=1, event_id=first["event_id"])
+    b.history(scope,False)
+    b.call("read", scope=scope, number=1, event_id=first["event_id"])
+    b.call("draft", scope=scope, text="черновик")
+    page = b.history(scope, False, query="АВТОмобил")
+    require(page["items"] == [first], "substring or readback mismatch")
+    require(b.call("list", "chats")["chats"][0]["unread"] == 0, "read marker lost")
+    # Submit independently, without a controller forwarding bytes or proofs.
+    a.send("send", scope=scope, request=request(2), text="A2")
+    b.send("send", scope=scope, request=request(1), text="B1")
+    a2, b1 = a.wait("sent"), b.wait("sent")
+    a.wait("incoming", scope=scope)
+    b.wait("incoming", scope=scope)
+    a.call("flush", scope=scope)
+    b.call("flush", scope=scope)
+    a.wait("delivered", scope=scope, last=2)
+    b.wait("delivered", scope=scope, last=1)
+    print("verified crossed sends and acknowledgements")
+    # Unflushed last message and lost response. No later message nudges delivery.
+    lost = a.post(scope, 3, "volatile")
+    b.wait("incoming", scope=scope)
+    require(not a.status(scope, 3)["delivered"], "volatile message acknowledged")
+    old_b = b.ready
+    b.close(crash=True)
+    b = start("b")
+    require(b.ready == old_b, "B identity changed")
+    recovered = b.wait("incoming", scope=scope)["item"]
+    require(recovered["event_id"] == lost["event_id"], "wrong repeated original")
+    require(b.select(scope)["draft"] == "черновик", "lost draft")
+    b.close()  # shutdown saves the suffix, without waiting for any network ACK
+    require(not a.status(scope, 3)["delivered"], "shutdown invented receipt")
+    old_a = a.ready
+    a.close()
+    b = start("b")
+    a = start("a")
+    require(a.ready == old_a and b.ready == old_b, "reopen identity")
+    a.wait("delivered", scope=scope, last=3)
+    a.select(scope)
+    b.select(scope)
+    require(len(b.received) == 0, "duplicate incoming on lost ACK")
+    require(a.status(scope, 3)["delivered"], "last ACK not restored")
+    require(a.history(scope, True)["items"] == b.history(scope, False)["items"], "asymmetric history")
+    require([x["event_id"] for x in b.history(scope, False)["items"]] ==
+            [first["event_id"], a2["event_id"], lost["event_id"]], "wrong ordered history")
+    require(b.history(scope, True)["items"] == a.history(scope, False)["items"], "wrong reverse")
+    require(a.history(scope, False)["items"][0]["event_id"] == b1["event_id"], "wrong B1")
+    require(b.history(scope, False, before=2)["items"] == [first], "wrong cursor")
+    print("verified abrupt receiver loss, exact replay, lost last ACK and full restart")
+    # Replay from a fresh third profile with B disconnected, keeping two processes.
+    b.close()
+    offline = a.post(scope, 4, "offline")
+    c = start("c", True)
+    c.call("join", "joining", ticket=ticket)
+    c.wait("join_failed")
+    a, ac, _ = confirm_pair(a, c)
+    stale = a.view
+    a.select(scope)
+    a.select(ac)
+    a.call("draft", "error", scope=ac, view=stale, text="stale ABA")
+    a.call("draft", "error", scope=scope, text="stale")
+    a.call("history", "error", scope=scope, outgoing=False, limit=1)
+    transfer(a, c, ac, 1, "parallel", 1)
+    require(not a.status(scope, 4)["delivered"], "offline ACK")
+    c.close()
+    a.close()
+    a = start("a")
+    b = start("b")
+    inbox = b.wait("incoming", scope=scope)["item"]
+    require(inbox["event_id"] == offline["event_id"], "offline lost")
+    b.select(scope)
+    b.call("flush", scope=scope)
+    a.wait("delivered", scope=scope, last=4)
+    require(a.status(scope, 4)["delivered"], "debt after offline recovery")
+    cards = a.call("list", "chats")["chats"]
+    require({x["scope"] for x in cards} == {scope, ac} and not any(x["debt"] for x in cards), "card debt")
+    require(b.call("list", "chats")["chats"][0]["unread"] == 3, "wrong unread count")
+    require(not any(x["event_id"] == first["event_id"] for x in b.history(scope,False,query="offline")["items"]), "search leaked")
+    a.close()
+    b.close()
+    print("verified offline sender restart, stale selection refusal and independent second contact")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--case", required=True, choices=["smoke", "consent", "full"])
+    args = parser.parse_args()
+    require(os.name == "nt", "Windows DPAPI required")
+    print("image", hashlib.sha256(EXE.read_bytes()).hexdigest(), flush=True)
+    running = []
+    with tempfile.TemporaryDirectory(prefix="kg2-direct-") as path:
+        try:
+            run(Path(path), running, args.case)
+        finally:
+            for child in running:
+                if child.process.poll() is None:
+                    child.process.kill()
+                    child.process.wait(timeout=10)
+                    print("forced test cleanup", child.path.name, flush=True)
+    print("PASS", args.case)
+
+
+if __name__ == "__main__":
+    main()

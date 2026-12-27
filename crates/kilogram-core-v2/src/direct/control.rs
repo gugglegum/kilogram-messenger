@@ -1,0 +1,296 @@
+use super::*;
+
+impl Node {
+    fn check_new(&self, remote: Route) -> Result<()> {
+        ensure!(remote.ip == self.network.peer, "address not permitted");
+        ensure!(
+            !self
+                .peers
+                .values()
+                .any(|p| p.contact.remote.device == remote.device
+                    || p.contact.remote.endpoint == remote.endpoint),
+            "already known"
+        );
+        Ok(())
+    }
+
+    // A view change invalidates the previous render target, including A-B-A.
+    // Presenting the item only enables a later explicit Read command.
+    pub(super) fn expose(&mut self, scope: &str, item: &Item) {
+        if self.selected.is_some_and(|(id, _)| encode(&id) == scope)
+            && self.exposed.as_ref().is_none_or(|(n, _)| *n < item.number)
+        {
+            self.exposed = Some((item.number, item.event_id.clone()));
+        }
+    }
+
+    fn controls_page(&mut self) -> Result<Event> {
+        let mut chats = Vec::new();
+        for card in self.cards.as_mut().context("start list first")?.page(32)? {
+            chats.push(Summary {
+                scope: encode(&card.scope),
+                peer: card.peer.to_string(),
+                incoming: card.incoming.number,
+                outgoing: card.outgoing.number,
+                unread: card.unread().context("stale projection")?,
+                debt: card.outstanding,
+            });
+        }
+        Ok(Event::Chats { chats })
+    }
+
+    fn selected(&mut self, scope: &str, view: u64) -> Result<&mut Dialog<Rows>> {
+        let id = parse(scope)?;
+        ensure!(self.selected == Some((id, view)), "inactive view");
+        self.dialog(id)
+    }
+
+    fn dialog(&mut self, scope: Id) -> Result<&mut Dialog<Rows>> {
+        let peer = self.peers.get_mut(&scope).context("unknown contact")?;
+        peer.open(&self.database, &self.signer)
+    }
+
+    pub(super) fn control(
+        &mut self,
+        command: Command,
+        ep: &Endpoint,
+        jobs: &mut JoinSet<Outcome>,
+        events: &mut Vec<Event>,
+    ) -> Result<Event> {
+        match command {
+            Command::Invite => {
+                ensure!(matches!(self.pairing, Pairing::Idle), "pairing in progress");
+                let (invite, ticket) = pair::Invitation::issue(self.local, &self.signer)?;
+                let expires = invite.expires();
+                self.pairing = Pairing::Offering(invite);
+                Ok(Event::Invitation { ticket, expires })
+            }
+            Command::Join { ticket } => {
+                ensure!(matches!(self.pairing, Pairing::Idle), "pairing in progress");
+                ensure!(jobs.len() < 16, "busy");
+                let (join, route, p) = pair::Joining::begin(self.local, &self.signer, &ticket)?;
+                self.check_new(route)?;
+                let serial = self.serial()?;
+                self.pairing = Pairing::Joining(serial, join);
+                let ep = ep.clone();
+                jobs.spawn(async move {
+                    Outcome {
+                        scope: None,
+                        serial,
+                        result: transport::exchange(ep, route, None, Packet::Join(p)).await,
+                    }
+                });
+                Ok(Event::Joining)
+            }
+            Command::Cancel => {
+                ensure!(!matches!(self.pairing, Pairing::Idle), "no pairing");
+                self.pairing = Pairing::Idle;
+                Ok(Event::Cancelled)
+            }
+            Command::Confirm { code } => {
+                let Pairing::Checking(review) = &self.pairing else {
+                    anyhow::bail!("no comparison")
+                };
+                ensure!(
+                    review.code() == code && pair::now()? < review.expires,
+                    "wrong or expired comparison"
+                );
+                let c = review.contact;
+                self.check_new(c.remote)?;
+                let peer = Peer::new(c, false, &self.signer)?;
+                self.database.stage(c, &review.session)?;
+                self.peers.insert(c.scope, peer);
+                self.pairing = Pairing::Idle;
+                Ok(Event::Confirmed {
+                    scope: encode(&c.scope),
+                })
+            }
+            Command::Waiting => Ok(Event::Waiting {
+                pending: self
+                    .peers
+                    .values()
+                    .filter(|p| !p.active)
+                    .map(|p| {
+                        (
+                            encode(&p.contact.scope),
+                            p.contact.remote.device.to_string(),
+                        )
+                    })
+                    .collect(),
+            }),
+            Command::ForgetPending { scope } => {
+                let id = parse(&scope)?;
+                self.database.forget_pending(id)?;
+                self.peers.remove(&id);
+                Ok(Event::Cancelled)
+            }
+            Command::List => {
+                self.cards = Some(self.database.snapshot()?);
+                self.controls_page()
+            }
+            Command::More => self.controls_page(),
+            Command::Select { scope } => {
+                let id = parse(&scope)?;
+                let chat = self.dialog(id)?;
+                let buffered: Vec<Item> = chat
+                    .pending
+                    .iter()
+                    .map(|p| Ok(Item::new((p.original.row.clone(), digest(&p.original)?))))
+                    .collect::<Result<_>>()?;
+                let draft = self.database.draft(id)?;
+                let view = self.serial()?;
+                self.selected = Some((id, view));
+                self.exposed = None;
+                if let Some(item) = buffered.last() {
+                    self.expose(&scope, item);
+                }
+                Ok(Event::Selected {
+                    view,
+                    scope,
+                    draft,
+                    buffered,
+                })
+            }
+            Command::LeaveView { view } => {
+                ensure!(
+                    self.selected.is_some_and(|(_, token)| token == view),
+                    "inactive view"
+                );
+                self.selected = None;
+                self.exposed = None;
+                Ok(Event::Updated)
+            }
+            Command::History {
+                view,
+                scope,
+                outgoing,
+                before,
+                limit,
+                query,
+            } => {
+                ensure!(limit <= 64, "limit too large");
+                let query = query.unwrap_or_default().to_lowercase();
+                ensure!(query.len() <= 1024, "query too long");
+                let rows = self
+                    .selected(&scope, view)?
+                    .history_before(outgoing, before, limit)?;
+                // Advance even when this particular page has no matches.
+                let before = rows.first().map(|p| p.0.number).filter(|n| *n > 1);
+                let items: Vec<Item> = rows
+                    .into_iter()
+                    .filter(|(row, _)| query.is_empty() || row.text.to_lowercase().contains(&query))
+                    .map(Item::new)
+                    .collect();
+                if !outgoing
+                    && query.is_empty()
+                    && let Some(item) = items.last()
+                {
+                    self.expose(&scope, item);
+                }
+                Ok(Event::History {
+                    view,
+                    scope,
+                    outgoing,
+                    items,
+                    before,
+                })
+            }
+            Command::Draft { scope, view, text } => {
+                let id = self.selected(&scope, view)?.scope();
+                self.database.save_draft(id, &text)?;
+                Ok(Event::Updated)
+            }
+            Command::Read {
+                view,
+                scope,
+                number,
+                event_id,
+            } => {
+                ensure!(
+                    self.exposed.as_ref() == Some(&(number, event_id.clone())),
+                    "message not shown in current view"
+                );
+                let owner = self.selected(&scope, view)?;
+                let saved = owner.frontier()?.number;
+                ensure!(
+                    saved.checked_add(owner.pending_count() as u64) == Some(number),
+                    "stale read boundary"
+                );
+                let id = owner.scope();
+                owner.flush()?;
+                let result = owner.mark_read(Frontier {
+                    number,
+                    event: Some(parse(&event_id)?),
+                });
+                self.peers
+                    .get_mut(&id)
+                    .context("no peer")?
+                    .flushed(saved, events)?;
+                result?;
+                Ok(Event::Updated)
+            }
+            Command::Send {
+                view,
+                scope,
+                request,
+                text,
+            } => {
+                let id = parse(&scope)?;
+                let key = parse(&request)?;
+                let owner = self.selected(&scope, view)?;
+                let before = owner.frontier()?.number;
+                owner.send(key, text)?;
+                let sent = sent(owner, scope, request, key)?;
+                self.peers
+                    .get_mut(&id)
+                    .context("no peer")?
+                    .flushed(before, events)?;
+                Ok(sent)
+            }
+            Command::Status { scope, request } => {
+                let key = parse(&request)?;
+                sent(self.dialog(parse(&scope)?)?, scope, request, key)
+            }
+            Command::Flush { scope } => {
+                let id = parse(&scope)?;
+                let chat = self.dialog(id)?;
+                let before = chat.frontier()?.number;
+                chat.flush()?;
+                self.peers
+                    .get_mut(&id)
+                    .context("no peer")?
+                    .flushed(before, events)?;
+                Ok(Event::Updated)
+            }
+            Command::Stop | Command::Invalid => anyhow::bail!("invalid command"),
+        }
+    }
+
+    pub(super) fn proposal(
+        &mut self,
+        endpoint: Id,
+        p: pair::Proposal,
+        events: &mut Vec<Event>,
+    ) -> Result<Response> {
+        let Pairing::Offering(invite) = &mut self.pairing else {
+            anyhow::bail!("no open invitation")
+        };
+        let (review, answer) = invite.receive(&self.signer, endpoint, p)?;
+        self.pairing = Pairing::Idle;
+        self.check_new(review.contact.remote)?;
+        events.push(review.event());
+        self.pairing = Pairing::Checking(review);
+        Ok(Response::Answer(answer))
+    }
+}
+
+fn sent(owner: &Dialog<Rows>, scope: String, request: String, key: Request) -> Result<Event> {
+    let (number, event) = owner.lookup(key)?.context("no durable result")?;
+    Ok(Event::Sent {
+        scope,
+        request,
+        number,
+        event_id: encode(&event),
+        delivered: owner.committed(number)?.is_some(),
+    })
+}

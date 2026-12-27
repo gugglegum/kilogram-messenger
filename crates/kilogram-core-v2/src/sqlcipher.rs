@@ -11,6 +11,8 @@ use std::{
 use storage::{Binding, CardReader, CommitResult, ProfileStore, Update};
 
 mod connection;
+#[cfg(all(windows, feature = "direct"))]
+mod contacts;
 mod read;
 #[cfg(windows)]
 mod windows;
@@ -213,37 +215,7 @@ impl ProfileStore for Database {
     }
 
     fn insert(&self, b: Binding<'_>, session: &Session) -> Result<Rows> {
-        self.0.validate(&b)?;
-        ensure!(
-            Profile::generation(b.local, b.peer, session)? == b.scope,
-            "wrong generation"
-        );
-        let prefix = Prefix::default();
-        let blob = self.0.encode_prefix(b.scope, b.peer, 0, prefix)?;
-        let state = pickle(session)?;
-        let tag = self.0.session_tag(b.scope, prefix, &state)?;
-        let peer = postcard::to_allocvec(&b.peer)?;
-        let id = self.0.atomic(|tx| {
-            tx.execute(
-                "INSERT INTO dialogs(scope,peer,revision,prefix,read_through)
-                 VALUES(?,?,0,?,zeroblob(8))",
-                params![b.scope, peer, blob],
-            )?;
-            let id = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT INTO sessions(dialog,state,binding) VALUES(?,?,?)",
-                params![id, state.as_slice(), tag],
-            )?;
-            Ok(id)
-        })?;
-        Ok(self.register(State {
-            id,
-            scope: b.scope,
-            peer: b.peer,
-            revision: 0,
-            prefix,
-            read: 0,
-        }))
+        self.insert_bound(b, session, false)
     }
 
     fn load(&self, b: Binding<'_>) -> Result<(Rows, Session)> {
@@ -279,5 +251,47 @@ impl ProfileStore for Database {
 
     fn commit_group(&self, updates: &mut [Update<'_, Rows>]) -> CommitResult {
         self.commit_all(updates)
+    }
+}
+
+impl Database {
+    fn insert_bound(&self, b: Binding<'_>, session: &Session, activate: bool) -> Result<Rows> {
+        self.0.validate(&b)?;
+        ensure!(
+            Profile::generation(b.local, b.peer, session)? == b.scope,
+            "wrong generation"
+        );
+        let prefix = Prefix::default();
+        let blob = self.0.encode_prefix(b.scope, b.peer, 0, prefix)?;
+        let state = pickle(session)?;
+        let tag = self.0.session_tag(b.scope, prefix, &state)?;
+        let peer = postcard::to_allocvec(&b.peer)?;
+        let id = self.0.atomic(|tx| {
+            tx.execute(
+                "INSERT INTO dialogs(scope,peer,revision,prefix,read_through)
+                 VALUES(?,?,0,?,zeroblob(8))",
+                params![b.scope, peer, blob],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO sessions(dialog,state,binding) VALUES(?,?,?)",
+                params![id, state.as_slice(), tag],
+            )?;
+            if activate {
+                ensure!(tx.execute(
+                    "UPDATE contacts SET pending=NULL WHERE scope=? AND peer=? AND pending IS NOT NULL",
+                    params![b.scope,peer],
+                )?==1,CommitError::Conflict);
+            }
+            Ok(id)
+        })?;
+        Ok(self.register(State {
+            id,
+            scope: b.scope,
+            peer: b.peer,
+            revision: 0,
+            prefix,
+            read: 0,
+        }))
     }
 }

@@ -11,7 +11,7 @@ pub(super) const KEY_FILE: &str = "key.dpapi";
 const MAGIC: &[u8] = b"Kilogram-SQLCipher-1\0";
 
 pub struct WindowsProfile {
-    database: Database,
+    pub(super) database: Database,
     key: Zeroizing<Id>,
 }
 
@@ -53,7 +53,7 @@ impl WindowsProfile {
         Ok(Self { database, key })
     }
 
-    fn profile(&self, signer: DeviceIdentity, peer: DeviceId) -> Profile {
+    pub(super) fn profile(&self, signer: DeviceIdentity, peer: DeviceId) -> Profile {
         Profile {
             signer,
             peer,

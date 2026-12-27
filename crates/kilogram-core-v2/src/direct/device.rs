@@ -1,0 +1,101 @@
+//! Signing and transport identities are separate. No keys cross the control
+//! pipe. A missing or unreadable identity never creates a replacement.
+use super::*;
+use std::io::{Read, Write};
+use stellar_agent_windows_identity::{dpapi_protect, dpapi_unprotect};
+
+const PREFIX: &[u8] = b"Kilogram-Direct-v2-1\0";
+
+pub(super) async fn open(path: &Path, create: bool, network: Network) -> Result<(Node, Endpoint)> {
+    let file = path.join("device.dpapi");
+    let (signer, key, port) = if create {
+        let mut secret = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *secret).map_err(|_| anyhow::anyhow!("random unavailable"))?;
+        (
+            DeviceIdentity::generate()?,
+            iroh::SecretKey::from_bytes(&secret),
+            0,
+        )
+    } else {
+        let mut blob = Vec::new();
+        std::fs::File::open(&file)?
+            .take(16385)
+            .read_to_end(&mut blob)?;
+        ensure!((1..=16384).contains(&blob.len()), "invalid device file");
+        let bytes = Zeroizing::new(dpapi_unprotect(&blob)?);
+        let secret = bytes
+            .strip_prefix(PREFIX)
+            .context("unknown identity version")?;
+        ensure!(secret.len() == 74, "bad identity");
+        ensure!(
+            secret[66..70] == network.bind.octets() && secret[70..] == network.peer.octets(),
+            "network policy differs from profile"
+        );
+        let port = u16::from_be_bytes(secret[64..66].try_into()?);
+        ensure!(port > 0, "invalid port");
+        (
+            DeviceIdentity::from_secret_bytes(secret[..32].try_into()?),
+            iroh::SecretKey::from_bytes(secret[32..64].try_into()?),
+            port,
+        )
+    };
+    let local = signer.device_id();
+    let database = if create {
+        WindowsProfile::create(path, local)?
+    } else {
+        WindowsProfile::open(path, local)?
+    };
+    let (ep, bound) = transport::bind(key, network.bind, port).await?;
+    ensure!(port == 0 || port == bound, "port changed");
+    if create {
+        let mut bytes = Zeroizing::new(Vec::with_capacity(PREFIX.len() + 74));
+        bytes.extend_from_slice(PREFIX);
+        bytes.extend_from_slice(&*Zeroizing::new(signer.secret_bytes()));
+        bytes.extend_from_slice(&*Zeroizing::new(ep.secret_key().to_bytes()));
+        bytes.extend_from_slice(&bound.to_be_bytes());
+        bytes.extend_from_slice(&network.bind.octets());
+        bytes.extend_from_slice(&network.peer.octets());
+        let blob = dpapi_protect(&bytes)?;
+        ensure!(
+            Zeroizing::new(dpapi_unprotect(&blob)?) == bytes,
+            "identity readback"
+        );
+        let mut out = std::fs::File::create_new(file)?;
+        out.write_all(&blob)?;
+        out.sync_all()?;
+    }
+    let route = Route {
+        ip: network.bind,
+        device: local,
+        endpoint: *ep.id().as_bytes(),
+        port: bound,
+    };
+    let mut peers = BTreeMap::new();
+    for (contact, active, debt) in database.routes()? {
+        contact.remote.check(local)?;
+        ensure!(
+            contact.remote.ip == network.peer,
+            "contact address not permitted"
+        );
+        let mut peer = Peer::new(contact, active, &signer)?;
+        if debt {
+            peer.open(&database, &signer)?;
+        }
+        peers.insert(contact.scope, peer);
+    }
+    Ok((
+        Node {
+            network,
+            database,
+            local: route,
+            signer,
+            peers,
+            pairing: Pairing::Idle,
+            selected: None,
+            exposed: None,
+            serial: 0,
+            cards: None,
+        },
+        ep,
+    ))
+}

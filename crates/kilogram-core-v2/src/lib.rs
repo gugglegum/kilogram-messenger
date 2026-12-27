@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use vodozemac::olm::{OlmMessage, Session};
 use zeroize::Zeroizing;
 
+#[cfg(all(windows, feature = "direct"))]
+pub mod direct;
 mod profile;
 mod ranges;
 pub mod storage;

@@ -1,0 +1,402 @@
+use super::*;
+
+fn grant(scope: Id, transcript: Id, from: DeviceId, to: DeviceId) -> Result<Id> {
+    digest(&("kg.direct.v2.mutual-consent.1", scope, transcript, from, to))
+}
+
+impl Peer {
+    pub(super) fn new(contact: Contact, active: bool, signer: &DeviceIdentity) -> Result<Self> {
+        let signature = signer
+            .sign(&grant(
+                contact.scope,
+                contact.transcript,
+                signer.device_id(),
+                contact.remote.device,
+            )?)
+            .to_vec();
+        Ok(Self {
+            contact,
+            active,
+            owner: None,
+            signature,
+            verified: None,
+            hello: true,
+            flight: None,
+            link: None,
+            retry: None,
+            backoff: 0,
+            skip: 0,
+            retry_buffer: None,
+            saved: None,
+        })
+    }
+
+    fn authenticate(
+        &mut self,
+        db: &WindowsProfile,
+        local: &DeviceIdentity,
+        proof: Vec<u8>,
+        events: &mut Vec<Event>,
+    ) -> Result<()> {
+        let c = self.contact;
+        if self.verified.as_ref() != Some(&proof) {
+            c.remote.device.verify(
+                &grant(c.scope, c.transcript, c.remote.device, local.device_id())?,
+                &proof,
+            )?;
+            self.verified = Some(proof);
+        }
+        if !self.active {
+            db.activate(local, c)?;
+            self.active = true;
+            events.push(Event::Paired {
+                scope: encode(&c.scope),
+                peer: c.remote.device.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn open(
+        &mut self,
+        db: &WindowsProfile,
+        local: &DeviceIdentity,
+    ) -> Result<&mut Dialog<Rows>> {
+        ensure!(self.active, "awaiting mutual confirmation");
+        if self.owner.is_none() {
+            self.owner = Some(db.open_dialog(
+                DeviceIdentity::from_secret_bytes(local.secret_bytes()),
+                self.contact.remote.device,
+                self.contact.scope,
+            )?);
+        }
+        self.owner.as_mut().context("missing dialog")
+    }
+
+    pub(super) fn flushed(&mut self, before: u64, events: &mut Vec<Event>) -> Result<()> {
+        let last = self
+            .owner
+            .as_ref()
+            .context("missing dialog")?
+            .frontier()?
+            .number;
+        if last > before {
+            let first = self.saved.map_or(before + 1, |r| r.0);
+            self.saved = Some((first, last));
+            events.push(Event::Persisted {
+                scope: encode(&self.contact.scope),
+                through: last,
+            });
+        }
+        Ok(())
+    }
+
+    fn incoming(
+        &mut self,
+        db: &WindowsProfile,
+        signer: &DeviceIdentity,
+        action: Action,
+        events: &mut Vec<Event>,
+    ) -> Result<Reply> {
+        let scope = encode(&self.contact.scope);
+        match action {
+            Action::Hello => {
+                // The receiver may have lost the entire volatile suffix.
+                self.link = None;
+                if matches!(self.flight, Some(Flight::Push(_))) {
+                    self.flight = Some(Flight::Superseded);
+                }
+                self.skip = 0;
+                self.retry_buffer = None;
+                self.retry = None;
+                self.backoff = 0;
+                Ok(Reply::Ready)
+            }
+            Action::Push(wire) => {
+                let n = wire.number;
+                let owner = self.open(db, signer)?;
+                let saved = owner.frontier()?.number;
+                let end = saved
+                    .checked_add(owner.pending_count() as u64)
+                    .context("inbox overflow")?;
+                if n > end.saturating_add(1) {
+                    return Ok(Reply::Gap);
+                }
+                let event = owner.receive(Instant::now(), wire)?;
+                let ack = owner.receipt(n)?;
+                if n > end {
+                    let row = if let Some(row) = owner.buffered(n)? {
+                        row.clone()
+                    } else {
+                        owner.row(false, n)?.0
+                    };
+                    events.push(Event::Incoming {
+                        scope,
+                        item: Item::new((row, event)),
+                    });
+                }
+                self.flushed(saved, events)?;
+                Ok(ack.map_or(Reply::Buffered, Reply::Stored))
+            }
+            Action::Saved(proof) => {
+                let first = proof.bounds.first;
+                let last = proof.bounds.last;
+                let owner = self.open(db, signer)?;
+                let old = owner.debt()?;
+                owner.acknowledge_range(proof)?;
+                if owner.debt()? < old {
+                    events.push(Event::Delivered { scope, first, last });
+                }
+                if owner.debt()? == 0 {
+                    self.retry_buffer = None;
+                    self.retry = None;
+                }
+                Ok(Reply::Ready)
+            }
+        }
+    }
+
+    fn fail(&mut self, events: &mut Vec<Event>) -> Result<()> {
+        self.link = None;
+        self.skip = 0;
+        self.retry_buffer = None;
+        // A receipt notification may be lost. The sender retains the
+        // ciphertext until a verifiable proof, including after a restart.
+        let debt = self
+            .owner
+            .as_ref()
+            .map(Dialog::debt)
+            .transpose()?
+            .unwrap_or(0);
+        if self.backoff == 0 {
+            events.push(Event::Unavailable {
+                scope: encode(&self.contact.scope),
+            });
+        }
+        if debt != 0 || (!self.active && self.backoff < 3) {
+            self.retry = Some(Instant::now() + Duration::from_secs(1 << self.backoff.min(4)));
+            self.backoff = self.backoff.saturating_add(1);
+            if !self.active {
+                self.hello = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn action(&mut self) -> Result<Option<(Flight, Action)>> {
+        if self.hello {
+            self.hello = false;
+            return Ok(Some((Flight::Hello, Action::Hello)));
+        }
+        let Some(owner) = self.owner.as_ref() else {
+            return Ok(None);
+        };
+        if let Some((first, end)) = self.saved {
+            let last = first.saturating_add(MAX_ITEMS as u64 - 1).min(end);
+            let proof = owner.range_receipt(first, last)?;
+            self.saved = if last < end {
+                Some((last + 1, end))
+            } else {
+                None
+            };
+            return Ok(Some((Flight::Saved, Action::Saved(proof))));
+        }
+        if owner.debt()? == 0 {
+            self.retry_buffer = None;
+            return Ok(None);
+        }
+        let prefix = owner.storage.prefix();
+        if self.skip < prefix.sent.number
+            && let Some(n) = owner.storage.pending_after(self.skip, 1)?.first().copied()
+        {
+            let wire = owner.envelope(n)?.context("missing queued envelope")?;
+            return Ok(Some((Flight::Push(n), Action::Push(wire))));
+        }
+        // Only a real outstanding, temporarily accepted batch owns this timer.
+        self.retry_buffer
+            .get_or_insert_with(|| Instant::now() + AGE + Duration::from_secs(10));
+        Ok(None)
+    }
+
+    fn finish(&mut self, flight: Flight, reply: Reply, events: &mut Vec<Event>) -> Result<()> {
+        match (flight, reply) {
+            (Flight::Hello | Flight::Saved, Reply::Ready) => {}
+            (Flight::Push(n), Reply::Stored(proof)) => {
+                ensure!(proof.number == n, "unexpected proof");
+                let owner = self.owner.as_mut().context("missing dialog")?;
+                let count = owner.debt()?;
+                owner.acknowledge(proof)?;
+                if owner.debt()? < count {
+                    events.push(Event::Delivered {
+                        scope: encode(&self.contact.scope),
+                        first: n,
+                        last: n,
+                    });
+                }
+            }
+            (Flight::Push(n), Reply::Buffered) => {
+                self.skip = n;
+                self.retry_buffer
+                    .get_or_insert_with(|| Instant::now() + AGE + Duration::from_secs(10));
+            }
+            (Flight::Push(_), Reply::Gap) => {
+                anyhow::bail!("receiver gap");
+            }
+            _ => anyhow::bail!("unexpected response"),
+        }
+        self.backoff = 0;
+        self.retry = None;
+        Ok(())
+    }
+}
+
+impl Node {
+    pub(super) fn handle(
+        &mut self,
+        endpoint: Id,
+        p: Packet,
+        events: &mut Vec<Event>,
+    ) -> Result<Response> {
+        match p {
+            Packet::Join(p) => self.proposal(endpoint, p, events),
+            Packet::Chat {
+                scope,
+                signature,
+                action,
+            } => {
+                let peer = self.peers.get_mut(&scope).context("unknown contact")?;
+                ensure!(
+                    peer.contact.remote.endpoint == endpoint,
+                    "wrong peer connection"
+                );
+                peer.authenticate(&self.database, &self.signer, signature, events)?;
+                let reply = peer.incoming(&self.database, &self.signer, action, events)?;
+                Ok(Response::Chat {
+                    signature: peer.signature.clone(),
+                    reply,
+                })
+            }
+        }
+    }
+
+    pub(super) fn complete(&mut self, outcome: Outcome, events: &mut Vec<Event>) -> Result<()> {
+        let Some(id) = outcome.scope else {
+            if matches!(self.pairing,Pairing::Joining(serial,_) if serial==outcome.serial) {
+                let Pairing::Joining(_, join) = std::mem::replace(&mut self.pairing, Pairing::Idle)
+                else {
+                    anyhow::bail!("invalid admission state")
+                };
+                if let Ok((_, Response::Answer(answer))) = outcome.result
+                    && let Ok(review) = join.finish(self.local.device, answer)
+                {
+                    events.push(review.event());
+                    self.pairing = Pairing::Checking(review);
+                } else {
+                    events.push(Event::JoinFailed);
+                }
+            }
+            return Ok(());
+        };
+        // A locally withdrawn provisional scope must never be recreated by a late proof.
+        let Some(peer) = self.peers.get_mut(&id) else {
+            return Ok(());
+        };
+        let flight = peer.flight.take().context("missing request")?;
+        if matches!(flight, Flight::Superseded) {
+            return Ok(());
+        }
+        if !peer.active && matches!(outcome.result, Ok((_, Response::Refused))) {
+            // No consent on the other side yet. Their own confirmation or
+            // next startup initiates a fresh exchange, without periodic polls.
+            return Ok(());
+        }
+        if let Ok((link, Response::Chat { signature, reply })) = outcome.result
+            && peer
+                .authenticate(&self.database, &self.signer, signature, events)
+                .is_ok()
+            && peer.finish(flight, reply, events).is_ok()
+        {
+            peer.link = Some(link);
+        } else {
+            peer.fail(events)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn schedule(
+        &mut self,
+        ep: &Endpoint,
+        jobs: &mut JoinSet<Outcome>,
+        events: &mut Vec<Event>,
+    ) -> Result<Option<Instant>> {
+        let now = Instant::now();
+        let mut next = None;
+        let mut wake = |at| next = Some(next.map_or(at, |n: Instant| n.min(at)));
+        let expires = match &self.pairing {
+            Pairing::Idle => None,
+            Pairing::Joining(_, j) => Some(j.expires),
+            Pairing::Offering(i) => Some(i.expires()),
+            Pairing::Checking(r) => Some(r.expires),
+        };
+        if let Some(expires) = expires {
+            let left = expires.saturating_sub(pair::now()?);
+            if left == 0 {
+                self.pairing = Pairing::Idle;
+                events.push(Event::Expired);
+            } else {
+                wake(now + Duration::from_secs(left));
+            }
+        }
+        for (&scope, peer) in &mut self.peers {
+            if let Some(owner) = peer.owner.as_mut()
+                && let Some(deadline) = owner.deadline()
+            {
+                if now >= deadline {
+                    let old = owner.frontier()?.number;
+                    owner.advance(now)?;
+                    peer.flushed(old, events)?;
+                } else {
+                    wake(deadline);
+                }
+            }
+            if peer.flight.is_some() {
+                continue;
+            }
+            if let Some(at) = peer.retry {
+                if at > now {
+                    wake(at);
+                    continue;
+                }
+                peer.retry = None;
+            }
+            if peer.retry_buffer.is_some_and(|at| at <= now) {
+                peer.skip = 0;
+                peer.retry_buffer = None;
+            }
+            if jobs.len() < 12
+                && let Some((flight, action)) = peer.action()?
+            {
+                peer.flight = Some(flight);
+                let packet = Packet::Chat {
+                    scope,
+                    signature: peer.signature.clone(),
+                    action,
+                };
+                let route = peer.contact.remote;
+                let ep = ep.clone();
+                let link = peer.link.take();
+                jobs.spawn(async move {
+                    Outcome {
+                        scope: Some(scope),
+                        serial: 0,
+                        result: transport::exchange(ep, route, link, packet).await,
+                    }
+                });
+            }
+            if let Some(at) = peer.retry_buffer {
+                wake(at);
+            }
+        }
+        Ok(next)
+    }
+}

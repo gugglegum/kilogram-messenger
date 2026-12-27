@@ -1,0 +1,389 @@
+//! Event-driven Direct owner for isolated Windows profiles. The same typed
+//! commands/events can be used without the JSON-lines executable.
+use super::*;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
+use iroh::{Endpoint, endpoint::Connection};
+use sqlcipher::{Rows, WindowsProfile};
+use std::{collections::BTreeMap, path::Path};
+use storage::CardReader;
+use tokio::{sync::mpsc, task::JoinSet};
+use transport::{Action, Outcome, Packet, Reply, RequestIn, Response};
+
+mod control;
+mod delivery;
+mod device;
+use std::net::Ipv4Addr;
+mod pair;
+mod transport;
+
+fn encode(bytes: &[u8]) -> String {
+    BASE64.encode(bytes)
+}
+fn unpack(s: &str) -> Result<Vec<u8>> {
+    Ok(BASE64.decode(s)?)
+}
+fn parse<const N: usize>(s: &str) -> Result<[u8; N]> {
+    unpack(s)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("wrong identifier length"))
+}
+
+/// Only callers can choose a private interface and its allowed counterpart.
+/// A received ticket cannot change the network policy.
+#[derive(Clone, Copy)]
+pub struct Network {
+    bind: Ipv4Addr,
+    peer: Ipv4Addr,
+}
+impl Network {
+    pub fn local() -> Self {
+        Self {
+            bind: Ipv4Addr::LOCALHOST,
+            peer: Ipv4Addr::LOCALHOST,
+        }
+    }
+    pub fn lan(bind: Ipv4Addr, peer: Ipv4Addr) -> Result<Self> {
+        ensure!(
+            bind.is_private()
+                && peer.is_private()
+                && bind != peer
+                && !matches!(peer.octets()[3], 0 | 255),
+            "two different private IPv4 addresses required"
+        );
+        Ok(Self { bind, peer })
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct Route {
+    pub ip: Ipv4Addr,
+    pub device: DeviceId,
+    pub endpoint: Id,
+    pub port: u16,
+}
+impl Route {
+    fn check(&self, local: DeviceId) -> Result<()> {
+        ensure!(self.device != local && self.port != 0, "invalid route");
+        iroh::EndpointId::from_bytes(&self.endpoint)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Contact {
+    pub scope: Id,
+    pub remote: Route,
+    pub transcript: Id,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Command {
+    Invite,
+    Join {
+        ticket: String,
+    },
+    Cancel,
+    Confirm {
+        code: String,
+    },
+    Waiting,
+    ForgetPending {
+        scope: String,
+    },
+    List,
+    More,
+    Select {
+        scope: String,
+    },
+    LeaveView {
+        view: u64,
+    },
+    History {
+        scope: String,
+        view: u64,
+        outgoing: bool,
+        before: Option<u64>,
+        limit: usize,
+        query: Option<String>,
+    },
+    Draft {
+        scope: String,
+        view: u64,
+        text: String,
+    },
+    Read {
+        scope: String,
+        view: u64,
+        number: u64,
+        event_id: String,
+    },
+    Send {
+        scope: String,
+        view: u64,
+        request: String,
+        text: String,
+    },
+    Status {
+        scope: String,
+        request: String,
+    },
+    Flush {
+        scope: String,
+    },
+    Stop,
+    Invalid,
+}
+
+#[derive(Serialize)]
+pub struct Item {
+    pub number: u64,
+    pub request: String,
+    pub event_id: String,
+    pub text: String,
+}
+
+impl Item {
+    fn new((row, id): (Row, Id)) -> Self {
+        Self {
+            number: row.number,
+            request: encode(&row.request),
+            event_id: encode(&id),
+            text: row.text,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct Summary {
+    pub scope: String,
+    pub peer: String,
+    pub incoming: u64,
+    pub outgoing: u64,
+    pub unread: u64,
+    pub debt: usize,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Opened {
+        ip: Ipv4Addr,
+        device: String,
+        endpoint: String,
+        port: u16,
+    },
+    Invitation {
+        ticket: String,
+        expires: u64,
+    },
+    Joining,
+    JoinFailed,
+    Compare {
+        peer: String,
+        code: String,
+        expires: u64,
+    },
+    Cancelled,
+    Expired,
+    Confirmed {
+        scope: String,
+    },
+    Paired {
+        scope: String,
+        peer: String,
+    },
+    Unavailable {
+        scope: String,
+    },
+    Waiting {
+        pending: Vec<(String, String)>,
+    },
+    Chats {
+        chats: Vec<Summary>,
+    },
+    Selected {
+        scope: String,
+        view: u64,
+        draft: String,
+        buffered: Vec<Item>,
+    },
+    History {
+        scope: String,
+        view: u64,
+        outgoing: bool,
+        items: Vec<Item>,
+        before: Option<u64>,
+    },
+    Incoming {
+        scope: String,
+        item: Item,
+    },
+    Persisted {
+        scope: String,
+        through: u64,
+    },
+    Sent {
+        scope: String,
+        request: String,
+        number: u64,
+        event_id: String,
+        delivered: bool,
+    },
+    Delivered {
+        scope: String,
+        first: u64,
+        last: u64,
+    },
+    Updated,
+    Error {
+        reason: String,
+    },
+    Stopped,
+}
+
+enum Pairing {
+    Idle,
+    Offering(pair::Invitation),
+    Joining(u64, pair::Joining),
+    Checking(pair::Review),
+}
+
+struct Node {
+    network: Network,
+    database: WindowsProfile,
+    local: Route,
+    signer: DeviceIdentity,
+    peers: BTreeMap<Id, Peer>,
+    pairing: Pairing,
+    selected: Option<(Id, u64)>,
+    exposed: Option<(u64, String)>,
+    cards: Option<sqlcipher::Cards>,
+    serial: u64,
+}
+
+struct Peer {
+    contact: Contact,
+    active: bool,
+    owner: Option<Dialog<Rows>>,
+    signature: Vec<u8>,
+    verified: Option<Vec<u8>>,
+    hello: bool,
+    flight: Option<Flight>,
+    link: Option<Connection>,
+    retry: Option<Instant>,
+    backoff: u32,
+    // Speculative delivery progress belongs to this process only.
+    skip: u64,
+    retry_buffer: Option<Instant>,
+    saved: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy)]
+enum Flight {
+    Superseded,
+    Hello,
+    Push(u64),
+    Saved,
+}
+
+impl Node {
+    fn serial(&mut self) -> Result<u64> {
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .context("operation counter exhausted")?;
+        Ok(self.serial)
+    }
+}
+
+/// Drive the owner on a single thread. Event handlers must not block waiting
+/// for another command. Closing the command stream requests a clean shutdown.
+pub async fn run(
+    path: &Path,
+    create: bool,
+    network: Network,
+    mut commands: mpsc::Receiver<Command>,
+    mut emit: impl FnMut(Event) -> Result<()>,
+) -> Result<()> {
+    let (mut node, endpoint) = device::open(path, create, network).await?;
+    let mut serving = JoinSet::new();
+    let mut outbound = JoinSet::new();
+    let (tx, mut incoming) = mpsc::channel(32);
+    let result = async {
+        emit(Event::Opened {
+            ip: network.bind,
+            device: node.local.device.to_string(),
+            endpoint: encode(&node.local.endpoint),
+            port: node.local.port,
+        })?;
+        loop {
+            let mut events = vec![];
+            let next = node.schedule(&endpoint, &mut outbound, &mut events)?;
+            for event in events {
+                emit(event)?;
+            }
+            let mut events = vec![];
+            tokio::select! {
+                cmd=commands.recv()=>{
+                    let Some(command)=cmd else {break;};
+                    if matches!(command,Command::Stop){break;}
+                    match node.control(command,&endpoint,&mut outbound,&mut events){
+                        Ok(event)=>emit(event)?,
+                        Err(err)=>emit(Event::Error{reason:err.to_string()})?,
+                    }
+                }
+                request=endpoint.accept(), if serving.len()<32=>{
+                    let request=request.context("endpoint stopped")?;
+                    serving.spawn(transport::accept(request,network.peer,tx.clone()));
+                }
+                done=serving.join_next(), if !serving.is_empty()=>{
+                    if let Some(done)=done{let _=done?;}
+                }
+                Some(request)=incoming.recv()=>{
+                    let RequestIn{endpoint,packet,response}=request;
+                    let reply=match node.handle(endpoint,packet,&mut events) {
+                        Ok(reply)=>reply,
+                        Err(err)=>{
+                            if err.is::<CommitError>() || err.is::<rusqlite::Error>(){
+                                events.push(Event::Error{reason:err.to_string()});
+                            }
+                            Response::Refused
+                        }
+                    };
+                    let _=response.send(reply);
+                }
+                Some(done)=outbound.join_next(), if !outbound.is_empty()=>{
+                    node.complete(done?,&mut events)?;
+                }
+                ()=async{
+                    if let Some(deadline)=next{tokio::time::sleep_until(deadline.into()).await;}
+                    else{std::future::pending::<()>().await;}
+                }=>{}
+            }
+            for event in events {
+                if let Event::Incoming { scope, item } = &event {
+                    node.expose(scope, item);
+                }
+                emit(event)?;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    outbound.shutdown().await;
+    serving.shutdown().await;
+    let mut flush = Ok(());
+    for peer in node.peers.values_mut() {
+        if let Some(owner) = peer.owner.as_mut()
+            && let Err(e) = owner.shutdown()
+        {
+            flush = Err(e);
+        }
+    }
+    endpoint.close().await;
+    drop(node);
+    result?;
+    flush?;
+    emit(Event::Stopped)
+}

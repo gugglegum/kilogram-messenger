@@ -1,6 +1,6 @@
--- Version 1. Ordinals are unsigned 64-bit big-endian keys. No signed casts.
+-- Version 2. Ordinals are unsigned 64-bit big-endian keys. No signed casts.
 PRAGMA application_id = 1262965298;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 CREATE TABLE profile (
     id INTEGER PRIMARY KEY CHECK(id=1),
@@ -54,4 +54,17 @@ CREATE TABLE outbox (
     envelope BLOB NOT NULL,
     PRIMARY KEY(dialog,n),
     FOREIGN KEY(dialog,outgoing,n) REFERENCES messages(dialog,outgoing,n)
+) STRICT, WITHOUT ROWID;
+
+-- Only a locally confirmed transcript can be staged. Promotion into dialogs
+-- and removal of the provisional Olm state share one transaction.
+CREATE TABLE contacts (
+    scope BLOB PRIMARY KEY CHECK(length(scope)=32),
+    peer BLOB NOT NULL UNIQUE,
+    endpoint BLOB NOT NULL UNIQUE CHECK(length(endpoint)=32),
+    ip BLOB NOT NULL CHECK(length(ip)=4),
+    port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+    transcript BLOB NOT NULL CHECK(length(transcript)=32),
+    pending BLOB,
+    draft TEXT NOT NULL DEFAULT ''
 ) STRICT, WITHOUT ROWID;

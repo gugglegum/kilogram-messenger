@@ -1,0 +1,67 @@
+//! Local control by bounded JSON lines. No test controller or peer key input.
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use kilogram_core_v2::direct::{Command, Event, Network, run};
+    use std::{
+        io::{self, BufRead, Read, Write},
+        path::PathBuf,
+    };
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next().context("expected create or open")?;
+    let path = PathBuf::from(args.next().context("expected a profile directory")?);
+    let network = match args.next() {
+        None => Network::local(),
+        Some(flag) if flag == "--lan" => {
+            let mut address = || -> anyhow::Result<_> {
+                Ok(args
+                    .next()
+                    .context("missing IP")?
+                    .to_str()
+                    .context("invalid IP")?
+                    .parse()?)
+            };
+            Network::lan(address()?, address()?)?
+        }
+        _ => anyhow::bail!("expected --lan LOCAL_IPV4 PEER_IPV4"),
+    };
+    ensure!(
+        (mode == "create" || mode == "open") && args.next().is_none(),
+        "usage: kilogram-direct-v2 create|open DIRECTORY [--lan LOCAL_IPV4 PEER_IPV4]"
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel::<Command>(16);
+    std::thread::Builder::new()
+        .name("control".into())
+        .spawn(move || {
+            let mut input = io::stdin().lock();
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let Ok(size) = input.by_ref().take(262145).read_until(b'\n', &mut line) else {
+                    break;
+                };
+                if size == 0 || size > 262144 {
+                    break;
+                }
+                let command = serde_json::from_slice(&line).unwrap_or(Command::Invalid);
+                if tx.blocking_send(command).is_err() {
+                    break;
+                }
+            }
+        })?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(run(&path, mode == "create", network, rx, |event: Event| {
+        let mut stdout = io::stdout().lock();
+        serde_json::to_writer(&mut stdout, &event)?;
+        stdout.write_all(b"\n")?;
+        stdout.flush()?;
+        Ok(())
+    }))
+}
+
+#[cfg(not(windows))]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!("this profile requires Windows DPAPI")
+}
