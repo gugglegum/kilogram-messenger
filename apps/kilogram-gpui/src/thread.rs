@@ -109,7 +109,7 @@ impl Messenger {
             return div();
         };
         let own = m.mine();
-        let status_icon = c.status_icon(&m);
+        let status = c.status_mark(&m);
         let p = Palette::new(self.dark);
         let prev = n.checked_sub(1).and_then(|i| c.get(i));
         let show_date = prev.as_ref().is_none_or(|v| v.day != m.day);
@@ -169,7 +169,9 @@ impl Messenger {
                             .text_color(stamp)
                             .line_height(px(15.))
                             .child(m.time)
-                            .when(own, |s| s.child(icon(status_icon, 15., stamp))),
+                            .when_some(status, |s, mark| {
+                                s.child(delivery_icon(mark, token, 15., stamp))
+                            }),
                     ),
             );
         let edge = (self.slice.0.start > 0 && n <= self.slice.0.start + 3)

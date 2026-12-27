@@ -82,9 +82,10 @@ impl Messenger {
                                     .child(c.name.clone()),
                             )
                             .when_some(last, |s, m| {
-                                s.when(m.mine(), |s| {
-                                    s.child(icon(
-                                        c.status_icon(&m),
+                                s.when_some(c.status_mark(&m), |s, mark| {
+                                    s.child(delivery_icon(
+                                        mark,
+                                        id,
                                         16.,
                                         if current { secondary } else { p.stamp },
                                     ))

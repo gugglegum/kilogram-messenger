@@ -65,6 +65,21 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
         .text_color(color)
         .flex_shrink_0()
 }
+pub fn delivery_icon(
+    mark: story::StatusMark,
+    token: usize,
+    size: f32,
+    color: Hsla,
+) -> impl IntoElement {
+    // Drop any open tooltip when the receipt changes under the pointer.
+    div()
+        .id((mark.icon, token))
+        .flex_shrink_0()
+        .size(px(size))
+        .aria_label(mark.hint)
+        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(mark.hint).build(w, cx))
+        .child(icon(mark.icon, size, color))
+}
 pub fn strip() -> Div {
     div().flex().flex_row().items_center().min_w_0()
 }

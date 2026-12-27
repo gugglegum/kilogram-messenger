@@ -12,6 +12,25 @@ pub enum State {
     Delivered,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StatusMark {
+    pub icon: &'static str,
+    pub hint: &'static str,
+}
+
+const QUEUED: StatusMark = StatusMark {
+    icon: "clock",
+    hint: "Сохранено на этом устройстве.\nЖдём подтверждения доставки.",
+};
+const DELIVERED: StatusMark = StatusMark {
+    icon: "check",
+    hint: "Доставлено на устройство собеседника",
+};
+const READ: StatusMark = StatusMark {
+    icon: "check-check",
+    hint: "Прочитано",
+};
+
 #[derive(Clone, Debug)]
 pub struct Message {
     pub text: String,
@@ -65,12 +84,13 @@ impl Chat {
             line(&self.draft)
         }
     }
-    pub fn status_icon(&self, m: &Message) -> &'static str {
+    pub fn status_mark(&self, m: &Message) -> Option<StatusMark> {
         match m.state {
-            _ if m.mine() && m.number > 0 && m.number <= self.peer_read => "check-check",
-            State::Delivered => "check",
-            State::Waiting if m.number > 0 && m.number <= self.buffered => "check",
-            _ => "clock",
+            State::Incoming => None,
+            _ if m.number > 0 && m.number <= self.peer_read => Some(READ),
+            State::Delivered => Some(DELIVERED),
+            State::Waiting if m.number > 0 && m.number <= self.buffered => Some(DELIVERED),
+            State::Waiting => Some(QUEUED),
         }
     }
     pub fn unread_incoming(&self, m: &Message) -> bool {
@@ -211,18 +231,19 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(c.status_icon(&c.rows[0]), "clock");
+        assert_eq!(c.status_mark(&c.rows[0]), Some(QUEUED));
         c.buffered = 10;
-        assert_eq!(c.status_icon(&c.rows[0]), "check");
-        assert_eq!(c.status_icon(&c.rows[2]), "clock");
+        assert_eq!(c.status_mark(&c.rows[0]), Some(DELIVERED));
+        assert_eq!(c.status_mark(&c.rows[2]), Some(QUEUED));
         c.delivered(10, 10);
         c.delivered(10, 10);
-        assert_eq!(c.status_icon(&c.rows[0]), "check");
+        assert_eq!(c.status_mark(&c.rows[0]), Some(DELIVERED));
         c.peer_read = 10;
-        assert_eq!(c.status_icon(&c.rows[0]), "check-check");
-        assert_eq!(c.status_icon(&c.rows[2]), "clock");
+        assert_eq!(c.status_mark(&c.rows[0]), Some(READ));
+        assert_eq!(c.status_mark(&c.rows[1]), None);
+        assert_eq!(c.status_mark(&c.rows[2]), Some(QUEUED));
         c.peer_read = 11;
-        assert_eq!(c.status_icon(&c.rows[2]), "check-check");
+        assert_eq!(c.status_mark(&c.rows[2]), Some(READ));
         assert_eq!(c.rows[2].state, State::Waiting);
         c.incoming = 12;
         c.unread = 4;
