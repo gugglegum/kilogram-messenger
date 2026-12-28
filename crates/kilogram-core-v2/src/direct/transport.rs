@@ -468,25 +468,24 @@ pub(super) async fn exchange(
 #[derive(Default)]
 pub(super) struct Signals {
     pub priority: Option<tokio::sync::watch::Receiver<bool>>,
-    pub stalled: Option<(Duration, oneshot::Sender<()>)>,
+    pub stalled: Option<oneshot::Sender<()>>,
 }
 
-// Only an outstanding message arms this deadline. The local relay's
-// WebSocket can still answer pings while the remote peer cannot reply.
 const STALL: Duration = Duration::from_secs(2);
 
-pub(super) fn standby_after(link: Option<&Connection>, handover: bool) -> Option<Duration> {
+// A selected IP path may outlive the peer's Wi-Fi, just as a healthy relay
+// WebSocket can outlive the peer. Arm only for an outstanding Internet Push.
+fn standby_after(link: Option<&Connection>, handover: bool) -> Duration {
     if !handover
         && let Some(link) = link.filter(|c| c.close_reason().is_none())
         && let Some(path) = link.paths().iter().find(|p| p.is_selected())
     {
-        return path.is_relay().then(|| {
-            path.rtt()
-                .saturating_mul(4)
-                .clamp(Duration::from_secs(1), Duration::from_secs(3))
-        });
+        return path
+            .rtt()
+            .saturating_mul(4)
+            .clamp(Duration::from_secs(1), Duration::from_secs(3));
     }
-    Some(STALL)
+    STALL
 }
 
 #[derive(Clone, Copy)]
@@ -660,8 +659,9 @@ pub(super) async fn attempt(
     };
     let mut stage = Stage::Dial;
     let result = timeout(WAIT, async {
-        if let Some((after, tx)) = stalled {
+        if let Some(tx) = stalled {
             ensure!(push && network.uses_relay());
+            let after = standby_after(link.as_ref(), handover);
             request.recover_push(link, after, tx, &mut stage).await
         } else {
             request.transmit(link, handover, priority, &mut stage).await

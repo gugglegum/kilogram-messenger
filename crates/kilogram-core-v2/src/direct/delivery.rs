@@ -817,13 +817,10 @@ impl Node {
                 let handover = peer
                     .handover
                     .is_some_and(|at| at.elapsed() < transport::WAIT);
-                let stalled = if matches!(flight, Flight::Push(_))
-                    && network.uses_relay()
-                    && let Some(after) = transport::standby_after(link.as_ref(), handover)
-                {
+                let stalled = if matches!(flight, Flight::Push(_)) && network.uses_relay() {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     peer.stalled = Some(rx);
-                    Some((after, tx))
+                    Some(tx)
                 } else {
                     None
                 };

@@ -774,8 +774,27 @@ async fn interrupted(network: Network) -> Result<()> {
     ));
     phase("test_hello_withheld");
 
+    // Keep the same two identities and outboxes. Separate loopback sockets
+    // give us a real direct path while fresh dials can only use the test relay.
+    let ((ip_a, _), (ip_b, _)) = tokio::try_join!(
+        transport::bind(ea.secret_key().clone(), Network::local(), 0),
+        transport::bind(eb.secret_key().clone(), Network::local(), 0)
+    )?;
     let mut previous = None;
-    for number in 1..=6u64 {
+    const LAST: u64 = 8;
+    for number in 1..=LAST {
+        if number == 7 {
+            let addr = iroh::EndpointAddr::new(ip_b.id()).with_ip_addr(ip_b.bound_sockets()[0]);
+            let (client, server) = tokio::try_join!(
+                async { Ok::<_, anyhow::Error>(ip_a.connect(addr, warm.alpn()).await?) },
+                async {
+                    Ok::<_, anyhow::Error>(ip_b.accept().await.context("direct dial")?.await?)
+                }
+            )?;
+            ensure!(transport::selected(&client) == "direct");
+            a.peers.get_mut(&id).context("sender")?.link = Some(client);
+            previous = Some(server);
+        }
         let request = encode(&[number as u8; 16]);
         if (2..=4).contains(&number) {
             a.network_changed(false, &mut out)?;
@@ -838,13 +857,26 @@ async fn interrupted(network: Network) -> Result<()> {
                 );
             }
         }
+        if number == 8 {
+            ensure!(matches!(
+                out.iter().rev().find(|e| matches!(
+                    e,
+                    Event::Path { .. } | Event::Connecting { .. } | Event::Unavailable { .. }
+                )),
+                Some(Event::Path { kind: "direct", .. })
+            ));
+            phase("test_warm_direct");
+        }
         a.schedule(Some(ea), &mut jobs, &mut out)?;
         ensure!(jobs.len() == 1);
         let mut unanswered = None;
-        if number == 2 || number == 5 {
-            let c = if number == 5 {
+        if matches!(number, 2 | 5 | 8) {
+            let c = if number != 2 {
                 ensure!(a.peers[&id].handover.is_none());
-                previous.take().context("missing warm relay connection")?
+                let c = previous.take().context("missing warm connection")?;
+                let expected = if number == 8 { "direct" } else { "relay" };
+                ensure!(transport::selected(&c) == expected);
+                c
             } else {
                 eb.accept().await.context("first dial")?.await?
             };
@@ -868,11 +900,16 @@ async fn interrupted(network: Network) -> Result<()> {
             )?;
             unanswered = Some((c, send, raw));
             phase("test_reply_withheld");
-            if number == 5 {
+            if number != 2 {
                 use iroh::Watcher;
                 // Both local WebSockets are healthy while the peer has
                 // stopped answering on a previously working connection.
-                ensure!(matches!(a.route_change().await, Event::Connecting { .. }));
+                let change = timeout(Duration::from_secs(4), a.route_change())
+                    .await
+                    .with_context(|| format!("no early route change for push {number}"))?;
+                ensure!(matches!(change, Event::Connecting { scope: s } if s == scope));
+                ensure!(matches!(a.peers[&id].flight, Some(Flight::Push(n)) if n == number));
+                ensure!(!jobs.is_empty());
                 for ep in [ea, eb] {
                     ensure!(
                         ep.home_relay_status()
@@ -889,8 +926,8 @@ async fn interrupted(network: Network) -> Result<()> {
         }
         let c = if number == 1 {
             warm.clone()
-        } else if number == 6 {
-            previous.take().context("missing replacement link")?
+        } else if matches!(number, 6 | 7) {
+            previous.take().context("missing prepared link")?
         } else if let Some((c, _)) = rescued.as_ref() {
             c.clone()
         } else {
@@ -936,6 +973,11 @@ async fn interrupted(network: Network) -> Result<()> {
             anyhow::bail!("missing response");
         };
         let link = link.clone();
+        if number == 7 {
+            ensure!(transport::selected(&link) == "direct");
+        } else if number == 8 {
+            ensure!(transport::selected(&link) == "relay");
+        }
         let late = if number == 6 {
             // The Push reply is already queued. Let a signed Saved
             // receipt for the same original reach the owner first.
@@ -991,10 +1033,11 @@ async fn interrupted(network: Network) -> Result<()> {
         );
         drop(stalled);
         drop(unanswered);
-        if number == 4 || number == 5 {
+        if matches!(number, 4 | 5 | 7) {
             previous = Some(c);
         }
     }
+    tokio::join!(ip_a.close(), ip_b.close());
     for ep in [ea, eb] {
         ensure!(ep.metrics().socket.holepunch_attempts.get() == 0);
     }
@@ -1003,7 +1046,7 @@ async fn interrupted(network: Network) -> Result<()> {
             .iter()
             .filter(|e| matches!(e, Event::Incoming { .. }))
             .count()
-            == 6
+            == LAST as usize
     );
     ensure!(jobs.is_empty());
     a.shutdown(None, false).await?;
@@ -1018,7 +1061,7 @@ async fn interrupted(network: Network) -> Result<()> {
             .context("missing contact on reopen")?;
         let owner = peer.open(&node.database, &node.signer)?;
         ensure!(owner.debt()? == 0);
-        for n in 1..=6u64 {
+        for n in 1..=LAST {
             let row = owner.row(mine, n)?.0;
             ensure!(row.request == [n as u8; 16] && row.text == format!("test-{n}"));
         }
