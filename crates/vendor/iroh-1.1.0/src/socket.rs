@@ -334,6 +334,8 @@ impl ShutdownState {
 /// possible.
 #[derive(Debug)]
 pub(crate) struct Socket {
+    #[cfg(not(wasm_browser))]
+    pub(crate) ephemeral_v4: Option<transports::ip::renewal::Binding>,
     /// Read-only view of the per-remote `RemoteStateActor` inboxes.
     ///
     /// Lets callers send to an existing `RemoteStateActor` without going through
@@ -988,6 +990,8 @@ impl EndpointInner {
         let home_relay_watch = transports.home_relay_watch();
 
         let sock = Arc::new(Socket {
+            #[cfg(not(wasm_browser))]
+            ephemeral_v4: transports.ephemeral_v4(),
             remote_actors: remote_map.senders(),
             shutdown: shutdown_state,
             ipv6_reported,
@@ -1037,6 +1041,8 @@ impl EndpointInner {
             .map_err(|err| e!(BindError::CreateNetmonMonitor, anyerr!(err)))?;
 
         #[cfg(not(wasm_browser))]
+        let recover_ipv4 = net_report_config.recover_ipv4;
+        #[cfg(not(wasm_browser))]
         let net_report_config = {
             // Set a `QuicConfig` for address discovery (QAD), but only if we have IP transports.
             //
@@ -1067,6 +1073,17 @@ impl EndpointInner {
             metrics.net_report.clone(),
         );
 
+        #[cfg(not(wasm_browser))]
+        let net_reporter = {
+            let mut client = net_reporter;
+            if recover_ipv4 && let Some(binding) = sock.ephemeral_v4.clone() {
+                client.renewal = Some(transports::ip::renewal::Renewal {
+                    binding,
+                    gate: remote_map.ip_gate(),
+                });
+            }
+            client
+        };
         let (direct_addr_done_tx, direct_addr_done_rx) = mpsc::channel(8);
         let direct_addr_update_state = DirectAddrUpdateState::new(
             sock.clone(),
@@ -1660,6 +1677,10 @@ impl Actor {
     /// This is triggered when the netmon actor detects a change in the local network
     /// interfaces, assigned IP addresses and routes.
     fn handle_network_change(&mut self, is_major: bool) {
+        #[cfg(not(wasm_browser))]
+        if let Some(binding) = &self.sock.ephemeral_v4 {
+            binding.invalidate(is_major);
+        }
         debug!(is_major, "link change detected");
 
         if is_major {

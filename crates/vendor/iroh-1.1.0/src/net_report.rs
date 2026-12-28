@@ -86,6 +86,9 @@ enum QadProbeError {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NetReportConfig {
+    /// Attempt one fresh ephemeral IPv4 port after losing a known QAD observation.
+    /// For endpoints without port mapping. Off by default.
+    pub recover_ipv4: bool,
     /// Run HTTPS latency probes against relay servers.
     ///
     /// HTTPS latency probes perform an empty HTTPS GET request to each configured
@@ -115,6 +118,7 @@ impl NetReportConfig {
     pub fn minimal() -> Self {
         Self {
             https_probes: false,
+            recover_ipv4: false,
             captive_portal_check: false,
         }
     }
@@ -124,6 +128,7 @@ impl Default for NetReportConfig {
     fn default() -> Self {
         Self {
             https_probes: true,
+            recover_ipv4: false,
             captive_portal_check: true,
         }
     }
@@ -135,6 +140,8 @@ const ENOUGH_ENDPOINTS: usize = 3;
 /// Client to run net_reports.
 #[derive(Debug)]
 pub(crate) struct Client {
+    #[cfg(not(wasm_browser))]
+    pub(crate) renewal: Option<crate::socket::transports::ip::renewal::Renewal>,
     #[cfg(not(wasm_browser))]
     socket_state: SocketState,
     metrics: Arc<Metrics>,
@@ -278,6 +285,8 @@ impl Client {
 
         Client {
             #[cfg(not(wasm_browser))]
+            renewal: None,
+            #[cfg(not(wasm_browser))]
             socket_state,
             metrics,
             reports: Reports::default(),
@@ -319,6 +328,8 @@ impl Client {
             do_full = true;
         }
         let prior_v4 = self.reports.last.as_ref().and_then(|r| r.global_v4);
+        #[cfg(not(wasm_browser))]
+        let epoch = self.renewal.as_ref().map(|r| r.binding.epoch());
         if do_full {
             self.reports.last = None; // causes ProbePlan::new below to do a full (initial) plan
             self.reports.next_full = false;
@@ -366,6 +377,19 @@ impl Client {
         #[cfg(not(wasm_browser))]
         for r in reports {
             report.update(&r);
+        }
+
+        #[cfg(not(wasm_browser))]
+        if !is_major
+            && if_state.have_v4
+            && prior_v4.is_some()
+            && report.global_v4.is_none()
+            && self.qad_conns.v4.is_none()
+            && !shutdown_token.is_cancelled()
+            && let Some(epoch) = epoch
+            && let Some(r) = self.refresh_v4(epoch, shutdown_token.child_token()).await
+        {
+            report.update(&ProbeReport::QadIpv4(r));
         }
 
         if self.have_enough_reports(&if_state, do_full, num_relays, &report) {
@@ -456,6 +480,53 @@ impl Client {
         );
 
         report
+    }
+
+    #[cfg(not(wasm_browser))]
+    async fn refresh_v4(
+        &mut self,
+        epoch: u64,
+        shutdown: CancellationToken,
+    ) -> Option<QadProbeReport> {
+        let client = self.socket_state.quic_client.as_ref()?;
+        let Some(trial) = self.renewal.as_ref()?.begin(epoch) else {
+            self.metrics.qad4_refresh_skipped.inc();
+            return None;
+        };
+        self.metrics.qad4_refresh_started.inc();
+        let mut probes = JoinSet::new();
+        for relay in self.relay_map.relays::<Vec<_>>().into_iter().take(4) {
+            self.metrics.qad4_refresh_probes.inc();
+            probes.spawn(run_probe_v4(
+                relay,
+                client.clone(),
+                self.socket_state.dns_resolver.clone(),
+                shutdown.child_token(),
+                self.metrics.clone(),
+                Some(trial.0.clone()),
+            ));
+        }
+        let found = async {
+            while let Some(joined) = probes.join_next().await {
+                if let Ok(Ok((report, conn))) = joined
+                    && report.addr.is_ipv4()
+                    && conn.conn.close_reason().is_none()
+                {
+                    return Some((report, conn));
+                }
+            }
+            None
+        };
+        let (report, conn) = shutdown
+            .run_until_cancelled(time::timeout(PROBES_TIMEOUT, found))
+            .await?
+            .ok()??;
+        if shutdown.is_cancelled() || !trial.promote() {
+            return None;
+        }
+        self.metrics.qad4_refresh_ok.inc();
+        self.qad_conns.v4 = Some((report.relay.clone(), conn));
+        Some(report)
     }
 
     #[cfg(not(wasm_browser))]
@@ -566,7 +637,14 @@ impl Client {
                         .child_token()
                         .run_until_cancelled_owned(time::timeout(
                             PROBES_TIMEOUT,
-                            run_probe_v4(relay, quic_client, dns_resolver, inner_token, metrics),
+                            run_probe_v4(
+                                relay,
+                                quic_client,
+                                dns_resolver,
+                                inner_token,
+                                metrics,
+                                None,
+                            ),
                         ))
                         .instrument(info_span!("QADv4", %relay_url)),
                 );
@@ -887,12 +965,19 @@ async fn run_probe_v4(
     dns_resolver: DnsResolver,
     shutdown_token: CancellationToken,
     metrics: Arc<Metrics>,
+    trial: Option<crate::socket::transports::ip::renewal::Route>,
 ) -> n0_error::Result<(QadProbeReport, QadConn), QadProbeError> {
     use noq_proto::PathId;
 
     let relay_addr = reportgen::get_relay_addr_ipv4(&dns_resolver, &relay)
         .await
         .map_err(|source| e!(QadProbeError::GetRelayAddr { source }))?;
+
+    if let Some(route) = trial
+        && !route.register(relay_addr.into())
+    {
+        return Err(e!(QadProbeError::ReceiverDropped));
+    }
 
     trace!(?relay_addr, "resolved relay server address");
     let host = relay

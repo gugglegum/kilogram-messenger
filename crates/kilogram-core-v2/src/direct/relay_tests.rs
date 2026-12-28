@@ -3,11 +3,90 @@ use super::*;
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use tokio::time::timeout;
 
-// Keep the real Iroh timer out of Fast and Full. This checks the transition
-// between reports with one retained server, not just initial discovery.
+#[test]
+#[ignore = "integration"]
+fn direct_known_ip_skips_rounds() -> Result<()> {
+    const TEST: &[u8] = b"kilogram/test/known-ip";
+    async fn local(seed: u8) -> Result<Endpoint> {
+        Ok(transport::with_renewal(transport::builder(
+            iroh::SecretKey::from_bytes(&[seed; 32]),
+            TEST,
+        ))
+        .clear_relay_transports()
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+        .bind()
+        .await?)
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let a = local(101).await?;
+            let b = local(102).await?;
+            let addr = b.bound_sockets()[0];
+            ensure!(addr.ip().is_loopback());
+            let target = iroh::EndpointAddr::from_parts(b.id(), [iroh::TransportAddr::Ip(addr)]);
+            let result = timeout(Duration::from_secs(5), async {
+                let client = async {
+                    let c = a.connect(target, TEST).await?;
+                    let (mut tx, mut rx) = c.open_bi().await?;
+                    tx.write_all(b"a").await?;
+                    tx.finish()?;
+                    ensure!(rx.read_to_end(1).await? == b"b");
+                    Ok::<_, anyhow::Error>(c)
+                };
+                let server = async {
+                    let c = b.accept().await.context("no connection")?.await?;
+                    ensure!(c.remote_id() == a.id() && c.alpn() == TEST);
+                    let (mut tx, mut rx) = c.accept_bi().await?;
+                    ensure!(rx.read_to_end(1).await? == b"a");
+                    tx.write_all(b"b").await?;
+                    tx.finish()?;
+                    Ok::<_, anyhow::Error>(c)
+                };
+                let (c, s) = tokio::try_join!(client, server)?;
+                for (ep, conn) in [(&a, c), (&b, s)] {
+                    let m = &ep.metrics().socket;
+                    ensure!(transport::selected(&conn) == "direct" && m.paths_direct.get() > 0);
+                    ensure!(
+                        m.paths_relay.get() == 0
+                            && m.holepunch_attempts.get() == 0
+                            && m.holepunch_direct_skip.get() > 0
+                    );
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            tokio::join!(a.close(), b.close());
+            result?
+        })
+}
+
+// Real report timers belong in Scale, never on a per-edit run.
 #[test]
 #[ignore = "scale"]
 fn direct_qad_reuses_live_observation() -> Result<()> {
+    local_qad(false)
+}
+
+#[test]
+#[ignore = "scale"]
+fn direct_qad_moves_only_after_fresh_observation() -> Result<()> {
+    local_qad(true)
+}
+
+async fn relay_sample(a: &Connection, b: &Connection, value: u8) -> Result<()> {
+    ensure!(transport::selected(a) == "relay" && transport::selected(b) == "relay");
+    let mut tx = a.open_uni().await?;
+    tx.write_all(&[value]).await?;
+    tx.finish()?;
+    let mut rx = b.accept_uni().await?;
+    ensure!(rx.read_to_end(1).await? == [value]);
+    Ok(())
+}
+
+fn local_qad(lose_first_port: bool) -> Result<()> {
     use iroh_relay::{RelayQuicConfig, server::QuicConfig, tls::CaTlsConfig};
     use rustls::pki_types::PrivatePkcs8KeyDer;
     tokio::runtime::Builder::new_current_thread()
@@ -33,45 +112,133 @@ fn direct_qad_reuses_live_observation() -> Result<()> {
             let udp = server.quic_addr().context("missing QAD listener")?;
             let tcp = server.http_addr().context("missing relay")?;
             ensure!(udp.ip() == ip && tcp.ip() == ip);
+
+            let front = tokio::net::UdpSocket::bind((ip, 0)).await?;
+            let observed = front.local_addr()?;
+            let target = if lose_first_port { observed } else { udp };
             let relay = iroh::RelayConfig::new(
                 format!("http://{tcp}/").parse()?,
-                Some(RelayQuicConfig::new(udp.port())),
+                Some(RelayQuicConfig::new(target.port())),
             );
-            let ep = transport::builder(iroh::SecretKey::from_bytes(&[91; 32]), b"qad-local-test")
-                .clear_ip_transports()
-                .bind_addr((ip, 0))?
-                .relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::from_iter([relay])))
-                .ca_tls_config(CaTlsConfig::custom_roots(roots))
-                .bind()
-                .await?;
-            let result = timeout(Duration::from_secs(40), async {
-                use iroh::Watcher;
-                let mut reports = ep.net_report();
-                let mut first = None;
-                loop {
-                    if let Some(report) = reports.get() {
-                        let addr = report.global_v4.context("missing QAD mapping")?;
-                        ensure!(
-                            addr.ip() == &ip
-                                && ep.bound_sockets().contains(&std::net::SocketAddr::V4(addr))
-                        );
-                        let m = &ep.metrics().net_report;
-                        ensure!(
-                            m.qad4_empty.get() == 0
-                                && m.qad4_started.get() == 1
-                                && m.qad4_ok.get() == 1
-                        );
-                        if let Some(previous) = first {
-                            ensure!(previous == addr && m.qad4_reused.get() >= 1);
-                            return Ok::<_, anyhow::Error>(());
+            let mode = iroh::RelayMode::Custom(iroh::RelayMap::from_iter([relay]));
+            let peer = if lose_first_port {
+                Some(
+                    transport::builder(iroh::SecretKey::from_bytes(&[92; 32]), b"qad-local-test")
+                        .clear_ip_transports()
+                        .relay_mode(mode.clone())
+                        .bind()
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let ep = transport::with_renewal(transport::builder(
+                iroh::SecretKey::from_bytes(&[91; 32]),
+                b"qad-local-test",
+            ))
+            .clear_ip_transports()
+            .bind_addr((ip, 0))?
+            .relay_mode(mode)
+            .ca_tls_config(CaTlsConfig::custom_roots(roots))
+            .bind()
+            .await?;
+            let original = ep.bound_sockets()[0];
+            ensure!(original.ip() == ip);
+            let result = timeout(
+                Duration::from_secs(if lose_first_port { 90 } else { 40 }),
+                async {
+                    use iroh::Watcher;
+                    let mut reports = ep.net_report();
+                    let mut first = None;
+                    let mut client = original;
+                    let mut dropped = false;
+                    let mut pair = None;
+                    let mut buf = vec![0; 65536];
+                    loop {
+                        if let Some(report) = reports.get() {
+                            let addr = std::net::SocketAddr::V4(
+                                report.global_v4.context("missing QAD mapping")?,
+                            );
+                            let m = &ep.metrics().net_report;
+                            ensure!(m.qad4_empty.get() == 0 && m.qad4_ok.get() == 1);
+                            if !lose_first_port {
+                                ensure!(addr == original && m.qad4_started.get() == 1);
+                                if first.is_some() {
+                                    ensure!(m.qad4_reused.get() >= 1);
+                                    return Ok::<_, anyhow::Error>(());
+                                }
+                            } else {
+                                ensure!(addr == observed);
+                                if first.is_none() {
+                                    let peer = peer.as_ref().context("missing relay peer")?;
+                                    tokio::join!(ep.online(), peer.online());
+                                    let target = iroh::EndpointAddr::from_parts(
+                                        peer.id(),
+                                        [iroh::TransportAddr::Relay(
+                                            format!("http://{tcp}/").parse()?,
+                                        )],
+                                    );
+                                    let (a, b) = tokio::join!(
+                                        ep.connect(target, b"qad-local-test"),
+                                        async {
+                                            Ok::<_, anyhow::Error>(
+                                                peer.accept()
+                                                    .await
+                                                    .context("no relay peer")?
+                                                    .await?,
+                                            )
+                                        }
+                                    );
+                                    let (a, b) = (a?, b?);
+                                    ensure!(a.remote_id() == peer.id() && b.remote_id() == ep.id());
+                                    relay_sample(&a, &b, 1).await?;
+                                    pair = Some((a, b));
+                                }
+                                if m.qad4_refresh_ok.get() > 0 {
+                                    ensure!(first == Some(addr) && dropped && client != original);
+                                    ensure!(
+                                        ep.bound_sockets() == [client]
+                                            && m.qad4_refresh_started.get() == 1
+                                            && m.qad4_refresh_probes.get() == 1
+                                            && m.qad4_timeout.get() > 0
+                                    );
+                                    ensure!(m.qad4_lost.get() == 0 && m.qad4_refresh_ok.get() == 1);
+                                    // No dial or accept after the socket swap. Reverse direction
+                                    // on the same connection proves that its state survived.
+                                    let (a, b) = pair.as_ref().context("missing original pair")?;
+                                    relay_sample(b, a, 2).await?;
+                                    return Ok(());
+                                }
+                                ensure!(ep.bound_sockets() == [original]);
+                            }
+                            first = Some(addr);
                         }
-                        first = Some(addr);
+                        // One loopback mapping in front of a real QUIC server. After
+                        // discovery, silently drop the original client's datagrams.
+                        tokio::select! {
+                            r=reports.updated()=>{r?;}
+                            r=front.recv_from(&mut buf), if lose_first_port=>{
+                                let(n,src)=r?;
+                                ensure!(src.ip()==ip);
+                                if src==udp {
+                                    front.send_to(&buf[..n],client).await?;
+                                }else if first.is_some() && src==original {
+                                    dropped=true;
+                                }else{
+                                    ensure!(src==client || (first.is_some() && client==original));
+                                    client=src;
+                                    front.send_to(&buf[..n],udp).await?;
+                                }
+                            }
+                        }
                     }
-                    reports.updated().await?;
-                }
-            })
+                },
+            )
             .await;
             ep.close().await;
+            if let Some(peer) = peer {
+                peer.close().await;
+            }
             server.shutdown().await?;
             result?
         })

@@ -67,6 +67,8 @@ pub struct Metrics {
     /// This can be incremented multiple times for a single connection. Note that only the
     /// client-side of a connection will increment this counter.
     pub holepunch_attempts: Counter,
+    /// Avoided round triggers or cancelled timers after selecting a working IP path.
+    pub holepunch_direct_skip: Counter,
     /// Triggers skipped because no IP candidates were available locally.
     pub holepunch_no_local: Counter,
     /// Errors reading remote candidates.

@@ -6,6 +6,14 @@ use serde::{Deserialize, Serialize};
 #[metrics(name = "net_report")]
 #[non_exhaustive]
 pub struct Metrics {
+    /// Lost IPv4, attempted one speculative binding.
+    pub qad4_refresh_started: Counter,
+    /// Dedicated IPv4 probe tasks on speculative sockets.
+    pub qad4_refresh_probes: Counter,
+    /// Speculative binding replaced the active socket after verified QAD.
+    pub qad4_refresh_ok: Counter,
+    /// Kept an existing path, stale report or already attempted on this link.
+    pub qad4_refresh_skipped: Counter,
     /// Number of reports executed by net_report, including full reports.
     pub reports: Counter,
     /// Number of full reports executed by net_report

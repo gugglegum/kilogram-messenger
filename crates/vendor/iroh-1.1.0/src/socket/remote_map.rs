@@ -68,6 +68,10 @@ pub(crate) struct RemoteMap {
     tasks: Tasks,
 }
 
+// Each connection holds a reference while ANY direct path is open, including backups.
+// Acquiring one and promoting a trial UDP socket are mutually exclusive.
+pub(crate) type IpGate = Arc<std::sync::Mutex<Arc<()>>>;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MappedAddrs {
     /// The mapping between [`EndpointId`]s and [`EndpointIdMappedAddr`]s.
@@ -126,6 +130,7 @@ pub(super) fn to_transport_addr(
 /// When this is dropped, this will abort all tasks.
 #[derive(Debug)]
 struct Tasks {
+    ip_gate: IpGate,
     //
     // State required for spawning new actors.
     //
@@ -152,6 +157,10 @@ struct Tasks {
 }
 
 impl RemoteMap {
+    #[cfg(not(wasm_browser))]
+    pub(super) fn ip_gate(&self) -> IpGate {
+        self.tasks.ip_gate.clone()
+    }
     /// Creates a new [`RemoteMap`].
     pub(super) fn new(
         metrics: Arc<SocketMetrics>,
@@ -165,6 +174,7 @@ impl RemoteMap {
             mapped_addrs: Default::default(),
             senders: Default::default(),
             tasks: Tasks {
+                ip_gate: Default::default(),
                 metrics,
                 local_direct_addrs,
                 address_lookup,
@@ -333,6 +343,7 @@ impl Tasks {
             mapped_addrs.relay_addrs.clone(),
             mapped_addrs.custom_addrs.clone(),
             self.metrics.clone(),
+            self.ip_gate.clone(),
             self.address_lookup.clone(),
             self.path_selector.clone(),
         )

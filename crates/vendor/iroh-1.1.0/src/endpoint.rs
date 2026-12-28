@@ -1437,6 +1437,17 @@ impl Endpoint {
         self.inner.net_report()
     }
 
+    /// Issue one IPv4 STUN Binding request on the current ephemeral socket for diagnostics.
+    /// Never inserts untrusted responses into the endpoint address set.
+    #[cfg(all(feature = "unstable-net-report", not(wasm_browser)))]
+    pub async fn diagnostic_stun(
+        &self,
+        server: std::net::SocketAddrV4,
+        nonce: [u8; 12],
+    ) -> Option<Vec<u8>> {
+        self.inner.ephemeral_v4.as_ref()?.stun(server, nonce).await
+    }
+
     /// Returns the local socket addresses on which the underlying sockets are bound.
     ///
     /// The [`Endpoint`] always binds on an IPv4 address and also tries to bind on an IPv6

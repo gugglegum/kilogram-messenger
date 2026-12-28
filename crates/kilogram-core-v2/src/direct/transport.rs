@@ -70,6 +70,12 @@ pub(super) fn builder(key: iroh::SecretKey, alpn: &[u8]) -> iroh::endpoint::Buil
         .alpns(vec![alpn.to_vec()])
 }
 
+pub(super) fn with_renewal(builder: iroh::endpoint::Builder) -> iroh::endpoint::Builder {
+    let mut report = iroh::endpoint::NetReportConfig::default();
+    report.recover_ipv4 = true;
+    builder.net_report_config(report)
+}
+
 pub(super) fn via_relays(id: iroh::EndpointId, network: Network) -> EndpointAddr {
     let relays = network.relay_mode().relay_map().urls::<Vec<_>>();
     EndpointAddr::from_parts(id, relays.into_iter().map(iroh::TransportAddr::Relay))
@@ -89,7 +95,10 @@ pub(super) async fn bind(
         } else {
             builder
         };
-        let ep = builder.relay_mode(network.relay_mode()).bind().await?;
+        let ep = with_renewal(builder)
+            .relay_mode(network.relay_mode())
+            .bind()
+            .await?;
         return Ok((ep, 1));
     }
     let ip = network.local_ip();

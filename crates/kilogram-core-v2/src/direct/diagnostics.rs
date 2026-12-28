@@ -126,6 +126,8 @@ fn discovery(ep: &Endpoint) -> serde_json::Value {
         "other4":m.qad4_other.get(), "reuse6":m.qad6_reused.get(),"idle4":m.qad4_idle.get(),
         "closed_ping":m.qad4_closed_ping.get(),"closed_tx":m.qad4_closed_tx.get(),"closed_rx":m.qad4_closed_rx.get(),
         "found":m.qad4_found.get(),"lost":m.qad4_lost.get(),
+        "trials":m.qad4_refresh_started.get(),"promoted":m.qad4_refresh_ok.get(),"guard":m.qad4_refresh_skipped.get(),
+        "trial_probes":m.qad4_refresh_probes.get(),
         "ip_change":m.qad4_ip_changes.get(),"port_change":m.qad4_port_changes.get()
     })
 }
@@ -139,14 +141,20 @@ fn isolated<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
 }
 
 /// Observe normal discovery on one socket without peer traffic or a profile.
-pub fn qad_check(compare: bool) -> Result<()> {
+pub fn qad_check(compare: bool, refresh: bool) -> Result<()> {
     let (start, local, first) = isolated(async {
-        let ep = transport::builder(secret()?, CHECK)
+        let builder = transport::builder(secret()?, CHECK);
+        let builder = if refresh {
+            transport::with_renewal(builder)
+        } else {
+            builder
+        };
+        let ep = builder
             .relay_mode(Network::internet().relay_mode())
             .bind()
             .await?;
         let start = Instant::now();
-        let result = observe(&ep, start, compare).await;
+        let result = observe(&ep, start, compare, refresh).await;
         let local = ep.bound_sockets().into_iter().find(|a| a.is_ipv4());
         ep.close().await;
         Ok((start, local, result?))
@@ -162,6 +170,7 @@ async fn observe(
     ep: &Endpoint,
     start: Instant,
     compare: bool,
+    refresh: bool,
 ) -> Result<Option<std::net::SocketAddrV4>> {
     let mut report = ep.net_report();
     let mut first = report.get().and_then(|r| r.global_v4);
@@ -174,7 +183,11 @@ async fn observe(
     };
     tokio::pin!(comparison);
     let mut done = false;
-    let deadline = tokio::time::sleep(Duration::from_secs(92));
+    let deadline = tokio::time::sleep(Duration::from_secs(if refresh { 125 } else { 92 }));
+    let local = || ep.bound_sockets().into_iter().find(|a| a.is_ipv4());
+    let original = local();
+    let mut previous = None;
+    let mut checked = None;
     tokio::pin!(deadline);
     snapshot(ep, "qad", start, None, "start")?;
     loop {
@@ -188,6 +201,32 @@ async fn observe(
             first = report.get().and_then(|r| r.global_v4);
         }
         snapshot(ep, "qad", start, None, event)?;
+        let current = report.get().and_then(|r| r.global_v4);
+        let statistics = &ep.metrics().net_report;
+        let state = (statistics.qad4_refresh_ok.get(), statistics.qad4_lost.get());
+        if refresh && event == "report" && state != (0, 0) && checked != Some(state) {
+            checked = Some(state);
+            stun::live(
+                ep,
+                start,
+                current.or(previous).or(first),
+                current.is_some(),
+                original != local(),
+            )
+            .await?;
+        }
+        previous = current.or(previous);
+    }
+    if refresh && checked.is_none() {
+        let current = report.get().and_then(|r| r.global_v4);
+        stun::live(
+            ep,
+            start,
+            current.or(first),
+            current.is_some(),
+            original != local(),
+        )
+        .await?;
     }
     snapshot(ep, "qad", start, None, "end")?;
     ensure!(done, "diagnostic comparison incomplete");
@@ -277,6 +316,7 @@ fn snapshot(
         "ips6":addresses.ip_addrs().filter(|a| a.is_ipv6()).count(),
         "hp":m.holepunch_attempts.get(),"direct":m.paths_direct.get(),
         "punch":{"started":m.holepunch_started.get(),"targets":m.holepunch_targets.get(),
+            "direct_skip":m.holepunch_direct_skip.get(),
             "no_local":m.holepunch_no_local.get(),"lookup_error":m.holepunch_lookup_error.get(),
             "no_addresses":m.holepunch_no_addresses.get(),"multipath":m.holepunch_multipath.get(),
             "refused":m.holepunch_refused.get(),
@@ -411,7 +451,7 @@ async fn listen(
     let builder = transport::builder(key, CHECK);
     let ep = match &forced {
         Some(mode) => builder.clear_ip_transports().relay_mode(mode.clone()),
-        None => builder.relay_mode(Network::internet().relay_mode()),
+        None => transport::with_renewal(builder).relay_mode(Network::internet().relay_mode()),
     }
     .bind()
     .await?;
@@ -521,7 +561,10 @@ async fn check(
         )
     } else {
         let net = Network::internet();
-        let ep = builder.relay_mode(net.relay_mode()).bind().await?;
+        let ep = transport::with_renewal(builder)
+            .relay_mode(net.relay_mode())
+            .bind()
+            .await?;
         (ep, transport::via_relays(other, net))
     };
     let start = Instant::now();
@@ -566,6 +609,8 @@ async fn measure(
     snapshot(ep, stage, start, Some(&c), "connected")?;
     let delays: &[u64] = match stage {
         "home" if forced => &[0, 3, 12, 30, 50],
+        // Optional laboratory run past both QAD expiry and the upgrade interval.
+        "home" if std::env::var("KILOGRAM_LINK_HOLD").as_deref() == Ok("1") => &[0, 6, 16, 38, 68],
         "mobile" => &[0, 3, 12, 30, 50],
         "home" | "back" => &[0, 2, 6],
         _ => &[0],

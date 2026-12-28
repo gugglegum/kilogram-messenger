@@ -16,10 +16,13 @@ use tracing::{debug, info, trace};
 use super::{RecvInfo, Transmit};
 use crate::metrics::{EndpointMetrics, SocketMetrics};
 
+pub(crate) mod renewal;
+use renewal::Binding;
+
 #[derive(Debug)]
 pub(crate) struct IpTransport {
     config: Config,
-    socket: Arc<UdpSocket>,
+    pub(super) socket: Binding,
     local_addr: Watchable<SocketAddr>,
     metrics: Arc<SocketMetrics>,
 }
@@ -182,7 +185,7 @@ impl IpTransport {
 
         Ok(Self {
             config,
-            socket: Arc::new(socket),
+            socket: Binding::new(socket, local_addr.clone()),
             local_addr,
             metrics,
         })
@@ -202,7 +205,7 @@ impl IpTransport {
             recv_infos.len(),
             "non matching bufs & recv_infos"
         );
-        match self.socket.poll_recv_noq(cx, bufs, metas) {
+        match self.socket.recv(cx, bufs, metas) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(n)) => {
                 for i in 0..n {
@@ -235,15 +238,15 @@ impl IpTransport {
     }
 
     pub(super) fn max_transmit_segments(&self) -> NonZeroUsize {
-        self.socket.max_gso_segments()
+        self.socket.primary().max_gso_segments()
     }
 
     pub(super) fn max_receive_segments(&self) -> NonZeroUsize {
-        self.socket.gro_segments()
+        self.socket.primary().gro_segments()
     }
 
     pub(super) fn may_fragment(&self) -> bool {
-        self.socket.may_fragment()
+        self.socket.primary().may_fragment()
     }
 
     pub(crate) fn bind_addr(&self) -> SocketAddr {
@@ -258,10 +261,10 @@ impl IpTransport {
     }
 
     pub(super) fn create_sender(&self) -> IpSender {
-        let sender = self.socket.clone().create_sender();
         IpSender {
             config: self.config,
-            sender,
+            socket: self.socket.clone(),
+            pending: None,
             metrics: self.metrics.clone(),
         }
     }
@@ -269,15 +272,16 @@ impl IpTransport {
 
 #[derive(Debug)]
 pub(super) struct IpNetworkChangeSender {
-    socket: Arc<UdpSocket>,
+    socket: Binding,
     local_addr: Watchable<SocketAddr>,
 }
 
 impl IpNetworkChangeSender {
     pub(super) fn rebind(&self) -> io::Result<()> {
         let old_addr = self.local_addr.get();
-        self.socket.rebind()?;
-        let addr = self.socket.local_addr()?;
+        let socket = self.socket.primary();
+        socket.rebind()?;
+        let addr = socket.local_addr()?;
         self.local_addr.set(addr).ok();
         trace!("rebound from {} to {}", old_addr, addr);
 
@@ -293,8 +297,8 @@ impl IpNetworkChangeSender {
 #[pin_project]
 pub(super) struct IpSender {
     config: Config,
-    #[pin]
-    sender: UdpSender,
+    socket: Binding,
+    pending: Option<(Arc<UdpSocket>, UdpSender)>,
     metrics: Arc<SocketMetrics>,
 }
 
@@ -325,9 +329,17 @@ impl IpSender {
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
         let total_bytes = transmit.contents.len() as u64;
-        let res = Pin::new(&mut self.sender).poll_send(
+        let destination = Self::canonical_addr(dst);
+        let socket = self.socket.sender(destination);
+        let mut sender = self
+            .pending
+            .take()
+            .filter(|(old, _)| Arc::ptr_eq(old, &socket))
+            .map(|(_, sender)| sender)
+            .unwrap_or_else(|| socket.clone().create_sender());
+        let res = Pin::new(&mut sender).poll_send(
             &noq_udp::Transmit {
-                destination: Self::canonical_addr(dst),
+                destination,
                 ecn: transmit.ecn,
                 contents: transmit.contents,
                 segment_size: transmit.segment_size,
@@ -349,7 +361,10 @@ impl IpSender {
                 Poll::Ready(Ok(res))
             }
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                self.pending = Some((socket, sender));
+                Poll::Pending
+            }
         }
     }
 }

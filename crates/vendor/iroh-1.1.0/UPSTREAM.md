@@ -21,6 +21,16 @@ are unnecessary for the library build.
   the existing reset on a full report and never reuse a closed session.
   `src/net_report/metrics.rs` counts probe stages, reuse, loss and changes
   without recording addresses.
+* The Kilogram Internet transport explicitly enables `recover_ipv4` with
+  port mapping disabled. After losing a previously observed IPv4 and
+  exhausting normal discovery, allow one trial per major network epoch.
+  `src/socket/transports/ip/renewal.rs` demultiplexes only registered QAD
+  destinations to the temporary socket, keeping the NOQ endpoint, ordinary
+  peer traffic and relay sessions intact. Commit only after fresh QAD,
+  without a network change or an open IP path on any peer. The default,
+  fixed ports, custom transports and multiple IPv4 bindings do not opt in.
+  `src/endpoint.rs` exposes a bounded STUN comparison only with
+  `unstable-net-report`. Its results never update peer candidates.
 * `src/socket/metrics.rs` and the remote actor count NOQ traversal
   requests, accepted rounds and refusal reasons. QUIC frame counters in
   the diagnostic tool come from NOQ itself.
@@ -29,6 +39,10 @@ are unnecessary for the library build.
   updates for all connections. A fresh QUIC handshake can try known
   relays when the old selection was a relay. Keep a working relay selected
   on a new connection if another connection's preferred relay is absent.
+  Coalesce the initial empty candidate list for up to 600 ms. Stop
+  scheduling traversal once every live connection has the selected IP
+  path. Re-arm on its loss or a major network change. NOQ still finishes
+  probes already in flight and can validate other paths independently.
 * `src/socket/transports/relay/actor.rs` uses recent relay failures and
   measured delay to choose a fallback within the configured map. On
   sustained sends without a response it can advance a normal ping.
@@ -46,5 +60,6 @@ Run the Direct tests through `scripts/test-core-v2.ps1`, especially
 `direct_stalled_greeting_reply_and_dial` and
 `direct_relay_home_loss_redials_other_server`. Run the separate
 `-Mode Scale -Direct -Case direct_qad_reuses_live_observation` check with
-its isolated QUIC server, then check relay-only
+its isolated QUIC server and `direct_qad_moves_only_after_fresh_observation`
+with loss of all packets from the old source port, then check relay-only
 and IP-enabled connections on two devices. Keep the executable path stable.

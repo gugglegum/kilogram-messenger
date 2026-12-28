@@ -50,8 +50,9 @@ mod remote_info;
 /// attempted more frequently than at this interval.
 const HOLEPUNCH_ATTEMPTS_INTERVAL: Duration = Duration::from_secs(5);
 
-/// The latency at or under which we don't try to upgrade to a better path.
-const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
+/// Give the server's first ADD_ADDRESS a chance to arrive. A client
+/// with no remote addresses can still send REACH_OUT after this delay.
+const WAIT_FOR_CANDIDATES: Duration = Duration::from_millis(600);
 
 // TODO: use this
 // /// How long since the last activity we try to keep an established endpoint peering alive.
@@ -59,9 +60,7 @@ const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
 // /// It's also the idle time at which we stop doing QAD queries to keep NAT mappings alive.
 // pub(super) const SESSION_ACTIVE_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// How often we try to upgrade to a better path.
-///
-/// Even if we have some non-relay route that works.
+/// How often to retry while still on a relay.
 const UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The time after which an idle [`RemoteStateActor`] stops.
@@ -113,6 +112,7 @@ struct State {
     //
     /// Metrics.
     metrics: Arc<SocketMetrics>,
+    ip_gate: super::IpGate,
     /// Our local addresses.
     ///
     /// These are our local addresses and any reflexive transport addresses.
@@ -178,6 +178,7 @@ impl RemoteStateActor {
         relay_mapped_addrs: AddrMap<(RelayUrl, EndpointId), RelayMappedAddr>,
         custom_mapped_addrs: AddrMap<CustomAddr, CustomMappedAddr>,
         metrics: Arc<SocketMetrics>,
+        ip_gate: super::IpGate,
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
     ) -> Self {
@@ -186,6 +187,7 @@ impl RemoteStateActor {
             state: State {
                 endpoint_id,
                 metrics: metrics.clone(),
+                ip_gate,
                 local_direct_addrs,
                 relay_mapped_addrs,
                 custom_mapped_addrs,
@@ -249,7 +251,10 @@ impl RemoteStateActor {
         let idle_timeout = time::sleep(ACTOR_MAX_IDLE_TIMEOUT);
         n0_future::pin!(idle_timeout);
 
-        let mut check_connections = time::interval(UPGRADE_INTERVAL);
+        let mut check_connections = tokio::time::interval_at(
+            tokio::time::Instant::now() + UPGRADE_INTERVAL,
+            UPGRADE_INTERVAL,
+        );
         check_connections.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         n0_future::pin!(check_connections);
 
@@ -313,13 +318,13 @@ impl RemoteStateActor {
                 _ = &mut scheduled_hp => {
                     trace!("triggering scheduled holepunching");
                     self.state.scheduled_holepunch = None;
-                    self.trigger_holepunching();
+                    self.request_traversal(false, true);
                 }
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
                     self.state.handle_address_lookup_item(item);
                 }
-                _ = check_connections.tick(), if !self.state.local_direct_addrs.peek().is_empty() => {
-                    self.check_connections();
+                _ = check_connections.tick(), if !self.state.local_direct_addrs.peek().is_empty() && !self.connections.is_empty() && !self.direct_ready() => {
+                    self.trigger_holepunching();
                 }
                 _ = &mut idle_timeout => {
                     if self.is_idle(&inbox) {
@@ -416,6 +421,7 @@ impl RemoteStateActor {
                 path_state: path_state_sender,
                 paths: Default::default(),
                 has_been_direct: false,
+                ip_lease: None,
             })
             .into_mut();
 
@@ -445,8 +451,8 @@ impl RemoteStateActor {
                 }
             }
         }
-        self.trigger_holepunching();
         self.select_path();
+        self.trigger_holepunching();
         tx.send(path_state_receiver).ok();
     }
 
@@ -467,7 +473,8 @@ impl RemoteStateActor {
         }
 
         if is_major {
-            self.trigger_holepunching();
+            self.state.last_holepunch = None;
+            self.request_traversal(true, true);
         }
     }
 
@@ -487,6 +494,8 @@ impl RemoteStateActor {
         if self.connections.is_empty() {
             trace!("last connection closed - clearing selected_path");
             self.state.selected_path = None;
+            self.state.scheduled_holepunch = None;
+            self.state.last_holepunch = None;
         } else if self.state.selected_path.as_ref().is_some_and(|path| {
             path.is_relay()
                 && !self
@@ -522,6 +531,15 @@ impl RemoteStateActor {
     ///   last attempt **and** there was a recent attempt, a trigger_holepunching call
     ///   will be scheduled instead.
     fn trigger_holepunching(&mut self) {
+        self.request_traversal(false, false);
+    }
+
+    fn request_traversal(&mut self, network_changed: bool, allow_empty: bool) {
+        if !network_changed && self.direct_ready() {
+            self.state.metrics.holepunch_direct_skip.inc();
+            self.state.scheduled_holepunch = None;
+            return;
+        }
         // Kilogram: NOQ cannot start a round without local candidates. Do
         // not consume the watch notification here: the update arm above
         // installs new candidates in NOQ before triggering a fresh round.
@@ -555,6 +573,12 @@ impl RemoteStateActor {
                 return;
             }
         };
+        if !allow_empty && remote_candidates.is_empty() && self.state.last_holepunch.is_none() {
+            self.state
+                .scheduled_holepunch
+                .get_or_insert_with(|| Instant::now() + WAIT_FOR_CANDIDATES);
+            return;
+        }
         let local_candidates = self.state.local_candidates();
         let new_candidates = self
             .state
@@ -583,6 +607,7 @@ impl RemoteStateActor {
             }
         }
 
+        self.state.scheduled_holepunch = None;
         self.state.do_holepunching(conn);
     }
 
@@ -643,7 +668,13 @@ impl RemoteStateActor {
                 );
 
                 // If the remote closed our selected path, select a new one.
+                let lost_direct = network_path.is_ip()
+                    && self.state.selected_path.as_ref() == Some(&network_path);
                 self.select_path();
+                if lost_direct && !self.direct_ready() {
+                    self.state.last_holepunch = None;
+                    self.trigger_holepunching();
+                }
             }
             NoqPathEvent::Discarded { id, path_stats, .. } => {
                 trace!(%id, ?path_stats, "path discarded");
@@ -689,6 +720,9 @@ impl RemoteStateActor {
         }
 
         self.apply_selected_path();
+        if self.direct_ready() && self.state.scheduled_holepunch.take().is_some() {
+            self.state.metrics.holepunch_direct_skip.inc();
+        }
     }
 
     /// Propagates a change of [`State::selected_path`] to noq.
@@ -779,41 +813,23 @@ impl RemoteStateActor {
         }
     }
 
-    /// Handles regularly checking if any paths need hole punching currently
-    ///
-    /// Currently we need to have 1 IP path, with a good enough latency.
-    fn check_connections(&mut self) {
-        let mut is_goodenough = true;
-        for conn_state in self.connections.values() {
-            let mut is_conn_goodenough = false;
-            if let Some(conn) = conn_state.handle.upgrade() {
-                let min_ip_rtt = conn_state
+    // Only skip discovery if the selected IP path is actually open on
+    // every live connection. A stale selection or another peer's path
+    // must not suppress a relay-only connection's first traversal.
+    fn direct_ready(&self) -> bool {
+        let Some(selected) = self.state.selected_path.as_ref().filter(|a| a.is_ip()) else {
+            return false;
+        };
+        !self.connections.is_empty()
+            && self.connections.values().all(|state| {
+                let Some(conn) = state.handle.upgrade() else {
+                    return true;
+                };
+                state
                     .paths
                     .iter()
-                    .filter_map(|(path_id, addr)| {
-                        if addr.is_ip() {
-                            conn.path_stats(*path_id).map(|stats| stats.rtt)
-                        } else {
-                            None
-                        }
-                    })
-                    .min();
-
-                if let Some(min_ip_rtt) = min_ip_rtt {
-                    let is_latency_goodenough = min_ip_rtt <= GOOD_ENOUGH_LATENCY;
-                    is_conn_goodenough = is_latency_goodenough;
-                } else {
-                    // No IP transport found
-                    is_conn_goodenough = false;
-                }
-            }
-            is_goodenough &= is_conn_goodenough;
-        }
-
-        if !is_goodenough {
-            debug!("connections are not good enough, triggering holepunching");
-            self.trigger_holepunching();
-        }
+                    .any(|(id, addr)| addr == selected && conn.path(*id).is_some())
+            })
     }
 }
 
@@ -1039,6 +1055,9 @@ impl State {
             path_id=%path.id(),
             %network_path,
         );
+        if network_path.is_ip() && conn_state.ip_lease.is_none() {
+            conn_state.ip_lease = Some(self.ip_gate.lock().expect("ip gate").clone());
+        }
         conn_state.add_open_path(network_path.clone(), path.id(), &self.metrics);
         if network_path.is_relay()
             && let Err(e) = path.set_max_idle_timeout(Some(RELAY_PATH_MAX_IDLE_TIMEOUT))
@@ -1290,6 +1309,7 @@ struct ConnectionState {
     ///
     /// Used for recording metrics.
     has_been_direct: bool,
+    ip_lease: Option<Arc<()>>,
 }
 
 impl ConnectionState {
@@ -1326,6 +1346,9 @@ impl ConnectionState {
         conn: &noq::Connection,
     ) -> Option<transports::FourTuple> {
         let addr = self.paths.remove(path_id)?;
+        if !self.paths.values().any(transports::FourTuple::is_ip) {
+            self.ip_lease = None;
+        }
         self.path_state.record_abandoned(*path_id, conn);
         Some(addr)
     }

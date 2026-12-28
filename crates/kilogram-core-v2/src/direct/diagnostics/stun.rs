@@ -11,6 +11,35 @@ const C: (&str, u16) = ("global.stun.twilio.com", 3478);
 type Addr = SocketAddrV4;
 type Tx = [u8; 12];
 
+pub(super) async fn live(
+    ep: &Endpoint,
+    start: Instant,
+    reference: Option<Addr>,
+    current: bool,
+    rotated: bool,
+) -> Result<()> {
+    let mut results = Vec::new();
+    for (name, server) in [("cloudflare", A), ("twilio", C)] {
+        let mut nonce = [0; 12];
+        getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("random unavailable"))?;
+        let dst = resolve(server).await;
+        let value = if let Some(addr) = dst
+            && let Some(data) = ep.diagnostic_stun(addr, nonce).await
+        {
+            decode(&data, nonce, addr).and_then(|r| r.mapped)
+        } else {
+            None
+        };
+        emit(
+            json!({"event":"live_stun","ms":start.elapsed().as_millis(),"server":name,
+            "resolved":dst.is_some(),"reply":value.is_some(),"rotated":rotated,"current_qad":current,
+            "same_qad":same(reference,value),"same_other":same(results.first().copied().flatten(),value)}),
+        )?;
+        results.push(value);
+    }
+    Ok(())
+}
+
 #[derive(Default, Clone, Copy)]
 struct Reply {
     mapped: Option<Addr>,

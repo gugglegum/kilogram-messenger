@@ -29,7 +29,7 @@ use crate::{
 
 pub(crate) mod custom;
 #[cfg(not(wasm_browser))]
-mod ip;
+pub(crate) mod ip;
 mod relay;
 
 use custom::{CustomEndpoint, CustomSender, CustomTransport};
@@ -413,6 +413,18 @@ impl Transports {
                 .map(|(relay_url, endpoint_id)| Addr::Relay(relay_url, endpoint_id));
             custom.chain(relays).collect()
         })
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn ephemeral_v4(&self) -> Option<ip::renewal::Binding> {
+        let mut candidates = self.ip.iter().filter(|ip| ip.bind_addr().is_ipv4());
+        let ip = candidates.next()?;
+        let addr = ip.bind_addr();
+        (self.custom.is_empty()
+            && candidates.next().is_none()
+            && addr.port() == 0
+            && (addr.ip().is_unspecified() || addr.ip().is_loopback()))
+        .then(|| ip.socket.clone())
     }
 
     /// Returns the bound addresses for IP based transports
