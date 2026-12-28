@@ -59,11 +59,28 @@ impl Node {
                         info.divider
                             .or(Some(count + read.saturating_sub(card.incoming.number)))
                     };
-                    rows.push(json!({"scope":encode(&card.scope),"peer":card.peer.to_string(),"name":info.name,"draft":info.draft,
+                    let times = if info.last.as_ref().is_some_and(|last| last.2) {
+                        self.database.receipt_times(
+                            card.scope,
+                            card.outgoing.number,
+                            &peer.read.observations,
+                        )?
+                    } else {
+                        [None, None]
+                    };
+                    rows.push(json!({"scope":encode(&card.scope),"peer":card.peer.to_string(),"name":info.name,"draft":info.draft,"times":times,
                        "pinned":info.pinned,"last":info.last,"anchor":info.anchor,"divider":divider,"unread":unread,
                        "incoming":incoming,"peer_read":peer.read.remote,"total":incoming+card.outgoing.number,"debt":card.outstanding}));
                 }
                 Ok(Event::Cards { rows })
+            }
+            Command::SaveContact { scope, name } => {
+                self.database.set_alias(parse(&scope)?, Some(&name))?;
+                Ok(Event::Updated)
+            }
+            Command::RemoveContact { scope } => {
+                self.database.set_alias(parse(&scope)?, None)?;
+                Ok(Event::Updated)
             }
             Command::Pin { scope, pinned } => {
                 self.database.pin(parse(&scope)?, pinned)?;
@@ -95,8 +112,8 @@ impl Node {
                     apply_seen(owner, &mut peer.seen)?;
                 }
                 self.database
-                    .park(id, anchor, &draft, peer.read.changed())?;
-                peer.read.stored();
+                    .park(id, anchor, &draft, &peer.read.observations)?;
+                peer.read.observations.clear();
                 Ok(Event::Updated)
             }
             Command::Seen {
@@ -207,6 +224,22 @@ impl Node {
                         false,
                         false,
                     );
+                }
+                if query.is_none() {
+                    let id = parse(&scope)?;
+                    let peer = self.peers.get(&id).context("no peer")?;
+                    for row in &mut rows {
+                        if row["mine"] == true {
+                            let n = row["item"]["number"]
+                                .as_u64()
+                                .context("missing message number")?;
+                            row["times"] = json!(self.database.receipt_times(
+                                id,
+                                n,
+                                &peer.read.observations
+                            )?);
+                        }
+                    }
                 }
                 if let Some(item) = latest {
                     self.expose(&scope, &item);

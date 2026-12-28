@@ -22,6 +22,7 @@ pub enum Wait {
     Pair,
     Cards,
     Pin,
+    Contact,
     Select(usize),
     Leave,
     Read(usize, u64, u64),
@@ -128,7 +129,7 @@ fn display_time(time: &Value) -> (String, String) {
     (date, z.strftime("%H:%M").to_string())
 }
 
-fn message(item: &Value, stamp: &Value, mine: bool, done: bool) -> story::Message {
+fn message(item: &Value, stamp: &Value, mine: bool, done: bool, times: &Value) -> story::Message {
     let (day, time) = display_time(stamp);
     story::Message {
         state: if !mine {
@@ -143,6 +144,7 @@ fn message(item: &Value, stamp: &Value, mine: bool, done: bool) -> story::Messag
         event: string(&item["event_id"]),
         time,
         day,
+        times: [times[0].as_i64(), times[1].as_i64()],
     }
 }
 
@@ -242,21 +244,15 @@ impl Messenger {
             .unwrap_or_else(|| {
                 let id = self.chats.len();
                 self.editor(id, w, cx);
-                let name = string(&row["name"]);
-                let name = if name.is_empty() {
-                    format!("Контакт {}", id + 1)
-                } else {
-                    name
-                };
                 self.chats.push(Chat {
                     scope,
-                    name,
                     color: [0x60b5e8, 0xec946b, 0x88bf68, 0x9d88ed, 0xe88296][id % 5],
                     ..Default::default()
                 });
                 id
             });
         let c = &mut self.chats[id];
+        c.set_contact(row["name"].as_str().unwrap_or_default());
         let last = &row["last"];
         let incoming = num(&row["incoming"]) as u64;
         if self.active == Some(id) && incoming > c.incoming {
@@ -271,6 +267,7 @@ impl Messenger {
                 &last[1],
                 last[2] == true,
                 last[3] == true,
+                &row["times"],
             )
         });
         c.pinned = row["pinned"] == true;
@@ -505,17 +502,23 @@ impl Messenger {
             "incoming"=>self.cards(),
             "peer_read"=>{
                 if let Some(c)=self.chats.iter_mut().find(|c|msg["scope"]==c.scope){
-                    c.peer_read=c.peer_read.max(num(&msg["through"]) as u64);
+                    let through=num(&msg["through"]) as u64;
+                    c.observe(c.peer_read.saturating_add(1), through, true, msg["observed"].as_i64());
+                    c.peer_read=c.peer_read.max(through);
                 }
             }
             "buffered"=>{
                 if let Some(c)=self.chats.iter_mut().find(|c|msg["scope"]==c.scope){
-                    c.buffered=c.buffered.max(num(&msg["number"]) as u64);
+                    let n=num(&msg["number"]) as u64;
+                    c.observe(n, n, false, msg["observed"].as_i64());
+                    c.buffered=c.buffered.max(n);
                 }
             }
             "delivered"=>{
                 if let Some(c)=self.chats.iter_mut().find(|c|msg["scope"]==c.scope){
-                    c.delivered(num(&msg["first"]) as u64,num(&msg["last"]) as u64);
+                    let (first,last)=(num(&msg["first"]) as u64,num(&msg["last"]) as u64);
+                    c.observe(first,last,false,msg["observed"].as_i64());
+                    c.delivered(first,last);
                 }
                 self.cards();
             }
@@ -557,6 +560,7 @@ impl Messenger {
                 | Wait::Leave
                 | Wait::Sent(..)
                 | Wait::Status(..)
+                | Wait::Contact
                 | Wait::Pair
         ) {
             self.live.block = false;
@@ -581,6 +585,7 @@ impl Messenger {
                     }
                 }
                 Wait::Park(..) => "Не удалось сохранить черновик или позицию. Переход отменён.",
+                Wait::Contact => "Не удалось изменить контакт. Проверьте имя и повторите действие.",
                 Wait::Read(..) => {
                     // A newer arrival can invalidate the boundary while the
                     // command is in flight. Its next page rearms visibility.
@@ -679,6 +684,10 @@ impl Messenger {
                 self.live.initial = false;
             }
             Wait::Pin => self.cards(),
+            Wait::Contact => {
+                self.close_contact(w, cx);
+                self.cards();
+            }
             Wait::Park(next, close, place) => {
                 if let Some(id) = self.active {
                     self.chats[id].saved = place;
@@ -728,7 +737,13 @@ impl Messenger {
                 }
                 c.start = first;
                 c.rows.extend(rows.iter().map(|r| {
-                    message(&r["item"], &r["time"], r["mine"] == true, r["done"] == true)
+                    message(
+                        &r["item"],
+                        &r["time"],
+                        r["mine"] == true,
+                        r["done"] == true,
+                        &r["times"],
+                    )
                 }));
                 let page = Slice(first..start + rows.len());
                 let behind = reset && at.is_none() && page.0.end < c.total;

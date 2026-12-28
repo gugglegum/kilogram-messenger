@@ -30,7 +30,8 @@ def check_icons(image, source):
     """The native GPUI bundle contains raw SVGs, including in verification builds."""
     names = ("check", "check-check", "clock", "menu", "send-horizontal", "search",
              "face-slightly-smiling", "ellipsis-vertical", "chevron-up", "chevron-down",
-             "x", "pin", "arrow-left", "sun", "moon", "plus", "copy", "reply", "message-circle")
+             "x", "pin", "arrow-left", "sun", "moon", "plus", "copy", "reply", "message-circle",
+             "pencil", "user-plus", "user-minus")
     for name in names:
         svg = (source / "assets/icons" / (name + ".svg")).read_bytes()
         if not svg or svg not in image:

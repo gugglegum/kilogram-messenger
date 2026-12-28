@@ -65,20 +65,42 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
         .text_color(color)
         .flex_shrink_0()
 }
-pub fn delivery_icon(
-    mark: story::StatusMark,
+pub fn message_time(
+    m: &story::Message,
+    status: Option<story::StatusMark>,
     token: usize,
-    size: f32,
+    sidebar: bool,
     color: Hsla,
-) -> impl IntoElement {
-    // Drop any open tooltip when the receipt changes under the pointer.
-    div()
-        .id((mark.icon, token))
+) -> impl IntoElement + use<> {
+    // Both the clock text and its icon share one hit target. Format only on hover.
+    let times = m.times;
+    strip()
+        .id((status.map_or("stamp", |s| s.icon), token))
         .flex_shrink_0()
-        .size(px(size))
-        .aria_label(mark.hint)
-        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(mark.hint).build(w, cx))
-        .child(icon(mark.icon, size, color))
+        .gap(px(3.))
+        .text_size(px(if sidebar { 12.5 } else { 11.5 }))
+        .line_height(px(15.))
+        .when(!sidebar, |s| s.text_color(color))
+        .when_some(status, move |s, mark| {
+            s.aria_label(mark.hint)
+                .tooltip(move |w, cx| {
+                    let zone = jiff::tz::TimeZone::system();
+                    let hint = story::Message::status_hint(times, mark, |seconds| {
+                        let time = jiff::Timestamp::from_second(seconds).ok()?;
+                        Some(
+                            time.to_zoned(zone.clone())
+                                .strftime("%d.%m.%Y %H:%M:%S")
+                                .to_string(),
+                        )
+                    });
+                    gpui_component::tooltip::Tooltip::new(hint).build(w, cx)
+                })
+                .when(sidebar, |s| s.child(icon(mark.icon, 16., color)))
+        })
+        .child(m.time.clone())
+        .when_some(status.filter(|_| !sidebar), |s, mark| {
+            s.child(icon(mark.icon, 15., color))
+        })
 }
 pub fn strip() -> Div {
     div().flex().flex_row().items_center().min_w_0()

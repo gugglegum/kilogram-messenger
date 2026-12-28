@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod actions;
+mod contacts;
 mod layout;
 mod paint;
 mod session;
@@ -30,6 +31,7 @@ enum Popup {
     Emoji,
     Message(usize, Point<Pixels>),
     Contact(usize, Point<Pixels>),
+    ContactDialog(usize, bool),
 }
 
 struct Messenger {
@@ -38,6 +40,8 @@ struct Messenger {
     dark: bool,
     live: Live,
     popup: Option<Popup>,
+    contact_name: Entity<InputState>,
+    contact_focus: FocusHandle,
     filter: Entity<InputState>,
     editors: Vec<Entity<TextareaState>>,
     search: Entity<InputState>,
@@ -59,8 +63,16 @@ struct Messenger {
 impl Messenger {
     fn new(window: &mut Window, cx: &mut Cx) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск"));
+        let contact_name = cx.new(|cx| InputState::new(window, cx).placeholder("Имя контакта"));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск по сообщениям"));
         let mut subscriptions = vec![
+            cx.subscribe_in(&contact_name, window, |this, _, ev, w, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. })
+                    && matches!(this.popup, Some(Popup::ContactDialog(_, false)))
+                {
+                    this.save_contact(w, cx);
+                }
+            }),
             cx.subscribe_in(&filter, window, |this, _, ev, window, cx| match ev {
                 InputEvent::Change => {
                     this.sidebar.set_offset(Point::default());
@@ -86,7 +98,9 @@ impl Messenger {
             cx.observe_window_activation(window, |this, window, cx| {
                 this.pointer = window.mouse_position();
                 if !window.is_window_active() {
-                    this.popup = None;
+                    if !matches!(this.popup, Some(Popup::ContactDialog(..))) {
+                        this.popup = None;
+                    }
                     if let Some(id) = this.active {
                         this.chats[id].reset_activity();
                     }
@@ -120,6 +134,8 @@ impl Messenger {
         }));
         let mut app = Self {
             chats: vec![],
+            contact_name,
+            contact_focus: cx.focus_handle(),
             filter,
             editors: vec![],
             search,

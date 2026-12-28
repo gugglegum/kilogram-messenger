@@ -121,6 +121,7 @@ impl Messenger {
 
         let stamp = if own { p.stamp } else { p.muted };
         let token = id * 10_000_000 + n;
+        let time = message_time(&m, status, token, false, stamp);
         let epoch = self.epoch;
         let context = owner.clone();
         let bubble = column()
@@ -161,18 +162,7 @@ impl Messenger {
                                 .when(highlight, |s| s.highlights(self.search.read(cx).value())),
                         ),
                     )
-                    .child(
-                        strip()
-                            .flex_shrink_0()
-                            .gap(px(3.))
-                            .text_size(px(11.5))
-                            .text_color(stamp)
-                            .line_height(px(15.))
-                            .child(m.time)
-                            .when_some(status, |s, mark| {
-                                s.child(delivery_icon(mark, token, 15., stamp))
-                            }),
-                    ),
+                    .child(time),
             );
         let edge = (self.slice.0.start > 0 && n <= self.slice.0.start + 3)
             || (self.slice.0.end < c.len() && n + 4 >= self.slice.0.end);

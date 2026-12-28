@@ -52,7 +52,7 @@ pub(super) struct ReadProgress {
     retry: BoundedRetry,
     next: Option<Instant>,
     pub(super) remote: u64,
-    dirty: bool,
+    pub(super) observations: Vec<sqlcipher::Observation>,
 }
 
 impl ReadProgress {
@@ -85,12 +85,40 @@ impl ReadProgress {
         Some((Flight::Read, Action::Read { through, event }))
     }
 
-    pub(super) fn changed(&self) -> Option<u64> {
-        self.dirty.then_some(self.remote)
-    }
-
-    pub(super) fn stored(&mut self) {
-        self.dirty = false;
+    // Keep this projection bounded even during a very long session. Park
+    // and finish normally drain it with the other local display state.
+    fn observe(
+        &mut self,
+        db: &WindowsProfile,
+        scope: Id,
+        reading: bool,
+        through: u64,
+    ) -> Result<i64> {
+        if !reading
+            && let Some(previous) = self
+                .observations
+                .iter()
+                .find(|m| !m.reading && m.through == through)
+        {
+            return Ok(previous.at);
+        }
+        if self.observations.len() >= 128 {
+            db.save_observations(&[(scope, &self.observations)])?;
+            self.observations.clear();
+        }
+        let at = i64::try_from(pair::now()?)?;
+        let after = if reading {
+            self.remote
+        } else {
+            through.checked_sub(1).context("zero sequence")?
+        };
+        self.observations.push(sqlcipher::Observation {
+            reading,
+            after,
+            through,
+            at,
+        });
+        Ok(at)
     }
 }
 
@@ -313,20 +341,30 @@ impl Peer {
             Action::Read { through, event } => {
                 if through > self.read.remote {
                     db.check_peer_read(self.contact.scope, through, event)?;
+                    let observed = self.read.observe(db, self.contact.scope, true, through)?;
                     self.read.remote = through;
-                    self.read.dirty = true;
-                    events.push(Event::PeerRead { scope, through });
+                    events.push(Event::PeerRead {
+                        scope,
+                        through,
+                        observed,
+                    });
                 }
                 Ok(Reply::Ready)
             }
             Action::Saved(proof) => {
+                let observed = i64::try_from(pair::now()?)?;
                 let first = proof.bounds.first;
                 let last = proof.bounds.last;
                 let owner = self.open(db, signer)?;
                 let old = owner.debt()?;
                 owner.acknowledge_range(proof)?;
                 if owner.debt()? < old {
-                    events.push(Event::Delivered { scope, first, last });
+                    events.push(Event::Delivered {
+                        scope,
+                        first,
+                        last,
+                        observed,
+                    });
                 }
                 if owner.debt()? == 0 {
                     self.retry_buffer = None;
@@ -449,12 +487,19 @@ impl Peer {
         Ok(None)
     }
 
-    fn finish(&mut self, flight: Flight, reply: Reply, events: &mut Vec<Event>) -> Result<()> {
+    fn finish(
+        &mut self,
+        db: &WindowsProfile,
+        flight: Flight,
+        reply: Reply,
+        events: &mut Vec<Event>,
+    ) -> Result<()> {
         match (flight, reply) {
             (Flight::Hello | Flight::Probe(_) | Flight::Saved(..), Reply::Ready) => {}
             (Flight::Read, Reply::Ready) => self.read.retry = BoundedRetry::Ready,
             (Flight::Push(n), Reply::Stored(proof)) => {
                 ensure!(proof.number == n, "unexpected proof");
+                let observed = i64::try_from(pair::now()?)?;
                 let owner = self.owner.as_mut().context("missing dialog")?;
                 let count = owner.debt()?;
                 owner.acknowledge(proof)?;
@@ -463,16 +508,19 @@ impl Peer {
                         scope: encode(&self.contact.scope),
                         first: n,
                         last: n,
+                        observed,
                     });
                 }
             }
             (Flight::Push(n), Reply::Buffered) => {
+                let observed = self.read.observe(db, self.contact.scope, false, n)?;
                 self.skip = n;
                 // The peer accepted this push in RAM. Only a verified Stored
                 // proof can settle the outbox or emit Delivered.
                 events.push(Event::Buffered {
                     scope: encode(&self.contact.scope),
                     number: n,
+                    observed,
                 });
                 self.retry_buffer
                     .get_or_insert_with(|| Instant::now() + AGE + Duration::from_secs(10));
@@ -589,7 +637,7 @@ impl Node {
             && peer
                 .authenticate(&self.database, &self.signer, signature, events)
                 .is_ok()
-            && peer.finish(flight, reply, events).is_ok()
+            && peer.finish(&self.database, flight, reply, events).is_ok()
         {
             if link.side() == iroh::endpoint::Side::Server {
                 peer.reverse = None;
@@ -962,9 +1010,10 @@ impl Node {
         let reads: Vec<_> = self
             .peers
             .iter()
-            .filter_map(|(&scope, peer)| peer.read.changed().map(|n| (scope, n)))
+            .filter(|(_, peer)| !peer.read.observations.is_empty())
+            .map(|(&scope, peer)| (scope, peer.read.observations.as_slice()))
             .collect();
-        if let Err(e) = self.database.save_peer_reads(&reads) {
+        if let Err(e) = self.database.save_observations(&reads) {
             result = Err(e);
         }
         let _ = tokio::time::timeout(Duration::from_millis(1200), async {

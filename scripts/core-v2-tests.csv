@@ -58,6 +58,7 @@ Scale,Both,tests::shared::shared_profile_separate_owners_promote_and_recover,98 
 Fast,SqlCipher,sqlcipher::tests::sql_unsigned_page_order,in-memory unsigned ordinal boundary
 Integration,All,tests::contract::public_profile_buffer_range_and_deletion,10 short texts and one reply with crash model and range overlap
 Integration,SqlCipher,sqlcipher::tests::sql_encrypted_pages_key_and_schema_guards,1 profile with WAL and temp probe plus plain and damaged controls
+Integration,Direct,sqlcipher::tests::sql_contact_upgrade_and_times,encrypted v4 contact with history and per-range local receipt clocks
 Integration,SqlCipher,sqlcipher::tests::sql_full_aborts_both_dialogs,2 chats and one 32 KiB text under a SQLite page cap
 Integration,SqlCipher,sqlcipher::tests::sql_swapped_rows_and_sessions,2 generations and logical row substitution
 Integration,SqlCipher,sqlcipher::tests::sql_restart_unclosed,stable child exits without destructors after 2 messages

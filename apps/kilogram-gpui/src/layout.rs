@@ -82,15 +82,13 @@ impl Messenger {
                                     .child(c.name.clone()),
                             )
                             .when_some(last, |s, m| {
-                                s.when_some(c.status_mark(&m), |s, mark| {
-                                    s.child(delivery_icon(
-                                        mark,
-                                        id,
-                                        16.,
-                                        if current { secondary } else { p.stamp },
-                                    ))
-                                })
-                                .child(div().text_size(px(12.5)).child(m.time))
+                                s.child(message_time(
+                                    &m,
+                                    c.status_mark(&m),
+                                    id,
+                                    true,
+                                    if current { secondary } else { p.stamp },
+                                ))
                             }),
                     )
                     .child(
@@ -467,6 +465,28 @@ impl Messenger {
             Action::Theme,
         );
         let network = entry("new", "plus", "Новый чат   Ctrl+N", Action::New);
+        let contact_items = |id: usize| {
+            let saved = self.chats[id].saved_contact;
+            column()
+                .child(entry(
+                    "save-contact",
+                    if saved { "pencil" } else { "user-plus" },
+                    if saved {
+                        "Изменить имя"
+                    } else {
+                        "Добавить в контакты"
+                    },
+                    Action::ContactDialog(id, false),
+                ))
+                .when(saved, |s| {
+                    s.child(entry(
+                        "remove-contact",
+                        "user-minus",
+                        "Удалить из контактов",
+                        Action::ContactDialog(id, true),
+                    ))
+                })
+        };
         let layer = column()
             .absolute()
             .shadow_lg()
@@ -496,6 +516,16 @@ impl Messenger {
                         .text_color(p.muted)
                         .child(self.live.address.clone()),
                 ),
+            Popup::ContactDialog(id, remove) => {
+                let viewport = window.viewport_size();
+                let width = (viewport.width - px(32.)).min(px(380.));
+                layer
+                    .w(width)
+                    .left((viewport.width - width) * 0.5)
+                    .top(((viewport.height - px(226.)) * 0.5).max(px(12.)))
+                    .rounded(px(14.))
+                    .child(self.contact_dialog(id, remove, p, cx))
+            }
             Popup::Chat => {
                 let id = self.active.unwrap_or_default();
                 let pinned = self.chats[id].pinned;
@@ -512,6 +542,7 @@ impl Messenger {
                         },
                         Action::Pin(id),
                     ))
+                    .child(contact_items(id))
                     .child(theme)
                     .child(network)
             }
@@ -554,9 +585,15 @@ impl Messenger {
             Popup::Contact(id, at) => {
                 let size = window.viewport_size();
                 layer
-                    .left(at.x.min(size.width - px(208.)))
-                    .top(at.y.min(size.height - px(58.)))
-                    .w(px(202.))
+                    .left(at.x.min(size.width - px(256.)))
+                    .top(at.y.min(
+                        size.height
+                            - px(if self.chats[id].saved_contact {
+                                134.
+                            } else {
+                                95.
+                            }),
+                    ))
                     .child(entry(
                         "pin-chat",
                         "pin",
@@ -567,6 +604,7 @@ impl Messenger {
                         },
                         Action::Pin(id),
                     ))
+                    .child(contact_items(id))
             }
             Popup::Message(n, at) => {
                 let size = window.viewport_size();
@@ -673,14 +711,27 @@ impl Render for Messenger {
                 )
             })
             .when_some(self.popup, |s, m| {
-                s.child(div().absolute().inset_0().occlude().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.popup = None;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                ))
+                s.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .when(matches!(m, Popup::ContactDialog(..)), |s| {
+                            s.bg(rgba(0x08131f66))
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| {
+                                if matches!(this.popup, Some(Popup::ContactDialog(..))) {
+                                    this.close_contact(w, cx);
+                                } else {
+                                    this.popup = None;
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                )
                 .child(self.popup_view(m, p, window, cx))
             })
             .when(self.live.busy(), |s| {

@@ -36,6 +36,7 @@ pub struct Message {
     pub text: String,
     pub time: String,
     pub day: String,
+    pub times: [Option<i64>; 2],
     pub state: State,
     pub event: String,
     pub number: u64,
@@ -44,12 +45,35 @@ impl Message {
     pub fn mine(&self) -> bool {
         self.state != State::Incoming
     }
+
+    pub fn status_hint(
+        times: [Option<i64>; 2],
+        mark: StatusMark,
+        format_time: impl Fn(i64) -> Option<String>,
+    ) -> String {
+        let line = |name: &str, at: Option<i64>| {
+            let Some(local) = at.and_then(&format_time) else {
+                return format!("{name} · время неизвестно");
+            };
+            format!("{name} · {local}")
+        };
+        if mark == QUEUED {
+            return mark.hint.into();
+        }
+        let mut text = line(DELIVERED.hint, times[0]);
+        if mark == READ {
+            text.push('\n');
+            text.push_str(&line(READ.hint, times[1]));
+        }
+        text
+    }
 }
 
 #[derive(Default)]
 pub struct Chat {
     pub scope: String,
     pub name: String,
+    pub saved_contact: bool,
     pub color: u32,
     pub pinned: bool,
     pub draft: String,
@@ -69,6 +93,27 @@ pub struct Chat {
     pub rows: Vec<Message>,
 }
 impl Chat {
+    pub fn set_contact(&mut self, name: &str) {
+        self.saved_contact = !name.is_empty();
+        self.name = if self.saved_contact {
+            name.to_owned()
+        } else {
+            format!(
+                "Собеседник {}",
+                self.scope.chars().take(6).collect::<String>()
+            )
+        };
+    }
+
+    pub fn observe(&mut self, first: u64, last: u64, reading: bool, at: Option<i64>) {
+        let Some(at) = at else { return };
+        for m in self.rows.iter_mut().chain(self.last.iter_mut()) {
+            if m.mine() && (first..=last).contains(&m.number) {
+                m.times[usize::from(reading)].get_or_insert(at);
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.total
     }
@@ -118,7 +163,7 @@ impl Chat {
         }
     }
     pub fn delivered(&mut self, first: u64, last: u64) {
-        for m in &mut self.rows {
+        for m in self.rows.iter_mut().chain(self.last.iter_mut()) {
             if m.state == State::Waiting && (first..=last).contains(&m.number) {
                 m.state = State::Delivered;
             }
@@ -185,6 +230,57 @@ pub fn motion(key: &str, ctrl: bool, editing: bool) -> Option<Motion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_contact_and_confirmation_times() {
+        let mut c = Chat {
+            scope: "example1".into(),
+            draft: "draft".into(),
+            ..Default::default()
+        };
+        c.set_contact("Павел ПК");
+        assert!(c.saved_contact);
+        c.set_contact("");
+        assert!(!c.saved_contact && !c.name.contains("Павел"));
+        assert_eq!(c.scope, "example1");
+        assert_eq!(c.draft, "draft");
+        let row = Message {
+            number: 1,
+            state: State::Waiting,
+            text: "hello".into(),
+            event: "id".into(),
+            time: "11:10".into(),
+            day: String::new(),
+            times: [None, None],
+        };
+        c.rows.push(row.clone());
+        c.rows.push(Message {
+            state: State::Incoming,
+            ..row.clone()
+        });
+        c.last = Some(row);
+        c.observe(1, 1, false, Some(12_000));
+        c.observe(1, 1, false, Some(13_000));
+        c.observe(1, 1, true, Some(14_000));
+        let times = c.rows[0].times;
+        assert_eq!(times, [Some(12_000), Some(14_000)]);
+        assert_eq!(c.last.as_ref().map(|m| m.times), Some(times));
+        assert_eq!(c.rows[1].times, [None, None]);
+        let stamp = |seconds: i64| Some(seconds.to_string());
+        assert_eq!(
+            Message::status_hint(times, READ, stamp),
+            "Доставлено · 12000\nПрочитано · 14000"
+        );
+        assert_eq!(
+            Message::status_hint(times, DELIVERED, stamp),
+            "Доставлено · 12000"
+        );
+        assert!(Message::status_hint([None, None], READ, stamp).contains("время неизвестно"));
+        assert_eq!(
+            Message::status_hint(times, QUEUED, stamp),
+            "Ожидает доставки"
+        );
+    }
     #[test]
     fn navigation_preserves_text_editing() {
         for key in ["home", "end", "up", "down"] {
@@ -241,6 +337,7 @@ mod tests {
                     time: String::new(),
                     day: String::new(),
                     event: number.to_string(),
+                    times: [None; 2],
                 })
                 .unwrap()
             })
@@ -258,6 +355,7 @@ mod tests {
             time: String::new(),
             day: String::new(),
             event: "1".into(),
+            times: [None; 2],
         };
         assert!(!c.note_activity());
         c.incoming = 1;
@@ -284,6 +382,7 @@ mod tests {
             state,
             text: "message".into(),
             event: number.to_string(),
+            times: [None; 2],
             time: String::new(),
             day: String::new(),
         };

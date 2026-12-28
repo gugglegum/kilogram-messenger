@@ -204,7 +204,7 @@ impl Rows {
     }
 
     fn proof(&self, tx: &Transaction<'_>, proof: Proof) -> Result<i64> {
-        tx.prepare_cached("INSERT INTO proofs(dialog,proof) VALUES(?,?)")?
+        tx.prepare_cached("INSERT INTO proofs(dialog,proof,observed) VALUES(?,?,unixepoch())")?
             .execute(params![self.state.id, postcard::to_allocvec(&proof)?])?;
         Ok(tx.last_insert_rowid())
     }

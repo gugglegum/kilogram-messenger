@@ -567,7 +567,7 @@ async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Res
     ensure!(
         matches!(
             a.rx.recv().await,
-            Some(Event::Buffered { scope: s, number: 2 }) if s == scope
+            Some(Event::Buffered { scope: s, number: 2, .. }) if s == scope
         ),
         "expected the second message's receipt on the first attempt"
     );

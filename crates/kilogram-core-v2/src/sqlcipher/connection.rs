@@ -6,7 +6,7 @@ use std::fs::{self, File};
 const SCHEMA: &str = include_str!("schema.sql");
 pub(super) const FILE: &str = "history.db";
 
-fn schema_digest(db: &Connection) -> Result<Id> {
+pub(super) fn schema_digest(db: &Connection) -> Result<Id> {
     let mut statement = db.prepare(
         "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name",
     )?;
@@ -26,6 +26,7 @@ fn initialize(db: &mut Connection, local: DeviceId) -> Result<()> {
         params![postcard::to_allocvec(&local)?, schema_digest(&tx)?],
     )?;
     install_peer_reads(&tx)?;
+    install_receipt_times(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -34,7 +35,7 @@ fn validate(db: &Connection, local: DeviceId) -> Result<i64> {
     let app: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        app == 1262965298 && matches!(version, 3 | 4),
+        app == 1262965298 && matches!(version, 3..=5),
         "not a supported Kilogram profile"
     );
     let (device, schema): (Vec<u8>, Id) = db.query_row(
@@ -49,7 +50,15 @@ fn validate(db: &Connection, local: DeviceId) -> Result<i64> {
         [],
         |row| row.get(0),
     )?;
-    ensure!(has_reads == (version == 4), "profile version mismatch");
+    let has_times: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_times')",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        has_reads == (version >= 4) && has_times == (version == 5),
+        "profile version mismatch"
+    );
     Ok(version)
 }
 
@@ -62,6 +71,31 @@ fn install_peer_reads(tx: &Transaction<'_>) -> Result<()> {
             through BLOB NOT NULL CHECK(length(through)=8)
         ) STRICT, WITHOUT ROWID;
         PRAGMA user_version=4;",
+    )?;
+    ensure!(
+        tx.execute(
+            "UPDATE profile SET schema_digest=? WHERE id=1",
+            [schema_digest(tx)?]
+        )? == 1,
+        "missing profile"
+    );
+    Ok(())
+}
+
+// No backfill. Legacy proof rows have an unknown time, and the first new
+// read interval must start strictly after any pre-existing read boundary.
+fn install_receipt_times(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE proofs ADD COLUMN observed INTEGER;
+         CREATE TABLE receipt_times (
+            scope BLOB NOT NULL REFERENCES contacts(scope),
+            reading INTEGER NOT NULL CHECK(reading IN (0,1)),
+            through BLOB NOT NULL CHECK(length(through)=8),
+            after_n BLOB NOT NULL CHECK(length(after_n)=8 AND after_n < through),
+            observed INTEGER NOT NULL,
+            PRIMARY KEY(scope,reading,through)
+         ) STRICT, WITHOUT ROWID;
+         PRAGMA user_version=5;",
     )?;
     ensure!(
         tx.execute(
@@ -153,12 +187,15 @@ impl Database {
         db.execute_batch("PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576;")?;
         if create {
             initialize(&mut db, local)?;
-            ensure!(validate(&db, local)? == 4);
-        } else if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 3 {
+            ensure!(validate(&db, local)? == 5);
+        } else if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 5 {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            ensure!(validate(&tx, local)? == 3);
-            install_peer_reads(&tx)?;
+            if validate(&tx, local)? == 3 {
+                install_peer_reads(&tx)?;
+            }
             ensure!(validate(&tx, local)? == 4);
+            install_receipt_times(&tx)?;
+            ensure!(validate(&tx, local)? == 5);
             tx.commit()?;
         }
         Ok(Self(Rc::new(Shared {

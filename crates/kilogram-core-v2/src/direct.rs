@@ -102,6 +102,13 @@ pub enum Command {
         scope: String,
         pinned: bool,
     },
+    SaveContact {
+        scope: String,
+        name: String,
+    },
+    RemoveContact {
+        scope: String,
+    },
     Park {
         scope: String,
         view: u64,
@@ -301,15 +308,18 @@ pub enum Event {
     PeerRead {
         scope: String,
         through: u64,
+        observed: i64,
     },
     Buffered {
         scope: String,
         number: u64,
+        observed: i64,
     },
     Delivered {
         scope: String,
         first: u64,
         last: u64,
+        observed: i64,
     },
     Updated,
     Error {

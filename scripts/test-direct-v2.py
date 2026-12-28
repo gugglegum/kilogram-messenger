@@ -242,14 +242,20 @@ def desktop(a, b, start):
         c.wait("paired", scope=scope)
         c.select(scope)
     ui(a, "pin", scope=scope, pinned=True)
+    for bad in ("  ", "x" * 49, "bad\nname"):
+        ui(a, "save_contact", "error", scope=scope, name=bad)
+    require(card(a)["name"] == "Bob", "invalid alias replaced contact")
+    ui(a, "save_contact", scope=scope, name="  Ноутбук  ")
     ui(a, "park", scope=scope, view=a.view, draft="old", anchor=None)
     original = ui(a, "send", "sent", scope=scope, view=a.view, request=request(1), text="Автомобиль")
     item = b.wait("incoming")["item"]
     require(item["event_id"] == original["event_id"], "wrong original")
-    a.wait("buffered", scope=scope, number=1)
+    received_at = a.wait("buffered", scope=scope, number=1)["observed"]
+    require(received_at > 0 and page(a)[0]["times"] == [received_at, None], "buffered time")
     require(card(a)["peer_read"] == 0, "buffered means read")
     ui(b, "seen", scope=scope, view=b.view, number=1, event_id=item["event_id"])
-    a.wait("peer_read", scope=scope, through=1)
+    read_at = a.wait("peer_read", scope=scope, through=1)["observed"]
+    require(read_at > 0 and card(a)["times"] == [received_at, read_at], "live read time")
     require(card(a)["peer_read"] == 1 and card(a)["debt"] == 1, "read settled the outbox")
     require(card(b)["unread"] == 0 and not a.status(scope, 1)["delivered"], "seen forced receipt")
     require(page(b, query="ВТо") == [0] and page(b)[0]["item"] == item, "missing RAM row")
@@ -270,8 +276,11 @@ def desktop(a, b, start):
     a = start("a")
     require(a.select(scope)["draft"] == "next", "draft lost")
     details = card(a)
-    require(details["name"] == "Bob" and details["pinned"] and details["anchor"] == [0,7.5],
+    require(details["name"] == "Ноутбук" and details["pinned"] and details["anchor"] == [0,7.5],
             "lost alias, pin or bookmark")
+    require(page(a)[0]["times"] == [received_at, read_at], "times lost after park and reopen")
+    ui(a, "remove_contact", scope=scope)
+    require(card(a)["name"] == "" and card(a)["draft"] == "next", "lost draft or saved alias")
     for c in (a, b):
         rows = page(c)
         require([r["item"] for r in rows] == [item, reply] and
@@ -296,7 +305,9 @@ def desktop(a, b, start):
     ui(b, "seen", "error", scope=scope, view=b.view, number=2, event_id=last["event_id"])
     require(card(a)["peer_read"] == 1, "search or stale read notified sender")
     ui(b, "seen", scope=scope, view=b.view, number=2, event_id=middle["event_id"])
-    a.wait("peer_read", scope=scope, through=2)
+    middle_read = a.wait("peer_read", scope=scope, through=2)["observed"]
+    require(page(a)[2]["times"][1] == middle_read and page(a)[3]["times"][1] is None,
+            "partial read time crossed unread boundary")
     require(card(a)["peer_read"] == 2, "partial read was not reported")
     details = card(b)
     require((details["unread"], details["incoming"], details["divider"]) == (1, 3, 3),
@@ -309,12 +320,20 @@ def desktop(a, b, start):
     require(page(b)[-1]["item"] == last, "last unread changed")
     ui(b, "seen", scope=scope, view=b.view, number=3, event_id=last["event_id"])
     require(card(b)["unread"] == 0, "tail unread")
-    a.wait("peer_read", scope=scope, through=3)
+    last_read = a.wait("peer_read", scope=scope, through=3)["observed"]
     ui(b, "seen", "error", scope=scope, view=b.view, number=2, event_id=middle["event_id"])
     a.close(finish=True)
     b.close(finish=True)
     a = start("a")
     require(card(a)["peer_read"] == 3, "peer read lost while contact offline")
+    require(card(a)["name"] == "" and card(a)["pinned"], "removed contact returned on reopen")
+    a.select(scope)
+    final = page(a)
+    require(final[0]["times"] == [received_at, read_at] and
+            final[2]["times"][1] == middle_read and final[3]["times"][1] == last_read,
+            "receipt timestamps changed across reopen")
+    ui(a, "save_contact", scope=scope, name="Bob")
+    require(card(a)["name"] == "Bob" and page(a) == final, "restoring contact altered transcript")
     a.close()
 
 

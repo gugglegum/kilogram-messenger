@@ -15,6 +15,7 @@ pub(crate) enum Action {
     Copy(usize),
     Emoji(&'static str),
     Pin(usize),
+    ContactDialog(usize, bool),
     FocusFilter,
 }
 
@@ -142,6 +143,7 @@ impl Messenger {
                 );
             }
             New => self.new_chat(window, cx),
+            ContactDialog(id, remove) => self.edit_contact(id, remove, window, cx),
             Pin(id) => {
                 self.ask(json!({"op":"pin","scope":self.chats[id].scope,"pinned":!self.chats[id].pinned}),Wait::Pin);
             }
@@ -249,6 +251,13 @@ impl Messenger {
         let key = &e.keystroke;
         let ctrl = key.modifiers.control;
         let shift = key.modifiers.shift;
+        if matches!(self.popup, Some(Popup::ContactDialog(..))) {
+            if key.key == "escape" && !self.live.busy() {
+                self.close_contact(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if !self.live.ready() {
             if key.key == "escape" {
                 self.back_setup(window, cx);

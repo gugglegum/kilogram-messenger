@@ -11,6 +11,89 @@ const A: Id = [1; 32];
 const B: Id = [2; 32];
 const KEY: Id = [0x55; 32];
 const MARKER: &str = "Kilogram history encryption probe / 981f374ae726";
+
+#[cfg(all(windows, feature = "direct"))]
+#[test]
+#[ignore = "integration"]
+fn sql_contact_upgrade_and_times() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("v4");
+    let db = WindowsProfile::create(&path, device(A))?;
+    let [al, _] = sessions()?;
+    let mut chat = db.create_dialog(DeviceIdentity::from_secret_bytes(A), device(B), al)?;
+    let scope = chat.scope();
+    let first = chat.send([3; 16], MARKER.into())?;
+    for i in 4..7 {
+        chat.send([i; 16], MARKER.into())?;
+    }
+    drop(chat);
+    // Reconstruct a real encrypted v4 file in this test's temporary directory.
+    let conn = &db.database.0.db;
+    conn.execute_batch(
+        "DROP TABLE receipt_times; ALTER TABLE proofs DROP COLUMN observed; PRAGMA user_version=4;",
+    )?;
+    conn.execute(
+        "UPDATE profile SET schema_digest=? WHERE id=1",
+        [connection::schema_digest(conn)?],
+    )?;
+    conn.execute(
+        "INSERT INTO contacts(scope,peer,endpoint,ip,port,transcript,alias)
+            VALUES(?,?,?,x'00000000',1,?,'First')",
+        params![scope, postcard::to_allocvec(&device(B))?, B, A],
+    )?;
+    conn.execute(
+        "INSERT INTO peer_reads(scope,through) VALUES(?,?)",
+        params![scope, 1u64.to_be_bytes()],
+    )?;
+    drop(db);
+    let db = WindowsProfile::open(&path, device(A))?;
+    assert_eq!(db.receipt_times(scope, 1, &[])?, [None, None]);
+    let stamps = [
+        Observation {
+            reading: false,
+            after: 1,
+            through: 2,
+            at: 30,
+        },
+        Observation {
+            reading: true,
+            after: 1,
+            through: 3,
+            at: 40,
+        },
+        Observation {
+            reading: true,
+            after: 3,
+            through: 4,
+            at: 70,
+        },
+    ];
+    assert_eq!(db.receipt_times(scope, 2, &stamps)?, [Some(30), Some(40)]);
+    db.save_observations(&[(scope, &stamps)])?;
+    db.save_observations(&[(
+        scope,
+        &[Observation {
+            at: 50,
+            ..stamps[0]
+        }],
+    )])?;
+    assert!(db.set_alias(B, Some("bad")).is_err());
+    db.set_alias(scope, Some("  Второй  "))?;
+    assert_eq!(db.details(&db.snapshot()?.page(4)?[0])?.name, "Второй");
+    db.set_alias(scope, None)?;
+    drop(db);
+    let db = WindowsProfile::open(&path, device(A))?;
+    let card = db.snapshot()?.page(4)?.remove(0);
+    assert!(db.details(&card)?.name.is_empty());
+    assert_eq!(card.outstanding, 4);
+    let chat = db.open_dialog(DeviceIdentity::from_secret_bytes(A), device(B), scope)?;
+    assert_eq!(chat.lookup([3; 16])?, Some((1, first)));
+    assert_eq!(db.receipt_times(scope, 1, &[])?, [None, None]);
+    assert_eq!(db.receipt_times(scope, 2, &[])?, [Some(30), Some(40)]);
+    assert_eq!(db.receipt_times(scope, 3, &[])?, [None, Some(40)]);
+    assert_eq!(db.receipt_times(scope, 4, &[])?, [None, Some(70)]);
+    Ok(())
+}
 fn profile(local: Id, peer: Id) -> Profile {
     Profile {
         signer: DeviceIdentity::from_secret_bytes(local),

@@ -13,6 +13,8 @@ use storage::{Binding, CardReader, CommitResult, ProfileStore, Update};
 mod connection;
 #[cfg(all(windows, feature = "direct"))]
 mod contacts;
+#[cfg(all(windows, feature = "direct"))]
+pub(crate) use contacts::Observation;
 mod read;
 #[cfg(windows)]
 mod windows;

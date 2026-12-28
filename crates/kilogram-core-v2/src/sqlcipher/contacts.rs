@@ -1,6 +1,39 @@
 use super::*;
 use crate::direct::{Contact, Route};
 
+// Sender-local clock. A buffered acknowledgement covers one message.
+// A read notification covers the newly displayed interval (after, through].
+#[derive(Clone, Copy)]
+pub(crate) struct Observation {
+    pub reading: bool,
+    pub after: u64,
+    pub through: u64,
+    pub at: i64,
+}
+
+fn save_observations(tx: &Transaction<'_>, scope: Id, entries: &[Observation]) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO receipt_times(scope,reading,through,after_n,observed) VALUES(?,?,?,?,?)
+         ON CONFLICT(scope,reading,through) DO NOTHING",
+    )?;
+    for entry in entries {
+        insert.execute(params![
+            scope,
+            entry.reading,
+            entry.through.to_be_bytes(),
+            entry.after.to_be_bytes(),
+            entry.at
+        ])?;
+    }
+    if let Some(last) = entries.iter().rev().find(|e| e.reading) {
+        save_peer_read(tx, scope, last.through)?;
+    }
+    Ok(())
+}
+
 impl WindowsProfile {
     pub(crate) fn stage(&self, contact: Contact, session: &Session, alias: &str) -> Result<()> {
         let db = &self.database.0;
@@ -96,17 +129,53 @@ impl WindowsProfile {
         Ok(())
     }
 
-    pub(crate) fn save_peer_reads(&self, reads: &[(Id, u64)]) -> Result<()> {
+    pub(crate) fn save_observations(&self, reads: &[(Id, &[Observation])]) -> Result<()> {
         if reads.is_empty() {
             return Ok(());
         }
         self.database.0.atomic(|tx| {
-            for &(scope, through) in reads {
-                save_peer_read(tx, scope, through)?;
+            for &(scope, entries) in reads {
+                save_observations(tx, scope, entries)?;
             }
             Ok(())
         })?;
         Ok(())
+    }
+
+    // Both queries seek into a primary key. Never scan earlier messages or
+    // copy a current read time backwards over a gap in an upgraded profile.
+    pub(crate) fn receipt_times(
+        &self,
+        scope: Id,
+        n: u64,
+        pending: &[Observation],
+    ) -> Result<[Option<i64>; 2]> {
+        let db = &self.database.0;
+        db.check()?;
+        let (buffered, stored, read): (Option<i64>, Option<i64>, Option<i64>) = db
+            .db
+            .prepare_cached(
+                "SELECT
+                   (SELECT observed FROM receipt_times WHERE scope=?1 AND reading=0 AND through=?2),
+                   (SELECT p.observed FROM dialogs d JOIN messages m ON m.dialog=d.id
+                      JOIN proofs p ON p.id=m.proof AND p.dialog=m.dialog
+                    WHERE d.scope=?1 AND m.outgoing=1 AND m.n=?2),
+                   (SELECT CASE WHEN after_n < ?2 THEN observed END FROM receipt_times
+                    WHERE scope=?1 AND reading=1 AND through>=?2 ORDER BY through LIMIT 1)",
+            )?
+            .query_row(params![scope, n.to_be_bytes()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        let fresh = |reading| {
+            pending
+                .iter()
+                .find(|m| m.reading == reading && m.after < n && n <= m.through)
+                .map(|m| m.at)
+        };
+        Ok([
+            buffered.or_else(|| fresh(false)).or(stored),
+            read.or_else(|| fresh(true)),
+        ])
     }
 
     pub(crate) fn activate(&self, identity: &DeviceIdentity, c: Contact) -> Result<()> {
@@ -249,6 +318,30 @@ impl WindowsProfile {
             last,
         })
     }
+    // The local address book is independent of the authenticated channel.
+    // Removing a contact forgets the saved name, not the conversation.
+    pub(crate) fn set_alias(&self, scope: Id, alias: Option<&str>) -> Result<()> {
+        let name = alias.map(str::trim).unwrap_or_default();
+        ensure!(
+            alias.is_none()
+                || (!name.is_empty()
+                    && name.chars().count() <= 48
+                    && !name.chars().any(char::is_control)),
+            "invalid alias"
+        );
+        self.database.0.atomic(|tx| {
+            ensure!(
+                tx.execute(
+                    "UPDATE contacts SET alias=? WHERE scope=? AND pending IS NULL",
+                    params![name, scope]
+                )? == 1,
+                "unknown chat"
+            );
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn pin(&self, scope: Id, pinned: bool) -> Result<()> {
         self.database.0.atomic(|tx| {
             ensure!(
@@ -267,7 +360,7 @@ impl WindowsProfile {
         scope: Id,
         anchor: Option<(u64, Id, f32)>,
         draft: &str,
-        peer_read: Option<u64>,
+        observations: &[Observation],
     ) -> Result<()> {
         ensure!(draft.len() <= MAX_TEXT, "draft too long");
         self.database.0.atomic(|tx| {
@@ -284,9 +377,7 @@ impl WindowsProfile {
                 )?;
                 ensure!(stored == event, "wrong message");
             }
-            if let Some(through) = peer_read {
-                save_peer_read(tx, scope, through)?;
-            }
+            save_observations(tx, scope, observations)?;
             let bytes = anchor.map(|a| postcard::to_allocvec(&a)).transpose()?;
             let changed = tx.execute(
                 "UPDATE contacts SET draft=?,anchor=? WHERE scope=? AND pending IS NULL",
