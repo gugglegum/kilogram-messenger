@@ -260,19 +260,31 @@ async fn lifecycle() -> Result<()> {
         let external=v4(gw.local_addr()?)?;
         let port=ep.bound_sockets()[0].port();
         let mut manager=Manager::default();
-        ensure!(matches!(manager.request(PortMethod::Upnp,false,Some(&ep)).await,Event::PortMapping{state:"disabled"}));
-        ensure!(matches!(manager.request(PortMethod::NatPmp,true,Some(&ep)).await,Event::PortMapping{state:"pending"}));
+        ensure!(matches!(manager.request_on(PortMethod::Upnp,false,Some(&ep),None).await,Event::PortMapping{state:"disabled"}));
+        let test_router=Router{index:0,local:HERE,gateway:HERE,primary:false,fingerprint:blake3::hash(b"isolated")};
+        for (key,expires) in [("old",Clock::now()),("valid",Clock::now()+Duration::from_secs(30))]{
+            manager.choices.insert(key.into(),(test_router,expires));
+            let event=manager.request_on(PortMethod::NatPmp,true,Some(&ep),Some(key.into())).await;
+            if key=="old"{
+                ensure!(matches!(event,Event::PortMapping{state:"stale"}));
+            }else{
+                ensure!(matches!(event,Event::PortMapping{state:"pending"}));
+            }
+        }
         ensure!(manager.cancel(false).await && manager.request.is_none());
+        ensure!(matches!(manager.request_on(PortMethod::Pcp,true,Some(&ep),Some("valid".into())).await,Event::PortMapping{state:"stale"}));
+        manager.choices.insert("choice".into(),(test_router,Clock::now()+Duration::from_secs(30)));
+        ensure!(manager.cancel(false).await && manager.choices.is_empty());
         for expire in [false,true] {
             let socket=UdpSocket::bind((HERE,0)).await?;
             socket.connect(external).await?;
             let grant=Grant{external,until:Clock::now()+Duration::from_secs(60),
                 cleanup:Cleanup::Datagram(socket,vec![0])};
-            manager.publish(Active{ep:ep.clone(),router:Router{index:0,local:HERE,gateway:HERE},local_port:port,grant}).await;
+            manager.publish(Active{ep:ep.clone(),router:test_router,local_port:port,grant}).await;
             let mut addrs=ep.watch_addr();
             let listed=||ep.addr().ip_addrs().any(|a| *a==SocketAddr::V4(external));
             while !listed(){addrs.updated().await?;}
-            ensure!(matches!(manager.request(PortMethod::Pcp,true,Some(&ep)).await,Event::PortMapping{state:"busy"}));
+            ensure!(matches!(manager.request_on(PortMethod::Pcp,true,Some(&ep),None).await,Event::PortMapping{state:"busy"}));
             if expire {
                 manager.active.as_mut().context("missing grant")?.grant.until=Clock::now();
                 let result=manager.next().await;
@@ -300,10 +312,17 @@ fn direct_short_udp_lease() -> Result<()> {
             timeout(Duration::from_secs(8), async {
                 let mut manager = Manager::default();
                 ensure!(matches!(
-                    manager.request(PortMethod::Pcp, false, None).await,
+                    manager.request_on(PortMethod::Pcp, false, None, None).await,
                     Event::PortMapping { state: "disabled" }
                 ));
                 ensure!(!manager.cancel(false).await);
+                ensure!(matches!(
+                    manager.adapters(false).await,
+                    Event::PortMapping { state: "disabled" }
+                ));
+                ensure!(verify_exit(OUTSIDE, [Some(OUTSIDE), None]).is_ok());
+                ensure!(verify_exit(OUTSIDE, [None, None]) == Err("no_observation"));
+                ensure!(verify_exit(OUTSIDE, [Some(OUTSIDE), Some(HERE)]) == Err("different_wan"));
                 ensure!(
                     serde_json::from_str::<Command>(
                         r#"{"op":"map_udp","trusted":true,"method":"pcp","port":9999}"#

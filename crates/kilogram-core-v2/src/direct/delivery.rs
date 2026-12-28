@@ -614,6 +614,13 @@ impl Node {
             return Ok(None);
         }
         use transport::Completion;
+        // A selected chat must have the same bounded recovery on a failed
+        // startup dial as after a handover. Never retry a protocol rejection.
+        let retry_start = matches!(flight, Flight::Hello)
+            && outcome.result.is_err()
+            && peer.active
+            && self.network.uses_relay()
+            && self.selected.is_some_and(|(selected, _)| selected == id);
         if let Ok(Completion::Primed(conn, greeting)) = outcome.result {
             ensure!(peer.active && matches!(flight, Flight::Hello | Flight::Probe(_)));
             // No authenticated application response yet. Don't publish a
@@ -649,9 +656,39 @@ impl Node {
             Ok(Some(id))
         } else {
             phase("exchange_failed");
-            peer.fail(flight, events)?;
+            let failed = if retry_start {
+                Flight::Probe(BoundedRetry::Ready)
+            } else {
+                flight
+            };
+            peer.fail(failed, events)?;
             Ok(None)
         }
+    }
+
+    // Explicit user actions can wake a parked open chat without restarting
+    // the endpoint or disturbing other chats, receipts or a working path.
+    pub(super) fn wake_selected(&mut self) -> Result<()> {
+        if self.online
+            && self.network.uses_relay()
+            && let Some((id, _)) = self.selected
+            && let Some(peer) = self.peers.get_mut(&id)
+            && peer.active
+            && !peer.hello
+            && !peer.routes.reachable()
+            && peer.flight.is_none()
+            && peer.saved.is_none()
+            && peer
+                .owner
+                .as_ref()
+                .map(Dialog::debt)
+                .transpose()?
+                .unwrap_or(0)
+                == 0
+        {
+            peer.probe = Some(BoundedRetry::Ready);
+        }
+        Ok(())
     }
 
     // A refinement is not a disconnect. Keep live streams and outstanding

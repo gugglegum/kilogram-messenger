@@ -362,6 +362,9 @@ def duplex(root, running):
     b = Client(root / "b", True, running)
     require(a.ready["ip"] == b.ready["ip"] == "127.0.0.1", "unexpected network")
     # Even explicit consent cannot authorize the LAN gateway for a local profile.
+    require(a.call("port_adapters", "port_mapping")["state"] == "disabled", "local adapter discovery")
+    require(a.call("map_udp", "port_mapping", method="pcp", adapter="invalid", trusted=True)["state"]
+            == "disabled", "local adapter token")
     for method in ("pcp", "nat_pmp", "upnp", "off"):
         state = a.call("map_udp", "port_mapping", method=method, trusted=True)["state"]
         require(state == ("off" if method == "off" else "disabled"), "mapping escaped local mode")

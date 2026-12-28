@@ -4,6 +4,7 @@ mod actions;
 mod contacts;
 mod layout;
 mod paint;
+mod ports;
 mod session;
 mod setup;
 mod story;
@@ -26,6 +27,7 @@ type Cx<'a> = Context<'a, Messenger>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Popup {
+    Ports,
     Main,
     Chat,
     Emoji,
@@ -39,6 +41,7 @@ struct Messenger {
     active: Option<usize>,
     dark: bool,
     live: Live,
+    ports: ports::Ports,
     popup: Option<Popup>,
     contact_name: Entity<InputState>,
     contact_focus: FocusHandle,
@@ -98,7 +101,7 @@ impl Messenger {
             cx.observe_window_activation(window, |this, window, cx| {
                 this.pointer = window.mouse_position();
                 if !window.is_window_active() {
-                    if !matches!(this.popup, Some(Popup::ContactDialog(..))) {
+                    if !matches!(this.popup, Some(Popup::ContactDialog(..) | Popup::Ports)) {
                         this.popup = None;
                     }
                     if let Some(id) = this.active {
@@ -143,6 +146,7 @@ impl Messenger {
             active: None,
             dark: false,
             live: Live::new(window, cx),
+            ports: Default::default(),
             popup: None,
             searching: false,
             results: vec![],

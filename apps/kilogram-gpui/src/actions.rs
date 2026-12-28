@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
+    Ports,
     Toggle(Popup),
     Back,
     Theme,
@@ -125,6 +126,7 @@ impl Messenger {
         }
         let was = self.popup.take();
         match action {
+            Ports => self.open_ports(window, cx),
             Toggle(menu) => {
                 if was != Some(menu) {
                     self.popup = Some(menu);
@@ -251,6 +253,13 @@ impl Messenger {
         let key = &e.keystroke;
         let ctrl = key.modifiers.control;
         let shift = key.modifiers.shift;
+        if self.popup == Some(Popup::Ports) {
+            if key.key == "escape" {
+                self.close_ports(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if matches!(self.popup, Some(Popup::ContactDialog(..))) {
             if key.key == "escape" && !self.live.busy() {
                 self.close_contact(window, cx);

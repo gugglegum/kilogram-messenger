@@ -9,8 +9,8 @@ publish = false
 
 [features]
 direct-tests = ["direct-diagnostics", "dep:iroh-relay"]
-direct-diagnostics = ["direct", "iroh/unstable-net-report", "dep:portmapper"]
-direct = ["dep:ipconfig", "dep:windows", "dep:futures-core", "dep:netdev", "sqlcipher", "dep:iroh", "dep:tokio", "dep:base64", "dep:igd-next"]
+direct-diagnostics = ["direct", "dep:portmapper"]
+direct = ["dep:ipconfig", "dep:windows", "dep:futures-core", "dep:netdev", "sqlcipher", "dep:iroh", "iroh/unstable-net-report", "dep:tokio", "dep:base64", "dep:igd-next"]
 sqlcipher = ["dep:rusqlite", "dep:getrandom", "dep:serde_json", "dep:stellar-agent-windows-identity"]
 experimental-store = ["dep:chacha20poly1305", "dep:getrandom", "dep:serde_json"]
 redb-control = ["experimental-store", "dep:redb"]

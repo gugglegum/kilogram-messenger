@@ -234,6 +234,7 @@ impl Routes {
         if self.shown != Some("direct")
             || self.recent.as_ref().is_none_or(|r| r.addr != recent.addr)
         {
+            mapping::trace_path("remote_", recent.addr);
             phase(if recent.addr.is_ipv4() {
                 "selected_ipv4"
             } else {

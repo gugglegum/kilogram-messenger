@@ -16,7 +16,7 @@ mod delivery;
 mod desktop;
 mod device;
 mod mapping;
-pub use mapping::PortMethod;
+pub use mapping::{PortAdapter, PortMethod};
 #[cfg(feature = "direct-diagnostics")]
 pub mod diagnostics;
 use std::net::Ipv4Addr;
@@ -30,7 +30,7 @@ mod sockets;
 
 // Test operators can correlate handover phases on one monotonic clock.
 // No file, network sink, identifiers, packet data or per-contact labels.
-fn phase(label: &'static str) {
+fn phase(label: &str) {
     use std::{io::Write, sync::OnceLock};
     static START: OnceLock<Option<Instant>> = OnceLock::new();
     if let Some(start) = START.get_or_init(|| {
@@ -86,10 +86,12 @@ pub(crate) struct Contact {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    PortAdapters,
     /// Local, explicit consent for one short UDP lease on a trusted network.
     MapUdp {
         method: PortMethod,
         trusted: bool,
+        adapter: Option<String>,
     },
     Ui {
         serial: u64,
@@ -224,6 +226,9 @@ pub struct Summary {
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
+    PortAdapters {
+        adapters: Vec<PortAdapter>,
+    },
     PortMapping {
         state: &'static str,
     },
@@ -486,8 +491,12 @@ async fn run_watched(
                         body=>(None,body)
                     };
                     let cancelling=matches!(body,Command::Cancel);
-                    let answer=if let Command::MapUdp{method,trusted} = body {
-                        mapping.request(method, trusted && monitor.is_some() && network.uses_relay(), endpoint.as_ref()).await
+                    let can_map=monitor.is_some() && network.uses_relay() && endpoint.is_some();
+                    let answer=if matches!(body,Command::PortAdapters) {
+                        mapping.adapters(can_map).await
+                    } else if let Command::MapUdp{method,trusted,adapter} = body {
+                        let allowed=trusted && can_map && (serial.is_none() || adapter.is_some());
+                        mapping.request_on(method, allowed, endpoint.as_ref(), adapter).await
                     } else if matches!(body,Command::ConnectBack{..}) && !callbacks.is_empty() {
                         Event::Error { reason:"busy".into() }
                     } else {
@@ -532,13 +541,18 @@ async fn run_watched(
                 }
                 Some(done)=readers.join_next(), if !readers.is_empty()=>{done?;}
                 update=mapping.next()=>{
-                    events.push(mapping.apply(update).await);
+                    let state=mapping.apply(update).await;
+                    if matches!(state,Event::PortMapping{state:"active"}){node.wake_selected()?;}
+                    events.push(state);
                 }
                 change=Monitor::next(&mut monitor)=>{
-                    if mapping.cancel(false).await {
-                        events.push(Event::PortMapping{state:"network_changed"});
+                    if change==Change::CheckMapping {
+                        if let Some(event) = mapping.revalidate().await { events.push(event); }
+                    } else if mapping.cancel(false).await {
+                        events.push(mapping::status("network_changed"));
                     }
                     match change {
+                        Change::CheckMapping => (),
                         Change::Profile | Change::Gateway => node.refine_network()?,
                         other => {
                             let online = other != Change::Down;

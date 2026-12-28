@@ -42,7 +42,8 @@ fn record_phases(input: impl Read, mut file: std::fs::File) {
             (words.next(), words.next(), words.next(), words.next())
             && let Ok(ms) = t.parse::<u64>()
             && tag.len() <= 48
-            && tag.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+            && (matches!(tag, "selected_ipv4" | "selected_ipv6")
+                || tag.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'))
             && writeln!(file, "{ms} {tag}").is_err()
         {
             break;

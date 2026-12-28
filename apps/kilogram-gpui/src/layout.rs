@@ -497,6 +497,18 @@ impl Messenger {
             .id("popover")
             .occlude();
         match menu {
+            Popup::Ports => {
+                let viewport = window.viewport_size();
+                let width = (viewport.width - px(24.)).min(px(420.));
+                let height = (viewport.height - px(28.)).min(px(440.));
+                layer
+                    .w(width)
+                    .max_h(height)
+                    .left((viewport.width - width) * 0.5)
+                    .top((viewport.height - height) * 0.5)
+                    .rounded(px(14.))
+                    .child(self.port_dialog(p, cx))
+            }
             Popup::Main => layer
                 .top(px(50.))
                 .left(px(10.))
@@ -508,6 +520,9 @@ impl Messenger {
                 ))
                 .child(theme)
                 .child(network)
+                .when(self.ports.internet, |s| {
+                    s.child(entry("ports", "router", self.ports.menu(), Action::Ports))
+                })
                 .child(
                     div()
                         .px(px(14.))
@@ -716,13 +731,15 @@ impl Render for Messenger {
                         .absolute()
                         .inset_0()
                         .occlude()
-                        .when(matches!(m, Popup::ContactDialog(..)), |s| {
+                        .when(matches!(m, Popup::ContactDialog(..) | Popup::Ports), |s| {
                             s.bg(rgba(0x08131f66))
                         })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, cx| {
-                                if matches!(this.popup, Some(Popup::ContactDialog(..))) {
+                                if this.popup == Some(Popup::Ports) {
+                                    this.close_ports(w, cx);
+                                } else if matches!(this.popup, Some(Popup::ContactDialog(..))) {
                                     this.close_contact(w, cx);
                                 } else {
                                     this.popup = None;

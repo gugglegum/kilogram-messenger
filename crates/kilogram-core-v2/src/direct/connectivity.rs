@@ -20,6 +20,7 @@ impl Drop for Subscription {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Change {
+    CheckMapping,
     Down,
     Up,
     Replaced,
@@ -90,10 +91,14 @@ impl Monitor {
                     Some(Change::Moved) => "network_moved",
                     Some(Change::Gateway) => "network_gateway",
                     Some(Change::Profile) => "network_profile",
-                    None => "network_unchanged",
+                    None | Some(Change::CheckMapping) => "network_unchanged",
                 });
-                if let Some(change) = update
-                    && tx.send(change).await.is_err()
+                // A VPN can keep the primary path intact while the physical
+                // LAN carrying a user-selected mapping is replaced.
+                if tx
+                    .send(update.unwrap_or(Change::CheckMapping))
+                    .await
+                    .is_err()
                 {
                     return;
                 }

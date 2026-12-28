@@ -18,6 +18,7 @@ pub enum Flow {
 }
 
 pub enum Wait {
+    Ports,
     Init,
     Pair,
     Cards,
@@ -472,6 +473,8 @@ impl Messenger {
             }
             _ if self.live.flow==Flow::Closing=>return,
             "opened"=>{
+                self.ports=Default::default();
+                self.ports.internet=msg["mode"]=="internet";
                 self.live.nearby=msg["mode"]=="nearby";
                 self.live.address=match msg["mode"].as_str(){
                     Some("nearby")=>"Домашняя сеть · напрямую".into(),
@@ -499,6 +502,7 @@ impl Messenger {
                 if self.live.paths.get(&scope)==Some(&kind){return}
                 self.live.paths.insert(scope,kind);
             }
+            "port_mapping"=>self.ports.receive(&msg),
             "incoming"=>self.cards(),
             "peer_read"=>{
                 if let Some(c)=self.chats.iter_mut().find(|c|msg["scope"]==c.scope){
@@ -553,6 +557,10 @@ impl Messenger {
     }
 
     fn reply(&mut self, wait: Wait, a: Value, w: &mut Window, cx: &mut Cx) {
+        if matches!(wait, Wait::Ports) {
+            self.ports.receive(&a);
+            return;
+        }
         if matches!(
             wait,
             Wait::Park(..)

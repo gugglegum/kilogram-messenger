@@ -1358,6 +1358,20 @@ async fn idle_handover(network: Network) -> Result<()> {
         &mut events,
     )?;
     a.schedule(Some(ea), &mut jobs, &mut events)?;
+    // At startup a selected chat can be the first application exchange.
+    // Refuse the initial QUIC dial, with no network-change event or send.
+    ensure!(matches!(a.peers[&id].flight, Some(Flight::Hello)));
+    eb.accept().await.context("startup greeting")?.refuse();
+    let failed = jobs.join_next().await.context("startup outcome")??;
+    ensure!(failed.result.is_err());
+    a.complete(failed, &mut events)?;
+    let retry = a
+        .schedule(Some(ea), &mut jobs, &mut events)?
+        .context("selected chat stranded after failed startup greeting")?;
+    ensure!(jobs.is_empty() && !a.peers[&id].routes.reachable());
+    tokio::time::sleep_until(retry.into()).await;
+    a.schedule(Some(ea), &mut jobs, &mut events)?;
+    ensure!(matches!(a.peers[&id].flight, Some(Flight::Probe(_))));
     let warm = eb.accept().await.context("initial greeting")?.await?;
     answer(&warm, &mut b, &mut incoming).await?;
     a.complete(

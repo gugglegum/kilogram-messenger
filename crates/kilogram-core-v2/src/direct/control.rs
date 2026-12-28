@@ -176,6 +176,7 @@ impl Node {
                 let draft = self.database.draft(id)?;
                 let view = self.serial()?;
                 self.selected = Some((id, view));
+                self.wake_selected()?;
                 self.exposed = None;
                 self.shown.clear();
                 if let Some(item) = buffered.last() {
