@@ -15,8 +15,8 @@ struct State {
     tried: bool,
     trial: Option<(Arc<UdpSocket>, BTreeSet<SocketAddr>)>,
     receiver: Option<Waker>,
-    #[cfg(feature = "unstable-net-report")]
-    stun: Option<PendingStun>,
+
+    stun: Vec<PendingStun>,
 }
 
 #[derive(Clone, Debug)]
@@ -38,8 +38,8 @@ impl Binding {
             tried: false,
             trial: None,
             receiver: None,
-            #[cfg(feature = "unstable-net-report")]
-            stun: None,
+
+            stun: Vec::new(),
         })))
     }
 
@@ -72,10 +72,8 @@ impl Binding {
         if major {
             s.tried = false;
         }
-        #[cfg(feature = "unstable-net-report")]
-        {
-            s.stun = None;
-        }
+
+        s.stun.clear();
         let wake = s.receiver.take();
         drop(s);
         if let Some(w) = wake {
@@ -104,10 +102,7 @@ impl Binding {
                 std::task::ready!(s.primary.poll_recv_noq(cx, bufs, metas))?,
             )
         };
-        let inspect = s.trial.is_some();
-        #[cfg(feature = "unstable-net-report")]
-        let inspect = inspect || s.stun.is_some();
-        if !inspect {
+        if s.trial.is_none() && s.stun.is_empty() {
             return Poll::Ready(Ok(n));
         }
         for (buf, meta) in bufs.iter_mut().zip(metas).take(n) {
@@ -123,13 +118,12 @@ impl Binding {
                 }
                 continue;
             }
-            #[cfg(feature = "unstable-net-report")]
-            if !from_trial && s.stun.is_some() {
+
+            if !from_trial && !s.stun.is_empty() {
                 for part in buf[..meta.len].chunks_mut(meta.stride.max(1)) {
-                    if s.stun.as_ref().is_some_and(|p| p.matches(from, part)) {
-                        if let Some(p) = s.stun.take() {
-                            let _ = p.tx.send(part.to_vec());
-                        }
+                    if let Some(i) = s.stun.iter().position(|p| p.matches(from, part)) {
+                        let p = s.stun.swap_remove(i);
+                        let _ = p.tx.send(part.to_vec());
                         part[0] = 0;
                     }
                 }
@@ -198,10 +192,8 @@ impl Trial {
         s.primary = socket.clone();
         s.trial = None;
         s.epoch += 1;
-        #[cfg(feature = "unstable-net-report")]
-        {
-            s.stun = None;
-        }
+
+        s.stun.clear();
         s.local.set(addr).ok();
         let wake = s.receiver.take();
         drop(s);
@@ -227,7 +219,6 @@ impl Drop for Trial {
     }
 }
 
-#[cfg(feature = "unstable-net-report")]
 #[derive(Debug)]
 struct PendingStun {
     server: SocketAddr,
@@ -235,7 +226,6 @@ struct PendingStun {
     tx: tokio::sync::oneshot::Sender<Vec<u8>>,
 }
 
-#[cfg(feature = "unstable-net-report")]
 impl PendingStun {
     fn matches(&self, from: SocketAddr, packet: &[u8]) -> bool {
         self.server == from
@@ -246,7 +236,6 @@ impl PendingStun {
     }
 }
 
-#[cfg(feature = "unstable-net-report")]
 impl Binding {
     pub(crate) async fn stun(&self, server: SocketAddrV4, nonce: [u8; 12]) -> Option<Vec<u8>> {
         if server.port() != 3478 {
@@ -259,10 +248,11 @@ impl Binding {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (socket, epoch) = {
             let mut s = self.state();
-            if s.trial.is_some() || s.stun.as_ref().is_some_and(|p| !p.tx.is_closed()) {
+            s.stun.retain(|p| !p.tx.is_closed());
+            if s.trial.is_some() || s.stun.len() >= 2 || s.stun.iter().any(|p| p.nonce == nonce) {
                 return None;
             }
-            s.stun = Some(PendingStun { server, nonce, tx });
+            s.stun.push(PendingStun { server, nonce, tx });
             (s.primary.clone(), s.epoch)
         };
         let result = tokio::time::timeout(std::time::Duration::from_millis(1500), async {
@@ -273,9 +263,7 @@ impl Binding {
         .ok()
         .flatten();
         let mut s = self.state();
-        if s.stun.as_ref().is_some_and(|p| p.nonce == nonce) {
-            s.stun = None;
-        }
+        s.stun.retain(|p| p.nonce != nonce);
         (s.epoch == epoch).then_some(result).flatten()
     }
 }

@@ -29,8 +29,17 @@ are unnecessary for the library build.
   peer traffic and relay sessions intact. Commit only after fresh QAD,
   without a network change or an open IP path on any peer. The default,
   fixed ports, custom transports and multiple IPv4 bindings do not opt in.
-  `src/endpoint.rs` exposes a bounded STUN comparison only with
-  `unstable-net-report`. Its results never update peer candidates.
+* `src/net_report/stun.rs` implements explicitly enabled IPv4 fallback
+  for that Internet profile without an explicit proxy. Missing QAD can
+  trigger two parallel Binding requests on the existing socket to
+  `stun.cloudflare.com` and `global.stun.twilio.com` over UDP 3478.
+  Both services see the source endpoint. Require distinct /24s, exact
+  source and transaction matching, and the same public IP and port.
+  This is an unauthenticated candidate for normal path validation.
+  Refresh from scratch on regular reports until a full QAD report,
+  failure or network change. Expire after 60 seconds at the latest.
+  Only fresh QAD can authorize port rotation. The diagnostic comparison
+  shares the parser but never feeds its own samples to the candidate set.
 * `src/socket/metrics.rs` and the remote actor count NOQ traversal
   requests, accepted rounds and refusal reasons. QUIC frame counters in
   the diagnostic tool come from NOQ itself.
@@ -43,6 +52,11 @@ are unnecessary for the library build.
   scheduling traversal once every live connection has the selected IP
   path. Re-arm on its loss or a major network change. NOQ still finishes
   probes already in flight and can validate other paths independently.
+  In the Windows Internet profile, prioritize routed Ethernet and Wi-Fi
+  IPv4 addresses for the first round, alongside public candidates and
+  IPv6. Defer other private IPv4 addresses for up to five seconds if
+  there is a matching preferred address. Without a working direct path,
+  expand the candidate set. This does not change binding or OS routing.
 * `src/socket/transports/relay/actor.rs` uses recent relay failures and
   measured delay to choose a fallback within the configured map. On
   sustained sends without a response it can advance a normal ping.

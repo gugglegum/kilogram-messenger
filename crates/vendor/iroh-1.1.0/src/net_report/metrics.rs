@@ -6,6 +6,14 @@ use serde::{Deserialize, Serialize};
 #[metrics(name = "net_report")]
 #[non_exhaustive]
 pub struct Metrics {
+    /// Two-server IPv4 comparisons on the current socket.
+    pub stun4_checks: Counter,
+    /// Matched publicly routable responses, before consensus.
+    pub stun4_replies: Counter,
+    /// Comparisons yielding a candidate.
+    pub stun4_agreed: Counter,
+    /// Two replies with inconsistent mappings or insufficient independence.
+    pub stun4_conflicts: Counter,
     /// Lost IPv4, attempted one speculative binding.
     pub qad4_refresh_started: Counter,
     /// Dedicated IPv4 probe tasks on speculative sockets.

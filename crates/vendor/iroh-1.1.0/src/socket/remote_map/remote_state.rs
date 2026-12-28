@@ -154,6 +154,10 @@ struct State {
     selected_path: Option<transports::FourTuple>,
     /// Time at which we should schedule the next holepunch attempt.
     scheduled_holepunch: Option<Instant>,
+    /// Give the LAN and public addresses the first round, then include
+    /// private host-only and tunnel interfaces if still relayed.
+    expand_at: Option<Instant>,
+    expanded: bool,
     /// When to next attempt opening paths in [`Self::pending_open_paths`].
     scheduled_open_path: Option<Instant>,
     /// Paths which we still need to open.
@@ -199,6 +203,8 @@ impl RemoteStateActor {
                 last_holepunch: None,
                 selected_path: Default::default(),
                 scheduled_holepunch: None,
+                expand_at: None,
+                expanded: false,
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
                 address_lookup_stream: None,
@@ -269,6 +275,11 @@ impl RemoteStateActor {
                 None => MaybeFuture::None,
             };
             n0_future::pin!(scheduled_hp);
+            let expand = match self.state.expand_at {
+                Some(when) => MaybeFuture::Some(time::sleep_until(when)),
+                None => MaybeFuture::None,
+            };
+            n0_future::pin!(expand);
             if !self.is_idle(&inbox) {
                 idle_timeout
                     .as_mut()
@@ -319,6 +330,17 @@ impl RemoteStateActor {
                     trace!("triggering scheduled holepunching");
                     self.state.scheduled_holepunch = None;
                     self.request_traversal(false, true);
+                }
+                _ = &mut expand => {
+                    self.state.expand_at = None;
+                    if !self.connections.is_empty() && !self.direct_ready() && self.state.secondary_count() > 0 {
+                        self.state.expanded = true;
+                        self.state.metrics.holepunch_expanded.inc();
+                        self.update_local_direct_address();
+                        // Let the server's ADD_ADDRESS frames and the local
+                        // expansion share one round when they arrive together.
+                        self.state.scheduled_holepunch = Some(Instant::now() + Duration::from_millis(200));
+                    }
                 }
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
                     self.state.handle_address_lookup_item(item);
@@ -473,6 +495,9 @@ impl RemoteStateActor {
         }
 
         if is_major {
+            self.state.expand_at = None;
+            self.state.expanded = false;
+            self.update_local_direct_address();
             self.state.last_holepunch = None;
             self.request_traversal(true, true);
         }
@@ -494,6 +519,8 @@ impl RemoteStateActor {
         if self.connections.is_empty() {
             trace!("last connection closed - clearing selected_path");
             self.state.selected_path = None;
+            self.state.expand_at = None;
+            self.state.expanded = false;
             self.state.scheduled_holepunch = None;
             self.state.last_holepunch = None;
         } else if self.state.selected_path.as_ref().is_some_and(|path| {
@@ -536,6 +563,7 @@ impl RemoteStateActor {
 
     fn request_traversal(&mut self, network_changed: bool, allow_empty: bool) {
         if !network_changed && self.direct_ready() {
+            self.state.expand_at = None;
             self.state.metrics.holepunch_direct_skip.inc();
             self.state.scheduled_holepunch = None;
             return;
@@ -554,6 +582,14 @@ impl RemoteStateActor {
             return;
         }
 
+        if !self.state.expanded && self.state.expand_at.is_none() {
+            // The first usable address update can arrive after add_connection.
+            let omitted = self.state.secondary_count();
+            if omitted > 0 {
+                self.state.metrics.holepunch_deferred.inc_by(omitted as u64);
+                self.state.expand_at = Some(Instant::now() + Duration::from_secs(5));
+            }
+        }
         let Some(conn) = self
             .connections
             .iter()
@@ -720,8 +756,11 @@ impl RemoteStateActor {
         }
 
         self.apply_selected_path();
-        if self.direct_ready() && self.state.scheduled_holepunch.take().is_some() {
-            self.state.metrics.holepunch_direct_skip.inc();
+        if self.direct_ready() {
+            self.state.expand_at = None;
+            if self.state.scheduled_holepunch.take().is_some() {
+                self.state.metrics.holepunch_direct_skip.inc();
+            }
         }
     }
 
@@ -1165,6 +1204,14 @@ impl State {
         )
     }
 
+    fn secondary_count(&self) -> usize {
+        self.local_direct_addrs
+            .peek()
+            .iter()
+            .filter(|a| a.typ == crate::socket::DirectAddrType::Secondary)
+            .count()
+    }
+
     /// Returns the current set of local direct addresses.
     fn local_candidates(&self) -> BTreeSet<SocketAddr> {
         // Only the update arm consumes changes. Reading a snapshot for a
@@ -1172,6 +1219,7 @@ impl State {
         self.local_direct_addrs
             .peek()
             .iter()
+            .filter(|a| self.expanded || a.typ != crate::socket::DirectAddrType::Secondary)
             .map(|d| d.addr)
             .collect()
     }
@@ -1189,14 +1237,14 @@ fn update_qnt_candidates(conn: &noq::Connection, direct_addrs: &BTreeSet<SocketA
             return;
         }
     };
-    for addr in direct_addrs.difference(&noq_candidates) {
-        if let Err(err) = conn.add_nat_traversal_address(*addr) {
-            warn!("failed adding local addr: {err:#}",);
-        }
-    }
     for addr in noq_candidates.difference(direct_addrs) {
         if let Err(err) = conn.remove_nat_traversal_address(*addr) {
             warn!("failed removing local addr: {err:#}");
+        }
+    }
+    for addr in direct_addrs.difference(&noq_candidates) {
+        if let Err(err) = conn.add_nat_traversal_address(*addr) {
+            warn!("failed adding local addr: {err:#}",);
         }
     }
     trace!(?direct_addrs, "updated local QNT addresses");

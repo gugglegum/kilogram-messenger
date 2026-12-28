@@ -69,6 +69,10 @@ pub struct Metrics {
     pub holepunch_attempts: Counter,
     /// Avoided round triggers or cancelled timers after selecting a working IP path.
     pub holepunch_direct_skip: Counter,
+    /// Local addresses deferred when scheduling a second traversal round.
+    pub holepunch_deferred: Counter,
+    /// Number of remote actors that expanded their initial IP candidate set.
+    pub holepunch_expanded: Counter,
     /// Triggers skipped because no IP candidates were available locally.
     pub holepunch_no_local: Counter,
     /// Errors reading remote candidates.

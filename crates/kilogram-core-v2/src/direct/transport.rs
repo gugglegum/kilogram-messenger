@@ -70,10 +70,44 @@ pub(super) fn builder(key: iroh::SecretKey, alpn: &[u8]) -> iroh::endpoint::Buil
         .alpns(vec![alpn.to_vec()])
 }
 
+#[cfg(all(test, feature = "direct-tests"))]
 pub(super) fn with_renewal(builder: iroh::endpoint::Builder) -> iroh::endpoint::Builder {
     let mut report = iroh::endpoint::NetReportConfig::default();
     report.recover_ipv4 = true;
     builder.net_report_config(report)
+}
+
+// This only ranks candidates for the first round. Do not select or bind
+// a device, override system routes, or reject an isolated LAN.
+fn routed_lan() -> Vec<Ipv4Addr> {
+    let mut hints = Vec::new();
+    for nic in ipconfig::get_adapters().unwrap_or_default() {
+        if nic.oper_status() != ipconfig::OperStatus::IfOperStatusUp
+            || !matches!(
+                nic.if_type(),
+                ipconfig::IfType::EthernetCsmacd | ipconfig::IfType::Ieee80211
+            )
+            || !nic
+                .gateways()
+                .iter()
+                .any(|ip| ip.is_ipv4() && !ip.is_unspecified())
+        {
+            continue;
+        }
+        hints.extend(nic.ip_addresses().iter().filter_map(|ip| match ip {
+            std::net::IpAddr::V4(v4) if !v4.is_link_local() && !v4.is_unspecified() => Some(*v4),
+            _ => None,
+        }));
+    }
+    hints
+}
+
+pub(super) fn internet(builder: iroh::endpoint::Builder) -> iroh::endpoint::Builder {
+    let mut config = iroh::endpoint::NetReportConfig::default();
+    config.recover_ipv4 = true;
+    config.stun_ipv4 = true;
+    config.preferred_ipv4 = Some(routed_lan);
+    builder.net_report_config(config)
 }
 
 pub(super) fn via_relays(id: iroh::EndpointId, network: Network) -> EndpointAddr {
@@ -95,7 +129,7 @@ pub(super) async fn bind(
         } else {
             builder
         };
-        let ep = with_renewal(builder)
+        let ep = internet(builder)
             .relay_mode(network.relay_mode())
             .bind()
             .await?;

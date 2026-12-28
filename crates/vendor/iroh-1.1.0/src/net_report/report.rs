@@ -30,6 +30,15 @@ pub struct Report {
     pub relay_latency: RelayLatencies,
     /// The discovered global IPv4 address and port, if any.
     pub global_v4: Option<SocketAddrV4>,
+    /// Corroborated fallback mapping for this report, separate from QAD.
+    #[serde(default)]
+    pub stun_v4: Option<SocketAddrV4>,
+    /// In-memory binding generation, invalidated on link changes.
+    #[serde(skip)]
+    pub(crate) stun_epoch: Option<u64>,
+    /// Also distinguishes two consecutive confirmations of the same address.
+    #[serde(skip)]
+    pub(crate) stun_until: Option<n0_future::time::Instant>,
     /// The discovered global IPv6 address and port, if any.
     pub global_v6: Option<SocketAddrV6>,
     /// CaptivePortal is set when we think there's a captive portal that is
@@ -47,7 +56,7 @@ impl Report {
     /// Do we have any indication that UDP is working?
     #[cfg_attr(not(feature = "unstable-net-report"), allow(unreachable_pub))]
     pub fn has_udp(&self) -> bool {
-        self.udp_v4 || self.udp_v6
+        self.udp_v4 || self.udp_v6 || self.stun_v4.is_some()
     }
 
     /// Whether the reported public address differs when probing different servers.

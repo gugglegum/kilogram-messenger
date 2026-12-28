@@ -61,6 +61,8 @@ mod options;
 mod probes;
 mod report;
 mod reportgen;
+#[cfg(not(wasm_browser))]
+pub(crate) mod stun;
 
 #[cfg(not(wasm_browser))]
 #[allow(missing_docs)]
@@ -82,10 +84,15 @@ enum QadProbeError {
 /// Configuration for the net report component.
 ///
 /// Controls which probes and checks are performed when generating network reports.
-/// All options default to `true`.
+/// Kilogram's additional discovery options default to off.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NetReportConfig {
+    /// Ask Cloudflare and Twilio on the original Internet UDP socket if QAD
+    /// fails. Requires the ephemeral IPv4 recovery transport.
+    pub stun_ipv4: bool,
+    /// Optional local IPv4 preferences for the first NAT traversal round.
+    pub preferred_ipv4: Option<fn() -> Vec<std::net::Ipv4Addr>>,
     /// Attempt one fresh ephemeral IPv4 port after losing a known QAD observation.
     /// For endpoints without port mapping. Off by default.
     pub recover_ipv4: bool,
@@ -118,6 +125,8 @@ impl NetReportConfig {
     pub fn minimal() -> Self {
         Self {
             https_probes: false,
+            stun_ipv4: false,
+            preferred_ipv4: None,
             recover_ipv4: false,
             captive_portal_check: false,
         }
@@ -128,6 +137,8 @@ impl Default for NetReportConfig {
     fn default() -> Self {
         Self {
             https_probes: true,
+            stun_ipv4: false,
+            preferred_ipv4: None,
             recover_ipv4: false,
             captive_portal_check: true,
         }
@@ -140,6 +151,8 @@ const ENOUGH_ENDPOINTS: usize = 3;
 /// Client to run net_reports.
 #[derive(Debug)]
 pub(crate) struct Client {
+    #[cfg(not(wasm_browser))]
+    stun_ipv4: bool,
     #[cfg(not(wasm_browser))]
     pub(crate) renewal: Option<crate::socket::transports::ip::renewal::Renewal>,
     #[cfg(not(wasm_browser))]
@@ -285,6 +298,8 @@ impl Client {
 
         Client {
             #[cfg(not(wasm_browser))]
+            stun_ipv4: opts.user_config.stun_ipv4 && socket_state.proxy_url.is_none(),
+            #[cfg(not(wasm_browser))]
             renewal: None,
             #[cfg(not(wasm_browser))]
             socket_state,
@@ -365,9 +380,28 @@ impl Client {
         );
 
         #[cfg(not(wasm_browser))]
+        let fallback_epoch = epoch.filter(|_| self.stun_ipv4 && if_state.have_v4);
+        #[cfg(not(wasm_browser))]
+        let refresh_first =
+            !do_full
+                && fallback_epoch.is_some()
+                && self.reports.last.as_ref().is_some_and(|last| {
+                    last.stun_v4.is_some() && last.stun_epoch == fallback_epoch
+                });
+        // Avoid another fanout of failing QUIC handshakes at every periodic
+        // report. Recheck the mapping from scratch, never reuse the old value.
+        #[cfg(not(wasm_browser))]
+        let mut qad_interfaces = if_state.clone();
+        #[cfg(not(wasm_browser))]
+        if refresh_first {
+            self.try_stun(&mut report, fallback_epoch, &shutdown_token)
+                .await;
+            qad_interfaces.have_v4 = report.stun_v4.is_none();
+        }
+        #[cfg(not(wasm_browser))]
         let reports = self
             .spawn_qad_probes(
-                &if_state,
+                &qad_interfaces,
                 enough_relays,
                 do_full,
                 shutdown_token.child_token(),
@@ -380,9 +414,15 @@ impl Client {
         }
 
         #[cfg(not(wasm_browser))]
+        if !refresh_first && report.global_v4.is_none() {
+            self.try_stun(&mut report, fallback_epoch, &shutdown_token)
+                .await;
+        }
+        #[cfg(not(wasm_browser))]
         if !is_major
             && if_state.have_v4
-            && prior_v4.is_some()
+            && (prior_v4.is_some() || refresh_first)
+            && report.stun_v4.is_none()
             && report.global_v4.is_none()
             && self.qad_conns.v4.is_none()
             && !shutdown_token.is_cancelled()
@@ -455,6 +495,18 @@ impl Client {
                 }
             }
         }
+        #[cfg(not(wasm_browser))]
+        if report.stun_v4.is_some() {
+            if report.global_v4.is_some()
+                || self.renewal.as_ref().map(|r| r.binding.epoch()) != report.stun_epoch
+            {
+                report.stun_v4 = None;
+                report.stun_epoch = None;
+            } else {
+                self.metrics.stun4_agreed.inc();
+                report.stun_until = Some(Instant::now() + Duration::from_secs(60));
+            }
+        }
         match (prior_v4, report.global_v4) {
             (None, Some(_)) => {
                 self.metrics.qad4_found.inc();
@@ -480,6 +532,31 @@ impl Client {
         );
 
         report
+    }
+
+    #[cfg(not(wasm_browser))]
+    async fn try_stun(
+        &self,
+        report: &mut Report,
+        epoch: Option<u64>,
+        shutdown: &CancellationToken,
+    ) {
+        let (Some(renewal), Some(epoch)) = (&self.renewal, epoch) else {
+            return;
+        };
+        let attempt = stun::discover(
+            &self.socket_state.dns_resolver,
+            &renewal.binding,
+            epoch,
+            &self.metrics,
+        );
+        if let Some(Ok(Some(addr))) = shutdown
+            .run_until_cancelled(time::timeout(Duration::from_millis(2200), attempt))
+            .await
+        {
+            report.stun_v4 = Some(addr);
+            report.stun_epoch = Some(epoch);
+        }
     }
 
     #[cfg(not(wasm_browser))]

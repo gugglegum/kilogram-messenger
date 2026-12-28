@@ -40,12 +40,7 @@ pub(super) async fn live(
     Ok(())
 }
 
-#[derive(Default, Clone, Copy)]
-struct Reply {
-    mapped: Option<Addr>,
-    other: Option<Addr>,
-    origin: Option<Addr>,
-}
+use iroh::endpoint::StunReply as Reply;
 
 fn request(tx: Tx, change: u8) -> Vec<u8> {
     let mut bytes = vec![0, 1, 0, if change == 0 { 0 } else { 8 }];
@@ -57,58 +52,8 @@ fn request(tx: Tx, change: u8) -> Vec<u8> {
     bytes
 }
 
-fn address(value: &[u8], xor: bool) -> Option<Addr> {
-    let [0, 1, hi, lo, a, b, c, d] = <[u8; 8]>::try_from(value).ok()? else {
-        return None;
-    };
-    let mut ip = [a, b, c, d];
-    let mut port = u16::from_be_bytes([hi, lo]);
-    if xor {
-        for (byte, mask) in ip.iter_mut().zip(COOKIE) {
-            *byte ^= mask;
-        }
-        port ^= u16::from_be_bytes([COOKIE[0], COOKIE[1]]);
-    }
-    (port != 0).then(|| Addr::new(ip.into(), port))
-}
-
 fn decode(data: &[u8], tx: Tx, src: Addr) -> Option<Reply> {
-    let head = data.get(..20)?;
-    let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
-    if head[..2] != [1, 1]
-        || !len.is_multiple_of(4)
-        || len + 20 != data.len()
-        || head[4..8] != COOKIE
-        || head[8..] != tx
-    {
-        return None;
-    }
-    let mut rest = &data[20..];
-    let mut r = Reply::default();
-    let mut plain = None;
-    while !rest.is_empty() {
-        let header = rest.get(..4)?;
-        let n = usize::from(u16::from_be_bytes([header[2], header[3]]));
-        let v = rest.get(4..4 + n)?;
-        rest = rest.get(4 + n.next_multiple_of(4)..)?;
-        match u16::from_be_bytes([header[0], header[1]]) {
-            0x0020 if r.mapped.is_none() => r.mapped = Some(address(v, true)?),
-            0x0001 if plain.is_none() => plain = Some(address(v, false)?),
-            0x802b if r.origin.is_none() => r.origin = Some(address(v, false)?),
-            0x802c if r.other.is_none() => r.other = Some(address(v, false)?),
-            0x0020 | 0x0001 | 0x802b | 0x802c => return None,
-            _ => {}
-        }
-    }
-    if r.origin.is_some_and(|o| o != src) || matches!((r.mapped,plain),(Some(a),Some(b)) if a!=b) {
-        return None;
-    }
-    let mapped = r.mapped.or(plain)?;
-    if !external(&mapped.into()) {
-        return None;
-    }
-    r.mapped = Some(mapped);
-    Some(r)
+    Reply::decode(data, tx, src)
 }
 
 async fn resolve(server: (&str, u16)) -> Option<Addr> {
@@ -206,6 +151,24 @@ fn direct_stun_binding_is_scoped_and_bounded() -> Result<()> {
     packet.extend([0x80, 0x2c, 0, 8, 0, 1, 13, 151, 1, 0, 0, 1]);
     let sample = decode(&packet, tx, src).context("valid binding")?;
     ensure!(sample.mapped == Some(mapped) && sample.other == Some("1.0.0.1:3479".parse()?));
+    let independent: Addr = "9.9.9.9:3478".parse()?;
+    let agree = |server, reply| Reply::consensus((src, sample), (server, reply));
+    ensure!(agree(independent, sample) == Some(mapped));
+    for server in [src, "1.1.1.2:3478".parse()?, "192.168.10.1:3478".parse()?] {
+        ensure!(agree(server, sample).is_none());
+    }
+    let mut second = sample;
+    for ip in [
+        None,
+        Some("8.8.4.4:4661".parse()?),
+        Some("8.8.4.5:4660".parse()?),
+    ] {
+        second.mapped = ip;
+        ensure!(agree(independent, second).is_none());
+    }
+    let mut required = packet.clone();
+    required[20] = 0;
+    ensure!(decode(&required, tx, src).is_none());
     ensure!(same(sample.mapped, None).is_none());
     ensure!(decode(&packet, [0; 12], src).is_none() && decode(&packet, tx, mapped).is_none());
     for end in 0..packet.len() {
@@ -224,6 +187,9 @@ fn direct_stun_binding_is_scoped_and_bounded() -> Result<()> {
     packet[3] = 12;
     packet.extend([0, 1, 0, 8, 0, 1, 0x12, 0x34, 8, 8, 4, 4]);
     ensure!(decode(&packet, tx, src).and_then(|r| r.mapped) == Some(mapped));
+    packet[26] = 0;
+    ensure!(decode(&packet, tx, src).is_none());
+    packet[26] = 0x12;
     packet[28] = 10;
     ensure!(decode(&packet, tx, src).is_none());
     Ok(())

@@ -114,6 +114,8 @@ pub use self::{
         VarIntBoundsExceeded, WriteError,
     },
 };
+#[cfg(all(not(wasm_browser), feature = "unstable-net-report"))]
+pub use crate::net_report::stun::Reply as StunReply;
 #[cfg(not(wasm_browser))]
 use crate::socket::transports::IpConfig;
 use crate::socket::transports::TransportConfig;

@@ -1042,6 +1042,7 @@ impl EndpointInner {
 
         #[cfg(not(wasm_browser))]
         let recover_ipv4 = net_report_config.recover_ipv4;
+        let preferred_ipv4 = net_report_config.preferred_ipv4;
         #[cfg(not(wasm_browser))]
         let net_report_config = {
             // Set a `QuicConfig` for address discovery (QAD), but only if we have IP transports.
@@ -1098,6 +1099,9 @@ impl EndpointInner {
 
         #[cfg_attr(not(wasm_browser), allow(unused_mut))]
         let mut actor = Actor {
+            preferred_ipv4,
+            priority: Vec::new(),
+            stun_deadline: None,
             endpoint: endpoint.clone(),
             sock: sock.clone(),
             remote_map,
@@ -1110,6 +1114,7 @@ impl EndpointInner {
             call_notify_quic_network_change: None,
         };
         // Initialize addresses
+        actor.refresh_preferences().await;
         #[cfg(not(wasm_browser))]
         actor.update_direct_addresses(None);
 
@@ -1458,6 +1463,9 @@ impl PendingNetworkChangeNotify {
 }
 
 struct Actor {
+    preferred_ipv4: Option<fn() -> Vec<std::net::Ipv4Addr>>,
+    priority: Vec<std::net::Ipv4Addr>,
+    stun_deadline: Option<time::Instant>,
     /// A clone of the quinn Endpoint.
     ///
     /// The task of this actor is currently owned by the [`crate::Endpoint`] and wrapped in
@@ -1500,6 +1508,21 @@ struct Actor {
 }
 
 impl Actor {
+    // Enumerate adapters off the I/O thread only on startup and link changes.
+    async fn refresh_preferences(&mut self) {
+        #[cfg(not(wasm_browser))]
+        if let Some(read) = self.preferred_ipv4 {
+            self.priority = time::timeout(
+                Duration::from_millis(250),
+                tokio::task::spawn_blocking(read),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        }
+    }
+
     async fn run(
         mut self,
         mut msg_receiver: mpsc::Receiver<ActorMessage>,
@@ -1533,8 +1556,21 @@ impl Actor {
                 None => MaybeFuture::None,
             };
             n0_future::pin!(notify_quic_network_change);
+            let expiry = match self.stun_deadline {
+                Some(when) => MaybeFuture::Some(time::sleep_until(when)),
+                None => MaybeFuture::None,
+            };
+            n0_future::pin!(expiry);
 
             tokio::select! {
+                _ = &mut expiry => {
+                    self.stun_deadline = None;
+                    #[cfg(not(wasm_browser))]
+                    {
+                        let (report,_) = self.sock.net_report.get();
+                        self.update_direct_addresses(report.as_ref());
+                    }
+                }
                 _ = shutdown_token.cancelled() => {
                     debug!("tick: shutting down");
                     return;
@@ -1629,6 +1665,7 @@ impl Actor {
                     current_netmon_state = state;
                     self.sock.metrics.socket.actor_link_change.inc();
                     self.handle_network_change(is_major);
+                    self.refresh_preferences().await;
                 }
                 _remote_id = self.remote_map.cleanup() => {},
                 _ = &mut notify_quic_network_change => {
@@ -1680,6 +1717,9 @@ impl Actor {
         #[cfg(not(wasm_browser))]
         if let Some(binding) = &self.sock.ephemeral_v4 {
             binding.invalidate(is_major);
+            if self.stun_deadline.take().is_some() {
+                self.update_direct_addresses(None);
+            }
         }
         debug!(is_major, "link change detected");
 
@@ -1783,6 +1823,13 @@ impl Actor {
     }
 
     fn handle_relay_map_change(&mut self) {
+        #[cfg(not(wasm_browser))]
+        if let Some(binding) = &self.sock.ephemeral_v4 {
+            binding.invalidate(false);
+            if self.stun_deadline.take().is_some() {
+                self.update_direct_addresses(None);
+            }
+        }
         self.re_stun(UpdateReason::RelayMapChange);
     }
 
@@ -1854,6 +1901,16 @@ impl Actor {
 
         // Next add STUN addresses from the net_report report.
         if let Some(net_report_report) = net_report_report {
+            if let Some(candidate) = net_report_report.stun_v4
+                && net_report_report.global_v4.is_none()
+                && self.stun_deadline.is_some_and(|t| t > time::Instant::now())
+                && let Some(binding) = &self.sock.ephemeral_v4
+                && net_report_report.stun_epoch == Some(binding.epoch())
+            {
+                addrs
+                    .entry(candidate.into())
+                    .or_insert((DirectAddrType::Stun, None));
+            }
             if let Some(global_v4) = net_report_report.global_v4 {
                 addrs
                     .entry(global_v4.into())
@@ -1961,6 +2018,9 @@ impl Actor {
                 ips = loopback;
             }
 
+            let ranked = ips
+                .iter()
+                .any(|ip| matches!(ip, IpAddr::V4(v4) if self.priority.contains(v4)));
             for ip in ips {
                 let port_if_unspecified = match ip {
                     IpAddr::V4(_) => has_ipv4_unspecified,
@@ -1969,7 +2029,15 @@ impl Actor {
                 if let Some(port) = port_if_unspecified {
                     let addr = SocketAddr::new(ip, port);
                     let flags = find_flags(&netmon_state, ip);
-                    addrs.entry(addr).or_insert((DirectAddrType::Local, flags));
+                    let typ = match ip {
+                        IpAddr::V4(v4)
+                            if ranked && v4.is_private() && !self.priority.contains(&v4) =>
+                        {
+                            DirectAddrType::Secondary
+                        }
+                        _ => DirectAddrType::Local,
+                    };
+                    addrs.entry(addr).or_insert((typ, flags));
                 }
             }
         }
@@ -1984,6 +2052,7 @@ impl Actor {
     }
 
     fn handle_net_report_report(&mut self, mut report: Option<net_report::Report>) {
+        self.stun_deadline = report.as_ref().and_then(|r| r.stun_until);
         if let Some(ref mut r) = report {
             self.sock.ipv6_reported.store(r.udp_v6, Ordering::Relaxed);
             if r.preferred_relay.is_none()
@@ -2103,6 +2172,10 @@ pub enum DirectAddrType {
     Unknown,
     /// A locally bound socket address.
     Local,
+    /// Private address deferred while the preferred LAN and public candidates are tried.
+    Secondary,
+    /// IPv4 discovered from matching fresh STUN observations on this socket.
+    Stun,
     /// Public internet address discovered via QAD.
     ///
     /// When possible an iroh endpoint will perform QAD to discover which is the address
@@ -2129,6 +2202,8 @@ impl Display for DirectAddrType {
         match self {
             DirectAddrType::Unknown => write!(f, "?"),
             DirectAddrType::Local => write!(f, "local"),
+            DirectAddrType::Secondary => write!(f, "secondary"),
+            DirectAddrType::Stun => write!(f, "stun"),
             DirectAddrType::Qad => write!(f, "qad"),
             DirectAddrType::Portmapped => write!(f, "portmap"),
             DirectAddrType::Qad4LocalPort => write!(f, "qad4localport"),

@@ -128,6 +128,8 @@ fn discovery(ep: &Endpoint) -> serde_json::Value {
         "found":m.qad4_found.get(),"lost":m.qad4_lost.get(),
         "trials":m.qad4_refresh_started.get(),"promoted":m.qad4_refresh_ok.get(),"guard":m.qad4_refresh_skipped.get(),
         "trial_probes":m.qad4_refresh_probes.get(),
+        "stun_checks":m.stun4_checks.get(),"stun_replies":m.stun4_replies.get(),
+        "stun_agreed":m.stun4_agreed.get(),"stun_conflicts":m.stun4_conflicts.get(),
         "ip_change":m.qad4_ip_changes.get(),"port_change":m.qad4_port_changes.get()
     })
 }
@@ -145,7 +147,7 @@ pub fn qad_check(compare: bool, refresh: bool) -> Result<()> {
     let (start, local, first) = isolated(async {
         let builder = transport::builder(secret()?, CHECK);
         let builder = if refresh {
-            transport::with_renewal(builder)
+            transport::internet(builder)
         } else {
             builder
         };
@@ -260,6 +262,8 @@ fn snapshot(
             "udp4":r.udp_v4,"udp6":r.udp_v6,
             "varies4":r.mapping_varies_by_dest_ipv4,"varies6":r.mapping_varies_by_dest_ipv6,
             "observed4":r.global_v4.is_some(),"observed6":r.global_v6.is_some(),
+            "stun4":r.stun_v4.is_some(),
+            "stun_listed":r.stun_v4.map(|a|addresses.ip_addrs().any(|b|*b==SocketAddr::V4(a))),
             "listed4":r.global_v4.map(|a|addresses.ip_addrs().any(|b|*b==SocketAddr::V4(a))),
         })
     });
@@ -308,6 +312,7 @@ fn snapshot(
     emit(json!({
         "stage":stage,"ms":at.elapsed().as_millis(),"event":kind,"path":path,"report":r,
         "home":home,"quic":quic,
+        "relay_open":conn.map(|c|c.paths().iter().any(|p|p.is_relay() && !p.is_selected())),
         "ws":{"up":m.relay_conns_success.get(),"fail":m.relay_conns_failed.get(),
             "down":m.relay_conns_closed.get(),"limit":m.relay_conns_ratelimited.get(),
             "changes":m.relay_home_change.get(),"tx":m.send_relay.get(),"rx":m.recv_data_relay.get()},
@@ -317,6 +322,7 @@ fn snapshot(
         "hp":m.holepunch_attempts.get(),"direct":m.paths_direct.get(),
         "punch":{"started":m.holepunch_started.get(),"targets":m.holepunch_targets.get(),
             "direct_skip":m.holepunch_direct_skip.get(),
+            "deferred":m.holepunch_deferred.get(),"expanded":m.holepunch_expanded.get(),
             "no_local":m.holepunch_no_local.get(),"lookup_error":m.holepunch_lookup_error.get(),
             "no_addresses":m.holepunch_no_addresses.get(),"multipath":m.holepunch_multipath.get(),
             "refused":m.holepunch_refused.get(),
@@ -394,11 +400,21 @@ async fn serve(ep: &Endpoint, c: Connection, stage: &str, at: Instant) -> Result
             let seq = request[0];
             emit(json!({"stage":stage,"event":"request","seq":seq,"ms":at.elapsed().as_millis()}))?;
             let (mut v4, mut v6) = (None, None);
-            if stage == "home"
+            if matches!(stage, "home" | "mobile")
                 && let Some(r) = ep.net_report().get()
             {
-                v4 = r.global_v4.map(SocketAddr::V4).filter(external);
-                v6 = r.global_v6.map(SocketAddr::V6).filter(external);
+                let addresses = ep.addr();
+                v4 = r
+                    .global_v4
+                    .or(r.stun_v4)
+                    .map(SocketAddr::V4)
+                    .filter(|a| addresses.ip_addrs().any(|b| b == a))
+                    .filter(external);
+                v6 = r
+                    .global_v6
+                    .map(SocketAddr::V6)
+                    .filter(|a| addresses.ip_addrs().any(|b| b == a))
+                    .filter(external);
             }
             let bytes = postcard::to_allocvec(&(seq, v4, v6))?;
             // A late request may arrive together with STOP_SENDING for its
@@ -451,7 +467,7 @@ async fn listen(
     let builder = transport::builder(key, CHECK);
     let ep = match &forced {
         Some(mode) => builder.clear_ip_transports().relay_mode(mode.clone()),
-        None => transport::with_renewal(builder).relay_mode(Network::internet().relay_mode()),
+        None => transport::internet(builder).relay_mode(Network::internet().relay_mode()),
     }
     .bind()
     .await?;
@@ -513,8 +529,10 @@ async fn sample(
     *phase = "validate";
     let (ack, v4, v6): (u8, Option<SocketAddr>, Option<SocketAddr>) = postcard::from_bytes(&data)?;
     ensure!(ack == seq);
-    if stage == "home" {
+    if matches!(stage, "home" | "mobile") {
         hints.external = [v4, v6].into_iter().flatten().filter(external).collect();
+    }
+    if stage == "home" {
         hints.local = c.paths().iter().find_map(|p| match p.remote_addr() {
             TransportAddr::Ip(a) if p.is_selected() => Some(*a),
             _ => None,
@@ -561,7 +579,7 @@ async fn check(
         )
     } else {
         let net = Network::internet();
-        let ep = transport::with_renewal(builder)
+        let ep = transport::internet(builder)
             .relay_mode(net.relay_mode())
             .bind()
             .await?;
@@ -611,6 +629,7 @@ async fn measure(
         "home" if forced => &[0, 3, 12, 30, 50],
         // Optional laboratory run past both QAD expiry and the upgrade interval.
         "home" if std::env::var("KILOGRAM_LINK_HOLD").as_deref() == Ok("1") => &[0, 6, 16, 38, 68],
+        "mobile" if !forced => &[0, 5, 16, 38, 68],
         "mobile" => &[0, 3, 12, 30, 50],
         "home" | "back" => &[0, 2, 6],
         _ => &[0],
@@ -661,11 +680,12 @@ async fn measure(
                 && ep.metrics().socket.paths_relay.get() > 0
         );
     }
-    if stage == "home" && !forced {
+    if matches!(stage, "home" | "mobile") && !forced {
         let same_v4 = ep
             .net_report()
             .get()
-            .and_then(|r| r.global_v4)
+            .and_then(|r| r.global_v4.or(r.stun_v4))
+            .filter(|a| ep.addr().ip_addrs().any(|b| *b == SocketAddr::V4(*a)))
             .and_then(|ours| {
                 hints.external.iter().find_map(|a| match a {
                     SocketAddr::V4(theirs) => Some(ours.ip() == theirs.ip()),
@@ -698,6 +718,11 @@ async fn dial(
             return Ok(());
         }
         ensure!(command == phase, "stage out of order");
+        if phase == "mobile" {
+            // Only try addresses freshly confirmed by this endpoint on this leg.
+            hints.external.clear();
+            hints.local = None;
+        }
         let ok = check(
             keys[main].clone(),
             other,
