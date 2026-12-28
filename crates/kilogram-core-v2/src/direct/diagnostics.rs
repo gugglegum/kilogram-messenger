@@ -10,6 +10,8 @@ use std::{
 };
 use tokio::time::{sleep_until, timeout};
 
+mod stun;
+
 const CHECK: &[u8] = b"kilogram/direct/v2/path-check/2";
 const WAIT: Duration = Duration::from_secs(10);
 const STAGES: [&str; 5] = ["home", "known_home", "known_external", "mobile", "back"];
@@ -114,6 +116,84 @@ pub fn run(role: &str, relay: Option<&str>) -> Result<()> {
     })
 }
 
+fn discovery(ep: &Endpoint) -> serde_json::Value {
+    let m = &ep.metrics().net_report;
+    json!({
+        "full":m.reports_full.get(), "live_empty":m.qad4_empty.get(), "reuse4":m.qad4_reused.get(),
+        "closed4":m.qad4_closed.get(), "started4":m.qad4_started.get(), "ok4":m.qad4_ok.get(),
+        "dial4":m.qad4_dial.get(),"connected4":m.qad4_connected.get(),
+        "timeout4":m.qad4_timeout.get(), "resolve4":m.qad4_resolve.get(), "quic4":m.qad4_quic.get(),
+        "other4":m.qad4_other.get(), "reuse6":m.qad6_reused.get(),"idle4":m.qad4_idle.get(),
+        "closed_ping":m.qad4_closed_ping.get(),"closed_tx":m.qad4_closed_tx.get(),"closed_rx":m.qad4_closed_rx.get(),
+        "found":m.qad4_found.get(),"lost":m.qad4_lost.get(),
+        "ip_change":m.qad4_ip_changes.get(),"port_change":m.qad4_port_changes.get()
+    })
+}
+
+fn isolated<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
+    // Drop the executor and its socket-owning tasks before a same-port control.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(task)
+}
+
+/// Observe normal discovery on one socket without peer traffic or a profile.
+pub fn qad_check(compare: bool) -> Result<()> {
+    let (start, local, first) = isolated(async {
+        let ep = transport::builder(secret()?, CHECK)
+            .relay_mode(Network::internet().relay_mode())
+            .bind()
+            .await?;
+        let start = Instant::now();
+        let result = observe(&ep, start, compare).await;
+        let local = ep.bound_sockets().into_iter().find(|a| a.is_ipv4());
+        ep.close().await;
+        Ok((start, local, result?))
+    })?;
+    if compare && let Some(local) = local {
+        let rebound = isolated(stun::control(start, Some(local)))?;
+        isolated(stun::rebind(local, first, rebound, start))?;
+    }
+    Ok(())
+}
+
+async fn observe(
+    ep: &Endpoint,
+    start: Instant,
+    compare: bool,
+) -> Result<Option<std::net::SocketAddrV4>> {
+    let mut report = ep.net_report();
+    let mut first = report.get().and_then(|r| r.global_v4);
+    let mut addr = ep.watch_addr();
+    let comparison = async {
+        if compare {
+            stun::compare(ep, start).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::pin!(comparison);
+    let mut done = false;
+    let deadline = tokio::time::sleep(Duration::from_secs(92));
+    tokio::pin!(deadline);
+    snapshot(ep, "qad", start, None, "start")?;
+    loop {
+        let event = tokio::select! {
+            _ = &mut deadline => break,
+            result = &mut comparison, if !done => { result?; done = true; continue; }
+            r = report.updated() => { r?; "report" }
+            a = addr.updated() => { a?; "addresses" }
+        };
+        if first.is_none() {
+            first = report.get().and_then(|r| r.global_v4);
+        }
+        snapshot(ep, "qad", start, None, event)?;
+    }
+    snapshot(ep, "qad", start, None, "end")?;
+    ensure!(done, "diagnostic comparison incomplete");
+    Ok(first)
+}
+
 async fn gateway(stage: &str) -> Result<()> {
     // No local port is supplied. probe() only asks for service availability.
     let client = portmapper::Client::default();
@@ -135,14 +215,15 @@ fn snapshot(
     kind: &str,
 ) -> Result<()> {
     let m = &ep.metrics().socket;
+    let addresses = ep.addr();
     let r = ep.net_report().get().map(|r| {
         json!({
             "udp4":r.udp_v4,"udp6":r.udp_v6,
             "varies4":r.mapping_varies_by_dest_ipv4,"varies6":r.mapping_varies_by_dest_ipv6,
             "observed4":r.global_v4.is_some(),"observed6":r.global_v6.is_some(),
+            "listed4":r.global_v4.map(|a|addresses.ip_addrs().any(|b|*b==SocketAddr::V4(a))),
         })
     });
-    let addresses = ep.addr();
     let path = conn.and_then(|c| {
         c.paths()
             .iter()
@@ -173,7 +254,16 @@ fn snapshot(
             json!({"region":relay,"rtt_ms":ps.rtt.as_millis(),"lost":ps.lost_packets,
                 "tx":ps.udp_tx.datagrams,"rx":ps.udp_rx.datagrams})
         });
+        // Per connection, including ordinary path validation. An encoded
+        // challenge is not proof of receipt or even of successful NIC output.
+        let tx = s.frame_tx;
+        let rx = s.frame_rx;
         json!({"tx":s.udp_tx.datagrams,"rx":s.udp_rx.datagrams,"lost":s.lost_packets,
+            "frames":{"tx_add":tx.add_address,"rx_add":rx.add_address,
+            "tx_remove":tx.remove_address,"rx_remove":rx.remove_address,
+            "tx_reach":tx.reach_out,"rx_reach":rx.reach_out,
+            "tx_challenge":tx.path_challenge,"rx_challenge":rx.path_challenge,
+            "tx_response":tx.path_response,"rx_response":rx.path_response},
             "closed":c.close_reason().is_some(),"selected":selected})
     });
     emit(json!({
@@ -186,8 +276,13 @@ fn snapshot(
         "ips4":addresses.ip_addrs().filter(|a| a.is_ipv4()).count(),
         "ips6":addresses.ip_addrs().filter(|a| a.is_ipv6()).count(),
         "hp":m.holepunch_attempts.get(),"direct":m.paths_direct.get(),
+        "punch":{"started":m.holepunch_started.get(),"targets":m.holepunch_targets.get(),
+            "no_local":m.holepunch_no_local.get(),"lookup_error":m.holepunch_lookup_error.get(),
+            "no_addresses":m.holepunch_no_addresses.get(),"multipath":m.holepunch_multipath.get(),
+            "refused":m.holepunch_refused.get(),
+            "ipv4_tx_bytes":m.send_ipv4.get(),"ipv4_rx_bytes":m.recv_data_ipv4.get()},
         "relay":m.paths_relay.get(),"ever_direct":m.num_conns_direct.get(),
-        "reports":ep.metrics().net_report.reports.get()
+        "reports":ep.metrics().net_report.reports.get(), "qad":discovery(ep)
     }))
 }
 

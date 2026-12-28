@@ -526,6 +526,7 @@ impl RemoteStateActor {
         // not consume the watch notification here: the update arm above
         // installs new candidates in NOQ before triggering a fresh round.
         if self.state.local_direct_addrs.peek().is_empty() {
+            self.state.metrics.holepunch_no_local.inc();
             self.state.scheduled_holepunch = None;
             self.state.last_holepunch = None;
             return;
@@ -550,6 +551,7 @@ impl RemoteStateActor {
             Ok(addrs) => BTreeSet::from_iter(addrs),
             Err(err) => {
                 warn!("failed to get nat candidate addresses: {err:#}");
+                self.state.metrics.holepunch_lookup_error.inc();
                 return;
             }
         };
@@ -964,6 +966,10 @@ impl State {
         let local_candidates = self.local_candidates();
         match conn.initiate_nat_traversal_round() {
             Ok(remote_candidates) => {
+                self.metrics.holepunch_started.inc();
+                self.metrics
+                    .holepunch_targets
+                    .inc_by(remote_candidates.len() as u64);
                 let remote_candidates = remote_candidates
                     .iter()
                     .map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port()))
@@ -989,13 +995,16 @@ impl State {
                     | Error::TooManyAddresses
                     | Error::WrongConnectionSide
                     | Error::ExtensionNotNegotiated => {
+                        self.metrics.holepunch_refused.inc();
                         // Fatal, no need to retry for now
                     }
                     Error::NotEnoughAddresses => {
+                        self.metrics.holepunch_no_addresses.inc();
                         // The address watcher, not a 100 ms timer, owns recovery.
                         self.scheduled_holepunch = None;
                     }
                     Error::Multipath(_) => {
+                        self.metrics.holepunch_multipath.inc();
                         // Retry in a bit
                         let now = Instant::now();
                         let next_hp = now + Duration::from_millis(100);

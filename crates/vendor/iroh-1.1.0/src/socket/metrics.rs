@@ -67,6 +67,20 @@ pub struct Metrics {
     /// This can be incremented multiple times for a single connection. Note that only the
     /// client-side of a connection will increment this counter.
     pub holepunch_attempts: Counter,
+    /// Triggers skipped because no IP candidates were available locally.
+    pub holepunch_no_local: Counter,
+    /// Errors reading remote candidates.
+    pub holepunch_lookup_error: Counter,
+    /// NAT traversal rounds accepted by NOQ, irrespective of path success.
+    pub holepunch_started: Counter,
+    /// Total remote candidates in accepted rounds.
+    pub holepunch_targets: Counter,
+    /// Requests refused by NOQ for lack of addresses.
+    pub holepunch_no_addresses: Counter,
+    /// Requests deferred by NOQ because of multipath state.
+    pub holepunch_multipath: Counter,
+    /// Requests refused for non-retriable reasons.
+    pub holepunch_refused: Counter,
     /// The number of network paths to peers that are direct.
     ///
     /// This can be incremented multiple times for a single connection.

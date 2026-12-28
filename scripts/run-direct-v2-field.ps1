@@ -123,7 +123,7 @@ function Read-Row($Seconds, $Step) {
         }
         throw "Этап «$Step». Закрыт канал вывода программы."
     }
-    if (!$task.Result -or $task.Result.Length -gt 1500) { throw "Этап «$Step». Некорректная длина ответа." }
+    if (!$task.Result -or $task.Result.Length -gt 3072) { throw "Этап «$Step». Некорректная длина ответа." }
     return (ConvertFrom-Json -InputObject $task.Result)
 }
 function Save-Row($Data) {
@@ -196,7 +196,7 @@ function Invoke-Listen($Key) {
             }
             continue
         }
-        if (!$pending.Result -or $pending.Result.Length -gt 1500) { throw 'Приёмник остановлен.' }
+    if (!$pending.Result -or $pending.Result.Length -gt 3072) { throw 'Приёмник остановлен.' }
         $row = ConvertFrom-Json -InputObject $pending.Result
         Save-Row $row
         if ($row.event -eq 'accept' -and !$seen[$row.stage]) {

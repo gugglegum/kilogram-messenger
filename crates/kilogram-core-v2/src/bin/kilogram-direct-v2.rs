@@ -10,6 +10,11 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().context("expected create or open")?;
     #[cfg(feature = "direct-diagnostics")]
+    if mode == "qad-check" || mode == "nat-check" {
+        ensure!(args.next().is_none(), "unexpected arguments");
+        return kilogram_core_v2::direct::diagnostics::qad_check(mode == "nat-check");
+    }
+    #[cfg(feature = "direct-diagnostics")]
     if mode == "link-check" {
         let role = args.next().context("expected listen or dial")?;
         let relay = args

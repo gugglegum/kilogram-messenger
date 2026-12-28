@@ -3,6 +3,80 @@ use super::*;
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use tokio::time::timeout;
 
+// Keep the real Iroh timer out of Fast and Full. This checks the transition
+// between reports with one retained server, not just initial discovery.
+#[test]
+#[ignore = "scale"]
+fn direct_qad_reuses_live_observation() -> Result<()> {
+    use iroh_relay::{RelayQuicConfig, server::QuicConfig, tls::CaTlsConfig};
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let ip = Ipv4Addr::LOCALHOST;
+            let cert = rcgen::generate_simple_self_signed(vec![ip.to_string()])?;
+            let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+            let roots = vec![cert.cert.der().clone()];
+            let tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(roots.clone(), key.into())?;
+            let mut quic = QuicConfig::new((ip, 0));
+            quic.server_config = Some(tls);
+            let mut config = ServerConfig::default();
+            config.relay = Some(RelayConfig::new((ip, 0)));
+            config.quic = Some(quic);
+            let server = Server::spawn(config).await?;
+            let udp = server.quic_addr().context("missing QAD listener")?;
+            let tcp = server.http_addr().context("missing relay")?;
+            ensure!(udp.ip() == ip && tcp.ip() == ip);
+            let relay = iroh::RelayConfig::new(
+                format!("http://{tcp}/").parse()?,
+                Some(RelayQuicConfig::new(udp.port())),
+            );
+            let ep = transport::builder(iroh::SecretKey::from_bytes(&[91; 32]), b"qad-local-test")
+                .clear_ip_transports()
+                .bind_addr((ip, 0))?
+                .relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::from_iter([relay])))
+                .ca_tls_config(CaTlsConfig::custom_roots(roots))
+                .bind()
+                .await?;
+            let result = timeout(Duration::from_secs(40), async {
+                use iroh::Watcher;
+                let mut reports = ep.net_report();
+                let mut first = None;
+                loop {
+                    if let Some(report) = reports.get() {
+                        let addr = report.global_v4.context("missing QAD mapping")?;
+                        ensure!(
+                            addr.ip() == &ip
+                                && ep.bound_sockets().contains(&std::net::SocketAddr::V4(addr))
+                        );
+                        let m = &ep.metrics().net_report;
+                        ensure!(
+                            m.qad4_empty.get() == 0
+                                && m.qad4_started.get() == 1
+                                && m.qad4_ok.get() == 1
+                        );
+                        if let Some(previous) = first {
+                            ensure!(previous == addr && m.qad4_reused.get() >= 1);
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        first = Some(addr);
+                    }
+                    reports.updated().await?;
+                }
+            })
+            .await;
+            ep.close().await;
+            server.shutdown().await?;
+            result?
+        })
+}
+
 struct Client {
     tx: mpsc::Sender<Command>,
     rx: mpsc::Receiver<Event>,

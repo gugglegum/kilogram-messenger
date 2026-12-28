@@ -225,6 +225,7 @@ impl QadConns {
 #[cfg(not(wasm_browser))]
 #[derive(Debug)]
 struct QadConn {
+    initial_datagrams: (u64, u64),
     conn: noq::Connection,
     observer: Watchable<Option<QadProbeReport>>,
     _handle: AbortOnDropHandle<Option<()>>,
@@ -317,6 +318,7 @@ impl Client {
         {
             do_full = true;
         }
+        let prior_v4 = self.reports.last.as_ref().and_then(|r| r.global_v4);
         if do_full {
             self.reports.last = None; // causes ProbePlan::new below to do a full (initial) plan
             self.reports.next_full = false;
@@ -429,6 +431,23 @@ impl Client {
                 }
             }
         }
+        match (prior_v4, report.global_v4) {
+            (None, Some(_)) => {
+                self.metrics.qad4_found.inc();
+            }
+            (Some(_), None) => {
+                self.metrics.qad4_lost.inc();
+            }
+            (Some(old), Some(new)) => {
+                if old.ip() != new.ip() {
+                    self.metrics.qad4_ip_changes.inc();
+                }
+                if old.port() != new.port() {
+                    self.metrics.qad4_port_changes.inc();
+                }
+            }
+            _ => {}
+        }
         self.add_report_history_and_set_preferred_relay(&mut report);
         debug!(
             ?report,
@@ -458,11 +477,30 @@ impl Client {
             self.qad_conns.clear();
         }
 
+        if !if_state.have_v4 {
+            self.qad_conns.v4.take();
+        }
+        if !if_state.have_v6 {
+            self.qad_conns.v6.take();
+        }
         if let Some((url, conn)) = &self.qad_conns.v4 {
             // verify conn is still around
             if let Some(reason) = conn.conn.close_reason() {
                 trace!(?url, "QAD v4 conn closed: {}", reason);
+                let stats = conn.conn.stats();
+                let (tx, rx) = conn.initial_datagrams;
+                self.metrics.qad4_closed_ping.inc_by(stats.frame_tx.ping);
+                self.metrics
+                    .qad4_closed_rx
+                    .inc_by(stats.udp_rx.datagrams.saturating_sub(rx));
+                self.metrics
+                    .qad4_closed_tx
+                    .inc_by(stats.udp_tx.datagrams.saturating_sub(tx));
+                if matches!(reason, noq::ConnectionError::TimedOut) {
+                    self.metrics.qad4_idle.inc();
+                }
                 self.qad_conns.v4.take();
+                self.metrics.qad4_closed.inc();
             }
         }
         if let Some((url, conn)) = &self.qad_conns.v6 {
@@ -475,8 +513,18 @@ impl Client {
 
         let v4_report = self.qad_conns.current_v4();
         let v6_report = self.qad_conns.current_v6();
-        let needs_v4_probe = v4_report.is_none();
-        let needs_v6_probe = v6_report.is_some() != if_state.have_v6;
+        if v4_report.is_some() {
+            self.metrics.qad4_reused.inc();
+        } else if let Some((_, c)) = &self.qad_conns.v4
+            && c.conn.observed_external_addr().get().is_some()
+        {
+            self.metrics.qad4_empty.inc();
+        }
+        if v6_report.is_some() {
+            self.metrics.qad6_reused.inc();
+        }
+        let needs_v4_probe = if_state.have_v4 && v4_report.is_none();
+        let needs_v6_probe = if_state.have_v6 && v6_report.is_none();
 
         let mut reports = Vec::new();
 
@@ -504,18 +552,21 @@ impl Client {
         let relays = self.relay_map.relays::<Vec<_>>();
         for relay in relays.into_iter().take(MAX_RELAYS) {
             if if_state.have_v4 && needs_v4_probe {
+                self.metrics.qad4_started.inc();
                 trace!(?relay.url, "v4 QAD probe starting");
                 let relay = relay.clone();
                 let dns_resolver = self.socket_state.dns_resolver.clone();
                 let quic_client = quic_client.clone();
                 let relay_url = relay.url.clone();
-                let inner_token = cancel_v4.child_token();
+                // Cancelling losing probes must not stop updates on the retained connection.
+                let inner_token = shutdown_token.child_token();
+                let metrics = self.metrics.clone();
                 v4_buf.spawn(
                     cancel_v4
                         .child_token()
                         .run_until_cancelled_owned(time::timeout(
                             PROBES_TIMEOUT,
-                            run_probe_v4(relay, quic_client, dns_resolver, inner_token),
+                            run_probe_v4(relay, quic_client, dns_resolver, inner_token, metrics),
                         ))
                         .instrument(info_span!("QADv4", %relay_url)),
                 );
@@ -526,7 +577,7 @@ impl Client {
                 let dns_resolver = self.socket_state.dns_resolver.clone();
                 let quic_client = quic_client.clone();
                 let relay_url = relay.url.clone();
-                let inner_token = cancel_v6.child_token();
+                let inner_token = shutdown_token.child_token();
                 v6_buf.spawn(
                     cancel_v6
                         .child_token()
@@ -574,6 +625,7 @@ impl Client {
                         Some(Ok(Some(Ok(res)))) => {
                             match res {
                                 Ok((r, conn)) => {
+                                    self.metrics.qad4_ok.inc();
                                     debug!(?r, "probe report");
                                     let url = r.relay.clone();
                                     reports.push(ProbeReport::QadIpv4(r));
@@ -584,6 +636,11 @@ impl Client {
                                     }
                                 }
                                 Err(err) => {
+                                    match &err {
+                                        QadProbeError::GetRelayAddr { .. } | QadProbeError::MissingHost { .. } => self.metrics.qad4_resolve.inc(),
+                                        QadProbeError::Quic { .. } => self.metrics.qad4_quic.inc(),
+                                        _ => self.metrics.qad4_other.inc(),
+                                    };
                                     debug!("probe failed: {err:#}");
                                 }
                             }
@@ -598,6 +655,7 @@ impl Client {
                             debug!("probe canceled");
                         }
                         Some(Ok(Some(Err(time::Elapsed { .. })))) => {
+                            self.metrics.qad4_timeout.inc();
                             debug!("probe timed out");
                         }
                         None => {
@@ -828,6 +886,7 @@ async fn run_probe_v4(
     quic_client: QuicClient,
     dns_resolver: DnsResolver,
     shutdown_token: CancellationToken,
+    metrics: Arc<Metrics>,
 ) -> n0_error::Result<(QadProbeReport, QadConn), QadProbeError> {
     use noq_proto::PathId;
 
@@ -840,11 +899,13 @@ async fn run_probe_v4(
         .url
         .host_str()
         .ok_or_else(|| e!(QadProbeError::MissingHost))?;
+    metrics.qad4_dial.inc();
     let conn = quic_client
         .create_conn(relay_addr.into(), host)
         .await
         .map_err(|source| e!(QadProbeError::Quic { source }))?;
 
+    metrics.qad4_connected.inc();
     let mut watcher = conn.observed_external_addr();
 
     // wait for an addr
@@ -858,7 +919,8 @@ async fn run_probe_v4(
         latency: conn.rtt(PathId::ZERO).unwrap_or_default(),
     };
 
-    let observer = Watchable::new(None);
+    // NOQ emits changes only. Keep the first observation even if it never changes.
+    let observer = Watchable::new(Some(report.clone()));
     let endpoint = relay.url.clone();
     let handle = task::spawn(shutdown_token.run_until_cancelled_owned({
         let conn = conn.clone();
@@ -884,6 +946,10 @@ async fn run_probe_v4(
     Ok((
         report,
         QadConn {
+            initial_datagrams: {
+                let stats = conn.stats();
+                (stats.udp_tx.datagrams, stats.udp_rx.datagrams)
+            },
             conn,
             observer,
             _handle: handle,
@@ -927,7 +993,7 @@ async fn run_probe_v6(
         latency: conn.rtt(PathId::ZERO).unwrap_or_default(),
     };
 
-    let observer = Watchable::new(None);
+    let observer = Watchable::new(Some(report.clone()));
     let endpoint = relay.url.clone();
     let handle = task::spawn(shutdown_token.run_until_cancelled_owned({
         let observer = observer.clone();
@@ -953,6 +1019,10 @@ async fn run_probe_v6(
     Ok((
         report,
         QadConn {
+            initial_datagrams: {
+                let stats = conn.stats();
+                (stats.udp_tx.datagrams, stats.udp_rx.datagrams)
+            },
             conn,
             observer,
             _handle: handle,

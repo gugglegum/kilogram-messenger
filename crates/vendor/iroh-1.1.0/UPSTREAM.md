@@ -14,6 +14,16 @@ are unnecessary for the library build.
 
 ## Local changes
 
+* `src/net_report.rs` seeds each live QAD observer with the first
+  observation. The subscription belongs to the retained connection, so
+  cancelling outstanding probes cannot terminate its address updates.
+  Drop connections on loss of the corresponding address family. Preserve
+  the existing reset on a full report and never reuse a closed session.
+  `src/net_report/metrics.rs` counts probe stages, reuse, loss and changes
+  without recording addresses.
+* `src/socket/metrics.rs` and the remote actor count NOQ traversal
+  requests, accepted rounds and refusal reasons. QUIC frame counters in
+  the diagnostic tool come from NOQ itself.
 * `src/socket/remote_map/remote_state.rs` waits for address updates when
   there are no local candidates. The existing address subscription owns
   updates for all connections. A fresh QUIC handshake can try known
@@ -27,12 +37,14 @@ are unnecessary for the library build.
 
 ## Upgrade
 
-Compare both files with the next upstream version, including changes to
-NOQ address events, shared path selection, relay actor backoff and ping
+Compare these files with the next upstream version, including changes to
+NOQ address events, QAD observer lifetime, shared path selection, relay actor backoff and ping
 deadlines. Remove local changes covered upstream. Check the registry
 checksum and licenses again. To retire this copy restore the workspace
 dependency, remove the workspace exclusion and refresh the lockfile.
 Run the Direct tests through `scripts/test-core-v2.ps1`, especially
 `direct_stalled_greeting_reply_and_dial` and
-`direct_relay_home_loss_redials_other_server`, then check relay-only
+`direct_relay_home_loss_redials_other_server`. Run the separate
+`-Mode Scale -Direct -Case direct_qad_reuses_live_observation` check with
+its isolated QUIC server, then check relay-only
 and IP-enabled connections on two devices. Keep the executable path stable.
