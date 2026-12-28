@@ -114,6 +114,7 @@ impl Peer {
             probe: None,
             last_path_recovery: None,
             handover: None,
+            stalled: None,
             flight: None,
             cancel: None,
             link: None,
@@ -132,6 +133,7 @@ impl Peer {
     }
 
     fn supersede(&mut self) {
+        self.stalled = None;
         self.flight = Some(Flight::Superseded);
         self.cancel = None;
     }
@@ -328,10 +330,9 @@ impl Peer {
                     self.retry = None;
                 }
                 // A verified cumulative proof can overtake a delayed
-                // Push response. No need for another handover attempt.
-                if self.handover.is_some()
-                    && matches!(self.flight, Some(Flight::Push(n)) if first <= n && n <= last)
-                {
+                // Push response, even without a network change. Cancel
+                // standby work and never publish Buffered after Delivered.
+                if matches!(self.flight, Some(Flight::Push(n)) if first <= n && n <= last) {
                     self.supersede();
                     self.handover = None;
                     self.backoff = 0;
@@ -549,6 +550,7 @@ impl Node {
             return Ok(());
         };
         peer.cancel = None;
+        peer.stalled = None;
         peer.expedite = None;
         let flight = peer.flight.take().context("missing request")?;
         if matches!(flight, Flight::Superseded) {
@@ -637,6 +639,7 @@ impl Node {
             .context("network epoch exhausted")?;
         for (&scope, peer) in &mut self.peers {
             peer.cancel = None;
+            peer.stalled = None;
             peer.expedite = None;
             peer.greeting = None;
             peer.probe = None;
@@ -814,6 +817,17 @@ impl Node {
                 let handover = peer
                     .handover
                     .is_some_and(|at| at.elapsed() < transport::WAIT);
+                let stalled = if matches!(flight, Flight::Push(_))
+                    && network.uses_relay()
+                    && let Some(after) = transport::standby_after(link.as_ref(), handover)
+                {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    peer.stalled = Some(rx);
+                    Some((after, tx))
+                } else {
+                    None
+                };
+                let signals = transport::Signals { priority, stalled };
                 jobs.spawn(async move {
                     // Hold the tiny, unused greeting response through the
                     // next exchange, so dropping a stream cannot reset it
@@ -822,7 +836,7 @@ impl Node {
                     let result = tokio::select! {
                         biased;
                         _ = cancelled => Err(anyhow::anyhow!("exchange superseded")),
-                        result = transport::attempt(ep, network, route, link, packet, handover, priority) => result,
+                        result = transport::attempt(ep, network, route, link, packet, handover, signals) => result,
                     };
                     Outcome {
                         scope: Some(scope),

@@ -76,7 +76,8 @@ Integration,Direct,direct::relay_tests::direct_relay_only_pair_post_reopen_rever
 Integration,Direct,direct::sockets::direct_outage_release_before_same_identity_rebind,loopback relay with a held old handle and immediate return during retirement
 Integration,Direct,direct::relay_tests::direct_saved_retry_after_failed_dial,isolated relay with a refused receipt dial and lost response after durable delivery
 Integration,Direct,direct::relay_tests::direct_idle_handover_retries_without_a_message,isolated relay with a refused first dial after changing networks and no outgoing messages
-Integration,Direct,direct::relay_tests::direct_stalled_greeting_reply_and_dial,isolated relay with withheld greeting reply and handshake and exact replay after durable receive
+Integration,Direct,direct::relay_tests::direct_stalled_greeting_reply_and_dial,isolated live relay with stalled peer during handover and steady state and exact replay after durable receive
+Integration,Direct,direct::relay_tests::direct_relay_home_loss_redials_other_server,stop one of two isolated relays and require a new exchange without a network change
 Integration,Direct,direct::relay_tests::direct_network_epoch_cancels_wait_and_restores_receipts,obsolete retry and receipt on one local endpoint
 Fast,Direct,direct::connectivity::adapters::tests::direct_network_inventory_and_noise,synthetic home and hotspot transitions with host-only Ethernet and IPv6 updates
 Integration,Direct,direct::connectivity::direct_windows_network_subscription,Windows network notification subscription and local snapshot without dialing

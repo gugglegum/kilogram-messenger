@@ -533,9 +533,10 @@ async fn interrupted(network: Network) -> Result<()> {
     ));
     phase("test_hello_withheld");
 
-    for number in 1..=4u64 {
+    let mut previous = None;
+    for number in 1..=6u64 {
         let request = encode(&[number as u8; 16]);
-        if number > 1 {
+        if (2..=4).contains(&number) {
             a.network_changed(false, &mut out)?;
             a.network_changed(true, &mut out)?;
         }
@@ -599,8 +600,13 @@ async fn interrupted(network: Network) -> Result<()> {
         a.schedule(Some(ea), &mut jobs, &mut out)?;
         ensure!(jobs.len() == 1);
         let mut unanswered = None;
-        if number == 2 {
-            let c = eb.accept().await.context("first dial")?.await?;
+        if number == 2 || number == 5 {
+            let c = if number == 5 {
+                ensure!(a.peers[&id].handover.is_none());
+                previous.take().context("missing warm relay connection")?
+            } else {
+                eb.accept().await.context("first dial")?.await?
+            };
             let (send, mut recv) = c.accept_bi().await?;
             let raw = recv.read_to_end(MAX_BYTES + 4096).await?;
             ensure!(matches!(
@@ -621,12 +627,29 @@ async fn interrupted(network: Network) -> Result<()> {
             )?;
             unanswered = Some((c, send, raw));
             phase("test_reply_withheld");
+            if number == 5 {
+                use iroh::Watcher;
+                // Both local WebSockets are healthy while the peer has
+                // stopped answering on a previously working connection.
+                ensure!(matches!(a.route_change().await, Event::Connecting { .. }));
+                for ep in [ea, eb] {
+                    ensure!(
+                        ep.home_relay_status()
+                            .get()
+                            .iter()
+                            .any(|s| s.is_connected())
+                    );
+                }
+                ensure!(a.selected(&scope, view)?.debt()? == 1);
+            }
         } else if number == 3 {
             stalled = Some(eb.accept().await.context("first handshake")?);
             phase("test_handshake_withheld");
         }
         let c = if number == 1 {
             warm.clone()
+        } else if number == 6 {
+            previous.take().context("missing replacement link")?
         } else if let Some((c, _)) = rescued.as_ref() {
             c.clone()
         } else {
@@ -648,7 +671,7 @@ async fn interrupted(network: Network) -> Result<()> {
                 && matches!(matches[0],Event::Incoming{item,..} if item.request==request && item.event_id==event_id)
         );
         ensure!(a.selected(&scope, view)?.debt()? == 1);
-        if number == 2 {
+        if unanswered.is_some() {
             ensure!(matches!(
                 answer,
                 Response::Chat {
@@ -668,9 +691,20 @@ async fn interrupted(network: Network) -> Result<()> {
         send.write_all(&postcard::to_allocvec(&answer)?).await?;
         send.finish()?;
         let result = jobs.join_next().await.context("missing exchange")??;
-        ensure!(matches!(result.result, Ok(transport::Completion::Reply(_))));
-        a.complete(result, &mut out)?;
-        if number != 2 {
+        let Ok(transport::Completion::Reply((link, _))) = &result.result else {
+            anyhow::bail!("missing response");
+        };
+        let link = link.clone();
+        let late = if number == 6 {
+            // The Push reply is already queued. Let a signed Saved
+            // receipt for the same original reach the owner first.
+            ensure!(a.peers[&id].handover.is_none());
+            Some(result)
+        } else {
+            a.complete(result, &mut out)?;
+            None
+        };
+        if unanswered.is_none() {
             ensure!(a.selected(&scope, view)?.debt()? == 1);
             b.control(
                 Command::Flush {
@@ -687,7 +721,6 @@ async fn interrupted(network: Network) -> Result<()> {
                 .as_ref()
                 .context("missing history")?
                 .range_receipt(number, number)?;
-            let link = a.peers[&id].link.as_ref().context("missing link")?.clone();
             a.handle(
                 &link,
                 Packet::Chat {
@@ -698,6 +731,16 @@ async fn interrupted(network: Network) -> Result<()> {
                 &mut out,
             )?;
         }
+        if let Some(result) = late {
+            ensure!(matches!(a.peers[&id].flight, Some(Flight::Superseded)));
+            a.complete(result, &mut out)?;
+            ensure!(a.peers[&id].stalled.is_none());
+            ensure!(
+                !out.iter()
+                    .any(|e| matches!(e, Event::Buffered { number: 6, .. }))
+            );
+            phase("test_late_buffered_ignored");
+        }
         ensure!(a.selected(&scope, view)?.debt()? == 0);
         ensure!(
             out.iter()
@@ -707,13 +750,19 @@ async fn interrupted(network: Network) -> Result<()> {
         );
         drop(stalled);
         drop(unanswered);
+        if number == 4 || number == 5 {
+            previous = Some(c);
+        }
+    }
+    for ep in [ea, eb] {
+        ensure!(ep.metrics().socket.holepunch_attempts.get() == 0);
     }
     ensure!(
         incoming
             .iter()
             .filter(|e| matches!(e, Event::Incoming { .. }))
             .count()
-            == 4
+            == 6
     );
     ensure!(jobs.is_empty());
     a.shutdown(None, false).await?;
@@ -728,7 +777,7 @@ async fn interrupted(network: Network) -> Result<()> {
             .context("missing contact on reopen")?;
         let owner = peer.open(&node.database, &node.signer)?;
         ensure!(owner.debt()? == 0);
-        for n in 1..=4u64 {
+        for n in 1..=6u64 {
             let row = owner.row(mine, n)?.0;
             ensure!(row.request == [n as u8; 16] && row.text == format!("test-{n}"));
         }
@@ -743,6 +792,122 @@ async fn interrupted(network: Network) -> Result<()> {
 #[ignore = "integration"]
 fn direct_stalled_greeting_reply_and_dial() -> Result<()> {
     isolated(interrupted)
+}
+
+#[test]
+#[ignore = "integration"]
+fn direct_relay_home_loss_redials_other_server() -> Result<()> {
+    use iroh::{EndpointAddr, RelayUrl, TransportAddr, Watcher};
+    const TEST: &[u8] = b"kilogram/test/relay-change";
+
+    async fn relay() -> Result<(Server, RelayUrl)> {
+        let mut config = ServerConfig::default();
+        config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+        let server = Server::spawn(config).await?;
+        let addr = server.http_addr().context("listener")?;
+        ensure!(addr.ip().is_loopback());
+        Ok((server, format!("http://{addr}/").parse()?))
+    }
+
+    async fn endpoint(urls: [RelayUrl; 2]) -> Result<Endpoint> {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *bytes).map_err(|_| anyhow::anyhow!("random unavailable"))?;
+        Ok(
+            transport::builder(iroh::SecretKey::from_bytes(&bytes), TEST)
+                .clear_ip_transports()
+                .relay_mode(iroh::RelayMode::custom(urls))
+                .bind()
+                .await?,
+        )
+    }
+
+    async fn echo(
+        a: &Endpoint,
+        b: &Endpoint,
+        urls: Vec<RelayUrl>,
+        byte: u8,
+    ) -> Result<(Connection, Connection)> {
+        let addr = EndpointAddr::from_parts(b.id(), urls.into_iter().map(TransportAddr::Relay));
+        let client = async {
+            let c = a.connect(addr, TEST).await?;
+            let (mut send, mut recv) = c.open_bi().await?;
+            send.write_all(&[byte]).await?;
+            send.finish()?;
+            ensure!(recv.read_to_end(1).await? == [byte]);
+            Ok::<_, anyhow::Error>(c)
+        };
+        let server = async {
+            let c = b.accept().await.context("no connection")?.await?;
+            ensure!(c.remote_id() == a.id() && c.alpn() == TEST);
+            let (mut send, mut recv) = c.accept_bi().await?;
+            ensure!(recv.read_to_end(1).await? == [byte]);
+            send.write_all(&[byte]).await?;
+            send.finish()?;
+            Ok::<_, anyhow::Error>(c)
+        };
+        tokio::try_join!(client, server)
+    }
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let (first, x) = relay().await?;
+            let (second, y) = relay().await?;
+            let urls = [x.clone(), y.clone()];
+            let a = endpoint(urls.clone()).await?;
+            let b = endpoint(urls).await?;
+            timeout(Duration::from_secs(8), async {
+                tokio::join!(a.online(), b.online());
+            })
+            .await
+            .context("initial relay")?;
+            let mut status = b.home_relay_status();
+            let home = status
+                .get()
+                .into_iter()
+                .find(|s| s.is_connected())
+                .context("no home")?
+                .url()
+                .clone();
+            let (lost, kept, fallback) = if home == x {
+                (first, second, y)
+            } else {
+                ensure!(home == y);
+                (second, first, x)
+            };
+            let old = timeout(transport::WAIT, echo(&a, &b, vec![home.clone()], 1))
+                .await
+                .context("initial echo")??;
+            // Keep both old connection handles alive and don't notify either
+            // endpoint of a network change or remove the failed URL from the map.
+            lost.shutdown().await?;
+            let result = timeout(transport::WAIT, async {
+                while !status
+                    .get()
+                    .iter()
+                    .any(|s| s.url() == &fallback && s.is_connected())
+                {
+                    status.updated().await?;
+                }
+                phase("test_home_replaced");
+                let new = echo(&a, &b, vec![home, fallback.clone()], 2).await?;
+                ensure!(new.0.stable_id() != old.0.stable_id());
+                for c in [new.0, new.1] {
+                    ensure!(c.paths().iter().any(|p| p.is_selected()
+                        && p.remote_addr() == &TransportAddr::Relay(fallback.clone())));
+                }
+                for ep in [&a, &b] {
+                    ensure!(ep.metrics().socket.holepunch_attempts.get() == 0);
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            drop(old);
+            tokio::join!(a.close(), b.close());
+            kept.shutdown().await?;
+            result.context("failover without wakeup")?
+        })
 }
 
 #[test]

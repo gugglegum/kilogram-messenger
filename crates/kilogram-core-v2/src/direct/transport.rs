@@ -376,13 +376,22 @@ async fn receive(conn: &Connection, network: Network, tx: &mpsc::Sender<RequestI
         });
         let bytes = postcard::to_allocvec(&response)?;
         ensure!(bytes.len() <= MAX_FRAME);
-        send.write_all(&bytes).await?;
+        // A superseded request may already have reached the owner. Its
+        // caller can abandon just this stream. Don't retire the connection
+        // or undo the owner's result on STOP_SENDING.
+        if let Err(e) = send.write_all(&bytes).await {
+            if matches!(e, iroh::endpoint::WriteError::Stopped(_)) {
+                phase("reply_abandoned");
+                return Ok(());
+            }
+            return Err(e.into());
+        }
         send.finish()?;
         phase("reply_finished");
         // FIN retains the bytes for retransmission. Keep accepting a
         // follow-up stream on this connection while Ready is in flight.
-        if !greeting {
-            ensure!(send.stopped().await?.is_none());
+        if !greeting && send.stopped().await?.is_some() {
+            phase("reply_abandoned");
         }
         Ok::<_, anyhow::Error>(())
     })
@@ -396,16 +405,45 @@ pub(super) async fn exchange(
     packet: Packet,
     handover: bool,
 ) -> Result<(Connection, Response)> {
-    match attempt(ep, network, route, link, packet, handover, None).await? {
+    match attempt(
+        ep,
+        network,
+        route,
+        link,
+        packet,
+        handover,
+        Signals::default(),
+    )
+    .await?
+    {
         Completion::Reply(pair) => Ok(pair),
         Completion::Primed(..) => anyhow::bail!("unexpected greeting"),
     }
 }
 
-// The retry belongs to one post-handover Push, not to the regular retry
-// timer. Keep the primary live until a new checked connection is available.
-// Do not overlap application writes or restart the overall deadline.
+#[derive(Default)]
+pub(super) struct Signals {
+    pub priority: Option<tokio::sync::watch::Receiver<bool>>,
+    pub stalled: Option<(Duration, oneshot::Sender<()>)>,
+}
+
+// Only an outstanding message arms this deadline. The local relay's
+// WebSocket can still answer pings while the remote peer cannot reply.
 const STALL: Duration = Duration::from_secs(2);
+
+pub(super) fn standby_after(link: Option<&Connection>, handover: bool) -> Option<Duration> {
+    if !handover
+        && let Some(link) = link.filter(|c| c.close_reason().is_none())
+        && let Some(path) = link.paths().iter().find(|p| p.is_selected())
+    {
+        return path.is_relay().then(|| {
+            path.rtt()
+                .saturating_mul(4)
+                .clamp(Duration::from_secs(1), Duration::from_secs(3))
+        });
+    }
+    Some(STALL)
+}
 
 #[derive(Clone, Copy)]
 enum Stage {
@@ -503,6 +541,8 @@ impl Request<'_> {
     async fn recover_push(
         &self,
         link: Option<Connection>,
+        after: Duration,
+        stalled: oneshot::Sender<()>,
         stage: &mut Stage,
     ) -> Result<Completion> {
         let fresh = {
@@ -510,7 +550,9 @@ impl Request<'_> {
             // relay-ready handshake race used by probes and other traffic.
             let primary = self.transmit(link, false, None, stage);
             let standby = async {
-                tokio::time::sleep(STALL).await;
+                tokio::time::sleep(after).await;
+                phase("peer_stalled");
+                let _ = stalled.send(());
                 phase("standby_dial");
                 connect(self.ep, self.network, self.route, false, None).await
             };
@@ -544,8 +586,9 @@ pub(super) async fn attempt(
     link: Option<Connection>,
     packet: Packet,
     handover: bool,
-    priority: Option<tokio::sync::watch::Receiver<bool>>,
+    signals: Signals,
 ) -> Result<Completion> {
+    let Signals { priority, stalled } = signals;
     let push = matches!(
         packet,
         Packet::Chat {
@@ -573,8 +616,9 @@ pub(super) async fn attempt(
     };
     let mut stage = Stage::Dial;
     let result = timeout(WAIT, async {
-        if handover && push && network.uses_relay() {
-            request.recover_push(link, &mut stage).await
+        if let Some((after, tx)) = stalled {
+            ensure!(push && network.uses_relay());
+            request.recover_push(link, after, tx, &mut stage).await
         } else {
             request.transmit(link, handover, priority, &mut stage).await
         }

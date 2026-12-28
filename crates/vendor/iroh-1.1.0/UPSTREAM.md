@@ -1,0 +1,38 @@
+# Kilogram Direct v2 and Iroh 1.1.0
+
+Only `kilogram-core-v2` uses this path dependency. Other workspace
+packages keep the registry dependency. No global Cargo patch is needed.
+
+The source is the [published crate](https://crates.io/crates/iroh/1.1.0)
+with SHA-256 `329552fad4e46b5ccb4439d5635216f6289eec2c46f3fde4bc732d762694b9e5`.
+Its `.cargo_vcs_info.json` identifies the [original tree](https://github.com/n0-computer/iroh/tree/fddf1a4ce29f92c6651eccff68fb366007b9be7d/iroh).
+Keep the MIT notice from the upstream repository and the included BSD-3
+notice for derived code. Use the published build script, library sources,
+README and original manifest. The normalized Cargo manifest omits the
+standalone example and test targets. Their source and package metadata
+are unnecessary for the library build.
+
+## Local changes
+
+* `src/socket/remote_map/remote_state.rs` waits for address updates when
+  there are no local candidates. The existing address subscription owns
+  updates for all connections. A fresh QUIC handshake can try known
+  relays when the old selection was a relay. Keep a working relay selected
+  on a new connection if another connection's preferred relay is absent.
+* `src/socket/transports/relay/actor.rs` uses recent relay failures and
+  measured delay to choose a fallback within the configured map. On
+  sustained sends without a response it can advance a normal ping.
+  Stale peer observations expire for the purpose of redirecting dials.
+  The state is local to the running endpoint.
+
+## Upgrade
+
+Compare both files with the next upstream version, including changes to
+NOQ address events, shared path selection, relay actor backoff and ping
+deadlines. Remove local changes covered upstream. Check the registry
+checksum and licenses again. To retire this copy restore the workspace
+dependency, remove the workspace exclusion and refresh the lockfile.
+Run the Direct tests through `scripts/test-core-v2.ps1`, especially
+`direct_stalled_greeting_reply_and_dial` and
+`direct_relay_home_loss_redials_other_server`, then check relay-only
+and IP-enabled connections on two devices. Keep the executable path stable.

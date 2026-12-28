@@ -75,10 +75,13 @@ fn direct_handover_prefers_a_selected_path() {
     for path in ["direct", "relay"] {
         assert_eq!(preferred_path(Some("unknown"), || Some(path)), path);
         assert_eq!(preferred_path(None, || Some(path)), path);
-        assert_eq!(
-            preferred_path(Some(path), || panic!("already selected")),
-            path
-        );
+        let mut consulted = false;
+        let chosen = preferred_path(Some(path), || {
+            consulted = true;
+            None
+        });
+        assert_eq!(chosen, path);
+        assert!(!consulted);
     }
     assert_eq!(preferred_path(Some("unknown"), || None), "unknown");
     assert_eq!(
@@ -184,6 +187,17 @@ impl Node {
     pub(super) async fn route_change(&mut self) -> Event {
         std::future::poll_fn(|cx| {
             for (&scope, peer) in &mut self.peers {
+                if let Some(rx) = &mut peer.stalled
+                    && let Poll::Ready(result) = std::pin::Pin::new(rx).poll(cx)
+                {
+                    peer.stalled = None;
+                    if result.is_ok()
+                        && peer.active
+                        && let Some(event) = peer.routes.invalidate(scope, false, true)
+                    {
+                        return Poll::Ready(event);
+                    }
+                }
                 if let Some(event) = peer.routes.poll(scope, cx) {
                     if matches!(event, Event::Unavailable { .. })
                         && self.network.uses_relay()
