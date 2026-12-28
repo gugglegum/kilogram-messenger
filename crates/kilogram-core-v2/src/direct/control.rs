@@ -175,7 +175,10 @@ impl Node {
                     .collect::<Result<_>>()?;
                 let draft = self.database.draft(id)?;
                 let view = self.serial()?;
-                self.selected = Some((id, view));
+                if let Some((old, _)) = self.selected.replace((id, view)) {
+                    self.select_greeting(old, false);
+                }
+                self.select_greeting(id, true);
                 self.wake_selected()?;
                 self.exposed = None;
                 self.shown.clear();
@@ -194,7 +197,9 @@ impl Node {
                     self.selected.is_some_and(|(_, token)| token == view),
                     "inactive view"
                 );
-                self.selected = None;
+                if let Some((old, _)) = self.selected.take() {
+                    self.select_greeting(old, false);
+                }
                 self.exposed = None;
                 self.shown.clear();
                 Ok(Event::Updated)

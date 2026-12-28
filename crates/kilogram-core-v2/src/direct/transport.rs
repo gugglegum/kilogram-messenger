@@ -193,9 +193,7 @@ pub(super) fn matches_route(network: Network, conn: &Connection, r: Route) -> bo
     })
 }
 
-// A QUIC dial started while disconnected may still be sleeping on a lost
-// handshake. A fresh relay-ready edge or urgent work queued behind a
-// stalled greeting can start ONE more handshake. Neither sees a packet.
+// For non-greeting traffic only race handshakes, never the application request.
 async fn on_ready<T, E, F: Future<Output = std::result::Result<T, E>>>(
     mut dial: impl FnMut() -> F,
     ready: impl Future<Output = Duration>,
@@ -212,7 +210,14 @@ async fn on_ready<T, E, F: Future<Output = std::result::Result<T, E>>>(
         return first.await;
     }
     phase("fresh_handshake");
-    let fresh = dial();
+    first_success(first, dial()).await
+}
+
+async fn first_success<T, E>(
+    first: impl Future<Output = std::result::Result<T, E>>,
+    fresh: impl Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<T, E> {
+    tokio::pin!(first);
     tokio::pin!(fresh);
     tokio::select! {
         biased;
@@ -221,12 +226,21 @@ async fn on_ready<T, E, F: Future<Output = std::result::Result<T, E>>>(
     }
 }
 
+async fn relay_edge(ep: &Endpoint, start: Instant) -> Duration {
+    ep.online().await;
+    phase("relay_ready");
+    let elapsed = start.elapsed();
+    if elapsed >= Duration::from_secs(1) {
+        return elapsed;
+    }
+    std::future::pending().await
+}
+
 pub(super) async fn connect(
     ep: &Endpoint,
     network: Network,
     route: Route,
     handover: bool,
-    priority: Option<tokio::sync::watch::Receiver<bool>>,
     recent: Option<SocketAddr>,
 ) -> Result<Connection> {
     ensure!(network.allows(route.ip, route.port), "route unavailable");
@@ -247,36 +261,8 @@ pub(super) async fn connect(
         ep.connect(addr, ALPN)
     };
     phase("dial");
-    let conn = if (handover || priority.is_some()) && network.uses_relay() {
-        let start = Instant::now();
-        let relay_edge = async {
-            if handover {
-                ep.online().await;
-                phase("relay_ready");
-                let elapsed = start.elapsed();
-                if elapsed >= Duration::from_secs(1) {
-                    return elapsed;
-                }
-            }
-            std::future::pending().await
-        };
-        let urgent = async {
-            if let Some(mut priority) = priority
-                && priority.wait_for(|v| *v).await.is_ok()
-            {
-                tokio::time::sleep_until((start + STALL).into()).await;
-                phase("urgent_handshake");
-                return start.elapsed();
-            }
-            std::future::pending().await
-        };
-        on_ready(dial, async {
-            tokio::select! {
-                elapsed = relay_edge => elapsed,
-                elapsed = urgent => elapsed,
-            }
-        })
-        .await?
+    let conn = if handover && network.uses_relay() {
+        on_ready(dial, relay_edge(ep, Instant::now())).await?
     } else {
         dial().await?
     };
@@ -305,7 +291,7 @@ pub(super) async fn join(
         result=reverse=>result.context("invitation cancelled")?,
         result=timeout(Duration::from_secs(180),async {
             loop {
-                if let Ok(Ok(conn))=timeout(WAIT,connect(&ep,network,route,false,None,None)).await{return conn;}
+                if let Ok(Ok(conn))=timeout(WAIT,connect(&ep,network,route,false,None)).await{return conn;}
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         })=>result?,
@@ -320,7 +306,7 @@ pub(super) async fn connect_back(
     tx: mpsc::Sender<RequestIn>,
 ) -> Result<()> {
     timeout(Duration::from_secs(24), async {
-        let c = connect(&ep, network, route, false, None, None).await?;
+        let c = connect(&ep, network, route, false, None).await?;
         receive(&c, network, &tx, true).await
     })
     .await?
@@ -498,10 +484,27 @@ pub(super) async fn exchange(
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Greeting {
+    Background,
+    Visible,
+    Urgent,
+}
+
+impl Greeting {
+    pub(super) fn for_view(visible: bool) -> Self {
+        if visible {
+            Self::Visible
+        } else {
+            Self::Background
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Signals {
     pub recent: Option<SocketAddr>,
-    pub priority: Option<tokio::sync::watch::Receiver<bool>>,
+    pub priority: Option<tokio::sync::watch::Receiver<Greeting>>,
     pub stalled: Option<oneshot::Sender<()>>,
 }
 
@@ -558,23 +561,13 @@ impl Request<'_> {
         &self,
         link: Option<Connection>,
         handover: bool,
-        priority: Option<tokio::sync::watch::Receiver<bool>>,
+        priority: Option<tokio::sync::watch::Receiver<Greeting>>,
         stage: &mut Stage,
     ) -> Result<Completion> {
         let id = iroh::EndpointId::from_bytes(&self.route.endpoint)?;
         let link = match link {
             Some(link) if link.close_reason().is_none() => link,
-            _ => {
-                connect(
-                    self.ep,
-                    self.network,
-                    self.route,
-                    handover,
-                    priority.clone(),
-                    self.recent,
-                )
-                .await?
-            }
+            _ => connect(self.ep, self.network, self.route, handover, self.recent).await?,
         };
         *stage = Stage::Path;
         ensure!(
@@ -594,10 +587,21 @@ impl Request<'_> {
         phase("request_finished");
         *stage = Stage::Read;
         let bytes = if let Some(mut priority) = priority {
+            // Observe transport ACK independently of the application reply.
+            // This branch never completes or delays a reply or urgent work.
+            let observe = async {
+                phase(match send.stopped().await {
+                    Ok(None) => "greeting_stream_acked",
+                    Ok(Some(_)) => "greeting_stream_stopped",
+                    Err(_) => "greeting_stream_lost",
+                });
+                std::future::pending::<()>().await
+            };
             tokio::select! {
                 biased;
+                () = observe, if trace_start().is_some() => unreachable!(),
                 bytes = recv.read_to_end(MAX_FRAME) => bytes?,
-                urgent = priority.wait_for(|q| *q) => {
+                urgent = priority.wait_for(|q| *q == Greeting::Urgent) => {
                     drop(urgent?);
                     phase("greeting_yielded");
                     return Ok(Completion::Primed(link, recv));
@@ -617,6 +621,67 @@ impl Request<'_> {
         Ok(Completion::Reply((link, response)))
     }
 
+    // A completed QUIC dial doesn't imply the first stream has reached
+    // Kilogram. Give the *whole* greeting a single alternative. Both use
+    // the same Hello, with no text, pairing, receipt or read operation.
+    async fn greet(
+        &self,
+        link: Option<Connection>,
+        handover: bool,
+        mut interest: tokio::sync::watch::Receiver<Greeting>,
+        stage: &mut Stage,
+    ) -> Result<Completion> {
+        let start = Instant::now();
+        // No nested handshake race. The original remains eligible even if
+        // the second dial fails, or if work arrives while both are running.
+        let primary = self.transmit(link, false, Some(interest.clone()), stage);
+        tokio::pin!(primary);
+        let ready = async {
+            loop {
+                if interest
+                    .wait_for(|v| *v != Greeting::Background)
+                    .await
+                    .is_err()
+                {
+                    return std::future::pending().await;
+                }
+                tokio::time::sleep_until((start + STALL).into()).await;
+                if *interest.borrow() != Greeting::Background {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            result = &mut primary => return result,
+            () = ready => phase("greeting_stalled"),
+            _ = relay_edge(self.ep, start), if handover => phase("greeting_relay_ready"),
+        }
+        if start.elapsed() > WAIT - Duration::from_secs(1) {
+            return primary.await;
+        }
+        // A recent IP hint is deliberately single use. All endpoint,
+        // route and application checks still run on the winning response.
+        let backup = Request {
+            recent: None,
+            ..*self
+        };
+        let mut next = Stage::Dial;
+        phase("greeting_fallback");
+        let fresh = async {
+            let result = backup
+                .transmit(None, false, Some(interest), &mut next)
+                .await;
+            if result.is_ok() {
+                phase("greeting_fallback_reply");
+            } else {
+                phase("greeting_fallback_failed");
+            }
+            result
+        };
+        first_success(primary, fresh).await
+    }
+
     async fn recover_push(
         &self,
         link: Option<Connection>,
@@ -633,7 +698,7 @@ impl Request<'_> {
                 phase("peer_stalled");
                 let _ = stalled.send(());
                 phase("standby_dial");
-                connect(self.ep, self.network, self.route, false, None, None).await
+                connect(self.ep, self.network, self.route, false, None).await
             };
             tokio::pin!(primary);
             tokio::select! {
@@ -704,6 +769,10 @@ pub(super) async fn attempt(
             ensure!(push && network.uses_relay());
             let after = standby_after(link.as_ref(), handover);
             request.recover_push(link, after, tx, &mut stage).await
+        } else if network.uses_relay()
+            && let Some(interest) = priority
+        {
+            request.greet(link, handover, interest, &mut stage).await
         } else {
             request.transmit(link, handover, priority, &mut stage).await
         }

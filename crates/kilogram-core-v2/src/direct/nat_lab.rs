@@ -132,7 +132,7 @@ async fn pair(
     expected: &str,
 ) -> Result<(Connection, Connection)> {
     let client = async {
-        let c = transport::connect(a, net, route, false, None, Some(hint)).await?;
+        let c = transport::connect(a, net, route, false, Some(hint)).await?;
         ensure!(c.remote_id() == b.id() && transport::selected(&c) == expected);
         let (mut tx, mut rx) = c.open_bi().await?;
         tx.write_all(b"hello").await?;
@@ -183,7 +183,7 @@ fn direct_new_relay_during_old_ip() -> Result<()> {
                 let (warm, _other) = pair(&a, &old, net, route, ip, "direct").await?;
                 route.endpoint = *a.id().as_bytes();
                 let client = async {
-                    let c = transport::connect(&new, net, route, false, None, None).await?;
+                    let c = transport::connect(&new, net, route, false, None).await?;
                     ensure!(c.remote_id() == a.id() && transport::selected(&c) == "relay");
                     let (mut tx, mut rx) = c.open_bi().await?;
                     tx.write_all(b"new").await?;

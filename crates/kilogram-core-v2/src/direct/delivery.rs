@@ -178,7 +178,7 @@ impl Peer {
         }
         self.probe = None;
         if let Some(tx) = self.expedite.take() {
-            let _ = tx.send(true);
+            let _ = tx.send(transport::Greeting::Urgent);
         }
     }
 
@@ -666,6 +666,20 @@ impl Node {
         }
     }
 
+    // At startup a Hello can already be awaiting a reply before the UI
+    // requests its first page. Move the extra dial allowance with the view.
+    pub(super) fn select_greeting(&self, id: Id, visible: bool) {
+        if let Some(peer) = self.peers.get(&id)
+            && let Some(tx) = &peer.expedite
+            && matches!(
+                peer.flight,
+                Some(Flight::Hello | Flight::Probe(BoundedRetry::Ready))
+            )
+        {
+            let _ = tx.send(transport::Greeting::for_view(visible));
+        }
+    }
+
     // Explicit user actions can wake a parked open chat without restarting
     // the endpoint or disturbing other chats, receipts or a working path.
     pub(super) fn wake_selected(&mut self) -> Result<()> {
@@ -892,7 +906,10 @@ impl Node {
                 let greeting = peer.greeting.take();
                 let priority = if peer.active && matches!(flight, Flight::Hello | Flight::Probe(_))
                 {
-                    let (tx, rx) = tokio::sync::watch::channel(false);
+                    let visible = self.selected.is_some_and(|(id, _)| id == scope)
+                        && matches!(flight, Flight::Hello | Flight::Probe(BoundedRetry::Ready));
+                    let (tx, rx) =
+                        tokio::sync::watch::channel(transport::Greeting::for_view(visible));
                     peer.expedite = Some(tx);
                     // A restart may already have durable work before the
                     // command port opens, including a send queued offline.

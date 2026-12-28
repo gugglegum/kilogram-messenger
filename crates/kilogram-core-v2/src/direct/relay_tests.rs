@@ -1331,6 +1331,94 @@ fn direct_saved_retry_after_failed_dial() -> Result<()> {
 
 #[test]
 #[ignore = "integration"]
+fn direct_selected_greeting_fallback() -> Result<()> {
+    isolated(selected_greeting)
+}
+
+async fn selected_greeting(network: Network) -> Result<()> {
+    let area = tempfile::tempdir()?;
+    let (left, right) = (area.path().join("a"), area.path().join("b"));
+    let scope = establish(&left, &right, network).await?;
+    let id = parse(&scope)?;
+    let (mut a, sa) = device::open(&left, false, network, true).await?;
+    let (mut b, sb) = device::open(&right, false, network, true).await?;
+    let ea = sa.endpoint().context("missing a")?;
+    let eb = sb.endpoint().context("missing b")?;
+    tokio::join!(ea.online(), eb.online());
+    let mut jobs = JoinSet::new();
+    let (mut out, mut incoming) = (vec![], vec![]);
+    // Startup work is already in flight when the GUI selects the chat.
+    a.schedule(Some(ea), &mut jobs, &mut out)?;
+    let silent = eb.accept().await.context("startup")?.await?;
+    let (held, mut rx) = silent.accept_bi().await?;
+    let original = rx.read_to_end(MAX_BYTES + 4096).await?;
+    ensure!(matches!(
+        decode::<Packet>(&original)?,
+        Packet::Chat {
+            action: Action::Hello,
+            ..
+        }
+    ));
+    a.control(
+        Command::Select {
+            scope: scope.clone(),
+        },
+        false,
+        Some(ea),
+        &mut jobs,
+        &mut out,
+    )?;
+    let bound = Duration::from_secs(5);
+    for round in 0..3 {
+        // Keep the unaccepted Initial last. When the client drops a
+        // losing handshake, a late Initial can still be queued at accept().
+        let mut slow = None;
+        let mut stalled = None;
+        if round != 0 {
+            a.network_changed(true, &mut out)?;
+            a.schedule(Some(ea), &mut jobs, &mut out)?;
+            let first = eb.accept().await.context("handover")?;
+            if round == 1 {
+                slow = Some(first.await.context("slow primary")?);
+            } else {
+                stalled = Some(first);
+            }
+        }
+        let recovered = timeout(bound, async {
+            let second = eb.accept().await.context("missing fallback")?;
+            let link = if let Some(first) = slow {
+                // A failed alternative must leave a viable primary alive.
+                second.refuse();
+                phase("test_alternative_refused");
+                first
+            } else {
+                second.await.context("fresh handshake")?
+            };
+            ensure!(!a.peers[&id].routes.reachable());
+            ensure!(answer(&link, &mut b, &mut incoming).await? == original);
+            let done = jobs.join_next().await.context("no greeting outcome")??;
+            ensure!(matches!(done.result, Ok(transport::Completion::Reply(_))));
+            a.complete(done, &mut out)?;
+            Ok::<_, anyhow::Error>(link)
+        })
+        .await
+        .with_context(|| format!("silent greeting reached ordinary wait, round {round}"))??;
+        ensure!(a.peers[&id].routes.reachable() && jobs.is_empty());
+        ensure!(a.schedule(Some(ea), &mut jobs, &mut out)?.is_none() && jobs.is_empty());
+        drop((recovered, stalled));
+    }
+    ensure!(
+        incoming
+            .iter()
+            .all(|e| !matches!(e, Event::Incoming { .. }))
+    );
+    drop((silent, held, rx, a, b));
+    tokio::try_join!(sa.close(), sb.close())?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "integration"]
 fn direct_idle_handover_retries_without_a_message() -> Result<()> {
     isolated(idle_handover)
 }

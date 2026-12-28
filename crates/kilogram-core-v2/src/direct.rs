@@ -30,13 +30,18 @@ mod sockets;
 
 // Test operators can correlate handover phases on one monotonic clock.
 // No file, network sink, identifiers, packet data or per-contact labels.
-fn phase(label: &str) {
-    use std::{io::Write, sync::OnceLock};
+fn trace_start() -> Option<Instant> {
+    use std::sync::OnceLock;
     static START: OnceLock<Option<Instant>> = OnceLock::new();
-    if let Some(start) = START.get_or_init(|| {
+    *START.get_or_init(|| {
         (std::env::var_os("KILOGRAM_TRACE_HANDOVER").as_deref() == Some(std::ffi::OsStr::new("1")))
             .then(Instant::now)
-    }) {
+    })
+}
+
+fn phase(label: &str) {
+    use std::io::Write;
+    if let Some(start) = trace_start() {
         let _ = writeln!(
             std::io::stderr(),
             "handover {} {label}",
@@ -390,7 +395,7 @@ struct Peer {
     link: Option<Connection>,
     reverse: Option<routes::Reverse>,
     // Only active contacts may pipeline work after their greeting.
-    expedite: Option<tokio::sync::watch::Sender<bool>>,
+    expedite: Option<tokio::sync::watch::Sender<transport::Greeting>>,
     greeting: Option<iroh::endpoint::RecvStream>,
     routes: routes::Routes,
     retry: Option<Instant>,
