@@ -9,10 +9,14 @@ param(
     [Parameter(Mandatory)][string]$ProbeHash,
     [Parameter(Mandatory)][string]$HomeIPv4,
     [Parameter(Mandatory)][scriptblock]$Exchange,
+    [ValidateSet('auto','euc1','use1','usw1','aps1',IgnoreCase=$false)][string]$Relay,
+    [switch]$KeepRoute,
     [switch]$Rehearse
 )
 $ErrorActionPreference = 'Stop'
+if ($KeepRoute -and (!$Relay -or $Rehearse)) { throw 'Сохранение текущего маршрута предусмотрено для полевой проверки ретрансляции.' }
 $listener = $Role -eq 'listen'
+$oneSeries = $Relay -and $Rehearse
 $mode = if ($Rehearse) { 'rehearsal' } else { 'field' }
 $probe = Join-Path $Root 'probe.bin'
 $backup = Join-Path $Root 'restore.bin'
@@ -46,12 +50,15 @@ function Test-PhysicalRoute {
 function Save-Environment($Stage) {
     $policy = New-Object -ComObject HNetCfg.FwPolicy2
     $row = [ordered]@{
-        stage=$Stage; mode=$mode; role=$Role; sha256=$ProbeHash
+        stage=$Stage; mode=$mode; role=$Role; sha256=$ProbeHash; relay=$Relay; keepRoute=[bool]$KeepRoute
         homeRoute=Test-PhysicalRoute; profiles=$policy.CurrentProfileTypes
         private=$policy.FirewallEnabled(2); public=$policy.FirewallEnabled(4)
     }
     [IO.File]::AppendAllText((Join-Path $run 'environment.jsonl'), (($row | ConvertTo-Json -Compress) + [Environment]::NewLine), $utf)
-    if ($listener -and !$Rehearse -and !$row.homeRoute) {
+    if ($listener -and $KeepRoute) {
+        if ($Stage -eq 'start') { $script:startRoute = $row.homeRoute }
+        if ($row.homeRoute -ne $script:startRoute) { throw 'Выходной интерфейс ПК изменился во время проверки.' }
+    } elseif ($listener -and !$Rehearse -and !$row.homeRoute) {
         throw 'На ПК маршрут изменился или по-прежнему выбран туннель. Результат без VPN не подтверждён.'
     }
 }
@@ -149,6 +156,11 @@ function Invoke-Dial($Keys) {
     $proc.StandardInput.WriteLine($peer)
     Write-Host 'Проверяю домашнее соединение. Пока не переключай Wi-Fi.'
     $first = Invoke-Stage 'home'
+    if ($oneSeries) {
+        $proc.StandardInput.WriteLine('stop')
+        Write-Host "Серия через ретранслятор $Relay завершена. Все ответы получены — $first."
+        return
+    }
     if (!$first) { Write-Host 'Домашняя проверка неполная. Продолжаю диагностику.' }
     Wait-Wifi 'mobile' 'Теперь переключись на точку доступа телефона. После подключения нажми Enter'
     Write-Host 'Проверяю связь. Не меняй сеть примерно минуту, до следующей подсказки.'
@@ -169,7 +181,10 @@ function Invoke-Listen($Key) {
     Write-Host 'Связь с ноутбуком подготовлена. Следуй подсказкам на ноутбуке.'
     Write-Host 'Когда ноутбук закончит, это окно завершит проверку автоматически.'
     Write-Host 'Если на ноутбуке ошибка или проверка уже закончена, нажми Enter здесь для завершения.'
-    $limit = [DateTime]::UtcNow.AddMinutes(16)
+    # Allow for setup, a 50 s sample schedule and the last stream deadline.
+    $limit = if ($oneSeries) { [DateTime]::UtcNow.AddSeconds(95) } else { [DateTime]::UtcNow.AddMinutes(16) }
+    $finalStage = if ($oneSeries) { 'home' } else { 'back' }
+    $expected = if ($oneSeries) { 5 } else { 3 }
     $backCount = 0
     $seen = @{}
     $abort = $false
@@ -189,9 +204,9 @@ function Invoke-Listen($Key) {
             Save-Environment $row.stage
             Write-Host "  Подключение подтверждено ($($row.stage))."
         }
-        if ($row.stage -eq 'back' -and $row.event -eq 'reply') {
+        if ($row.stage -eq $finalStage -and $row.event -eq 'reply') {
             $backCount++
-            if ($backCount -eq 3) { $limit = [DateTime]::UtcNow.AddSeconds(12) }
+            if ($backCount -eq $expected) { $limit = [DateTime]::UtcNow.AddSeconds(12) }
         }
         $pending = $proc.StandardOutput.ReadLineAsync()
     }
@@ -204,7 +219,7 @@ function Invoke-Listen($Key) {
         if ($row.event -eq 'end') { break }
         $pending = $proc.StandardOutput.ReadLineAsync()
     } while ($true)
-    if ($backCount -lt 3) { Write-Host 'Возврат подтверждён не полностью. Частичные данные сохранены.' }
+    if ($backCount -lt $expected) { Write-Host 'Последняя серия неполная. Частичные данные сохранены.' }
 }
 
 if ($RegularHash -eq $ProbeHash -or (Split-Path -Leaf $Worker) -ne 'kilogram-direct-v2.exe') { throw 'Неверный комплект.' }
@@ -215,7 +230,7 @@ $lease = [IO.File]::Open((Join-Path $Root 'test.lock'), 'OpenOrCreate', 'ReadWri
 try {
     if (Get-Process -Name 'Kilogram','kilogram-direct-v2' -ErrorAction SilentlyContinue) { throw 'Сначала закрой Kilogram.' }
     Restore-Client
-    if ($listener -and !$Rehearse -and !(Test-PhysicalRoute)) {
+    if ($listener -and !$Rehearse -and !$KeepRoute -and !(Test-PhysicalRoute)) {
         throw 'Обычный выход через домашний адаптер не подтверждён. Проверь, что TUN выключен. Проверка не началась.'
     }
     if (!$listener -and !(Test-Wifi 'home')) { throw 'Начни в домашней сети Wi-Fi.' }
@@ -234,6 +249,7 @@ try {
         $psi = New-Object Diagnostics.ProcessStartInfo
         $psi.FileName = $Worker
         $psi.Arguments = "link-check $Role"
+        if ($Relay) { $psi.Arguments += " $Relay" }
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $psi.RedirectStandardInput = $true
@@ -266,7 +282,9 @@ try {
         Write-Host 'Обычная версия Kilogram восстановлена.'
     }
     [IO.File]::WriteAllText((Join-Path $run 'exit.ok'), '0')
-    if ($listener) { Write-Host 'Готово на ПК. После завершения обоих окон верни VPN и сообщи результат в чат.' }
+    if ($oneSeries) { Write-Host 'Проверка ретранслятора закончена.' }
+    elseif ($listener -and $KeepRoute) { Write-Host 'Проверка на ПК закончена.' }
+    elseif ($listener) { Write-Host 'Готово на ПК. После завершения обоих окон верни VPN и сообщи результат в чат.' }
     else { Write-Host 'Готово на ноутбуке. Оставь домашний Wi-Fi и дождись завершения на ПК.' }
 } finally {
     $lease.Dispose()

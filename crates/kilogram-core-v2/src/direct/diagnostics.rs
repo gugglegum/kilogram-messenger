@@ -2,7 +2,7 @@
 //! gateway mappings or chat protocol. Exchange the temporary public IDs over
 //! a trusted channel before allowing the first handshake.
 use super::*;
-use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr, Watcher};
+use iroh::{EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher};
 use serde_json::json;
 use std::{
     io::{BufRead, Read, Write},
@@ -27,8 +27,49 @@ fn emit(value: serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-pub fn run(role: &str) -> Result<()> {
+fn region(url: &RelayUrl) -> &'static str {
+    match url.host_str().unwrap_or_default().trim_end_matches('.') {
+        "euc1-1.relay.n0.iroh.link" => "euc1",
+        "use1-1.relay.n0.iroh.link" => "use1",
+        "usw1-1.relay.n0.iroh.link" => "usw1",
+        "aps1-1.relay.n0.iroh.link" => "aps1",
+        _ => "other",
+    }
+}
+
+// Every label refers to the production map shipped in this build. Never
+// accept arbitrary hostnames or URLs from the diagnostic controller.
+fn relay_only(label: &str) -> Result<RelayMode> {
+    let mode = Network::internet().relay_mode();
+    if label == "auto" {
+        return Ok(mode);
+    }
+    let url = mode
+        .relay_map()
+        .urls::<Vec<_>>()
+        .into_iter()
+        .find(|url| label != "other" && region(url) == label)
+        .context("unknown relay")?;
+    Ok(RelayMode::custom([url]))
+}
+
+#[test]
+fn direct_relay_labels_pin_only_builtin_relays() -> Result<()> {
+    let map = relay_only("auto")?.relay_map();
+    ensure!(map.urls::<Vec<_>>().len() == 4);
+    for label in ["euc1", "use1", "usw1", "aps1"] {
+        let urls = relay_only(label)?.relay_map().urls::<Vec<_>>();
+        ensure!(urls.len() == 1 && map.contains(&urls[0]) && region(&urls[0]) == label);
+    }
+    for bad in ["", "other", "https://example.com", "127.0.0.1"] {
+        ensure!(relay_only(bad).is_err());
+    }
+    Ok(())
+}
+
+pub fn run(role: &str, relay: Option<&str>) -> Result<()> {
     ensure!(matches!(role, "listen" | "dial"), "bad role");
+    let forced = relay.map(relay_only).transpose()?;
     let listener = role == "listen";
     // A fresh identity per dial keeps Iroh's peer cache from helping an
     // ostensibly cold attempt. One pinned listener keeps its UDP sockets.
@@ -64,9 +105,9 @@ pub fn run(role: &str) -> Result<()> {
                 "wrong peer count"
             );
             if listener {
-                listen(keys[0].clone(), peers, rx).await
+                listen(keys[0].clone(), peers, rx, forced).await
             } else {
-                dial(keys, peers[0], rx).await
+                dial(keys, peers[0], rx, forced).await
             }
         })
         .await?
@@ -119,8 +160,28 @@ fn snapshot(
             _ => None,
         })
     });
+    let home: Vec<_> = ep.home_relay_status().get().iter()
+        .map(|s| json!({"region":region(s.url()),"online":s.is_connected(),"error":s.last_error().is_some()})).collect();
+    let quic = conn.map(|c| {
+        let s = c.stats();
+        let selected = c.paths().iter().find(|p| p.is_selected()).map(|p| {
+            let relay = match p.remote_addr() {
+                TransportAddr::Relay(url) => Some(region(url)),
+                _ => None,
+            };
+            let ps = p.stats();
+            json!({"region":relay,"rtt_ms":ps.rtt.as_millis(),"lost":ps.lost_packets,
+                "tx":ps.udp_tx.datagrams,"rx":ps.udp_rx.datagrams})
+        });
+        json!({"tx":s.udp_tx.datagrams,"rx":s.udp_rx.datagrams,"lost":s.lost_packets,
+            "closed":c.close_reason().is_some(),"selected":selected})
+    });
     emit(json!({
         "stage":stage,"ms":at.elapsed().as_millis(),"event":kind,"path":path,"report":r,
+        "home":home,"quic":quic,
+        "ws":{"up":m.relay_conns_success.get(),"fail":m.relay_conns_failed.get(),
+            "down":m.relay_conns_closed.get(),"limit":m.relay_conns_ratelimited.get(),
+            "changes":m.relay_home_change.get(),"tx":m.send_relay.get(),"rx":m.recv_data_relay.get()},
         "private4":private,
         "ips4":addresses.ip_addrs().filter(|a| a.is_ipv4()).count(),
         "ips6":addresses.ip_addrs().filter(|a| a.is_ipv6()).count(),
@@ -205,8 +266,23 @@ async fn serve(ep: &Endpoint, c: Connection, stage: &str, at: Instant) -> Result
                 v6 = r.global_v6.map(SocketAddr::V6).filter(external);
             }
             let bytes = postcard::to_allocvec(&(seq, v4, v6))?;
-            send.write_all(&bytes).await?;
-            send.finish()?;
+            // A late request may arrive together with STOP_SENDING for its
+            // reply. Keep the independent later streams under observation.
+            if let Err(error) = send
+                .write_all(&bytes)
+                .await
+                .and_then(|_| send.finish().map_err(Into::into))
+            {
+                let result = match error {
+                    iroh::endpoint::WriteError::Stopped(_) => "peer_stopped",
+                    iroh::endpoint::WriteError::ClosedStream => "stream_closed",
+                    _ => "write_failed",
+                };
+                emit(json!({"stage":stage,"event":"transport","seq":seq,
+                    "result":result,"ms":at.elapsed().as_millis()}))?;
+                snapshot(ep, stage, at, Some(&c), "reply_failed")?;
+                return Ok(());
+            }
             snapshot(ep, stage, at, Some(&c), "reply")?;
             // Observe transport acknowledgment independently. Waiting here
             // would delay accepting the next stream if a reply went missing.
@@ -235,14 +311,20 @@ async fn listen(
     key: SecretKey,
     peers: Vec<EndpointId>,
     mut rx: mpsc::Receiver<String>,
+    forced: Option<RelayMode>,
 ) -> Result<()> {
-    let ep = transport::builder(key, CHECK)
-        .relay_mode(Network::internet().relay_mode())
-        .bind()
-        .await?;
+    let builder = transport::builder(key, CHECK);
+    let ep = match &forced {
+        Some(mode) => builder.clear_ip_transports().relay_mode(mode.clone()),
+        None => builder.relay_mode(Network::internet().relay_mode()),
+    }
+    .bind()
+    .await?;
     let start = Instant::now();
     let mut jobs = JoinSet::new();
-    gateway("listen").await?;
+    if forced.is_none() {
+        gateway("listen").await?;
+    }
     let _ = timeout(WAIT, ep.online()).await;
     snapshot(&ep, "listen", start, None, "ready")?;
     loop {
@@ -253,7 +335,11 @@ async fn listen(
                 let ep=ep.clone();
                 let peers=peers.clone();
                 jobs.spawn(async move{
-                    let c=timeout(WAIT,async{entry.await}).await??;
+                    let c=match timeout(WAIT,async{entry.await}).await {
+                        Ok(Ok(c)) => c,
+                        Ok(Err(_)) => return snapshot(&ep,"listen",start,None,"handshake_error"),
+                        Err(_) => return snapshot(&ep,"listen",start,None,"handshake_timeout"),
+                    };
                     let i=peers.iter().position(|id|*id==c.remote_id()).context("unrecognised peer")?;
                     timeout(Duration::from_secs(95),serve(&ep,c,STAGES[i],start)).await?
                 });
@@ -302,10 +388,28 @@ async fn sample(
     Ok(())
 }
 
-async fn check(key: SecretKey, other: EndpointId, stage: &str, hints: &mut Hints) -> Result<bool> {
+async fn check(
+    key: SecretKey,
+    other: EndpointId,
+    stage: &str,
+    hints: &mut Hints,
+    forced: Option<&RelayMode>,
+) -> Result<bool> {
     let known = stage.starts_with("known_");
     let builder = transport::builder(key, CHECK);
-    let (ep, addr) = if known {
+    let (ep, addr) = if let Some(mode) = forced {
+        ensure!(!known);
+        let urls = mode.relay_map().urls::<Vec<_>>();
+        let ep = builder
+            .clear_ip_transports()
+            .relay_mode(mode.clone())
+            .bind()
+            .await?;
+        (
+            ep,
+            EndpointAddr::from_parts(other, urls.into_iter().map(TransportAddr::Relay)),
+        )
+    } else if known {
         let targets = if stage == "known_home" {
             hints.local.into_iter().collect::<Vec<_>>()
         } else {
@@ -327,13 +431,13 @@ async fn check(key: SecretKey, other: EndpointId, stage: &str, hints: &mut Hints
     };
     let start = Instant::now();
     if !known {
-        if stage != "back" {
+        if stage != "back" && forced.is_none() {
             gateway(stage).await?;
         }
         let _ = timeout(WAIT, ep.online()).await;
     }
     snapshot(&ep, stage, start, None, "dial")?;
-    let result = measure(&ep, addr, stage, hints, start).await;
+    let result = measure(&ep, addr, stage, hints, start, forced.is_some()).await;
     ep.close().await;
     result
 }
@@ -344,6 +448,7 @@ async fn measure(
     stage: &str,
     hints: &mut Hints,
     start: Instant,
+    forced: bool,
 ) -> Result<bool> {
     let other = addr.id;
     let known = stage.starts_with("known_");
@@ -365,6 +470,7 @@ async fn measure(
     }
     snapshot(ep, stage, start, Some(&c), "connected")?;
     let delays: &[u64] = match stage {
+        "home" if forced => &[0, 3, 12, 30, 50],
         "mobile" => &[0, 3, 12, 30, 50],
         "home" | "back" => &[0, 2, 6],
         _ => &[0],
@@ -374,8 +480,22 @@ async fn measure(
     for (seq, n) in (1u8..).zip(delays) {
         sleep_until(connected + Duration::from_secs(*n)).await;
         let mut phase = "open";
+        snapshot(ep, stage, start, Some(&c), "attempt")?;
         let tick = Instant::now();
-        let event = match timeout(WAIT, sample(&c, stage, hints, seq, &mut phase)).await {
+        let result = 'timed: {
+            let operation = timeout(WAIT, sample(&c, stage, hints, seq, &mut phase));
+            tokio::pin!(operation);
+            for delay in [1, 3] {
+                tokio::select! {
+                    result = &mut operation => break 'timed result,
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {
+                        snapshot(ep,stage,start,Some(&c),"waiting")?;
+                    }
+                }
+            }
+            operation.await
+        };
+        let event = match result {
             Ok(Ok(())) => "echo",
             Ok(Err(_)) => "echo_error",
             Err(_) => "echo_timeout",
@@ -388,14 +508,20 @@ async fn measure(
         complete &= event == "echo";
         // Keep the mobile observation window, but never turn a failed
         // exchange into a pass. Each sample has its own stream and number.
-        if !complete && stage != "mobile" {
+        if !complete && stage != "mobile" && !forced {
             return Ok(false);
         }
     }
     if known {
         ensure!(ep.metrics().socket.paths_relay.get() == 0 && transport::selected(&c) == "direct");
     }
-    if stage == "home" {
+    if forced {
+        ensure!(
+            ep.metrics().socket.paths_direct.get() == 0
+                && ep.metrics().socket.paths_relay.get() > 0
+        );
+    }
+    if stage == "home" && !forced {
         let same_v4 = ep
             .net_report()
             .get()
@@ -419,6 +545,7 @@ async fn dial(
     keys: Vec<SecretKey>,
     other: EndpointId,
     mut rx: mpsc::Receiver<String>,
+    forced: Option<RelayMode>,
 ) -> Result<()> {
     let mut hints = Hints::default();
     for (phase, main, extra) in [
@@ -431,9 +558,16 @@ async fn dial(
             return Ok(());
         }
         ensure!(command == phase, "stage out of order");
-        let ok = check(keys[main].clone(), other, phase, &mut hints).await?;
-        let direct = if let Some(index) = extra {
-            Some(check(keys[index].clone(), other, STAGES[index], &mut hints).await?)
+        let ok = check(
+            keys[main].clone(),
+            other,
+            phase,
+            &mut hints,
+            forced.as_ref(),
+        )
+        .await?;
+        let direct = if let Some(index) = extra.filter(|_| forced.is_none()) {
+            Some(check(keys[index].clone(), other, STAGES[index], &mut hints, None).await?)
         } else {
             None
         };

@@ -70,6 +70,7 @@ Integration,Direct,direct::pair::tests::direct_callback_requires_exact_responden
 Fast,Direct,direct::transport::tests::direct_handover_ready_only_before_payload,controlled pending dial and late relay readiness without sockets
 Fast,Direct,direct::routes::direct_handover_prefers_a_selected_path,route display when an outgoing connection has lost its path without closing
 Fast,Direct,direct::diagnostics::direct_public_hint_excludes_local_and_shared_space,offline address classification for the two-machine connectivity diagnostic
+Fast,Direct,direct::diagnostics::direct_relay_labels_pin_only_builtin_relays,offline check of fixed relay names and target map
 Integration,Direct,direct::transport::tests::direct_return_connection_carries_original_proposal,one callback between two loopback endpoints
 Integration,Direct,direct::relay_tests::direct_relay_only_pair_post_reopen_reverse,isolated relay with interface refinements and offline replay in both directions
 Integration,Direct,direct::sockets::direct_outage_release_before_same_identity_rebind,loopback relay with a held old handle and immediate return during retirement
