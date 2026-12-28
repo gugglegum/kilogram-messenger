@@ -150,6 +150,77 @@ async fn pair(
     tokio::try_join!(client, server)
 }
 
+// A still sees the previous B over IP. A fresh instance of B is reachable
+// only via relay and can open a stream before the previous path expires.
+#[test]
+#[ignore = "integration"]
+fn direct_new_relay_during_old_ip() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut cfg = ServerConfig::default();
+            cfg.relay = Some(relay_tests::local_relay_config()?);
+            let relay = Server::spawn(cfg).await?;
+            let mut net = Network::internet();
+            net.relay_port = Some(relay.http_addr().context("missing listener")?.port());
+            let run = timeout(Duration::from_secs(12), async {
+                let a = endpoint(81, Some(net), true).await?;
+                let old = endpoint(82, None, true).await?;
+                let new = endpoint(82, Some(net), false).await?;
+                ensure!(old.id() == new.id());
+                tokio::join!(a.online(), new.online());
+                let ip = old.bound_sockets()[0];
+                let id = DeviceIdentity::generate()?.device_id();
+                let mut route = Route {
+                    ip: Ipv4Addr::UNSPECIFIED,
+                    port: 1,
+                    device: id,
+                    endpoint: *old.id().as_bytes(),
+                };
+                let (warm, _other) = pair(&a, &old, net, route, ip, "direct").await?;
+                route.endpoint = *a.id().as_bytes();
+                let client = async {
+                    let c = transport::connect(&new, net, route, false, None, None).await?;
+                    ensure!(c.remote_id() == a.id() && transport::selected(&c) == "relay");
+                    let (mut tx, mut rx) = c.open_bi().await?;
+                    tx.write_all(b"new").await?;
+                    tx.finish()?;
+                    ensure!(rx.read_to_end(4).await? == b"pong");
+                    Ok::<_, anyhow::Error>(c)
+                };
+                let server = async {
+                    let c = a.accept().await.context("listener closed")?.await?;
+                    ensure!(c.remote_id() == new.id() && c.alpn() == transport::ALPN);
+                    let (mut tx, mut rx) = c.accept_bi().await?;
+                    ensure!(rx.read_to_end(3).await? == b"new");
+                    ensure!(
+                        c.paths().iter().any(|p| p.is_relay()),
+                        "no relay on new connection"
+                    );
+                    ensure!(
+                        transport::selected(&c) == "relay",
+                        "new relay stream has no usable selection: {}",
+                        transport::selected(&c)
+                    );
+                    tx.write_all(b"pong").await?;
+                    tx.finish()?;
+                    Ok::<_, anyhow::Error>(c)
+                };
+                let result = tokio::try_join!(server, client);
+                let retained =
+                    warm.close_reason().is_none() && transport::selected(&warm) == "direct";
+                tokio::join!(a.close(), old.close(), new.close());
+                result?;
+                ensure!(retained, "lost previous direct connection");
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            relay.shutdown().await?;
+            run?
+        })
+}
+
 // Hold the published mapping throughout both handshakes. Stopping this pump
 // silently drops subsequent traffic, without racing Windows socket teardown.
 async fn forward(socket: &UdpSocket, left: SocketAddr, right: SocketAddr) -> Result<()> {

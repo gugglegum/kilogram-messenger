@@ -4,7 +4,7 @@
   "reviewed_database_revision": "9cf119a0fb78a6366f6b65fe71e6a8bdee3d52e8",
   "reviewed_at": "2026-12-29",
   "iroh_minimum": "1.7.0",
-  "iroh_tree_sha256": "115ebd11c11e9bb863fac5f076b255165456256a5399bd09c3af245f3dc5e8ed",
+  "iroh_tree_sha256": "9b47ccc6409d6eccb16e7652e23c4a2b2c94ee6866cc69e0007b4b784f5762ed",
   "source_advisory": "https://github.com/n0-computer/iroh/security/advisories/GHSA-6c8f-xpqm-ff3v",
   "source_affected_range": "<1.6.0",
   "source_patched_version": "1.6.0"

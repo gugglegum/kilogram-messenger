@@ -37,10 +37,6 @@ are unnecessary for the library build.
   exact server using UDP connect without sending data. Only an explicit
   network/host unreachable suppresses this attempt. Recheck every time.
   No other IPv6 destinations, peer paths or LAN traffic are disabled.
-* Windows IPv6 QAD checks Winsock route selection for the resolved
-  server before creating a connection. A ULA by itself does not imply
-  Internet reachability. Skip only explicit network/host unreachable
-  results. Re-evaluate on every attempt. Peer traffic is unchanged.
 * `src/endpoint/route_policy.rs` shares decisions with offline tests.
   `remote_state.rs` merges address notifications for the current QUIC
   connection. NOQ starts a complete new round on every invocation, so
@@ -87,7 +83,9 @@ are unnecessary for the library build.
   there are no local candidates. The existing address subscription owns
   updates for all connections. A fresh QUIC handshake can try known
   relays when the old selection was a relay. Keep a working relay selected
-  on a new connection if another connection's preferred relay is absent.
+  on a new connection if another connection's preferred relay or IP
+  is absent here. Clients still try opening the preferred IP. Preserve
+  the old IP connection's own selection until its path actually ends.
   Coalesce the initial empty candidate list for up to 600 ms. Stop
   scheduling traversal once every live connection has the selected IP
   path. Re-arm on its loss or a major network change. NOQ still finishes

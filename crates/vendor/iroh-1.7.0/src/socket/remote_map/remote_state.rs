@@ -774,23 +774,24 @@ impl RemoteStateActor {
                 continue;
             };
 
-            // A newly authenticated connection can use a different relay
-            // from an older connection whose last RTT is still attractive.
-            // Never demote its working relay to backup or advertise an
-            // absent relay on this connection solely on that stale RTT.
-            let selected =
-                if selected.is_relay() && !conn_state.paths.values().any(|p| p == &selected) {
-                    conn_state
-                        .paths
-                        .values()
-                        .find(|p| p.is_relay())
-                        .unwrap_or(&selected)
-                } else {
-                    &selected
-                };
-            // Open path if it doesn't exist yet.
-            self.state
-                .open_path_on_conn(*conn_id, conn_state, &conn, selected);
+            // A mobile peer can open a fresh relay connection while its
+            // previous LAN connection still wins endpoint-wide selection.
+            // Keep trying the preferred IP on clients. Until it opens here,
+            // expose the actual relay on this connection to both NOQ and
+            // PathList. Servers cannot open the missing IP themselves.
+            let selected = if conn_state.paths.values().any(|p| p == &selected) {
+                &selected
+            } else {
+                let local = conn_state
+                    .paths
+                    .values()
+                    .find(|p| p.is_relay())
+                    .unwrap_or(&selected);
+                let target = if selected.is_ip() { &selected } else { local };
+                self.state
+                    .open_path_on_conn(*conn_id, conn_state, &conn, target);
+                local
+            };
 
             for (path_id, path_fourtuple) in conn_state.paths.iter() {
                 let Some(path) = conn.path(*path_id) else {
