@@ -227,6 +227,42 @@ fn isolated<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
         .block_on(task)
 }
 
+/// One fresh Internet endpoint. No peer or profile, and no active probes
+/// from the sampler. Exclude start and shutdown from the five-minute delta.
+pub fn idle_check() -> Result<()> {
+    isolated(async {
+        timeline::enable();
+        let (ep, _) = transport::bind(secret()?, Network::internet(), 0).await?;
+        let result = sample_idle(&ep).await;
+        ep.close().await;
+        result
+    })
+}
+
+async fn sample_idle(ep: &Endpoint) -> Result<()> {
+    let start = Instant::now();
+    let m = &ep.metrics().socket;
+    let n = &ep.metrics().net_report;
+    for seconds in [0, 30, 90, 150, 210, 270, 330] {
+        sleep_until((start + Duration::from_secs(seconds)).into()).await;
+        // Received STUN datagrams retain their byte lengths in the IP
+        // counters. Only outgoing Binding requests bypass the QUIC sender.
+        let sample = json!({
+            "event":"idle", "at_ms":start.elapsed().as_millis(),
+            "v4_tx":m.send_ipv4.get(), "v4_rx":m.recv_data_ipv4.get(),
+            "v6_tx":m.send_ipv6.get(), "v6_rx":m.recv_data_ipv6.get(),
+            "stun_tx":n.stun4_sent_bytes.get(),
+            "relay_tx":m.send_relay.get(), "relay_rx":m.recv_data_relay.get(),
+            "reports":n.reports.get(), "qad":discovery(ep),
+            "relay_connections":m.relay_conns_success.get(),
+            "online":ep.home_relay_status().get().iter().any(|s| s.is_connected())
+        });
+        timeline::drain("idle", "sample", start)?;
+        emit(sample)?;
+    }
+    Ok(())
+}
+
 /// Observe normal discovery on one socket without peer traffic or a profile.
 pub fn qad_check(compare: bool, refresh: bool) -> Result<()> {
     let (start, local, first) = isolated(async {

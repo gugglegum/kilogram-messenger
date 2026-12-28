@@ -122,7 +122,7 @@ async fn ask(
             _ => None,
         })?;
     let nonce: Tx = rand::random();
-    let packet = binding.stun(dst, nonce).await?;
+    let packet = binding.stun(dst, nonce, metrics).await?;
     let reply = Reply::decode(&packet, nonce, dst)?;
     metrics.stun4_replies.inc();
     Some((dst, reply))

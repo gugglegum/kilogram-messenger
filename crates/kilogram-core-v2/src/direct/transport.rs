@@ -9,7 +9,8 @@ use iroh::{
 use std::net::SocketAddr;
 use tokio::{sync::oneshot, time::timeout};
 
-const ALPN: &[u8] = b"kilogram/direct/v2/local/1";
+// Both QUIC roles must service streams opened by the peer.
+const ALPN: &[u8] = b"kilogram/direct/v2/local/2";
 const MAX_FRAME: usize = MAX_BYTES + 4096;
 pub(super) const WAIT: Duration = Duration::from_secs(8);
 
@@ -309,7 +310,7 @@ pub(super) async fn connect_back(
 ) -> Result<()> {
     timeout(Duration::from_secs(24), async {
         let c = connect(&ep, network, route, false, None).await?;
-        receive(&c, network, &tx).await
+        receive(&c, network, &tx, true).await
     })
     .await?
 }
@@ -343,22 +344,43 @@ pub(super) async fn accept(
     if network.nearby_active() {
         let _ = links.try_send(conn.clone());
     }
+    serve(conn, network, tx).await
+}
+
+pub(super) async fn serve(
+    conn: Connection,
+    network: Network,
+    tx: mpsc::Sender<RequestIn>,
+) -> Result<()> {
     loop {
-        receive(&conn, network, &tx).await.inspect_err(|_| {
+        receive(&conn, network, &tx, false).await.inspect_err(|_| {
             phase(if conn.close_reason().is_some() {
                 "incoming_closed"
             } else {
+                // A cached sending handle must never keep a broken reader alive.
+                conn.close(0u32.into(), b"stream failed");
                 "incoming_failed"
             });
         })?;
     }
 }
 
-async fn receive(conn: &Connection, network: Network, tx: &mpsc::Sender<RequestIn>) -> Result<()> {
+async fn receive(
+    conn: &Connection,
+    network: Network,
+    tx: &mpsc::Sender<RequestIn>,
+    callback: bool,
+) -> Result<()> {
     let (mut send, mut receive) = conn.accept_bi().await?;
     phase("incoming_stream");
     timeout(WAIT, async {
         let packet = decode::<Packet>(&receive.read_to_end(MAX_FRAME).await?)?;
+        if conn.side() == iroh::endpoint::Side::Client {
+            ensure!(
+                callback == matches!(packet, Packet::Join(_)),
+                "unexpected reverse request"
+            );
+        }
         ensure!(
             conn.paths().iter().any(|p| p.is_selected()
                 && match p.remote_addr() {

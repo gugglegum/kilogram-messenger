@@ -1081,6 +1081,16 @@ fn direct_stalled_greeting_reply_and_dial() -> Result<()> {
 #[test]
 #[ignore = "integration"]
 fn direct_relay_home_loss_redials_other_server() -> Result<()> {
+    dual_relay(false)
+}
+
+#[test]
+#[ignore = "integration"]
+fn direct_relay_different_homes() -> Result<()> {
+    dual_relay(true)
+}
+
+fn dual_relay(distinct: bool) -> Result<()> {
     use iroh::{EndpointAddr, RelayUrl, TransportAddr, Watcher};
     const TEST: &[u8] = b"kilogram/test/relay-change";
 
@@ -1093,7 +1103,7 @@ fn direct_relay_home_loss_redials_other_server() -> Result<()> {
         Ok((server, format!("http://{addr}/").parse()?))
     }
 
-    async fn endpoint(urls: [RelayUrl; 2]) -> Result<Endpoint> {
+    async fn endpoint<const N: usize>(urls: [RelayUrl; N]) -> Result<Endpoint> {
         let mut bytes = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *bytes).map_err(|_| anyhow::anyhow!("random unavailable"))?;
         Ok(
@@ -1139,6 +1149,41 @@ fn direct_relay_home_loss_redials_other_server() -> Result<()> {
             let (first, x) = relay().await?;
             let (second, y) = relay().await?;
             let urls = [x.clone(), y.clone()];
+            if distinct {
+                ensure!(x != y);
+                let a = endpoint([x.clone()]).await?;
+                let b = endpoint([y.clone()]).await?;
+                let result = timeout(transport::WAIT, async {
+                    tokio::join!(a.online(), b.online());
+                    let homes = || {
+                        for (ep, own) in [(&a, &x), (&b, &y)] {
+                            let status = ep.home_relay_status().get();
+                            ensure!(status.iter().any(|s| s.is_connected() && s.url() == own));
+                            ensure!(status.iter().all(|s| !s.is_connected() || s.url() == own));
+                            ensure!(ep.bound_sockets().is_empty());
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    };
+                    homes()?;
+                    // Same permitted set as the product, distinct primary sockets.
+                    let map = iroh::RelayMode::custom(urls.clone()).relay_map();
+                    for (ep, other) in [(&a, &y), (&b, &x)] {
+                        let cfg = map.get(other).context("relay config")?.clone();
+                        ensure!(ep.insert_relay(other.clone(), cfg).await.is_none());
+                    }
+                    for (caller, callee, byte) in [(&a, &b, 10), (&b, &a, 12)] {
+                        let (c, s) = echo(caller, callee, urls.to_vec(), byte).await?;
+                        relay_sample(&s, &c, byte + 1).await?;
+                        homes()?;
+                        phase("test_distinct_homes_reverse_ok");
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await;
+                tokio::join!(a.close(), b.close());
+                tokio::try_join!(first.shutdown(), second.shutdown())?;
+                return result.context("distinct homes")?;
+            }
             let a = endpoint(urls.clone()).await?;
             let b = endpoint(urls).await?;
             timeout(Duration::from_secs(8), async {
@@ -1411,6 +1456,15 @@ async fn receipt_retry(network: Network) -> Result<()> {
     answer(&ab, &mut b, &mut incoming).await?;
     a.complete(jobs.join_next().await.context("buffered")??, &mut out)?;
     ensure!(a.selected(&scope, view)?.debt()? == 1);
+    // Both sides can now use this connection. Close it before injecting
+    // a refused fresh receipt dial, then lose the reply on its replacement.
+    ab.close(0u32.into(), b"test receipt redial");
+    a.peers[&id]
+        .link
+        .as_ref()
+        .context("first dial")?
+        .closed()
+        .await;
     let flush = || Command::Flush {
         scope: scope.clone(),
     };
@@ -1446,11 +1500,12 @@ async fn receipt_retry(network: Network) -> Result<()> {
     ensure!(matches!(a.peers[&id].flight, Some(Flight::Saved(1, 1))));
     // Drop the reply after applying Saved. The repeated proof must be
     // idempotent and retry independently of any outgoing message debt.
-    let (_hold, mut read) = ab.accept_bi().await?;
+    let replaced = b.peers[&id].link.clone().context("replacement")?;
+    let (_hold, mut read) = replaced.accept_bi().await?;
     let proof = read.read_to_end(MAX_BYTES + 4096).await?;
-    b.handle(&ab, decode(&proof)?, &mut incoming)?;
+    b.handle(&replaced, decode(&proof)?, &mut incoming)?;
     ensure!(b.selected(&scope, v)?.debt()? == 0);
-    ab.close(0u32.into(), b"test");
+    replaced.close(0u32.into(), b"test");
     let lost = jobs.join_next().await.context("lost reply")??;
     ensure!(lost.result.is_err());
     a.complete(lost, &mut out)?;
@@ -1508,6 +1563,240 @@ async fn receipt_retry(network: Network) -> Result<()> {
         sockets.close().await?;
     }
     phase("test_receipt_reopened");
+    Ok(())
+}
+
+#[test]
+#[ignore = "integration"]
+fn direct_duplex_prefers_incoming_ip() -> Result<()> {
+    isolated(duplex)
+}
+
+async fn duplex(network: Network) -> Result<()> {
+    let area = tempfile::tempdir()?;
+    let (left, right) = (area.path().join("a"), area.path().join("b"));
+    let scope = establish(&left, &right, network).await?;
+    let id = parse(&scope)?;
+    let (mut a, sa) = device::open(&left, false, network, true).await?;
+    let (mut b, sb) = device::open(&right, false, network, true).await?;
+    let ea = sa.endpoint().context("missing a")?;
+    let eb = sb.endpoint().context("missing b")?;
+    tokio::join!(ea.online(), eb.online());
+    let (mut ja, mut jb) = (JoinSet::new(), JoinSet::new());
+    let (mut ao, mut bo) = (vec![], vec![]);
+    let mut readers = JoinSet::new();
+    let (ta, mut ra) = mpsc::channel(4);
+    let (tb, mut rb) = mpsc::channel(4);
+    for (node, ep, jobs, events) in [
+        (&mut a, ea, &mut ja, &mut ao),
+        (&mut b, eb, &mut jb, &mut bo),
+    ] {
+        node.control(
+            Command::Select {
+                scope: scope.clone(),
+            },
+            false,
+            Some(ep),
+            jobs,
+            events,
+        )?;
+    }
+    // B already has a working outbound relay. A subsequently reaches B directly.
+    b.schedule(Some(eb), &mut jb, &mut bo)?;
+    let relay = ea.accept().await.context("relay")?.await?;
+    answer(&relay, &mut a, &mut ao).await?;
+    b.complete_and_listen(
+        jb.join_next().await.context("relay response")??,
+        &mut bo,
+        &mut readers,
+        &tb,
+    )?;
+    ensure!(transport::selected(&relay) == "relay");
+    let ((ip_a, _), (ip_b, _)) = tokio::try_join!(
+        transport::bind(ea.secret_key().clone(), Network::local(), 0),
+        transport::bind(eb.secret_key().clone(), Network::local(), 0)
+    )?;
+    let addr = iroh::EndpointAddr::new(ip_b.id()).with_ip_addr(ip_b.bound_sockets()[0]);
+    let (links, _rx) = mpsc::channel(1);
+    let client = async { Ok::<_, anyhow::Error>(ip_a.connect(addr, relay.alpn()).await?) };
+    let server = async {
+        let incoming = ip_b.accept().await.context("IP")?;
+        let tx = tb.clone();
+        readers.spawn(async move {
+            let _ = transport::accept(incoming, network, tx, links).await;
+        });
+        Ok::<_, anyhow::Error>(())
+    };
+    let (dial, ()) = tokio::try_join!(client, server)?;
+    ensure!(transport::selected(&dial) == "direct");
+    a.peers.get_mut(&id).context("a")?.link = Some(dial.clone());
+    a.schedule(Some(ea), &mut ja, &mut ao)?;
+    let greeting = rb.recv().await.context("greeting")?;
+    let accepted = greeting.link.clone();
+    ensure!(accepted.side() == iroh::endpoint::Side::Server);
+    ensure!(matches!(
+        greeting.packet,
+        Packet::Chat {
+            action: Action::Hello,
+            ..
+        }
+    ));
+    let response = b.dispatch(&accepted, greeting.packet, &mut bo)?;
+    ensure!(greeting.response.send(response).is_ok());
+    a.complete_and_listen(
+        ja.join_next().await.context("greeting reply")??,
+        &mut ao,
+        &mut readers,
+        &ta,
+    )?;
+    ensure!(
+        b.peers[&id]
+            .for_send(b.local.endpoint, network)
+            .context("preferred")?
+            .stable_id()
+            == accepted.stable_id()
+    );
+    ensure!(matches!(
+        bo.last(),
+        Some(Event::Path { kind: "direct", .. })
+    ));
+    ensure!(relay.close_reason().is_none());
+    // Simultaneous streams in both directions. No more Endpoint::accept.
+    for round in 0..3 {
+        for (n, node, ep, jobs, events) in [
+            (1, &mut a, ea, &mut ja, &mut ao),
+            (2, &mut b, eb, &mut jb, &mut bo),
+        ] {
+            let view = node.selected.context("view")?.1;
+            let cmd = match round {
+                0 => Command::Send {
+                    view,
+                    scope: scope.clone(),
+                    request: encode(&[n; 16]),
+                    text: format!("duplex-{n}"),
+                },
+                1 => Command::Flush {
+                    scope: scope.clone(),
+                },
+                _ => {
+                    let item = events
+                        .iter()
+                        .find_map(|e| {
+                            if let Event::Incoming { item, .. } = e {
+                                Some(item)
+                            } else {
+                                None
+                            }
+                        })
+                        .context("incoming")?;
+                    ensure!(item.text == format!("duplex-{}", 3 - n));
+                    node.expose(&scope, item);
+                    Command::Seen {
+                        scope: scope.clone(),
+                        view,
+                        number: 1,
+                        event_id: item.event_id.clone(),
+                    }
+                }
+            };
+            node.control(cmd, false, Some(ep), jobs, events)?;
+            node.schedule(Some(ep), jobs, events)?;
+            ensure!(jobs.len() == 1);
+        }
+        let (ar, br) = tokio::join!(ra.recv(), rb.recv());
+        for (node, r, c, events) in [
+            (&mut a, ar, &dial, &mut ao),
+            (&mut b, br, &accepted, &mut bo),
+        ] {
+            let r = r.context("request")?;
+            ensure!(
+                r.link.stable_id() == c.stable_id() && transport::selected(&r.link) == "direct"
+            );
+            ensure!(matches!(
+                (round, &r.packet),
+                (
+                    0,
+                    Packet::Chat {
+                        action: Action::Push(_),
+                        ..
+                    }
+                ) | (
+                    1,
+                    Packet::Chat {
+                        action: Action::Saved(_),
+                        ..
+                    }
+                ) | (
+                    2,
+                    Packet::Chat {
+                        action: Action::Read { through: 1, .. },
+                        ..
+                    }
+                )
+            ));
+            let res = node.dispatch(&r.link, r.packet, events)?;
+            ensure!(r.response.send(res).is_ok());
+        }
+        for (node, jobs, events, tx) in [
+            (&mut a, &mut ja, &mut ao, &ta),
+            (&mut b, &mut jb, &mut bo, &tb),
+        ] {
+            let done = jobs.join_next().await.context("reply")??;
+            ensure!(done.result.is_ok());
+            node.complete_and_listen(done, events, &mut readers, tx)?;
+        }
+        phase("test_duplex_same_ip_streams");
+    }
+    for (node, events) in [(&mut a, &mut ao), (&mut b, &mut bo)] {
+        ensure!(
+            node.selected(&scope, node.selected.context("view")?.1)?
+                .debt()?
+                == 0
+        );
+        ensure!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::PeerRead { through: 1, .. }))
+                .count()
+                == 1
+        );
+        ensure!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Incoming { .. }))
+                .count()
+                == 1
+        );
+        ensure!(
+            events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Event::Delivered {
+                        first: 1,
+                        last: 1,
+                        ..
+                    }
+                ))
+                .count()
+                == 1
+        );
+    }
+    // A queued reverse request from the old network must not revive the link.
+    let packet = Packet::Chat {
+        scope: id,
+        signature: b.peers[&id].signature.clone(),
+        action: Action::Hello,
+    };
+    a.network_changed(false, &mut ao)?;
+    a.network_changed(true, &mut ao)?;
+    ensure!(a.dispatch(&dial, packet, &mut ao).is_err());
+    readers.shutdown().await;
+    a.shutdown(None, false).await?;
+    b.shutdown(None, false).await?;
+    drop((a, b, accepted, dial, relay));
+    tokio::join!(ip_a.close(), ip_b.close());
+    tokio::try_join!(sa.close(), sb.close())?;
     Ok(())
 }
 

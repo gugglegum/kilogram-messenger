@@ -10,6 +10,11 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().context("expected create or open")?;
     #[cfg(feature = "direct-diagnostics")]
+    if mode == "idle-check" {
+        ensure!(args.next().is_none(), "unexpected arguments");
+        return kilogram_core_v2::direct::diagnostics::idle_check();
+    }
+    #[cfg(feature = "direct-diagnostics")]
     if mode == "qad-check" || mode == "nat-check" || mode == "refresh-check" {
         ensure!(args.next().is_none(), "unexpected arguments");
         return kilogram_core_v2::direct::diagnostics::qad_check(

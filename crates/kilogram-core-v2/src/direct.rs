@@ -359,6 +359,7 @@ struct Peer {
     flight: Option<Flight>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     link: Option<Connection>,
+    reverse: Option<routes::Reverse>,
     // Only active contacts may pipeline work after their greeting.
     expedite: Option<tokio::sync::watch::Sender<bool>>,
     greeting: Option<iroh::endpoint::RecvStream>,
@@ -430,6 +431,7 @@ async fn run_watched(
     });
     let (mut node, mut sockets) = device::open(path, create, network, online).await?;
     let mut serving = JoinSet::new();
+    let mut readers = JoinSet::new();
     let mut callbacks = JoinSet::new();
     let mut outbound = JoinSet::new();
     let (tx, mut incoming) = mpsc::channel(32);
@@ -503,6 +505,7 @@ async fn run_watched(
                 done=serving.join_next(), if !serving.is_empty()=>{
                     if let Some(done)=done {let _=done?;}
                 }
+                Some(done)=readers.join_next(), if !readers.is_empty()=>{done?;}
                 change=Monitor::next(&mut monitor)=>{
                     match change {
                         Change::Profile | Change::Gateway => node.refine_network()?,
@@ -528,6 +531,7 @@ async fn run_watched(
                         outbound.shutdown().await;
                         callbacks.shutdown().await;
                         serving.shutdown().await;
+                        readers.shutdown().await;
                         while incoming.try_recv().is_ok() {}
                         while connections.try_recv().is_ok() {}
                         if matches!(node.pairing,Pairing::Joining(..)) {
@@ -539,7 +543,7 @@ async fn run_watched(
                 event=node.route_change()=>events.push(event),
                 Some(request)=incoming.recv()=>{
                     let RequestIn{link,packet,response}=request;
-                    let reply=match node.handle(&link,packet,&mut events) {
+                    let reply=match node.dispatch(&link,packet,&mut events) {
                         Ok(reply)=>reply,
                         Err(err)=>{
                             if err.is::<CommitError>() || err.is::<rusqlite::Error>(){
@@ -551,7 +555,7 @@ async fn run_watched(
                     let _=response.send(reply);
                 }
                 Some(done)=outbound.join_next(), if !outbound.is_empty()=>{
-                    node.complete(done?,&mut events)?;
+                    node.complete_and_listen(done?,&mut events,&mut readers,&tx)?;
                 }
                 ()=async{
                     if let Some(deadline)=next{tokio::time::sleep_until(deadline.into()).await;}
@@ -570,7 +574,15 @@ async fn run_watched(
     .await;
     outbound.shutdown().await;
     callbacks.shutdown().await;
+    if finish && node.online {
+        // The server task may hold the only strong handle. Keep the chosen
+        // connection alive for the final Saved/Read streams during close.
+        for peer in node.peers.values_mut() {
+            peer.link = peer.for_send(node.local.endpoint, network);
+        }
+    }
     serving.shutdown().await;
+    readers.shutdown().await;
     let flush = node.shutdown(sockets.endpoint(), finish).await;
     let close = sockets.close().await;
     drop(node);

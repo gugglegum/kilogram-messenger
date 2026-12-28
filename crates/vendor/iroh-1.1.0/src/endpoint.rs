@@ -1470,7 +1470,11 @@ impl Endpoint {
         server: std::net::SocketAddrV4,
         nonce: [u8; 12],
     ) -> Option<Vec<u8>> {
-        self.inner.ephemeral_v4.as_ref()?.stun(server, nonce).await
+        self.inner
+            .ephemeral_v4
+            .as_ref()?
+            .stun(server, nonce, &self.metrics().net_report)
+            .await
     }
 
     /// Returns the local socket addresses on which the underlying sockets are bound.

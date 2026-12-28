@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub struct Metrics {
     /// Two-server IPv4 comparisons on the current socket.
     pub stun4_checks: Counter,
+    /// Binding request payload sent outside the normal QUIC transmit counter.
+    pub stun4_sent_bytes: Counter,
     /// Matched publicly routable responses, before consensus.
     pub stun4_replies: Counter,
     /// Comparisons yielding a candidate.

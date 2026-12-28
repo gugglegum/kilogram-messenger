@@ -237,7 +237,12 @@ impl PendingStun {
 }
 
 impl Binding {
-    pub(crate) async fn stun(&self, server: SocketAddrV4, nonce: [u8; 12]) -> Option<Vec<u8>> {
+    pub(crate) async fn stun(
+        &self,
+        server: SocketAddrV4,
+        nonce: [u8; 12],
+        metrics: &crate::net_report::Metrics,
+    ) -> Option<Vec<u8>> {
         if server.port() != 3478 {
             return None;
         }
@@ -256,7 +261,8 @@ impl Binding {
             (s.primary.clone(), s.epoch)
         };
         let result = tokio::time::timeout(std::time::Duration::from_millis(1500), async {
-            socket.send_to(&query, server).await.ok()?;
+            let sent = socket.send_to(&query, server).await.ok()?;
+            metrics.stun4_sent_bytes.inc_by(sent as u64);
             rx.await.ok()
         })
         .await

@@ -118,6 +118,7 @@ impl Peer {
             flight: None,
             cancel: None,
             link: None,
+            reverse: None,
             expedite: None,
             greeting: None,
             routes: routes::Routes::default(),
@@ -174,6 +175,7 @@ impl Peer {
         {
             phase("last_path_lost");
             self.link = None;
+            self.reverse = None;
             self.greeting = None;
             self.last_path_recovery = Some(now);
             self.probe = Some(BoundedRetry::Ready.failed(now));
@@ -263,8 +265,9 @@ impl Peer {
         match action {
             Action::Hello => {
                 // The receiver may have lost the entire volatile suffix.
-                self.link = None;
-                self.greeting = None;
+                if self.greeting.take().is_some() {
+                    self.link = None;
+                }
                 if matches!(self.flight, Some(Flight::Push(_))) {
                     self.supersede();
                 }
@@ -349,13 +352,14 @@ impl Peer {
     }
 
     fn fail(&mut self, flight: Flight, events: &mut Vec<Event>) -> Result<()> {
+        let last = self.link.take().map(|c| c.stable_id());
+        self.reverse = None;
+        events.extend(self.routes.failed(self.contact.scope, last));
         if matches!(flight, Flight::Read) {
             self.read.pending = true;
             self.read.retry = self.read.retry.failed(Instant::now());
             return Ok(());
         }
-        self.link = None;
-        events.extend(self.routes.sent(self.contact.scope, None));
         if let Flight::Saved(first, last) = flight {
             self.restore_saved(first, last);
             self.receipt_retry = self.receipt_retry.failed(Instant::now());
@@ -507,10 +511,9 @@ impl Node {
                     "wrong peer connection"
                 );
                 peer.authenticate(&self.database, &self.signer, signature, events)?;
-                let hello = matches!(action, Action::Hello);
                 let reply = peer.incoming(&self.database, &self.signer, action, events)?;
                 if self.online {
-                    events.extend(peer.routes.received(scope, link, hello));
+                    events.extend(peer.routes.received(scope, link));
                     peer.probe = None;
                 }
                 Ok(Response::Chat {
@@ -521,7 +524,13 @@ impl Node {
         }
     }
 
-    pub(super) fn complete(&mut self, outcome: Outcome, events: &mut Vec<Event>) -> Result<()> {
+    // Return a scope only for a current authenticated chat reply. A primed
+    // greeting, a cancelled job or an old epoch must never start a reader.
+    pub(super) fn complete(
+        &mut self,
+        outcome: Outcome,
+        events: &mut Vec<Event>,
+    ) -> Result<Option<Id>> {
         let Some(id) = outcome.scope else {
             if matches!(self.pairing,Pairing::Joining(serial,_,_) if serial==outcome.serial) {
                 let Pairing::Joining(_, join, _) =
@@ -539,22 +548,22 @@ impl Node {
                     events.push(Event::JoinFailed);
                 }
             }
-            return Ok(());
+            return Ok(None);
         };
         // This includes results already queued when the interface changed.
         if outcome.serial != self.network_epoch {
-            return Ok(());
+            return Ok(None);
         }
         // A locally withdrawn provisional scope must never be recreated by a late proof.
         let Some(peer) = self.peers.get_mut(&id) else {
-            return Ok(());
+            return Ok(None);
         };
         peer.cancel = None;
         peer.stalled = None;
         peer.expedite = None;
         let flight = peer.flight.take().context("missing request")?;
         if matches!(flight, Flight::Superseded) {
-            return Ok(());
+            return Ok(None);
         }
         use transport::Completion;
         if let Ok(Completion::Primed(conn, greeting)) = outcome.result {
@@ -564,7 +573,7 @@ impl Node {
             peer.link = Some(conn);
             peer.greeting = Some(greeting);
             peer.probe = None;
-            return Ok(());
+            return Ok(None);
         }
         if !peer.active
             && matches!(
@@ -574,7 +583,7 @@ impl Node {
         {
             // No consent on the other side yet. Their own confirmation or
             // next startup initiates a fresh exchange, without periodic polls.
-            return Ok(());
+            return Ok(None);
         }
         if let Ok(Completion::Reply((link, Response::Chat { signature, reply }))) = outcome.result
             && peer
@@ -582,15 +591,19 @@ impl Node {
                 .is_ok()
             && peer.finish(flight, reply, events).is_ok()
         {
-            events.extend(peer.routes.sent(id, Some(&link)));
+            if link.side() == iroh::endpoint::Side::Server {
+                peer.reverse = None;
+            }
+            events.extend(peer.routes.sent(id, &link));
             peer.link = Some(link);
             peer.probe = None;
             peer.handover = None;
+            Ok(Some(id))
         } else {
             phase("exchange_failed");
             peer.fail(flight, events)?;
+            Ok(None)
         }
-        Ok(())
     }
 
     // A refinement is not a disconnect. Keep live streams and outstanding
@@ -646,6 +659,7 @@ impl Node {
             peer.handover = online.then(Instant::now);
             peer.last_path_recovery = None;
             peer.link = None;
+            peer.reverse = None;
             if peer.active {
                 let redial = replaced && self.selected.is_some_and(|(id, _)| id == scope);
                 events.extend(peer.routes.invalidate(scope, !online, redial));
@@ -783,11 +797,8 @@ impl Node {
                 };
                 let route = peer.contact.remote;
                 let ep = ep.clone();
-                let link = if matches!(flight, Flight::Read) {
-                    peer.link.clone()
-                } else {
-                    peer.link.take()
-                };
+                let link = peer.for_send(self.local.endpoint, self.network);
+                peer.link = link.clone();
                 let network = self.network;
                 let (cancel, cancelled) = tokio::sync::oneshot::channel();
                 peer.cancel = Some(cancel);
@@ -861,6 +872,7 @@ impl Node {
         let mut result = Ok(());
         let mut jobs = JoinSet::new();
         for (&scope, peer) in &mut self.peers {
+            let link = peer.for_send(self.local.endpoint, self.network);
             let Some(owner) = peer.owner.as_mut() else {
                 continue;
             };
@@ -889,7 +901,7 @@ impl Node {
             if jobs.len() < 11
                 && (peer.read.pending || matches!(peer.flight, Some(Flight::Read)))
                 && let Some((through, event)) = peer.read.local
-                && let Some(link) = peer.link.clone()
+                && let Some(link) = link.clone()
             {
                 let packet = Packet::Chat {
                     scope,
@@ -932,7 +944,7 @@ impl Node {
             let network = self.network;
             let route = peer.contact.remote;
             jobs.spawn(async move {
-                let _ = transport::exchange(ep, network, route, None, packet, false).await;
+                let _ = transport::exchange(ep, network, route, link, packet, false).await;
             });
         }
         let reads: Vec<_> = self

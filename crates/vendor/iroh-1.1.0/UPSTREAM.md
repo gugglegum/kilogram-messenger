@@ -82,7 +82,18 @@ are unnecessary for the library build.
   Stale peer observations expire for the purpose of redirecting dials.
   The state is local to the running endpoint.
 
+* The diagnostic idle sampler counts successful STUN Binding sends at
+  the socket. Those bypass the regular Iroh transmit counters. The
+  receive counters already include their replies. Measurement adds no
+  network requests. TCP, HTTP, WebSocket control and link overhead
+  need separate accounting.
+
 ## Upgrade
+
+See the [1.7.0 assessment](../../../ai-docs/core-v2/direct-connectivity.md#iroh-170).
+Prioritize the relay security updates before field deployment.
+Also run `direct_duplex_prefers_incoming_ip` and
+`direct_relay_different_homes` when rebasing.
 
 Compare these files with the next upstream version, including changes to
 NOQ address events, QAD observer lifetime, shared path selection, relay actor backoff and ping
