@@ -10,6 +10,8 @@ use std::{
 };
 use tokio::time::{sleep_until, timeout};
 
+mod lan6;
+pub use lan6::lan6;
 mod stun;
 mod timeline;
 
@@ -494,18 +496,7 @@ fn snapshot(
 fn external(a: &SocketAddr) -> bool {
     a.port() >= 1024
         && match a.ip() {
-            std::net::IpAddr::V4(ip) => {
-                let [x, y, z, _] = ip.octets();
-                !ip.is_private()
-                    && !ip.is_loopback()
-                    && !ip.is_link_local()
-                    && !ip.is_documentation()
-                    && x > 0
-                    && x < 224
-                    && !(x == 100 && (64..=127).contains(&y))
-                    && !(x == 198 && (18..=19).contains(&y))
-                    && !(x == 192 && y == 0 && z == 0)
-            }
+            std::net::IpAddr::V4(ip) => mapping::public(ip),
             std::net::IpAddr::V6(ip) => {
                 ip.segments()[0] >> 13 == 1
                     && !ip.is_unicast_link_local()

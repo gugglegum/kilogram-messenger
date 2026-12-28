@@ -10,6 +10,15 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().context("expected create or open")?;
     #[cfg(feature = "direct-diagnostics")]
+    if mode == "lan6-check" {
+        let role = args.next().context("missing role")?;
+        ensure!(
+            args.next().is_none() && (role == "listen" || role == "dial"),
+            "bad role"
+        );
+        return kilogram_core_v2::direct::diagnostics::lan6(role == "dial");
+    }
+    #[cfg(feature = "direct-diagnostics")]
     if mode == "idle-check" {
         ensure!(args.next().is_none(), "unexpected arguments");
         return kilogram_core_v2::direct::diagnostics::idle_check();

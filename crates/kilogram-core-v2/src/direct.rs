@@ -15,6 +15,8 @@ mod control;
 mod delivery;
 mod desktop;
 mod device;
+mod mapping;
+pub use mapping::PortMethod;
 #[cfg(feature = "direct-diagnostics")]
 pub mod diagnostics;
 use std::net::Ipv4Addr;
@@ -84,6 +86,11 @@ pub(crate) struct Contact {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    /// Local, explicit consent for one short UDP lease on a trusted network.
+    MapUdp {
+        method: PortMethod,
+        trusted: bool,
+    },
     Ui {
         serial: u64,
         body: Box<Command>,
@@ -217,6 +224,9 @@ pub struct Summary {
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
+    PortMapping {
+        state: &'static str,
+    },
     Result {
         serial: u64,
         response: Box<Event>,
@@ -449,6 +459,7 @@ async fn run_watched(
     let (tx, mut incoming) = mpsc::channel(32);
     let (links, mut connections) = mpsc::channel::<Connection>(32);
     let mut finish = false;
+    let mut mapping = mapping::Manager::default();
     let result = async {
         emit(Event::Opened {
             mode: network.name(),
@@ -475,7 +486,9 @@ async fn run_watched(
                         body=>(None,body)
                     };
                     let cancelling=matches!(body,Command::Cancel);
-                    let answer=if matches!(body,Command::ConnectBack{..}) && !callbacks.is_empty() {
+                    let answer=if let Command::MapUdp{method,trusted} = body {
+                        mapping.request(method, trusted && monitor.is_some() && network.uses_relay(), endpoint.as_ref()).await
+                    } else if matches!(body,Command::ConnectBack{..}) && !callbacks.is_empty() {
                         Event::Error { reason:"busy".into() }
                     } else {
                         node.control(body,serial.is_some(),endpoint.as_ref(),&mut outbound,&mut events)
@@ -518,7 +531,13 @@ async fn run_watched(
                     if let Some(done)=done {let _=done?;}
                 }
                 Some(done)=readers.join_next(), if !readers.is_empty()=>{done?;}
+                update=mapping.next()=>{
+                    events.push(mapping.apply(update).await);
+                }
                 change=Monitor::next(&mut monitor)=>{
+                    if mapping.cancel(false).await {
+                        events.push(Event::PortMapping{state:"network_changed"});
+                    }
                     match change {
                         Change::Profile | Change::Gateway => node.refine_network()?,
                         other => {
@@ -596,6 +615,7 @@ async fn run_watched(
     serving.shutdown().await;
     readers.shutdown().await;
     let flush = node.shutdown(sockets.endpoint(), finish).await;
+    mapping.cancel(true).await;
     let close = sockets.close().await;
     drop(node);
     result?;

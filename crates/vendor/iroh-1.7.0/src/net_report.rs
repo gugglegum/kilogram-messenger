@@ -91,6 +91,10 @@ enum QadProbeError {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NetReportConfig {
+    /// Omit the loopback socket from the candidate list in the isolated
+    /// two-gateway test. Only explicit loopback aliases can be advertised.
+    #[cfg(feature = "unstable-net-report")]
+    pub loopback_nat_lab: bool,
     /// Prefer like-for-like HTTPS timings for the WebSocket home relay.
     pub prefer_https_relay: bool,
     /// Ask Cloudflare and Twilio on the original Internet UDP socket if QAD
@@ -130,6 +134,8 @@ impl NetReportConfig {
     pub fn minimal() -> Self {
         Self {
             https_probes: false,
+            #[cfg(feature = "unstable-net-report")]
+            loopback_nat_lab: false,
             prefer_https_relay: false,
             stun_ipv4: false,
             preferred_ipv4: None,
@@ -143,6 +149,8 @@ impl Default for NetReportConfig {
     fn default() -> Self {
         Self {
             https_probes: true,
+            #[cfg(feature = "unstable-net-report")]
+            loopback_nat_lab: false,
             prefer_https_relay: false,
             stun_ipv4: false,
             preferred_ipv4: None,

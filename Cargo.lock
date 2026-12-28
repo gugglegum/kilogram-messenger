@@ -1888,6 +1888,7 @@ dependencies = [
  "fs4",
  "futures-core",
  "getrandom 0.4.3",
+ "igd-next",
  "ipconfig",
  "iroh",
  "iroh-relay",

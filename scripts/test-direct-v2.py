@@ -361,6 +361,10 @@ def duplex(root, running):
     a = Client(root / "a", True, running, inbox=inbox)
     b = Client(root / "b", True, running)
     require(a.ready["ip"] == b.ready["ip"] == "127.0.0.1", "unexpected network")
+    # Even explicit consent cannot authorize the LAN gateway for a local profile.
+    for method in ("pcp", "nat_pmp", "upnp", "off"):
+        state = a.call("map_udp", "port_mapping", method=method, trusted=True)["state"]
+        require(state == ("off" if method == "off" else "disabled"), "mapping escaped local mode")
     a, scope, _ = confirm_pair(a, b)
     old = a.post(scope, 1, "old")
     require(b.wait("incoming", scope=scope)["item"]["event_id"] == old["event_id"], "wrong old")

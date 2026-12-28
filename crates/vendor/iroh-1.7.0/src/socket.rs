@@ -1052,6 +1052,8 @@ impl EndpointInner {
         #[cfg(not(wasm_browser))]
         let recover_ipv4 = net_report_config.recover_ipv4;
         let preferred_ipv4 = net_report_config.preferred_ipv4;
+        #[cfg(feature = "unstable-net-report")]
+        let loopback_nat_lab = net_report_config.loopback_nat_lab;
         #[cfg(not(wasm_browser))]
         let net_report_config = {
             // Set a `QuicConfig` for address discovery (QAD), but only if we have IP transports.
@@ -1108,6 +1110,8 @@ impl EndpointInner {
 
         #[cfg_attr(not(wasm_browser), allow(unused_mut))]
         let mut actor = Actor {
+            #[cfg(feature = "unstable-net-report")]
+            loopback_nat_lab,
             preferred_ipv4,
             priority: Vec::new(),
             stun_deadline: None,
@@ -1472,6 +1476,8 @@ impl PendingNetworkChangeNotify {
 }
 
 struct Actor {
+    #[cfg(feature = "unstable-net-report")]
+    loopback_nat_lab: bool,
     preferred_ipv4: Option<fn() -> Vec<std::net::Ipv4Addr>>,
     priority: Vec<std::net::Ipv4Addr>,
     stun_deadline: Option<time::Instant>,
@@ -1981,6 +1987,15 @@ impl Actor {
         // Add configured external addresses.
         for addr in self.sock.configured_addrs.read().expect("poisoned").iter() {
             addrs.entry(*addr).or_insert((DirectAddrType::Config, None));
+        }
+
+        // A loopback-only simulation must not take a shortcut between
+        // the two private sockets. QNT itself runs unchanged.
+        #[cfg(feature = "unstable-net-report")]
+        if self.loopback_nat_lab {
+            addrs.retain(|addr, (kind, _)| {
+                addr.ip().is_loopback() && *kind == DirectAddrType::Config
+            });
         }
 
         // Finally create and store store all these direct addresses

@@ -220,7 +220,7 @@ impl Routes {
 
     pub(super) fn received(&mut self, scope: Id, conn: &Connection) -> Option<Event> {
         if let Some(recent) = Recent::observed(conn) {
-            self.recent = Some(recent);
+            self.remember(recent);
         }
         if conn.side() == Side::Server {
             Watch::attach(&mut self.incoming, conn);
@@ -228,6 +228,19 @@ impl Routes {
             Watch::attach(&mut self.outgoing, conn);
         }
         self.refresh(scope)
+    }
+
+    fn remember(&mut self, recent: Recent) {
+        if self.shown != Some("direct")
+            || self.recent.as_ref().is_none_or(|r| r.addr != recent.addr)
+        {
+            phase(if recent.addr.is_ipv4() {
+                "selected_ipv4"
+            } else {
+                "selected_ipv6"
+            });
+        }
+        self.recent = Some(recent);
     }
 
     pub(super) fn sent(&mut self, scope: Id, conn: &Connection) -> Option<Event> {
@@ -255,6 +268,7 @@ impl Routes {
         if out || incoming {
             // A relay connection can migrate to IP after the authenticated
             // reply. Do not refresh the lifetime on unrelated path events.
+            let mut observed = None;
             for (changed, slot) in [(out, &self.outgoing), (incoming, &self.incoming)] {
                 if !changed {
                     continue;
@@ -264,11 +278,15 @@ impl Routes {
                 };
                 if let Some(c) = watch.link.upgrade()
                     && let Some(recent) = Recent::observed(&c)
-                    && self.recent.as_ref().is_none_or(|r| r.addr != recent.addr)
+                    && (self.shown != Some("direct")
+                        || self.recent.as_ref().is_none_or(|r| r.addr != recent.addr))
                 {
-                    self.recent = Some(recent);
+                    observed = Some(recent);
                     break;
                 }
+            }
+            if let Some(recent) = observed {
+                self.remember(recent);
             }
             self.refresh(scope)
         } else {

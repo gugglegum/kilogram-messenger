@@ -5,6 +5,8 @@ use iroh_relay::server::{Server, ServerConfig};
 use std::net::SocketAddr;
 use tokio::{net::UdpSocket, time::timeout};
 
+mod traversal;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Policy {
     // Same mapping as discovery, accepts any source on that mapping.

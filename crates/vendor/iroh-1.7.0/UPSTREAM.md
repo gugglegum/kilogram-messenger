@@ -15,6 +15,11 @@ are unnecessary for the library build.
 
 ## Local changes
 
+* The opt-in `loopback_nat_lab` diagnostic setting keeps only explicit
+  loopback aliases as candidates. It prevents shortcuts around the two
+  test gateways. It is absent from the normal Direct build. No transport
+  or discovery protocol is replaced by the harness.
+
 * The Kilogram Internet transport opts in to `prefer_https_relay`.
   `src/net_report.rs` collects completed HTTPS samples before a QAD
   early exit. `src/net_report/report.rs` retains their order in memory

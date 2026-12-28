@@ -10,7 +10,7 @@ publish = false
 [features]
 direct-tests = ["direct-diagnostics", "dep:iroh-relay"]
 direct-diagnostics = ["direct", "iroh/unstable-net-report", "dep:portmapper"]
-direct = ["dep:ipconfig", "dep:windows", "dep:futures-core", "dep:netdev", "sqlcipher", "dep:iroh", "dep:tokio", "dep:base64"]
+direct = ["dep:ipconfig", "dep:windows", "dep:futures-core", "dep:netdev", "sqlcipher", "dep:iroh", "dep:tokio", "dep:base64", "dep:igd-next"]
 sqlcipher = ["dep:rusqlite", "dep:getrandom", "dep:serde_json", "dep:stellar-agent-windows-identity"]
 experimental-store = ["dep:chacha20poly1305", "dep:getrandom", "dep:serde_json"]
 redb-control = ["experimental-store", "dep:redb"]
@@ -56,6 +56,7 @@ windows = { version = "=0.62.2", optional = true, features = ["Networking_Connec
 iroh-relay = { version = "=1.7.0", optional = true, default-features = false, features = ["server", "tls-ring-ml-kem"] }
 netdev = { version = "=0.45.1", optional = true }
 portmapper = { version = "=0.20.3", optional = true }
+igd-next = { version = "=0.18.0", optional = true, features = ["aio_tokio"], default-features = false }
 stellar-agent-windows-identity = { version = "=0.1.0-alpha.6", optional = true }
 
 [dev-dependencies]
