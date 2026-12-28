@@ -3,29 +3,52 @@ use super::*;
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use tokio::time::timeout;
 
+// Relay protocol v3 signs the URL. Reserve the port before declaring it,
+// then give the very same listener to the server (no bind/unbind race).
+pub(super) fn local_relay_config() -> Result<RelayConfig> {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let url = format!("http://{}/", listener.local_addr()?).parse()?;
+    let mut relay = RelayConfig::from_http_listener(listener)?;
+    relay.relay_urls = Some(iroh_relay::server::RelayUrls::new([url])?);
+    Ok(relay)
+}
+
 #[test]
 #[ignore = "integration"]
 fn direct_known_ip_skips_rounds() -> Result<()> {
+    known_ip(Ipv4Addr::LOCALHOST.into())
+}
+
+#[test]
+#[ignore = "integration"]
+fn direct_ipv6_loopback_no_relay() -> Result<()> {
+    known_ip(std::net::Ipv6Addr::LOCALHOST.into())
+}
+
+fn known_ip(ip: std::net::IpAddr) -> Result<()> {
     const TEST: &[u8] = b"kilogram/test/known-ip";
-    async fn local(seed: u8) -> Result<Endpoint> {
-        Ok(transport::with_renewal(transport::builder(
-            iroh::SecretKey::from_bytes(&[seed; 32]),
-            TEST,
-        ))
-        .clear_relay_transports()
-        .clear_ip_transports()
-        .bind_addr((Ipv4Addr::LOCALHOST, 0))?
-        .bind()
-        .await?)
+    async fn local(seed: u8, ip: std::net::IpAddr) -> Result<Endpoint> {
+        let builder = transport::builder(iroh::SecretKey::from_bytes(&[seed; 32]), TEST);
+        let builder = if ip.is_ipv4() {
+            transport::with_renewal(builder)
+        } else {
+            builder
+        };
+        Ok(builder
+            .clear_relay_transports()
+            .clear_ip_transports()
+            .bind_addr((ip, 0))?
+            .bind()
+            .await?)
     }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            let a = local(101).await?;
-            let b = local(102).await?;
+            let a = local(101, ip).await?;
+            let b = local(102, ip).await?;
             let addr = b.bound_sockets()[0];
-            ensure!(addr.ip().is_loopback());
+            ensure!(addr.ip() == ip && a.bound_sockets()[0].ip() == ip);
             let target = iroh::EndpointAddr::from_parts(b.id(), [iroh::TransportAddr::Ip(addr)]);
             let result = timeout(Duration::from_secs(5), async {
                 let client = async {
@@ -67,13 +90,33 @@ fn direct_known_ip_skips_rounds() -> Result<()> {
 #[test]
 #[ignore = "scale"]
 fn direct_qad_reuses_live_observation() -> Result<()> {
-    local_qad(false)
+    local_qad(PortFault::Healthy)
 }
 
 #[test]
 #[ignore = "scale"]
 fn direct_qad_moves_only_after_fresh_observation() -> Result<()> {
-    local_qad(true)
+    local_qad(PortFault::Outbound)
+}
+
+#[test]
+#[ignore = "scale"]
+fn direct_qad_loses_only_server_replies() -> Result<()> {
+    local_qad(PortFault::Inbound)
+}
+
+#[test]
+#[ignore = "scale"]
+fn direct_qad_remaps_external_port() -> Result<()> {
+    local_qad(PortFault::Rebind)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PortFault {
+    Healthy,
+    Outbound,
+    Inbound,
+    Rebind,
 }
 
 async fn relay_sample(a: &Connection, b: &Connection, value: u8) -> Result<()> {
@@ -86,7 +129,9 @@ async fn relay_sample(a: &Connection, b: &Connection, value: u8) -> Result<()> {
     Ok(())
 }
 
-fn local_qad(lose_first_port: bool) -> Result<()> {
+fn local_qad(fault: PortFault) -> Result<()> {
+    let lose_first_port = matches!(fault, PortFault::Inbound | PortFault::Outbound);
+    let proxied = fault != PortFault::Healthy;
     use iroh_relay::{RelayQuicConfig, server::QuicConfig, tls::CaTlsConfig};
     use rustls::pki_types::PrivatePkcs8KeyDer;
     tokio::runtime::Builder::new_current_thread()
@@ -106,7 +151,7 @@ fn local_qad(lose_first_port: bool) -> Result<()> {
             let mut quic = QuicConfig::new((ip, 0));
             quic.server_config = Some(tls);
             let mut config = ServerConfig::default();
-            config.relay = Some(RelayConfig::new((ip, 0)));
+            config.relay = Some(local_relay_config()?);
             config.quic = Some(quic);
             let server = Server::spawn(config).await?;
             let udp = server.quic_addr().context("missing QAD listener")?;
@@ -115,7 +160,10 @@ fn local_qad(lose_first_port: bool) -> Result<()> {
 
             let front = tokio::net::UdpSocket::bind((ip, 0)).await?;
             let observed = front.local_addr()?;
-            let target = if lose_first_port { observed } else { udp };
+            let rebound = tokio::net::UdpSocket::bind((ip, 0)).await?;
+            let changed = rebound.local_addr()?;
+            ensure!(changed != observed);
+            let target = if proxied { observed } else { udp };
             let relay = iroh::RelayConfig::new(
                 format!("http://{tcp}/").parse()?,
                 Some(RelayQuicConfig::new(target.port())),
@@ -149,29 +197,50 @@ fn local_qad(lose_first_port: bool) -> Result<()> {
                 async {
                     use iroh::Watcher;
                     let mut reports = ep.net_report();
+                    let mut pending = reports.get();
                     let mut first = None;
                     let mut client = original;
                     let mut dropped = false;
                     let mut pair = None;
                     let mut buf = vec![0; 65536];
+                    let mut back = vec![0; 65536];
+                    let mut new_response = false;
                     loop {
-                        if let Some(report) = reports.get() {
+                        // Process each publication once. Forwarded packets can
+                        // arrive between an address change and its publication.
+                        if let Some(report) = pending.take() {
                             let addr = std::net::SocketAddr::V4(
                                 report.global_v4.context("missing QAD mapping")?,
                             );
                             let m = &ep.metrics().net_report;
-                            ensure!(m.qad4_empty.get() == 0 && m.qad4_ok.get() == 1);
-                            if !lose_first_port {
+                            ensure!(m.qad4_empty.get() == 0);
+                            if fault == PortFault::Rebind {
+                                ensure!(ep.bound_sockets() == [original]);
+                                if first.is_none() {
+                                    ensure!(addr == observed);
+                                } else if addr == changed {
+                                    ensure!(new_response && m.qad4_port_changes.get() == 1);
+                                    ensure!(m.qad4_refresh_started.get() == 0);
+                                    phase("test_remap_observed");
+                                    return Ok(());
+                                } else {
+                                    ensure!(addr == observed && !new_response, "stale port");
+                                }
+                            } else if !lose_first_port {
+                                ensure!(m.qad4_ok.get() == 1 && m.qad4_unresponsive.get() == 0);
                                 ensure!(addr == original && m.qad4_started.get() == 1);
                                 if first.is_some() {
                                     ensure!(m.qad4_reused.get() >= 1);
                                     return Ok::<_, anyhow::Error>(());
                                 }
                             } else {
+                                ensure!(m.qad4_ok.get() == 1);
                                 ensure!(addr == observed);
                                 if first.is_none() {
                                     let peer = peer.as_ref().context("missing relay peer")?;
-                                    tokio::join!(ep.online(), peer.online());
+                                    timeout(Duration::from_secs(5), async {
+                                        tokio::join!(ep.online(), peer.online())
+                                    }).await.context("local relay v3 registration")?;
                                     let target = iroh::EndpointAddr::from_parts(
                                         peer.id(),
                                         [iroh::TransportAddr::Relay(
@@ -203,6 +272,8 @@ fn local_qad(lose_first_port: bool) -> Result<()> {
                                             && m.qad4_timeout.get() > 0
                                     );
                                     ensure!(m.qad4_lost.get() == 0 && m.qad4_refresh_ok.get() == 1);
+                                    ensure!(m.qad4_unresponsive.get() == 1 && m.qad4_reused.get() == 0);
+                                    phase("test_silence_detected_without_stale_report");
                                     // No dial or accept after the socket swap. Reverse direction
                                     // on the same connection proves that its state survived.
                                     let (a, b) = pair.as_ref().context("missing original pair")?;
@@ -213,16 +284,29 @@ fn local_qad(lose_first_port: bool) -> Result<()> {
                             }
                             first = Some(addr);
                         }
-                        // One loopback mapping in front of a real QUIC server. After
-                        // discovery, silently drop the original client's datagrams.
+                        // Drop just one direction, or change only the source port
+                        // observed by a real QUIC server. No OS interface signals.
                         tokio::select! {
-                            r=reports.updated()=>{r?;}
-                            r=front.recv_from(&mut buf), if lose_first_port=>{
+                            r=reports.updated()=>{pending=r?;}
+                            r=rebound.recv_from(&mut back), if fault==PortFault::Rebind=>{
+                                let(n,src)=r?;
+                                ensure!(src==udp && first.is_some());
+                                new_response=true;
+                                front.send_to(&back[..n],original).await?;
+                            }
+                            r=front.recv_from(&mut buf), if proxied=>{
                                 let(n,src)=r?;
                                 ensure!(src.ip()==ip);
                                 if src==udp {
-                                    front.send_to(&buf[..n],client).await?;
-                                }else if first.is_some() && src==original {
+                                    if first.is_some() && fault==PortFault::Inbound && client==original {
+                                        dropped=true;
+                                    } else if first.is_none() || fault!=PortFault::Rebind {
+                                        front.send_to(&buf[..n],client).await?;
+                                    }
+                                }else if first.is_some() && src==original && fault==PortFault::Rebind {
+                                    rebound.send_to(&buf[..n],udp).await?;
+                                }else if first.is_some() && src==original
+                                    && (fault==PortFault::Outbound || client!=original) {
                                     dropped=true;
                                 }else{
                                     ensure!(src==client || (first.is_some() && client==original));
@@ -524,7 +608,7 @@ fn direct_relay_only_pair_post_reopen_reverse() -> Result<()> {
         .build()?
         .block_on(async {
             let mut config = ServerConfig::default();
-            config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+            config.relay = Some(local_relay_config()?);
             let relay = Server::spawn(config).await?;
             let addr = relay.http_addr().context("missing listener")?;
             ensure!(addr.ip() == Ipv4Addr::LOCALHOST);
@@ -1096,7 +1180,7 @@ fn dual_relay(distinct: bool) -> Result<()> {
 
     async fn relay() -> Result<(Server, RelayUrl)> {
         let mut config = ServerConfig::default();
-        config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+        config.relay = Some(local_relay_config()?);
         let server = Server::spawn(config).await?;
         let addr = server.http_addr().context("listener")?;
         ensure!(addr.ip().is_loopback());
@@ -1404,7 +1488,7 @@ fn isolated<F: Future<Output = Result<()>>>(test: impl FnOnce(Network) -> F) -> 
         .build()?
         .block_on(async {
             let mut config = ServerConfig::default();
-            config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+            config.relay = Some(local_relay_config()?);
             let relay = Server::spawn(config).await?;
             let addr = relay.http_addr().context("listener")?;
             ensure!(addr.ip().is_loopback());

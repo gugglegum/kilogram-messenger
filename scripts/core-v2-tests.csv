@@ -77,7 +77,10 @@ Fast,Direct,direct::diagnostics::direct_traversal_coalesces_new_addresses,offlin
 Fast,Direct,direct::diagnostics::stun::direct_stun_binding_is_scoped_and_bounded,offline IPv4 Binding parser and changes of response source
 Scale,Direct,direct::relay_tests::direct_qad_reuses_live_observation,loopback QUIC report over one real periodic refresh without a repeated handshake
 Scale,Direct,direct::relay_tests::direct_qad_moves_only_after_fresh_observation,loopback QAD drops the old source port while a live relay connection must survive
+Scale,Direct,direct::relay_tests::direct_qad_loses_only_server_replies,drop server replies only and require fresh proof before moving the sender
+Scale,Direct,direct::relay_tests::direct_qad_remaps_external_port,external mapping changes without a local interface signal or local rebind
 Integration,Direct,direct::relay_tests::direct_known_ip_skips_rounds,known loopback address and two authenticated directions without NAT traversal rounds
+Integration,Direct,direct::relay_tests::direct_ipv6_loopback_no_relay,real IPv6-only sockets with authenticated duplex QUIC and no relay
 Integration,Direct,direct::transport::tests::direct_return_connection_carries_original_proposal,one callback between two loopback endpoints
 Integration,Direct,direct::relay_tests::direct_relay_only_pair_post_reopen_reverse,isolated relay with interface refinements and offline replay in both directions
 Integration,Direct,direct::sockets::direct_outage_release_before_same_identity_rebind,loopback relay with a held old handle and immediate return during retirement

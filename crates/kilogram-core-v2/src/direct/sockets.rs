@@ -106,7 +106,7 @@ impl Sockets {
             self.retiring = false;
             phase("transport_closing");
             // GRACE expired or the old path disappeared. Do NOT start and
-            // then cancel Endpoint::close: Iroh 1.1.0 sets at_close_start
+            // then cancel Endpoint::close: Iroh 1.7.0 sets at_close_start
             // before waiting for QUIC drain, disabling its drop fallback.
             // Instead release the last handle on this lost network. Only
             // the owner can initiate this path, after suspending the queue.
@@ -155,13 +155,13 @@ pub(super) async fn accept(endpoint: Option<&Endpoint>) -> Option<iroh::endpoint
 #[test]
 #[ignore = "integration"]
 fn direct_outage_release_before_same_identity_rebind() -> Result<()> {
-    use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+    use iroh_relay::server::{Server, ServerConfig};
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
             let mut config = ServerConfig::default();
-            config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+            config.relay = Some(super::relay_tests::local_relay_config()?);
             let relay = Server::spawn(config).await?;
             let result = tokio::time::timeout(Duration::from_secs(15), async {
                 let mut network = Network::internet();

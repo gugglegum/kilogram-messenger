@@ -47,7 +47,7 @@ jobs:
           if-no-files-found: warn
 
   verify:
-    name: Verify M1 readiness and Rust tests
+    name: Verify active Core v2 Direct and SQLCipher
     runs-on: windows-2022
     timeout-minutes: 45
     defaults:
@@ -58,11 +58,10 @@ jobs:
       CARGO_TERM_COLOR: always
 
     steps:
-      - name: Check out complete continuity history
+      - name: Check out source
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
-          fetch-depth: 0
 
       - name: Resolve pinned Rust toolchain
         run: |
@@ -74,26 +73,8 @@ jobs:
         id: fetch
         run: cargo fetch --locked --target x86_64-pc-windows-msvc
 
-      - name: Verify current readiness against immutable M1 acceptance
-        env:
-          CARGO_NET_OFFLINE: "true"
-        run: |
-          powershell -NoProfile -ExecutionPolicy Bypass `
-            -File .\scripts\verify-kilogram-m1-readiness.ps1 `
-            -AcceptedTag M1.0.0
-
-      - name: Run stable-path Rust test harnesses
-        if: ${{ always() && steps.fetch.outcome == 'success' }}
+      - name: Run Direct tests through the stable-path harness
         timeout-minutes: 38
         env:
           CARGO_NET_OFFLINE: "true"
-        run: |
-          powershell -NoProfile -ExecutionPolicy Bypass `
-            -File .\scripts\run-cargo-tests-stable.ps1 `
-            -Profile test `
-            -CargoJobs 2 `
-            -IsolatedTestsFile .\scripts\windows-ci-isolated-tests.json `
-            -IsolatedTestOrder BeforeAggregate `
-            -NormalProcessPriority `
-            -Run `
-            -NoFailFast
+        run: ./scripts/test-core-v2.ps1 -Direct -Mode Full

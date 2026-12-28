@@ -209,6 +209,7 @@ fn discovery(ep: &Endpoint) -> serde_json::Value {
         "dial4":m.qad4_dial.get(),"connected4":m.qad4_connected.get(),
         "timeout4":m.qad4_timeout.get(), "resolve4":m.qad4_resolve.get(), "quic4":m.qad4_quic.get(),
         "other4":m.qad4_other.get(), "reuse6":m.qad6_reused.get(),"idle4":m.qad4_idle.get(),
+        "stale4":m.qad4_unresponsive.get(), "stale6":m.qad6_unresponsive.get(),
         "closed_ping":m.qad4_closed_ping.get(),"closed_tx":m.qad4_closed_tx.get(),"closed_rx":m.qad4_closed_rx.get(),
         "found":m.qad4_found.get(),"lost":m.qad4_lost.get(),
         "trials":m.qad4_refresh_started.get(),"promoted":m.qad4_refresh_ok.get(),"guard":m.qad4_refresh_skipped.get(),

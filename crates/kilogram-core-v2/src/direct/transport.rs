@@ -65,6 +65,7 @@ pub(super) struct Outcome {
 
 pub(super) fn builder(key: iroh::SecretKey, alpn: &[u8]) -> iroh::endpoint::Builder {
     Endpoint::builder(presets::Minimal)
+        .min_relay_protocol_version(iroh::RelayProtocolVersion::V3)
         .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
         .clear_address_lookup()
         .secret_key(key)
