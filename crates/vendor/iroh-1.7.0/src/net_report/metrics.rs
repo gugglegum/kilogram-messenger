@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 #[metrics(name = "net_report")]
 #[non_exhaustive]
 pub struct Metrics {
+    /// Periodic idle IPv4 comparisons covered by fresh matching STUN.
+    pub qad4_deferred: Counter,
+    /// IPv6 QAD handshakes avoided on a Windows no-route result.
+    pub qad6_no_route: Counter,
     /// Two-server IPv4 comparisons on the current socket.
     pub stun4_checks: Counter,
     /// Binding request payload sent outside the normal QUIC transmit counter.

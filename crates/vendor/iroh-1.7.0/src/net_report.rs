@@ -69,6 +69,9 @@ pub(crate) mod stun;
 #[stack_error(derive, add_meta)]
 #[non_exhaustive]
 enum QadProbeError {
+    #[cfg(windows)]
+    #[error("No IPv6 route to the QAD server")]
+    UnroutableV6,
     #[error("Failed to resolve relay address")]
     GetRelayAddr {
         source: self::reportgen::GetRelayAddrError,
@@ -309,6 +312,8 @@ struct Reports {
     last: Option<Report>,
     /// Time of last full (non-incremental) report.
     last_full: Instant,
+    /// Never defer two successive periodic IPv4 QUIC comparisons.
+    deferred_v4: bool,
 }
 
 impl Default for Reports {
@@ -318,6 +323,7 @@ impl Default for Reports {
             prev: Default::default(),
             last: Default::default(),
             last_full: Instant::now(),
+            deferred_v4: false,
         }
     }
 }
@@ -372,6 +378,7 @@ impl Client {
         &mut self,
         if_state: IfStateDetails,
         is_major: bool,
+        idle_periodic: bool,
         shutdown_token: CancellationToken,
     ) -> Report {
         let now = Instant::now();
@@ -395,7 +402,21 @@ impl Client {
         let prior_v4 = self.reports.last.as_ref().and_then(|r| r.global_v4);
         #[cfg(not(wasm_browser))]
         let epoch = self.renewal.as_ref().map(|r| r.binding.epoch());
+        // Keep the full HTTPS comparison and IPv6 probes. Only the expensive
+        // IPv4 handshakes can be redundant on a stable, STUN-only idle link.
+        #[cfg(not(wasm_browser))]
+        let recheck = self.reports.last.as_ref().and_then(|last| {
+            crate::endpoint::route_policy::idle_recheck(
+                idle_periodic && do_full && !is_major && !self.reports.next_full,
+                self.reports.deferred_v4,
+                epoch.filter(|_| self.stun_ipv4 && if_state.have_v4),
+                last.stun_epoch,
+                last.stun_until.is_some_and(|until| now < until),
+                last.stun_v4,
+            )
+        });
         if do_full {
+            self.reports.deferred_v4 = false;
             self.reports.last = None; // causes ProbePlan::new below to do a full (initial) plan
             self.reports.next_full = false;
             self.reports.last_full = now;
@@ -463,6 +484,21 @@ impl Client {
         #[cfg(not(wasm_browser))]
         let mut qad_interfaces = if_state.clone();
         #[cfg(not(wasm_browser))]
+        if let Some(expected) = recheck {
+            // A new agreement from both independent services, on the same
+            // socket, must arrive promptly. Never publish the saved address.
+            let _ = time::timeout(
+                Duration::from_millis(400),
+                self.try_stun(&mut report, fallback_epoch, &shutdown_token),
+            )
+            .await;
+            if report.stun_v4 == Some(expected) {
+                self.reports.deferred_v4 = true;
+                self.metrics.qad4_deferred.inc();
+                qad_interfaces.have_v4 = false;
+            }
+        }
+        #[cfg(not(wasm_browser))]
         if refresh_first {
             self.try_stun(&mut report, fallback_epoch, &shutdown_token)
                 .await;
@@ -484,7 +520,7 @@ impl Client {
         }
 
         #[cfg(not(wasm_browser))]
-        if !refresh_first && report.global_v4.is_none() {
+        if !refresh_first && report.stun_v4.is_none() && report.global_v4.is_none() {
             self.try_stun(&mut report, fallback_epoch, &shutdown_token)
                 .await;
         }
@@ -918,6 +954,10 @@ impl Client {
                                     }
                                 }
                                 Err(err) => {
+                                    #[cfg(windows)]
+                                    if matches!(&err, QadProbeError::UnroutableV6 { .. }) {
+                                        self.metrics.qad6_no_route.inc();
+                                    }
                                     debug!("probe failed: {err:#}");
                                 }
                             }
@@ -1229,6 +1269,21 @@ async fn run_probe_v6(
         .await
         .map_err(|source| e!(QadProbeError::GetRelayAddr { source }))?;
 
+    // A ULA alone is enough for netwatch to report IPv6. Winsock can
+    // reject a remote destination even when the adapter is up. A UDP
+    // connect performs local route selection without sending a datagram.
+    // Check this exact destination each time, never disable IPv6 globally.
+    #[cfg(windows)]
+    if let Ok(socket) = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
+        && let Err(error) = socket.connect(relay_addr)
+        && matches!(
+            error.kind(),
+            std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable
+        )
+    {
+        return Err(e!(QadProbeError::UnroutableV6));
+    }
+
     trace!(?relay_addr, "resolved relay server address");
     let host = relay_tls_server_name(&relay).ok_or_else(|| e!(QadProbeError::MissingHost))?;
     let conn = quic_client
@@ -1474,7 +1529,7 @@ mod tests {
             let cancel = CancellationToken::new();
             println!("--round {i}");
             let r = client
-                .get_report(if_state.clone(), false, cancel.child_token())
+                .get_report(if_state.clone(), false, false, cancel.child_token())
                 .await;
 
             assert!(r.has_udp(), "want UDP");

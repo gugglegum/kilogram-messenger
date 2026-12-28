@@ -816,9 +816,15 @@ impl DirectAddrUpdateState {
         let inner_token = token.child_token();
         task::spawn(
             async move {
+                let idle_periodic = why == UpdateReason::Periodic
+                    && sock
+                        .remote_actors
+                        .values(&sock.remote_actors.guard())
+                        .next()
+                        .is_none();
                 let fut = token.run_until_cancelled(time::timeout(
                     NET_REPORT_TIMEOUT,
-                    net_reporter.get_report(if_state, why.is_major(), inner_token),
+                    net_reporter.get_report(if_state, why.is_major(), idle_periodic, inner_token),
                 ));
 
                 match fut.await {

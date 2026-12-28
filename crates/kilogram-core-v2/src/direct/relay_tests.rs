@@ -1745,6 +1745,14 @@ async fn duplex(network: Network) -> Result<()> {
         Some(Event::Path { kind: "direct", .. })
     ));
     ensure!(relay.close_reason().is_none());
+    // Both authenticated directions can seed a future reconnect, including
+    // the inbound path that replaced B's still-healthy outgoing relay.
+    for (node, peer) in [(&mut a, &ip_b), (&mut b, &ip_a)] {
+        let routes = &mut node.peers.get_mut(&id).context("peer")?.routes;
+        ensure!(
+            routes.take_recent(network, *peer.id().as_bytes()) == Some(peer.bound_sockets()[0])
+        );
+    }
     // Simultaneous streams in both directions. No more Endpoint::accept.
     for round in 0..3 {
         for (n, node, ep, jobs, events) in [

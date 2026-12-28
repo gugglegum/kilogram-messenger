@@ -72,6 +72,10 @@ Fast,Direct,direct::routes::direct_handover_prefers_a_selected_path,route displa
 Fast,Direct,direct::diagnostics::direct_public_hint_excludes_local_and_shared_space,offline address classification for the two-machine connectivity diagnostic
 Fast,Direct,direct::diagnostics::direct_relay_labels_pin_only_builtin_relays,offline check of fixed relay names and target map
 Fast,Direct,direct::diagnostics::direct_relay_comparable_web_probes,offline ranking of mixed HTTPS and QAD results
+Fast,Direct,direct::diagnostics::direct_idle_recheck_requires_fresh_binding,idle periodic STUN eligibility and alternate full IPv4 rounds
+Fast,Direct,direct::routes::direct_recent_is_scoped_and_expires,one shot address restricted by endpoint profile network and lifetime
+Integration,Direct,direct::nat_lab::direct_nat_mapping_matrix,two UDP loopback gateways with fixed allowed sources and distinct mapping and filter behavior
+Integration,Direct,direct::nat_lab::direct_recent_reconnect_and_fallback,fresh QUIC on a confirmed IP and a stale candidate with simultaneous relay
 Fast,Direct,direct::diagnostics::direct_relay_watch_on_demand,offline relay health deadline and matching pong
 Fast,Direct,direct::diagnostics::direct_traversal_coalesces_new_addresses,offline scheduling of successive address announcements
 Fast,Direct,direct::diagnostics::stun::direct_stun_binding_is_scoped_and_bounded,offline IPv4 Binding parser and changes of response source

@@ -57,6 +57,26 @@ fn relay_only(label: &str) -> Result<RelayMode> {
 }
 
 #[test]
+fn direct_idle_recheck_requires_fresh_binding() {
+    use iroh::endpoint::route_policy::idle_recheck;
+    let m = Some(std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345));
+    for (idle, skipped, epoch, observed, fresh, addr) in [
+        (false, false, Some(1), Some(1), true, m),
+        (true, true, Some(1), Some(1), true, m),
+        (true, false, Some(2), Some(1), true, m),
+        (true, false, None, None, true, m),
+        (true, false, Some(1), Some(1), false, m),
+        (true, false, Some(1), Some(1), true, None),
+    ] {
+        assert_eq!(
+            idle_recheck(idle, skipped, epoch, observed, fresh, addr),
+            None
+        );
+    }
+    assert_eq!(idle_recheck(true, false, Some(1), Some(1), true, m), m);
+}
+
+#[test]
 fn direct_relay_comparable_web_probes() {
     use iroh::endpoint::route_policy::web_order;
     let ms = Duration::from_millis;
@@ -210,6 +230,8 @@ fn discovery(ep: &Endpoint) -> serde_json::Value {
         "timeout4":m.qad4_timeout.get(), "resolve4":m.qad4_resolve.get(), "quic4":m.qad4_quic.get(),
         "other4":m.qad4_other.get(), "reuse6":m.qad6_reused.get(),"idle4":m.qad4_idle.get(),
         "stale4":m.qad4_unresponsive.get(), "stale6":m.qad6_unresponsive.get(),
+        "deferred4":m.qad4_deferred.get(),
+        "unroutable6":m.qad6_no_route.get(),
         "closed_ping":m.qad4_closed_ping.get(),"closed_tx":m.qad4_closed_tx.get(),"closed_rx":m.qad4_closed_rx.get(),
         "found":m.qad4_found.get(),"lost":m.qad4_lost.get(),
         "trials":m.qad4_refresh_started.get(),"promoted":m.qad4_refresh_ok.get(),"guard":m.qad4_refresh_skipped.get(),
@@ -244,7 +266,12 @@ async fn sample_idle(ep: &Endpoint) -> Result<()> {
     let start = Instant::now();
     let m = &ep.metrics().socket;
     let n = &ep.metrics().net_report;
-    for seconds in [0, 30, 90, 150, 210, 270, 330] {
+    let minutes = if std::env::var("KILOGRAM_IDLE_TWO_CYCLES").as_deref() == Ok("1") {
+        11
+    } else {
+        5
+    };
+    for seconds in std::iter::once(0).chain((0..=minutes).map(|i| 30 + 60 * i)) {
         sleep_until((start + Duration::from_secs(seconds)).into()).await;
         // Received STUN datagrams retain their byte lengths in the IP
         // counters. Only outgoing Binding requests bypass the QUIC sender.

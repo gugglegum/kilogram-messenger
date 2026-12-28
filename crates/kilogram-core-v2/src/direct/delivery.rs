@@ -663,6 +663,8 @@ impl Node {
             if peer.active {
                 let redial = replaced && self.selected.is_some_and(|(id, _)| id == scope);
                 events.extend(peer.routes.invalidate(scope, !online, redial));
+            } else {
+                peer.routes = routes::Routes::default();
             }
             peer.backoff = 0;
             peer.retry = None;
@@ -835,7 +837,17 @@ impl Node {
                 } else {
                     None
                 };
-                let signals = transport::Signals { priority, stalled };
+                let recent =
+                    if link.is_none() && peer.active && peer.verified.is_some() && !handover {
+                        peer.routes.take_recent(network, route.endpoint)
+                    } else {
+                        None
+                    };
+                let signals = transport::Signals {
+                    priority,
+                    stalled,
+                    recent,
+                };
                 jobs.spawn(async move {
                     // Hold the tiny, unused greeting response through the
                     // next exchange, so dropping a stream cannot reset it

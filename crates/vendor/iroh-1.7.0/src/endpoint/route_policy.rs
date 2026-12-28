@@ -2,6 +2,23 @@
 use n0_future::time::Instant;
 use std::time::Duration;
 
+/// Expected mapping for a single idle recheck. The caller must confirm
+/// it independently on this same binding before skipping a QAD round.
+pub fn idle_recheck(
+    idle_periodic: bool,
+    deferred_last: bool,
+    epoch: Option<u64>,
+    observed_epoch: Option<u64>,
+    fresh: bool,
+    mapping: Option<std::net::SocketAddrV4>,
+) -> Option<std::net::SocketAddrV4> {
+    if idle_periodic && !deferred_last && fresh && Some(epoch?) == observed_epoch {
+        mapping
+    } else {
+        None
+    }
+}
+
 /// One optional deadline on a busy WebSocket. A single outgoing batch
 /// may just be a QUIC ACK. Do not expect any reply to it.
 #[derive(Debug, Default)]

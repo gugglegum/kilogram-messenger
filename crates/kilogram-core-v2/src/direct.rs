@@ -18,6 +18,8 @@ mod device;
 #[cfg(feature = "direct-diagnostics")]
 pub mod diagnostics;
 use std::net::Ipv4Addr;
+#[cfg(all(test, feature = "direct-tests"))]
+mod nat_lab;
 mod pair;
 #[cfg(all(test, feature = "direct-tests"))]
 mod relay_tests;

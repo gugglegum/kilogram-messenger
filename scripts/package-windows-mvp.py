@@ -49,8 +49,12 @@ def notices(gui):
     for name, version in sorted(desktop | core):
         if name in {"kilogram-core-v2", "kilogram-identity", "kilogram-crypto", "kilogram-gpui"}:
             continue
-        folder = next((f / (name + "-" + version) for f in registry.iterdir()
-                       if (f / (name + "-" + version) / "Cargo.toml").is_file()), None)
+        if name == "iroh" and (name, version) in core:
+            # Match the code we ship, including the local fork's notices.
+            folder = ROOT / "crates/vendor" / f"iroh-{version}"
+        else:
+            folder = next((f / (name + "-" + version) for f in registry.iterdir()
+                           if (f / (name + "-" + version) / "Cargo.toml").is_file()), None)
         if folder is None:
             raise RuntimeError(f"No sources for {name} {version}")
         info = tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8"))["package"]
@@ -68,6 +72,8 @@ def notices(gui):
             refs.append(str(texts.setdefault(body, len(texts) + 1)))
         parts = [key for key, items in [("GUI", desktop), ("Core", core)] if (name, version) in items]
         path = info.get("repository", f"https://crates.io/crates/{name}/{version}")
+        if name == "iroh" and (name, version) in core:
+            path += f" (Kilogram changes in crates/vendor/iroh-{version}, see UPSTREAM.md)"
         license_id = info.get("license", info.get("license-file", "see upstream"))
         output.append(f"{name} {version} ({', '.join(parts)}) | {license_id} | {path} | "
                       + (", ".join(refs) if refs else "see original crate"))

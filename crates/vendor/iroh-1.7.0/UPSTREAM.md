@@ -27,6 +27,20 @@ are unnecessary for the library build.
   for a given URL is needed. Stop its siblings without cancelling
   other URLs. Hedge at 1.0 and 1.8 s, keeping the 0.2 s start and
   3 s timeout. See `net_report/{probes,reportgen}.rs`.
+* On an idle periodic full report with no remote actors, a still-valid
+  STUN-only result on the current socket permits a fresh comparison.
+  If both servers confirm that same address within 400 ms, omit the
+  IPv4 QAD wave once. Never skip two in a row. Do not apply to startup,
+  active peer actors, link or relay map changes, HTTPS ranking or IPv6.
+* On Windows a ULA may be present without an IPv6 Internet route.
+  Before a QAD IPv6 handshake ask Winsock to select a route to this
+  exact server using UDP connect without sending data. Only an explicit
+  network/host unreachable suppresses this attempt. Recheck every time.
+  No other IPv6 destinations, peer paths or LAN traffic are disabled.
+* Windows IPv6 QAD checks Winsock route selection for the resolved
+  server before creating a connection. A ULA by itself does not imply
+  Internet reachability. Skip only explicit network/host unreachable
+  results. Re-evaluate on every attempt. Peer traffic is unchanged.
 * `src/endpoint/route_policy.rs` shares decisions with offline tests.
   `remote_state.rs` merges address notifications for the current QUIC
   connection. NOQ starts a complete new round on every invocation, so

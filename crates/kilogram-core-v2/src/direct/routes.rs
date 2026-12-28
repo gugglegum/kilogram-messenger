@@ -5,6 +5,7 @@ use super::*;
 use anyhow::Context as _;
 use futures_core::Stream;
 use iroh::endpoint::{PathEventStream, Side, WeakConnectionHandle};
+use std::net::SocketAddr;
 use std::task::{Context, Poll};
 
 struct Watch {
@@ -57,6 +58,58 @@ pub(super) struct Routes {
     outgoing: Option<Watch>,
     incoming: Option<Watch>,
     shown: Option<&'static str>,
+    recent: Option<Recent>,
+}
+
+// Only a selected IP path of an authenticated contact can populate this
+// slot. Never persist an address or take it from an invitation or a NAT
+// announcement. Use it for one reconnect alongside the usual relays.
+struct Recent {
+    endpoint: Id,
+    addr: SocketAddr,
+    at: Instant,
+}
+
+impl Recent {
+    fn observed(link: &Connection) -> Option<Self> {
+        if link.close_reason().is_some() {
+            return None;
+        }
+        let paths = link.paths();
+        let path = paths.iter().find(|p| p.is_selected())?;
+        let iroh::TransportAddr::Ip(addr) = path.remote_addr() else {
+            return None;
+        };
+        Some(Self {
+            endpoint: *link.remote_id().as_bytes(),
+            addr: *addr,
+            at: Instant::now(),
+        })
+    }
+
+    fn usable(&self, network: Network, endpoint: Id, now: Instant) -> bool {
+        if self.endpoint != endpoint
+            || !network.uses_relay()
+            || now.saturating_duration_since(self.at) >= Duration::from_secs(90)
+            || self.addr.port() < 1024
+        {
+            return false;
+        }
+        let ip = self.addr.ip().to_canonical();
+        #[cfg(all(test, feature = "direct-tests"))]
+        if network.relay_port.is_some() {
+            return ip.is_loopback();
+        }
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+            return false;
+        }
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                !v4.is_link_local() && v4.octets()[0] > 0 && v4.octets()[0] < 224
+            }
+            std::net::IpAddr::V6(v6) => !v6.is_unicast_link_local(),
+        }
+    }
 }
 
 fn preferred_path(
@@ -95,6 +148,13 @@ fn direct_handover_prefers_a_selected_path() {
 }
 
 impl Routes {
+    pub(super) fn take_recent(&mut self, network: Network, endpoint: Id) -> Option<SocketAddr> {
+        self.recent
+            .take()
+            .filter(|r| r.usable(network, endpoint, Instant::now()))
+            .map(|r| r.addr)
+    }
+
     fn change(&mut self, scope: Id, kind: &'static str) -> Option<Event> {
         if self.shown == Some(kind) {
             return None;
@@ -121,6 +181,7 @@ impl Routes {
         disconnected: bool,
         redial: bool,
     ) -> Option<Event> {
+        self.recent = None;
         if disconnected {
             // Give established QUIC connections the whole outage grace period
             // to notify the other side. Neither close nor timeouts imply ACK.
@@ -158,6 +219,9 @@ impl Routes {
     }
 
     pub(super) fn received(&mut self, scope: Id, conn: &Connection) -> Option<Event> {
+        if let Some(recent) = Recent::observed(conn) {
+            self.recent = Some(recent);
+        }
         if conn.side() == Side::Server {
             Watch::attach(&mut self.incoming, conn);
         } else {
@@ -186,13 +250,77 @@ impl Routes {
     }
 
     fn poll(&mut self, scope: Id, cx: &mut Context<'_>) -> Option<Event> {
-        let changed = Watch::drain(&mut self.outgoing, cx);
-        if Watch::drain(&mut self.incoming, cx) || changed {
+        let out = Watch::drain(&mut self.outgoing, cx);
+        let incoming = Watch::drain(&mut self.incoming, cx);
+        if out || incoming {
+            // A relay connection can migrate to IP after the authenticated
+            // reply. Do not refresh the lifetime on unrelated path events.
+            for (changed, slot) in [(out, &self.outgoing), (incoming, &self.incoming)] {
+                if !changed {
+                    continue;
+                }
+                let Some(watch) = slot else {
+                    continue;
+                };
+                if let Some(c) = watch.link.upgrade()
+                    && let Some(recent) = Recent::observed(&c)
+                    && self.recent.as_ref().is_none_or(|r| r.addr != recent.addr)
+                {
+                    self.recent = Some(recent);
+                    break;
+                }
+            }
             self.refresh(scope)
         } else {
             None
         }
     }
+}
+
+#[test]
+fn direct_recent_is_scoped_and_expires() -> Result<()> {
+    let net = Network::internet();
+    let endpoint = [4; 32];
+    let now = Instant::now();
+    let addr = "192.168.9.9:40404".parse()?;
+    let hint = || Recent {
+        endpoint,
+        addr,
+        at: now,
+    };
+    assert!(hint().usable(net, endpoint, now + Duration::from_secs(89)));
+    assert!(!hint().usable(net, endpoint, now + Duration::from_secs(90)));
+    assert!(!hint().usable(net, [5; 32], now));
+    assert!(!hint().usable(Network::local(), endpoint, now));
+    for bad in [
+        "127.0.0.1:8080",
+        "[::1]:8080",
+        "192.168.9.9:53",
+        "[fe80::1]:9999",
+        "[::ffff:127.0.0.1]:8080",
+        "0.0.0.0:9999",
+        "224.1.1.1:4433",
+    ] {
+        assert!(
+            !Recent {
+                addr: bad.parse()?,
+                ..hint()
+            }
+            .usable(net, endpoint, now)
+        );
+    }
+    let mut r = Routes {
+        recent: Some(hint()),
+        ..Default::default()
+    };
+    assert_eq!(r.take_recent(net, endpoint), Some(hint().addr));
+    assert_eq!(r.take_recent(net, endpoint), None);
+    for online in [false, true] {
+        r.recent = Some(hint());
+        r.invalidate([1; 32], !online, online);
+        assert_eq!(r.take_recent(net, endpoint), None);
+    }
+    Ok(())
 }
 
 // Dropping the owner slot cancels the accept loop, including a pending read.

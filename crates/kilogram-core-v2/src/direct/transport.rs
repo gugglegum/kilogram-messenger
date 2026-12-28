@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use tokio::{sync::oneshot, time::timeout};
 
 // Both QUIC roles must service streams opened by the peer.
-const ALPN: &[u8] = b"kilogram/direct/v2/local/2";
+pub(super) const ALPN: &[u8] = b"kilogram/direct/v2/local/2";
 const MAX_FRAME: usize = MAX_BYTES + 4096;
 pub(super) const WAIT: Duration = Duration::from_secs(8);
 
@@ -197,7 +197,7 @@ pub(super) fn matches_route(network: Network, conn: &Connection, r: Route) -> bo
 // handshake. A fresh relay-ready edge or urgent work queued behind a
 // stalled greeting can start ONE more handshake. Neither sees a packet.
 async fn on_ready<T, E, F: Future<Output = std::result::Result<T, E>>>(
-    dial: impl Fn() -> F,
+    mut dial: impl FnMut() -> F,
     ready: impl Future<Output = Duration>,
 ) -> std::result::Result<T, E> {
     let first = dial();
@@ -221,20 +221,30 @@ async fn on_ready<T, E, F: Future<Output = std::result::Result<T, E>>>(
     }
 }
 
-async fn connect(
+pub(super) async fn connect(
     ep: &Endpoint,
     network: Network,
     route: Route,
     handover: bool,
     priority: Option<tokio::sync::watch::Receiver<bool>>,
+    recent: Option<SocketAddr>,
 ) -> Result<Connection> {
     ensure!(network.allows(route.ip, route.port), "route unavailable");
     let id = iroh::EndpointId::from_bytes(&route.endpoint)?;
-    let addr = if route.ip.is_unspecified() {
+    let normal = if route.ip.is_unspecified() {
         ensure!(route.port == 1, "wrong route kind");
         via_relays(id, network)
     } else {
         EndpointAddr::new(id).with_ip_addr(SocketAddr::from((route.ip, route.port)))
+    };
+    let mut first = recent.filter(|_| network.uses_relay() && !handover);
+    let mut dial = || {
+        let mut addr = normal.clone();
+        if let Some(hint) = first.take() {
+            phase("recent_direct_hint");
+            addr = addr.with_ip_addr(hint);
+        }
+        ep.connect(addr, ALPN)
     };
     phase("dial");
     let conn = if (handover || priority.is_some()) && network.uses_relay() {
@@ -260,7 +270,7 @@ async fn connect(
             }
             std::future::pending().await
         };
-        on_ready(|| ep.connect(addr.clone(), ALPN), async {
+        on_ready(dial, async {
             tokio::select! {
                 elapsed = relay_edge => elapsed,
                 elapsed = urgent => elapsed,
@@ -268,7 +278,7 @@ async fn connect(
         })
         .await?
     } else {
-        ep.connect(addr, ALPN).await?
+        dial().await?
     };
     ensure!(
         conn.alpn() == ALPN && conn.remote_id() == id && matches_route(network, &conn, route),
@@ -295,7 +305,7 @@ pub(super) async fn join(
         result=reverse=>result.context("invitation cancelled")?,
         result=timeout(Duration::from_secs(180),async {
             loop {
-                if let Ok(Ok(conn))=timeout(WAIT,connect(&ep,network,route,false,None)).await{return conn;}
+                if let Ok(Ok(conn))=timeout(WAIT,connect(&ep,network,route,false,None,None)).await{return conn;}
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         })=>result?,
@@ -310,7 +320,7 @@ pub(super) async fn connect_back(
     tx: mpsc::Sender<RequestIn>,
 ) -> Result<()> {
     timeout(Duration::from_secs(24), async {
-        let c = connect(&ep, network, route, false, None).await?;
+        let c = connect(&ep, network, route, false, None, None).await?;
         receive(&c, network, &tx, true).await
     })
     .await?
@@ -490,6 +500,7 @@ pub(super) async fn exchange(
 
 #[derive(Default)]
 pub(super) struct Signals {
+    pub recent: Option<SocketAddr>,
     pub priority: Option<tokio::sync::watch::Receiver<bool>>,
     pub stalled: Option<oneshot::Sender<()>>,
 }
@@ -536,6 +547,7 @@ impl Stage {
 
 struct Request<'a> {
     ep: &'a Endpoint,
+    recent: Option<SocketAddr>,
     network: Network,
     route: Route,
     bytes: &'a [u8],
@@ -559,6 +571,7 @@ impl Request<'_> {
                     self.route,
                     handover,
                     priority.clone(),
+                    self.recent,
                 )
                 .await?
             }
@@ -620,7 +633,7 @@ impl Request<'_> {
                 phase("peer_stalled");
                 let _ = stalled.send(());
                 phase("standby_dial");
-                connect(self.ep, self.network, self.route, false, None).await
+                connect(self.ep, self.network, self.route, false, None, None).await
             };
             tokio::pin!(primary);
             tokio::select! {
@@ -654,7 +667,11 @@ pub(super) async fn attempt(
     handover: bool,
     signals: Signals,
 ) -> Result<Completion> {
-    let Signals { priority, stalled } = signals;
+    let Signals {
+        priority,
+        stalled,
+        recent,
+    } = signals;
     let push = matches!(
         packet,
         Packet::Chat {
@@ -676,6 +693,7 @@ pub(super) async fn attempt(
     ensure!(bytes.len() <= MAX_FRAME, "oversize packet");
     let request = Request {
         ep: &ep,
+        recent,
         network,
         route,
         bytes: &bytes,

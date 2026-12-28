@@ -1,4 +1,4 @@
-"""Reproduce the two socket-level intervals of a metered idle-check run."""
+"""Report startup and idle socket counters, including optional second-cycle totals."""
 import json
 import sys
 from pathlib import Path
@@ -7,14 +7,17 @@ from pathlib import Path
 def intervals(path):
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8-sig").splitlines()]
     samples = [row for row in rows if row["event"] == "idle"]
-    if len(samples) != 7 or not all(row["online"] for row in samples[1:]):
+    if len(samples) not in (7, 13) or not all(row["online"] for row in samples[1:]):
         raise ValueError(f"{path}: incomplete or offline run")
     if any(row.get("skipped") for row in rows):
         raise ValueError(f"{path}: incomplete phase log")
-    for label, start, end in (("startup", samples[0], samples[1]),
-                              ("idle", samples[1], samples[-1])):
+    spans = [("startup", samples[0], samples[1]), ("idle", samples[1], samples[6])]
+    if len(samples) == 13:
+        spans.extend([("next", samples[6], samples[-1]), ("combined", samples[1], samples[-1])])
+    for label, start, end in spans:
         ms = end["at_ms"] - start["at_ms"]
-        if abs(ms - (30000 if label == "startup" else 300000)) > 1000:
+        if abs(ms - {"startup": 30000, "idle": 300000, "next": 360000,
+                     "combined": 660000}[label]) > 1000:
             raise ValueError(f"{path}: unexpected interval")
         # TCP already contains relay traffic. STUN replies enter the
         # ordinary UDP receive path, only their sends bypass Iroh counters.
