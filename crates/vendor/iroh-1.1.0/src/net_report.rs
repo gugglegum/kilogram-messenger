@@ -88,6 +88,8 @@ enum QadProbeError {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NetReportConfig {
+    /// Prefer like-for-like HTTPS timings for the WebSocket home relay.
+    pub prefer_https_relay: bool,
     /// Ask Cloudflare and Twilio on the original Internet UDP socket if QAD
     /// fails. Requires the ephemeral IPv4 recovery transport.
     pub stun_ipv4: bool,
@@ -125,6 +127,7 @@ impl NetReportConfig {
     pub fn minimal() -> Self {
         Self {
             https_probes: false,
+            prefer_https_relay: false,
             stun_ipv4: false,
             preferred_ipv4: None,
             recover_ipv4: false,
@@ -137,6 +140,7 @@ impl Default for NetReportConfig {
     fn default() -> Self {
         Self {
             https_probes: true,
+            prefer_https_relay: false,
             stun_ipv4: false,
             preferred_ipv4: None,
             recover_ipv4: false,
@@ -151,6 +155,7 @@ const ENOUGH_ENDPOINTS: usize = 3;
 /// Client to run net_reports.
 #[derive(Debug)]
 pub(crate) struct Client {
+    prefer_https_relay: bool,
     #[cfg(not(wasm_browser))]
     stun_ipv4: bool,
     #[cfg(not(wasm_browser))]
@@ -297,6 +302,8 @@ impl Client {
         };
 
         Client {
+            prefer_https_relay: opts.user_config.prefer_https_relay
+                && opts.user_config.https_probes,
             #[cfg(not(wasm_browser))]
             stun_ipv4: opts.user_config.stun_ipv4 && socket_state.proxy_url.is_none(),
             #[cfg(not(wasm_browser))]
@@ -432,6 +439,18 @@ impl Client {
             report.update(&ProbeReport::QadIpv4(r));
         }
 
+        if self.prefer_https_relay && do_full {
+            // QAD runs while HTTP results accumulate in the channel. The
+            // early return below used to throw away that entire queue.
+            while let Ok(finished) = probe_rx.try_recv() {
+                match finished {
+                    ProbeFinished::Regular(Ok(probe)) => report.update(&probe),
+                    ProbeFinished::Regular(Err(_)) => {}
+                    #[cfg(not(wasm_browser))]
+                    ProbeFinished::CaptivePortal(portal) => report.captive_portal = portal,
+                }
+            }
+        }
         if self.have_enough_reports(&if_state, do_full, num_relays, &report) {
             // check if we already have enough probes immediately after QAD returns
             trace!("have enough probe reports, aborting further probes");
@@ -1030,6 +1049,24 @@ impl Client {
             }
         }
 
+        if self.prefer_https_relay {
+            // Incremental reports often contain only the retained UDP
+            // observer. Don't let it undo a full TCP comparison. A new
+            // full report (including a link change) clears that comparison.
+            r.web_order = crate::endpoint::route_policy::web_order(
+                r.relay_latency
+                    .iter()
+                    .map(|(kind, url, delay)| (kind == Probe::Https, url, delay)),
+            );
+            if let Some(last) = &self.reports.last
+                && !last.web_order.is_empty()
+            {
+                r.web_order.clone_from(&last.web_order);
+            }
+            if let Some(url) = r.web_order.iter().find(|url| self.relay_map.contains(url)) {
+                r.preferred_relay = Some(url.clone());
+            }
+        }
         self.reports.prev.insert(now, r.clone());
         self.reports.last = Some(r.clone());
     }

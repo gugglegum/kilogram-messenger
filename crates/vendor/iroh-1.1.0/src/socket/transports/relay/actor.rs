@@ -403,11 +403,15 @@ impl ActiveRelayActor {
     /// be retried with a backoff.
     #[allow(clippy::result_large_err)]
     async fn run_once(&mut self) -> Result<(), RelayConnectionError> {
+        #[cfg(feature = "unstable-net-report")]
+        crate::endpoint::relay_mark(&self.url, "dial", 0);
         self.my_relay
             .set_status(&self.url, RelayConnectionState::Connecting);
         let client = match self.run_dialing().instrument(info_span!("dialing")).await {
             Some(Ok(client)) => client,
             Some(Err(err)) => {
+                #[cfg(feature = "unstable-net-report")]
+                crate::endpoint::relay_mark(&self.url, "dial_err", 0);
                 self.note_failure();
                 self.metrics.relay_conns_failed.inc();
                 return Err(e!(RelayConnectionError::Dial, err));
@@ -417,11 +421,15 @@ impl ActiveRelayActor {
         self.my_relay
             .set_status(&self.url, RelayConnectionState::Connected);
         self.metrics.relay_conns_success.inc();
+        #[cfg(feature = "unstable-net-report")]
+        crate::endpoint::relay_mark(&self.url, "up", 0);
         let res = self
             .run_connected(client)
             .instrument(info_span!("connected"))
             .await;
         self.metrics.relay_conns_closed.inc();
+        #[cfg(feature = "unstable-net-report")]
+        crate::endpoint::relay_mark(&self.url, if res.is_err() { "drop" } else { "closed" }, 0);
         res
     }
 
@@ -575,7 +583,7 @@ impl ActiveRelayActor {
 
         let mut state = ConnectedRelayState {
             ping_tracker: PingTracker::default(),
-            unanswered: None,
+            watch: Default::default(),
             last_ping: Instant::now(),
             endpoints_present: BTreeMap::new(),
             pong_pending: None,
@@ -599,6 +607,10 @@ impl ActiveRelayActor {
                 self.run_sending(fut, &mut state, &mut client_stream)
                     .await?;
             }
+            let demand = match state.watch.deadline() {
+                Some(at) => MaybeFuture::Some(time::sleep_until(at)),
+                None => MaybeFuture::None,
+            };
             tokio::select! {
                 biased;
                 _ = self.stop_token.cancelled() => {
@@ -618,11 +630,22 @@ impl ActiveRelayActor {
                     }
                 }
                 _ = state.ping_tracker.timeout() => {
+                    #[cfg(feature = "unstable-net-report")]
+                    crate::endpoint::relay_mark(&self.url, "ping_timeout", state.last_ping.elapsed().as_millis() as usize);
                     break Err(e!(RunError::PingTimeout));
                 }
-                _ = ping_interval.tick() => {
+                _ = async {
+                    tokio::select! {
+                        _ = ping_interval.tick() => {}
+                        _ = demand => ping_interval.reset(),
+                    }
+                } => {
+                    if state.watch.pending() { continue; }
                     state.last_ping = Instant::now();
+                    #[cfg(feature = "unstable-net-report")]
+                    crate::endpoint::relay_mark(&self.url, "ping", 0);
                     let data = state.ping_tracker.new_ping();
+                    state.watch.sent(data);
                     let fut = client_sink.send(ClientToRelayMsg::Ping(data));
                     self.run_sending(fut, &mut state, &mut client_stream).await?;
                 }
@@ -646,8 +669,12 @@ impl ActiveRelayActor {
                         ActiveRelayMessage::CheckConnection { local_ips } => {
                             match client_stream.local_addr() {
                                 Some(addr) if local_ips.contains(&addr.ip()) => {
+                                    if state.watch.pending() { continue; }
                                     state.last_ping = Instant::now();
                                     let data = state.ping_tracker.new_ping();
+                                    state.watch.sent(data);
+                                    #[cfg(feature = "unstable-net-report")]
+                                    crate::endpoint::relay_mark(&self.url, "ping", 0);
                                     let fut = client_sink.send(ClientToRelayMsg::Ping(data));
                                     self.run_sending(fut, &mut state, &mut client_stream).await?;
                                 }
@@ -678,18 +705,14 @@ impl ActiveRelayActor {
                         break Ok(());
                     };
                     self.reset_inactive_timeout();
-                    // A second batch after sustained receive silence can be a
-                    // QUIC retransmission. Advance the normal WebSocket ping,
-                    // never postpone an outstanding ping or add an idle poll.
-                    let now = Instant::now();
-                    let since = state.unanswered.get_or_insert(now);
-                    if now.duration_since(*since) >= Duration::from_secs(1)
-                        && now.duration_since(state.last_ping) >= state.ping_tracker.max_timeout()
-                    {
-                        ping_interval.reset_immediately();
-                    }
+                    let known = send_datagrams_buf.iter().any(|d| state.endpoints_present.contains_key(&d.remote_endpoint));
+                    state.watch.wrote(Instant::now(), known);
                     // TODO(frando): can we avoid the clone here?
                     let metrics = self.metrics.clone();
+                    #[cfg(feature = "unstable-net-report")]
+                    for item in &send_datagrams_buf {
+                        crate::endpoint::relay_mark(&self.url, "write", item.datagrams.contents.len());
+                    }
                     let packet_iter = send_datagrams_buf.drain(..).map(|item| {
                         metrics.send_relay.inc_by(item.datagrams.contents.len() as _);
                         Ok(ClientToRelayMsg::Datagrams {
@@ -700,6 +723,8 @@ impl ActiveRelayActor {
                     let mut packet_stream = n0_future::stream::iter(packet_iter);
                     let fut = client_sink.send_all(&mut packet_stream);
                     self.run_sending(fut, &mut state, &mut client_stream).await?;
+                    #[cfg(feature = "unstable-net-report")]
+                    crate::endpoint::relay_mark(&self.url, "flush", count);
                 }
                 msg = client_stream.next() => {
                     let Some(msg) = msg else {
@@ -740,13 +765,18 @@ impl ActiveRelayActor {
     }
 
     fn handle_relay_msg(&mut self, msg: RelayToClientMsg, state: &mut ConnectedRelayState) {
-        state.unanswered = None;
+        let matched = state.watch.received(match &msg {
+            RelayToClientMsg::Pong(data) => Some(*data),
+            _ => None,
+        });
         match msg {
             RelayToClientMsg::Datagrams {
                 remote_endpoint_id,
                 datagrams,
             } => {
                 trace!(len = datagrams.contents.len(), "received msg");
+                #[cfg(feature = "unstable-net-report")]
+                crate::endpoint::relay_mark(&self.url, "rx", datagrams.contents.len());
                 state
                     .endpoints_present
                     .insert(remote_endpoint_id, Instant::now());
@@ -775,6 +805,15 @@ impl ActiveRelayActor {
                     }
                 }
                 state.ping_tracker.pong_received(data);
+                if !matched {
+                    return;
+                }
+                #[cfg(feature = "unstable-net-report")]
+                crate::endpoint::relay_mark(
+                    &self.url,
+                    "pong",
+                    state.last_ping.elapsed().as_millis() as usize,
+                );
                 state.established = true;
             }
             RelayToClientMsg::Status(status) => match status {
@@ -854,6 +893,8 @@ impl ActiveRelayActor {
                     }
                 }
                 _ = state.ping_tracker.timeout() => {
+                    #[cfg(feature = "unstable-net-report")]
+                    crate::endpoint::relay_mark(&self.url, "ping_timeout", state.last_ping.elapsed().as_millis() as usize);
                     break Err(e!(RunError::PingTimeout));
                 }
                 // No need to read the inbox or datagrams to send.
@@ -882,7 +923,7 @@ impl ActiveRelayActor {
 /// [`ActiveRelayActor::run_sending`].
 #[derive(Debug)]
 struct ConnectedRelayState {
-    unanswered: Option<Instant>,
+    watch: crate::endpoint::route_policy::RelayWatch,
     last_ping: Instant,
     /// Tracks pings we have sent, awaits pong replies.
     ping_tracker: PingTracker,
@@ -964,12 +1005,14 @@ pub(super) struct RelayActor {
 // between broken servers. No disk state or timer for expiry.
 #[derive(Default)]
 struct RelayRanking {
+    web_order: Vec<RelayUrl>,
     measured: BTreeMap<RelayUrl, (Instant, Duration)>,
     failed: BTreeMap<RelayUrl, (Instant, u32)>,
 }
 
 impl RelayRanking {
     fn observe(&mut self, now: Instant, report: &Report) {
+        self.web_order.clone_from(&report.web_order);
         for (_, url, rtt) in report.relay_latency.iter() {
             let sample = self.measured.entry(url.clone()).or_insert((now, rtt));
             if sample.0 != now || rtt < sample.1 {
@@ -1006,6 +1049,15 @@ impl RelayRanking {
         };
         if healthy(preferred) {
             return preferred.clone();
+        }
+        // A failed HTTP winner should still leave us with a comparable
+        // second choice. Never bypass the configured map or failure backoff.
+        if let Some(url) = self
+            .web_order
+            .iter()
+            .find(|url| map.contains(url) && healthy(url))
+        {
+            return url.clone();
         }
         // A relay-only client may have no UDP latency samples at all.
         // Stay within the configured map, and keep the current reconnect
@@ -1305,6 +1357,8 @@ impl RelayActor {
 
         if let Some(relay_url) = preferred {
             self.config.metrics.relay_home_change.inc();
+            #[cfg(feature = "unstable-net-report")]
+            crate::endpoint::relay_mark(&relay_url, "home", 0);
 
             // On change, notify all currently connected relay servers and
             // start connecting to our home relay if we are not already.

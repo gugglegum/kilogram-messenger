@@ -116,6 +116,29 @@ pub use self::{
 };
 #[cfg(all(not(wasm_browser), feature = "unstable-net-report"))]
 pub use crate::net_report::stun::Reply as StunReply;
+
+#[cfg(feature = "unstable-net-report")]
+#[doc(hidden)]
+pub mod route_policy;
+#[cfg(not(feature = "unstable-net-report"))]
+#[allow(unreachable_pub)] // Same API as the public diagnostic module, internal in this build.
+pub(crate) mod route_policy;
+
+/// Metadata only for the opt-in, single-process laboratory diagnostic.
+/// The observer runs inline and must not perform I/O or call the endpoint.
+#[cfg(feature = "unstable-net-report")]
+pub static RELAY_OBSERVER: std::sync::OnceLock<RelayObserver> = std::sync::OnceLock::new();
+
+/// Relay, processing boundary and byte count (or a duration in milliseconds).
+#[cfg(feature = "unstable-net-report")]
+pub type RelayObserver = fn(&crate::RelayUrl, &'static str, usize);
+
+#[cfg(feature = "unstable-net-report")]
+pub(crate) fn relay_mark(url: &crate::RelayUrl, label: &'static str, n: usize) {
+    if let Some(trace) = RELAY_OBSERVER.get() {
+        trace(url, label, n);
+    }
+}
 #[cfg(not(wasm_browser))]
 use crate::socket::transports::IpConfig;
 use crate::socket::transports::TransportConfig;

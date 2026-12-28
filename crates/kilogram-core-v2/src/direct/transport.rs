@@ -106,6 +106,7 @@ pub(super) fn internet(builder: iroh::endpoint::Builder) -> iroh::endpoint::Buil
     let mut config = iroh::endpoint::NetReportConfig::default();
     config.recover_ipv4 = true;
     config.stun_ipv4 = true;
+    config.prefer_https_relay = true;
     config.preferred_ipv4 = Some(routed_lan);
     builder.net_report_config(config)
 }

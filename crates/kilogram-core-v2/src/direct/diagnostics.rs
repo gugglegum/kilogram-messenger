@@ -11,6 +11,7 @@ use std::{
 use tokio::time::{sleep_until, timeout};
 
 mod stun;
+mod timeline;
 
 const CHECK: &[u8] = b"kilogram/direct/v2/path-check/2";
 const WAIT: Duration = Duration::from_secs(10);
@@ -56,6 +57,89 @@ fn relay_only(label: &str) -> Result<RelayMode> {
 }
 
 #[test]
+fn direct_relay_comparable_web_probes() {
+    use iroh::endpoint::route_policy::web_order;
+    let ms = Duration::from_millis;
+    let (eu, us, east) = ("euc1", "usw1", "use1");
+    // Two QAD samples used to win against the complete HTTPS requests.
+    let traces = [
+        (false, &us, ms(206)),
+        (false, &east, ms(287)),
+        (true, &us, ms(880)),
+        (true, &eu, ms(341)),
+    ];
+    assert_eq!(web_order(traces.into_iter()), [eu, us]);
+    assert!(web_order(traces.into_iter().take(2)).is_empty());
+    assert_eq!(
+        web_order([(true, &eu, ms(800)), (true, &us, ms(200))].into_iter()),
+        [us, eu]
+    );
+}
+
+#[test]
+fn direct_relay_watch_on_demand() {
+    use iroh::endpoint::route_policy::RelayWatch;
+    let mut watch = RelayWatch::default();
+    let start = tokio::time::Instant::now();
+    let ms = Duration::from_millis;
+    watch.wrote(start, true);
+    assert!(watch.deadline().is_none());
+    watch.wrote(start + ms(549), true);
+    watch.wrote(start + ms(564), true);
+    assert_eq!(watch.deadline(), Some(start + ms(1000)));
+    assert!(!watch.received(None));
+    assert!(watch.deadline().is_none());
+    watch.wrote(start + ms(2000), false);
+    watch.wrote(start + ms(2001), false);
+    assert!(watch.deadline().is_none());
+    watch.wrote(start + ms(3200), false);
+    assert_eq!(watch.deadline(), Some(start + ms(3000)));
+    watch.sent([1; 8]);
+    assert!(!watch.received(Some([2; 8])));
+    assert!(!watch.received(None));
+    watch.wrote(start + ms(3300), true);
+    watch.wrote(start + ms(3500), true);
+    assert!(watch.pending() && watch.deadline().is_none());
+    assert!(watch.received(Some([1; 8])));
+    assert!(!watch.pending() && watch.deadline().is_none());
+}
+
+#[test]
+fn direct_traversal_coalesces_new_addresses() {
+    use iroh::endpoint::route_policy::{Decision::*, Trigger::*, next_round};
+    let ms = Duration::from_millis;
+    assert_eq!(next_round(Update, None, true, true, false), After(ms(600)));
+    assert_eq!(next_round(Due, None, true, true, false), Start);
+    // Send-only REACH_OUT must not postpone the first real target.
+    assert_eq!(
+        next_round(Update, Some(ms(100)), true, false, true),
+        After(ms(50))
+    );
+    assert_eq!(next_round(Due, Some(ms(150)), true, false, true), Start);
+    for elapsed in [20, 100, 150, 300, 3500] {
+        assert_eq!(
+            next_round(Update, Some(ms(elapsed)), true, false, false),
+            After(ms(5000 - elapsed))
+        );
+    }
+    assert_eq!(
+        next_round(Expand, Some(ms(4800)), true, false, false),
+        After(ms(200))
+    );
+    assert_eq!(next_round(Due, Some(ms(5000)), true, false, false), Start);
+    assert_eq!(next_round(Due, Some(ms(5000)), false, false, false), Skip);
+    assert_eq!(next_round(Periodic, Some(ms(40)), true, false, false), Skip);
+    assert_eq!(
+        next_round(Periodic, Some(ms(60000)), false, false, false),
+        Start
+    );
+    assert_eq!(
+        next_round(Network, Some(ms(40)), false, false, false),
+        Start
+    );
+}
+
+#[test]
 fn direct_relay_labels_pin_only_builtin_relays() -> Result<()> {
     let map = relay_only("auto")?.relay_map();
     ensure!(map.urls::<Vec<_>>().len() == 4);
@@ -73,6 +157,7 @@ pub fn run(role: &str, relay: Option<&str>) -> Result<()> {
     ensure!(matches!(role, "listen" | "dial"), "bad role");
     let forced = relay.map(relay_only).transpose()?;
     let listener = role == "listen";
+    timeline::enable();
     // A fresh identity per dial keeps Iroh's peer cache from helping an
     // ostensibly cold attempt. One pinned listener keeps its UDP sockets.
     let keys: Vec<_> = (0..if listener { 1 } else { STAGES.len() })
@@ -255,10 +340,18 @@ fn snapshot(
     conn: Option<&Connection>,
     kind: &str,
 ) -> Result<()> {
+    timeline::drain(stage, kind, at)?;
     let m = &ep.metrics().socket;
     let addresses = ep.addr();
     let r = ep.net_report().get().map(|r| {
+        let probes: Vec<_> = r
+            .relay_latency
+            .iter()
+            .take(12)
+            .map(|(kind, url, delay)| (region(url), kind.to_string(), delay.as_millis()))
+            .collect();
         json!({
+            "probes":probes,"preferred":r.preferred_relay.as_ref().map(region),
             "udp4":r.udp_v4,"udp6":r.udp_v6,
             "varies4":r.mapping_varies_by_dest_ipv4,"varies6":r.mapping_varies_by_dest_ipv6,
             "observed4":r.global_v4.is_some(),"observed6":r.global_v6.is_some(),

@@ -71,6 +71,9 @@ Fast,Direct,direct::transport::tests::direct_handover_ready_only_before_payload,
 Fast,Direct,direct::routes::direct_handover_prefers_a_selected_path,route display when an outgoing connection has lost its path without closing
 Fast,Direct,direct::diagnostics::direct_public_hint_excludes_local_and_shared_space,offline address classification for the two-machine connectivity diagnostic
 Fast,Direct,direct::diagnostics::direct_relay_labels_pin_only_builtin_relays,offline check of fixed relay names and target map
+Fast,Direct,direct::diagnostics::direct_relay_comparable_web_probes,offline ranking of mixed HTTPS and QAD results
+Fast,Direct,direct::diagnostics::direct_relay_watch_on_demand,offline relay health deadline and matching pong
+Fast,Direct,direct::diagnostics::direct_traversal_coalesces_new_addresses,offline scheduling of successive address announcements
 Fast,Direct,direct::diagnostics::stun::direct_stun_binding_is_scoped_and_bounded,offline IPv4 Binding parser and changes of response source
 Scale,Direct,direct::relay_tests::direct_qad_reuses_live_observation,loopback QUIC report over one real periodic refresh without a repeated handshake
 Scale,Direct,direct::relay_tests::direct_qad_moves_only_after_fresh_observation,loopback QAD drops the old source port while a live relay connection must survive

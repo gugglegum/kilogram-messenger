@@ -44,15 +44,7 @@ mod path_state;
 mod path_watcher;
 mod remote_info;
 
-/// How often to attempt holepunching.
-///
-/// If there have been no changes to the NAT address candidates, holepunching will not be
-/// attempted more frequently than at this interval.
-const HOLEPUNCH_ATTEMPTS_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Give the server's first ADD_ADDRESS a chance to arrive. A client
-/// with no remote addresses can still send REACH_OUT after this delay.
-const WAIT_FOR_CANDIDATES: Duration = Duration::from_millis(600);
+use crate::endpoint::route_policy::{Decision, Trigger, next_round};
 
 // TODO: use this
 // /// How long since the last activity we try to keep an established endpoint peering alive.
@@ -329,7 +321,7 @@ impl RemoteStateActor {
                 _ = &mut scheduled_hp => {
                     trace!("triggering scheduled holepunching");
                     self.state.scheduled_holepunch = None;
-                    self.request_traversal(false, true);
+                    self.request_traversal(Trigger::Due);
                 }
                 _ = &mut expand => {
                     self.state.expand_at = None;
@@ -339,14 +331,14 @@ impl RemoteStateActor {
                         self.update_local_direct_address();
                         // Let the server's ADD_ADDRESS frames and the local
                         // expansion share one round when they arrive together.
-                        self.state.scheduled_holepunch = Some(Instant::now() + Duration::from_millis(200));
+                        self.request_traversal(Trigger::Expand);
                     }
                 }
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
                     self.state.handle_address_lookup_item(item);
                 }
                 _ = check_connections.tick(), if !self.state.local_direct_addrs.peek().is_empty() && !self.connections.is_empty() && !self.direct_ready() => {
-                    self.trigger_holepunching();
+                    self.request_traversal(Trigger::Periodic);
                 }
                 _ = &mut idle_timeout => {
                     if self.is_idle(&inbox) {
@@ -499,7 +491,7 @@ impl RemoteStateActor {
             self.state.expanded = false;
             self.update_local_direct_address();
             self.state.last_holepunch = None;
-            self.request_traversal(true, true);
+            self.request_traversal(Trigger::Network);
         }
     }
 
@@ -554,15 +546,14 @@ impl RemoteStateActor {
     ///   client.
     ///   - Both endpoints may initiate holepunching if both have a client connection.
     ///   - Any opened paths are opened on all other connections without holepunching.
-    /// - If there are no changes in local or remote candidate addresses since the
-    ///   last attempt **and** there was a recent attempt, a trigger_holepunching call
-    ///   will be scheduled instead.
+    /// - Collect related changes in one batch. Unchanged sets do not
+    ///   restart the round when an observer refreshes its report.
     fn trigger_holepunching(&mut self) {
-        self.request_traversal(false, false);
+        self.request_traversal(Trigger::Update);
     }
 
-    fn request_traversal(&mut self, network_changed: bool, allow_empty: bool) {
-        if !network_changed && self.direct_ready() {
+    fn request_traversal(&mut self, trigger: Trigger) {
+        if trigger != Trigger::Network && self.direct_ready() {
             self.state.expand_at = None;
             self.state.metrics.holepunch_direct_skip.inc();
             self.state.scheduled_holepunch = None;
@@ -609,41 +600,37 @@ impl RemoteStateActor {
                 return;
             }
         };
-        if !allow_empty && remote_candidates.is_empty() && self.state.last_holepunch.is_none() {
-            self.state
-                .scheduled_holepunch
-                .get_or_insert_with(|| Instant::now() + WAIT_FOR_CANDIDATES);
-            return;
-        }
-        let local_candidates = self.state.local_candidates();
-        let new_candidates = self
+        let local = self.state.local_candidates();
+        let now = Instant::now();
+        let previous = self
             .state
             .last_holepunch
             .as_ref()
-            .map(|last_hp| {
-                // Addrs are allowed to disappear, but if there are new ones we need to
-                // holepunch again.
-                trace!(
-                    ?last_hp,
-                    ?local_candidates,
-                    ?remote_candidates,
-                    "candidates to holepunch?"
-                );
-                !remote_candidates.is_subset(&last_hp.remote_candidates)
-                    || !local_candidates.is_subset(&last_hp.local_candidates)
-            })
-            .unwrap_or(true);
-        if !new_candidates && let Some(ref last_hp) = self.state.last_holepunch {
-            let next_hp = last_hp.when + HOLEPUNCH_ATTEMPTS_INTERVAL;
-            let now = Instant::now();
-            if next_hp > now {
-                trace!(scheduled_in = ?(next_hp - now), "not holepunching: no new addresses");
-                self.state.scheduled_holepunch = Some(next_hp);
+            .filter(|round| round.connection == conn.stable_id());
+        let added = previous.is_none_or(|last| {
+            !remote_candidates.is_subset(&last.remote_candidates)
+                || !local.is_subset(&last.local_candidates)
+        });
+        let first_targets = !remote_candidates.is_empty()
+            && previous.is_some_and(|last| last.remote_candidates.is_empty());
+        match next_round(
+            trigger,
+            previous.map(|last| now.duration_since(last.when)),
+            added,
+            remote_candidates.is_empty(),
+            first_targets,
+        ) {
+            Decision::Skip => return,
+            Decision::After(delay) => {
+                let deadline = now + delay;
+                // Keep the first deadline for a burst. The timer rechecks
+                // all inputs against the current connection before starting.
+                let current = &mut self.state.scheduled_holepunch;
+                *current = Some(current.map_or(deadline, |at| at.min(deadline)));
                 return;
             }
+            Decision::Start => self.state.scheduled_holepunch = None,
         }
-
-        self.state.scheduled_holepunch = None;
         self.state.do_holepunching(conn);
     }
 
@@ -1037,6 +1024,7 @@ impl State {
                     ?remote_candidates,
                 );
                 self.last_holepunch = Some(HolepunchAttempt {
+                    connection: conn.stable_id(),
                     when: Instant::now(),
                     local_candidates,
                     remote_candidates,
@@ -1316,6 +1304,7 @@ pub(crate) enum RemoteStateMessage {
 /// Addresses are always stored in canonical form.
 #[derive(Debug)]
 struct HolepunchAttempt {
+    connection: usize,
     when: Instant,
     /// The set of local addresses which could take part in holepunching.
     ///

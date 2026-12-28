@@ -28,6 +28,9 @@ pub struct Report {
     pub preferred_relay: Option<RelayUrl>,
     /// The measured latency to each relay, keyed by relay URL.
     pub relay_latency: RelayLatencies,
+    /// Ordered TCP candidates from this network's latest full probe.
+    #[serde(skip)]
+    pub(crate) web_order: Vec<RelayUrl>,
     /// The discovered global IPv4 address and port, if any.
     pub global_v4: Option<SocketAddrV4>,
     /// Corroborated fallback mapping for this report, separate from QAD.

@@ -179,6 +179,8 @@ impl RelayTransport {
             meta_out.ecn = None;
             meta_out.dst_ip = None;
 
+            #[cfg(feature = "unstable-net-report")]
+            crate::endpoint::relay_mark(&dm.url, "read", meta_out.len);
             *recv_info = RecvInfo::from_addr((dm.url, dm.src).into());
             num_msgs += 1;
         }
@@ -291,6 +293,8 @@ impl RelaySender {
         match ready!(self.sender.poll_reserve(cx)) {
             Ok(()) => {
                 let contents = datagrams_from_transmit(transmit);
+                #[cfg(feature = "unstable-net-report")]
+                crate::endpoint::relay_mark(&dest_url, "queue", contents.contents.len());
                 let item = RelaySendItem {
                     remote_endpoint: dest_endpoint,
                     url: dest_url.clone(),

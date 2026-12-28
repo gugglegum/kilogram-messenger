@@ -848,6 +848,8 @@ async fn run_https_probe(
         .map_err(|err| e!(MeasureHttpsLatencyError::HttpRequest, err))?;
     let latency = start.elapsed();
     if response.status().is_success() {
+        #[cfg(feature = "unstable-net-report")]
+        crate::endpoint::relay_mark(&relay, "https", latency.as_millis() as usize);
         // Drain the response body to be nice to the server, up to a limit.
         const MAX_BODY_SIZE: usize = 8 << 10; // 8 KiB
         let mut body_size = 0;

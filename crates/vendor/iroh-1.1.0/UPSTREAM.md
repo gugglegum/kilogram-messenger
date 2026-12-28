@@ -14,6 +14,23 @@ are unnecessary for the library build.
 
 ## Local changes
 
+* The Kilogram Internet transport opts in to `prefer_https_relay`.
+  `src/net_report.rs` collects completed HTTPS samples before a QAD
+  early exit. `src/net_report/report.rs` retains their order in memory
+  across incremental updates until a full report or a network change.
+  Keep the original preference when no HTTP sample is available.
+  A QUIC address discovery RTT excludes TCP and TLS establishment costs.
+  No new probes, region list, or additional waiting for HTTP.
+* `src/endpoint/route_policy.rs` shares decisions with offline tests.
+  `remote_state.rs` merges address notifications for the current QUIC
+  connection. NOQ starts a complete new round on every invocation, so
+  avoid cancelling a useful round for every additional candidate.
+  The first remote targets following an empty round bypass the cooldown.
+* With `unstable-net-report`, an optional process observer can trace
+  transport boundaries in the two-device diagnostic. The consumer
+  uses a bounded buffer of phase, time, region and counts, enabled by
+  `KILOGRAM_LINK_PHASES=1`. No observer is installed by normal Direct.
+
 * `src/net_report.rs` seeds each live QAD observer with the first
   observation. The subscription belongs to the retained connection, so
   cancelling outstanding probes cannot terminate its address updates.
@@ -58,8 +75,10 @@ are unnecessary for the library build.
   there is a matching preferred address. Without a working direct path,
   expand the candidate set. This does not change binding or OS routing.
 * `src/socket/transports/relay/actor.rs` uses recent relay failures and
-  measured delay to choose a fallback within the configured map. On
-  sustained sends without a response it can advance a normal ping.
+  the HTTP order when available to choose a fallback within the configured
+  map. Repeated sends to a known peer without a read arm one health check
+  one second after the first batch. Reads cancel it. A pending ping keeps
+  its original timeout. The matching pong clears it.
   Stale peer observations expire for the purpose of redirecting dials.
   The state is local to the running endpoint.
 
