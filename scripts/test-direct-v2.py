@@ -97,6 +97,9 @@ class Client:
             self.process.kill()
         else:
             self.call("finish" if finish else "stop", "stopped")
+            # wait("stopped") retains preceding events in wire order.
+            progress = sum(e["event"] == "closing_connections" for e in self.pending)
+            require(progress == int(finish), "unexpected close progress before stopped")
         code = self.process.wait(timeout=10)
         require((code != 0) == crash, "unexpected process exit")
         self.thread.join(timeout=2)

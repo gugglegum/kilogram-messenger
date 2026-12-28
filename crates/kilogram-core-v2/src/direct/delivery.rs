@@ -959,12 +959,23 @@ impl Node {
 }
 
 impl Node {
-    // All local flushes take precedence over a best-effort network courtesy.
-    // The sender still owns its encrypted outbox until it verifies the proof.
+    #[cfg(all(test, feature = "direct-tests"))]
     pub(super) async fn shutdown(
         &mut self,
         endpoint: Option<&Endpoint>,
         finish: bool,
+    ) -> Result<()> {
+        self.shutdown_with_progress(endpoint, finish, || Ok(()))
+            .await
+    }
+
+    // All local flushes take precedence over a best-effort network courtesy.
+    // The sender still owns its encrypted outbox until it verifies the proof.
+    pub(super) async fn shutdown_with_progress(
+        &mut self,
+        endpoint: Option<&Endpoint>,
+        finish: bool,
+        on_saved: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut result = Ok(());
         let mut jobs = JoinSet::new();
@@ -1053,10 +1064,22 @@ impl Node {
         if let Err(e) = self.database.save_observations(&reads) {
             result = Err(e);
         }
-        let _ = tokio::time::timeout(Duration::from_millis(1200), async {
+        // Even a disconnected GUI must not interrupt the orderly network shutdown.
+        if finish && result.is_ok() {
+            result = on_saved();
+        }
+        phase(if jobs.is_empty() {
+            "close_no_receipts"
+        } else {
+            "close_wait_receipts"
+        });
+        let waited = tokio::time::timeout(Duration::from_millis(1200), async {
             while jobs.join_next().await.is_some() {}
         })
         .await;
+        if waited.is_err() {
+            phase("close_receipt_timeout");
+        }
         jobs.shutdown().await;
         result
     }

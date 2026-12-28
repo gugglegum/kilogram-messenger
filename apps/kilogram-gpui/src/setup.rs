@@ -204,7 +204,8 @@ impl Messenger {
             Flow::Waiting(_)=>body.child(title("Ждём подтверждения"))
                 .child(hint("Собеседник должен подтвердить тот же код. Чат появится после взаимной проверки."))
                 .child(close()).child(button("forget","Отменить знакомство",Step::Forget,false)),
-            Flow::Closing=>body.child(title("Сохраняем переписку…")),
+            Flow::Saving=>body.child(title("Сохраняем переписку…")),
+            Flow::Closing=>body.child(title("Закрываем соединения…")),
             Flow::Failed=>body.child(title("Сеанс прерван")).child(button("exit","Закрыть",Step::Close,true)),
             Flow::Ready=>unreachable!(),
         };

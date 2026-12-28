@@ -13,6 +13,7 @@ pub enum Flow {
     CallingBack,
     Compare(String),
     Waiting(String),
+    Saving,
     Closing,
     Failed,
 }
@@ -111,6 +112,9 @@ impl Live {
     }
     pub fn busy(&self) -> bool {
         self.block
+    }
+    fn stopping(&self) -> bool {
+        matches!(self.flow, Flow::Saving | Flow::Closing)
     }
 }
 
@@ -431,7 +435,7 @@ impl Messenger {
         if let Some(p) = &self.live.port
             && p.send.try_send(json!({"op":"finish"})).is_ok()
         {
-            self.live.flow = Flow::Closing;
+            self.live.flow = Flow::Saving;
         } else {
             self.alert("Не удалось завершить сеанс. Повторите закрытие.", cx);
         }
@@ -441,7 +445,7 @@ impl Messenger {
         if self.live.port.is_none() {
             return true;
         }
-        if self.live.flow == Flow::Closing {
+        if self.live.stopping() {
             return false;
         }
         if self.live.busy() {
@@ -460,18 +464,20 @@ impl Messenger {
             "exit"=>{
                 self.live.port=None;
                 self.live.paths.clear();
-                if msg["success"]==true && self.live.flow==Flow::Closing {
+                if msg["success"]==true && self.live.stopping() {
                     w.remove_window();return;
                 }
                 let message=match self.live.flow{
                     Flow::Starting=>"Не удалось открыть профиль. Проверьте подключение к сети, наличие второго EXE и не открыт ли уже этот профиль.",
-                    Flow::Closing=>"Ядро не подтвердило сохранение. После повторного запуска проверьте историю.",
+                    Flow::Saving=>"Ядро не подтвердило сохранение. После повторного запуска проверьте историю.",
+                    Flow::Closing=>"Переписка сохранена. При завершении сеанса произошла ошибка.",
                     _=>"Соединение с ядром прервано. Откройте Kilogram заново и проверьте историю перед повторной отправкой.",
                 };
                 self.live.flow=if self.live.flow==Flow::Starting && self.live.path.as_ref().is_some_and(|p|!p.exists()){Flow::Setup}else{Flow::Failed};
                 self.alert(message,cx);
             }
-            _ if self.live.flow==Flow::Closing=>return,
+            "closing_connections" if self.live.flow==Flow::Saving=>self.live.flow=Flow::Closing,
+            _ if self.live.stopping()=>return,
             "opened"=>{
                 self.ports=Default::default();
                 self.ports.internet=msg["mode"]=="internet";

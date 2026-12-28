@@ -340,6 +340,8 @@ pub enum Event {
     Error {
         reason: String,
     },
+    /// Local changes are durable. Final receipts and transport close can still be pending.
+    ClosingConnections,
     Stopped,
 }
 
@@ -491,6 +493,8 @@ async fn run_watched(
                         body=>(None,body)
                     };
                     let cancelling=matches!(body,Command::Cancel);
+                    let parking=matches!(body,Command::Park{..});
+                    if parking {phase("park_begin");}
                     let can_map=monitor.is_some() && network.uses_relay() && endpoint.is_some();
                     let answer=if matches!(body,Command::PortAdapters) {
                         mapping.adapters(can_map).await
@@ -510,6 +514,7 @@ async fn run_watched(
                     if cancelling && matches!(answer,Event::Cancelled) {
                         callbacks.abort_all();
                     }
+                    if parking {phase("park_done");}
                     emit(match serial {
                         Some(serial)=>Event::Result{serial,response:Box::new(answer)},
                         None=>answer,
@@ -617,6 +622,7 @@ async fn run_watched(
         Ok::<(), anyhow::Error>(())
     }
     .await;
+    phase("close_begin");
     outbound.shutdown().await;
     callbacks.shutdown().await;
     if finish && node.online {
@@ -628,10 +634,21 @@ async fn run_watched(
     }
     serving.shutdown().await;
     readers.shutdown().await;
-    let flush = node.shutdown(sockets.endpoint(), finish).await;
-    mapping.cancel(true).await;
+    phase("close_local_begin");
+    let flush = node
+        .shutdown_with_progress(sockets.endpoint(), finish, || {
+            emit(Event::ClosingConnections)
+        })
+        .await;
+    phase("close_mapping_begin");
+    if mapping.cancel(true).await {
+        phase("mapping_stopped");
+    }
+    phase("close_endpoint_begin");
     let close = sockets.close().await;
+    phase("close_endpoint_done");
     drop(node);
+    phase("close_profile_done");
     result?;
     flush?;
     close?;
