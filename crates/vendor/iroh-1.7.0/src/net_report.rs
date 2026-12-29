@@ -497,7 +497,7 @@ impl Client {
             // socket, must arrive promptly. Never publish the saved address.
             let _ = time::timeout(
                 Duration::from_millis(400),
-                self.try_stun(&mut report, fallback_epoch, &shutdown_token),
+                self.try_stun(&mut report, fallback_epoch, &shutdown_token, false),
             )
             .await;
             if report.stun_v4 == Some(expected) {
@@ -508,7 +508,7 @@ impl Client {
         }
         #[cfg(not(wasm_browser))]
         if refresh_first {
-            self.try_stun(&mut report, fallback_epoch, &shutdown_token)
+            self.try_stun(&mut report, fallback_epoch, &shutdown_token, true)
                 .await;
             qad_interfaces.have_v4 = report.stun_v4.is_none();
         }
@@ -529,8 +529,13 @@ impl Client {
 
         #[cfg(not(wasm_browser))]
         if !refresh_first && report.stun_v4.is_none() && report.global_v4.is_none() {
-            self.try_stun(&mut report, fallback_epoch, &shutdown_token)
-                .await;
+            self.try_stun(
+                &mut report,
+                fallback_epoch,
+                &shutdown_token,
+                recheck.is_none(),
+            )
+            .await;
         }
         #[cfg(not(wasm_browser))]
         if !is_major
@@ -666,6 +671,7 @@ impl Client {
         report: &mut Report,
         epoch: Option<u64>,
         shutdown: &CancellationToken,
+        retry_conflict: bool,
     ) {
         let (Some(renewal), Some(epoch)) = (&self.renewal, epoch) else {
             return;
@@ -675,6 +681,7 @@ impl Client {
             &renewal.binding,
             epoch,
             &self.metrics,
+            retry_conflict,
         );
         if let Some(Ok(Some(addr))) = shutdown
             .run_until_cancelled(time::timeout(Duration::from_millis(2200), attempt))

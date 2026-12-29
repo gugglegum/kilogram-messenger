@@ -11,6 +11,7 @@ struct Counts {
     tried: [u32; 2],
     passed: [u32; 2],
     learned: [bool; 2],
+    reversed: bool,
 }
 
 /// The advertised mapping is socket zero. Dependent gateways originate
@@ -19,6 +20,7 @@ async fn forward(
     gw: &[Gateway; 2],
     local: [SocketAddr; 2],
     activity: watch::Sender<Counts>,
+    reverse: Option<watch::Receiver<Option<iroh::endpoint::WeakConnectionHandle>>>,
 ) -> Result<()> {
     let mut buf = std::array::from_fn::<_, 4, _>(|_| vec![0u8; 65536]);
     let mut contacted = [[[false; 2]; 2]; 2];
@@ -38,6 +40,23 @@ async fn forward(
         );
         let out = usize::from(gw[from].policy == Policy::Dependent);
         stats.tried[from] += 1;
+        // A direction-sensitive fixture. Drop all initial traffic, including
+        // late retries, until the opposite QNT client actually sent REACH_OUT
+        // over a separate authenticated connection and sent UDP from B.
+        if let Some(aux) = &reverse
+            && !stats.reversed
+        {
+            stats.reversed = from == 1
+                && aux
+                    .borrow()
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+                    .is_some_and(|c| c.stats().frame_rx.reach_out > 0);
+            if !stats.reversed {
+                activity.send_replace(stats);
+                continue;
+            }
+        }
         contacted[from][out][port] = true;
         let pass = gw[from].policy != Policy::Blocked
             && match gw[to].policy {
@@ -174,9 +193,96 @@ async fn exercise(net: Network, left: Policy, right: Policy, reach: bool, seed: 
         outcome.context("gateway round deadline")?
     };
     tokio::select! {
-        x=forward(&gw,local,tx)=>x,
+        x=forward(&gw,local,tx,None)=>x,
         x=task=>x,
     }
+}
+
+async fn reverse_round(net: Network) -> Result<()> {
+    let gw = [
+        Gateway::new(Policy::Restricted).await?,
+        Gateway::new(Policy::Restricted).await?,
+    ];
+    let public = [gw[0].public[0].local_addr()?, gw[1].public[0].local_addr()?];
+    let (a, b) = tokio::try_join!(behind(net, public[0], 131), behind(net, public[1], 132))?;
+    let local = [a.bound_sockets()[0], b.bound_sockets()[0]];
+    let (tx, mut rx) = watch::channel(Counts::default());
+    let (arm, gate) = watch::channel(None);
+    let mut tasks = JoinSet::new();
+    let run = async {
+        let (ca, cb) = tokio::try_join!(
+            async {
+                Ok::<_, anyhow::Error>(
+                    a.connect(transport::via_relays(b.id(), net), transport::ALPN)
+                        .await?,
+                )
+            },
+            async { Ok::<_, anyhow::Error>(b.accept().await.context("original")?.await?) }
+        )?;
+        ensure!(ca.remote_id() == b.id() && cb.remote_id() == a.id());
+        rx.wait_for(|n| n.tried.iter().all(|v| *v > 0)).await?;
+        ensure!(rx.borrow().passed == [0, 0]);
+        let mut routes = routes::Routes::default();
+        routes.received([3; 32], &cb);
+        routes.arm_reciprocal(&b, net, &mut tasks);
+        ensure!(tasks.len() == 1);
+        routes.invalidate([3; 32], false, true);
+        tasks.join_next().await.context("cancelled probe")??;
+        routes.received([3; 32], &cb);
+        routes.arm_reciprocal(&b, net, &mut tasks);
+        routes.arm_reciprocal(&b, net, &mut tasks);
+        ensure!(tasks.len() == 1);
+        round_trip(&ca, &cb, 10).await?;
+        let aux = a
+            .accept()
+            .await
+            .context("missing reverse handshake")?
+            .await?;
+        ensure!(aux.remote_id() == b.id() && aux.alpn() == transport::ALPN);
+        ensure!(transport::selected(&cb) == "relay" && transport::selected(&ca) == "relay");
+        round_trip(&cb, &ca, 12).await?;
+        arm.send_replace(Some(aux.weak_handle()));
+        tokio::try_join!(direct(&ca, public[1]), direct(&cb, public[0]))?;
+        ensure!(rx.borrow().reversed);
+        tasks.join_next().await.context("probe")??;
+        let _ = aux.closed().await;
+        // No app streams on the auxiliary. The same two original handles
+        // must continue to carry traffic after the auxiliary has gone away.
+        ensure!(aux.stats().frame_rx.stream == 0 && aux.stats().frame_tx.stream == 0);
+        let before = rx.borrow().passed;
+        round_trip(&ca, &cb, 14).await?;
+        round_trip(&cb, &ca, 16).await?;
+        let after = rx.borrow().passed;
+        ensure!(after[0] > before[0] && after[1] > before[1]);
+        routes.arm_reciprocal(&b, net, &mut tasks);
+        ensure!(tasks.is_empty());
+        Ok::<_, anyhow::Error>(())
+    };
+    let outcome = tokio::select! {
+        f=forward(&gw,local,tx,Some(gate))=>f,
+        trial=timeout(Duration::from_secs(8),run)=>trial.context("reverse NAT deadline")?,
+    };
+    tasks.shutdown().await;
+    tokio::join!(a.close(), b.close());
+    outcome
+}
+
+#[test]
+#[ignore = "integration"]
+fn direct_reciprocal_upgrades_original_relay() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut cfg = ServerConfig::default();
+            cfg.relay = Some(relay_tests::local_relay_config()?);
+            let relay = Server::spawn(cfg).await?;
+            let mut net = Network::internet();
+            net.relay_port = Some(relay.http_addr().context("listener")?.port());
+            let result = reverse_round(net).await;
+            relay.shutdown().await?;
+            result
+        })
 }
 
 #[test]

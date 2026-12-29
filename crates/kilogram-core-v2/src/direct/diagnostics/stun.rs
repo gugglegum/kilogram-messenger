@@ -42,6 +42,37 @@ pub(super) async fn live(
 
 use iroh::endpoint::StunReply as Reply;
 
+// Only after all direction trials. Independent scratch observations on the
+// actual sockets do not become Iroh candidates or affect the measured rounds.
+pub(super) async fn compare_pair(ep: &Endpoint, label: &str) -> Result<()> {
+    async fn one(ep: &Endpoint, dst: Addr) -> Option<Reply> {
+        let mut nonce = [0; 12];
+        getrandom::fill(&mut nonce).ok()?;
+        let data = ep.diagnostic_stun(dst, nonce).await?;
+        decode(&data, nonce, dst)
+    }
+    let (Some(a), Some(b)) = tokio::join!(resolve(A), resolve(C)) else {
+        return emit(json!({"event":"pair_dns_missing","socket":label}));
+    };
+    let mut last = None;
+    for pass in 1..=2 {
+        let before = ep.bound_sockets();
+        let (x, y) = tokio::join!(one(ep, a), one(ep, b));
+        let same_binding = before == ep.bound_sockets();
+        let pair = x.zip(y);
+        let result = pair.map(|(x, y)| Reply::compare((a, x), (b, y)));
+        let values = pair.map(|(x, y)| (x.mapped, y.mapped));
+        let repeated = values.zip(last).map(|(now, prior)| now == prior);
+        last = values;
+        emit(
+            json!({"event":"pair_observation","socket":label,"pass":pass,
+            "same_binding":same_binding,"repeated":repeated,"replies":u8::from(x.is_some())+u8::from(y.is_some()),
+            "agree":result.map(|r|r.is_ok()),"conflict":result.and_then(|r|r.err()).map(|r|format!("{r:?}"))}),
+        )?;
+    }
+    Ok(())
+}
+
 fn request(tx: Tx, change: u8) -> Vec<u8> {
     let mut bytes = vec![0, 1, 0, if change == 0 { 0 } else { 8 }];
     bytes.extend(COOKIE);
@@ -158,13 +189,18 @@ fn direct_stun_binding_is_scoped_and_bounded() -> Result<()> {
         ensure!(agree(server, sample).is_none());
     }
     let mut second = sample;
-    for ip in [
-        None,
-        Some("8.8.4.4:4661".parse()?),
-        Some("8.8.4.5:4660".parse()?),
+    use iroh::endpoint::StunConflict::*;
+    ensure!(Reply::compare((src, sample), ("1.1.1.2:3478".parse()?, sample)) == Err(SameNetwork));
+    for (ip, reason) in [
+        (None, Invalid),
+        (Some("8.8.4.4:4661".parse()?), Port),
+        (Some("8.8.4.5:4660".parse()?), Ip),
+        (Some("8.8.4.5:4661".parse()?), IpAndPort),
+        (Some("192.168.10.1:4661".parse()?), Invalid),
     ] {
         second.mapped = ip;
         ensure!(agree(independent, second).is_none());
+        ensure!(Reply::compare((src, sample), (independent, second)) == Err(reason));
     }
     let mut required = packet.clone();
     required[20] = 0;

@@ -168,7 +168,7 @@ pub(super) fn selected(c: &Connection) -> &'static str {
     }
 }
 
-fn relay_allowed(network: Network, url: &iroh::RelayUrl) -> bool {
+pub(super) fn relay_allowed(network: Network, url: &iroh::RelayUrl) -> bool {
     #[cfg(all(test, feature = "direct-tests"))]
     if network.relay_port.is_some() {
         return network.relay_mode().relay_map().contains(url);

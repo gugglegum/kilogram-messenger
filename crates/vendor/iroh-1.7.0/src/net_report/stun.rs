@@ -8,6 +8,22 @@ use crate::socket::transports::ip::renewal::Binding;
 const COOKIE: [u8; 4] = 0x2112_a442u32.to_be_bytes();
 type Tx = [u8; 12];
 
+/// Why two Binding results did not produce one safe candidate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(not(feature = "unstable-net-report"), allow(unreachable_pub))]
+pub enum Conflict {
+    /// Invalid or incomplete observation.
+    Invalid,
+    /// Servers overlap in the same IPv4 /24.
+    SameNetwork,
+    /// Only the observed public IP differs.
+    Ip,
+    /// Only the observed port differs.
+    Port,
+    /// Both observed fields differ.
+    IpAndPort,
+}
+
 /// Fields understood by the IPv4 Binding parser.
 #[derive(Debug, Default, Clone, Copy)]
 #[cfg_attr(not(feature = "unstable-net-report"), allow(unreachable_pub))]
@@ -86,35 +102,45 @@ impl Reply {
     /// Require identical public endpoints from two independently addressed
     /// services. Never follow alternate or redirected destinations.
     pub fn consensus(a: (Addr, Self), b: (Addr, Self)) -> Option<Addr> {
-        let mapped = a.1.mapped?;
-        (public(a.0)
-            && public(b.0)
-            && a.0.ip().octets()[..3] != b.0.ip().octets()[..3]
-            && public(mapped)
-            && mapped == b.1.mapped?)
-            .then_some(mapped)
+        Self::compare(a, b).ok()
+    }
+
+    /// Explain a disagreement without storing addresses in diagnostics.
+    pub fn compare(a: (Addr, Self), b: (Addr, Self)) -> Result<Addr, Conflict> {
+        let x = a.1.mapped.ok_or(Conflict::Invalid)?;
+        let y = b.1.mapped.ok_or(Conflict::Invalid)?;
+        if ![a.0, b.0, x, y].into_iter().all(public) {
+            return Err(Conflict::Invalid);
+        }
+        if a.0.ip().octets()[..3] == b.0.ip().octets()[..3] {
+            return Err(Conflict::SameNetwork);
+        }
+        match (x.ip() == y.ip(), x.port() == y.port()) {
+            (true, true) => Ok(x),
+            (true, false) => Err(Conflict::Port),
+            (false, true) => Err(Conflict::Ip),
+            (false, false) => Err(Conflict::IpAndPort),
+        }
     }
 }
 
-async fn ask(
-    resolver: &DnsResolver,
-    binding: &Binding,
-    host: &'static str,
-    metrics: &Metrics,
-) -> Option<(Addr, Reply)> {
-    let dst = resolver
+async fn server(resolver: &DnsResolver, host: &'static str) -> Option<Addr> {
+    resolver
         .lookup_ipv4(host, Duration::from_millis(650))
         .await
         .ok()?
         .find_map(|ip| match ip {
             IpAddr::V4(ip) => Some(Addr::new(ip, 3478)).filter(|addr| public(*addr)),
             _ => None,
-        })?;
+        })
+}
+
+async fn ask(binding: &Binding, dst: Addr, metrics: &Metrics) -> Option<Reply> {
     let nonce: Tx = rand::random();
     let packet = binding.stun(dst, nonce, metrics).await?;
     let reply = Reply::decode(&packet, nonce, dst)?;
     metrics.stun4_replies.inc();
-    Some((dst, reply))
+    Some(reply)
 }
 
 pub(super) async fn discover(
@@ -122,21 +148,61 @@ pub(super) async fn discover(
     binding: &Binding,
     epoch: u64,
     metrics: &Metrics,
+    retry_conflict: bool,
 ) -> Option<Addr> {
     if binding.epoch() != epoch {
         return None;
     }
     metrics.stun4_checks.inc();
     let (a, b) = tokio::join!(
-        ask(resolver, binding, "stun.cloudflare.com", metrics),
-        ask(resolver, binding, "global.stun.twilio.com", metrics)
+        server(resolver, "stun.cloudflare.com"),
+        server(resolver, "global.stun.twilio.com")
     );
-    if binding.epoch() != epoch {
-        return None;
-    }
-    let result = Reply::consensus(a?, b?);
-    if result.is_none() {
+    let (a, b) = (a?, b?);
+    // At most one fresh pair inside the original report deadline. Keep
+    // both destinations fixed, never combine observations across pairs.
+    let mut previous = None;
+    loop {
+        if binding.epoch() != epoch {
+            return None;
+        }
+        let (x, y) = tokio::join!(ask(binding, a, metrics), ask(binding, b, metrics));
+        if binding.epoch() != epoch {
+            return None;
+        }
+        let (x, y) = (x?, y?);
+        let reason = match Reply::compare((a, x), (b, y)) {
+            Ok(mapped) => {
+                if previous.is_some() {
+                    metrics.stun4_recovered.inc();
+                }
+                return Some(mapped);
+            }
+            Err(reason) => reason,
+        };
         metrics.stun4_conflicts.inc();
+        match reason {
+            Conflict::Invalid => return None,
+            Conflict::SameNetwork => {
+                metrics.stun4_same_network.inc();
+                return None;
+            }
+            Conflict::Ip => metrics.stun4_diff_ip.inc(),
+            Conflict::Port => metrics.stun4_diff_port.inc(),
+            Conflict::IpAndPort => metrics.stun4_diff_both.inc(),
+        };
+        let pair = (x.mapped, y.mapped);
+        if let Some(first) = previous {
+            if first == pair {
+                metrics.stun4_repeat_split.inc();
+            }
+            return None;
+        }
+        if !retry_conflict {
+            return None;
+        }
+        previous = Some(pair);
+        metrics.stun4_rechecks.inc();
+        metrics.stun4_checks.inc();
     }
-    result
 }

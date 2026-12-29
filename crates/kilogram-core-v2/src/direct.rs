@@ -23,6 +23,7 @@ use std::net::Ipv4Addr;
 #[cfg(all(test, feature = "direct-tests"))]
 mod nat_lab;
 mod pair;
+mod reciprocal;
 #[cfg(all(test, feature = "direct-tests"))]
 mod relay_tests;
 mod routes;
@@ -601,9 +602,22 @@ async fn run_watched(
                         }
                     }
                 }
-                event=node.route_change()=>events.push(event),
+                (scope,event)=node.route_change()=>{
+                    // A previously direct path can fall back to a live relay
+                    // without a new chat stream (for instance after roaming).
+                    if let Some(ep) = endpoint.as_ref()
+                        && let Some(peer) = node.peers.get_mut(&scope)
+                    {
+                        peer.routes.arm_reciprocal(ep,network,&mut readers);
+                    }
+                    events.push(event);
+                }
                 Some(request)=incoming.recv()=>{
                     let RequestIn{link,packet,response}=request;
+                    let chat = match &packet {
+                        Packet::Chat {scope,..} => Some(*scope),
+                        Packet::Join(_) => None,
+                    };
                     let reply=match node.dispatch(&link,packet,&mut events) {
                         Ok(reply)=>reply,
                         Err(err)=>{
@@ -613,7 +627,14 @@ async fn run_watched(
                             Response::Refused
                         }
                     };
-                    let _=response.send(reply);
+                    let accepted = matches!(reply,Response::Chat{..});
+                    if response.send(reply).is_ok() && accepted
+                        && let Some(scope) = chat
+                        && let Some(ep) = endpoint.as_ref()
+                        && let Some(peer) = node.peers.get_mut(&scope)
+                    {
+                        peer.routes.arm_reciprocal(ep,network,&mut readers);
+                    }
                 }
                 Some(done)=outbound.join_next(), if !outbound.is_empty()=>{
                     node.complete_and_listen(done?,&mut events,&mut readers,&tx)?;

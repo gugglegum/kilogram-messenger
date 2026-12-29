@@ -988,10 +988,11 @@ async fn interrupted(network: Network) -> Result<()> {
                 use iroh::Watcher;
                 // Both local WebSockets are healthy while the peer has
                 // stopped answering on a previously working connection.
-                let change = timeout(Duration::from_secs(4), a.route_change())
+                let (changed, change) = timeout(Duration::from_secs(4), a.route_change())
                     .await
                     .with_context(|| format!("no early route change for push {number}"))?;
                 ensure!(matches!(change, Event::Connecting { scope: s } if s == scope));
+                ensure!(changed == id);
                 ensure!(matches!(a.peers[&id].flight, Some(Flight::Push(n)) if n == number));
                 ensure!(!jobs.is_empty());
                 for ep in [ea, eb] {
@@ -1707,7 +1708,7 @@ async fn idle_handover(network: Network) -> Result<()> {
     // message will wake us after the last authenticated path closes.
     recovered.close(0u32.into(), b"moving");
     ensure!(matches!(
-        timeout(Duration::from_secs(3), a.route_change()).await?,
+        timeout(Duration::from_secs(3), a.route_change()).await?.1,
         Event::Unavailable { scope: s } if s == scope
     ));
     events.clear();
@@ -1735,7 +1736,7 @@ async fn idle_handover(network: Network) -> Result<()> {
     // Immediate repeated disconnects must not sustain infinite redials.
     replacement.close(0u32.into(), b"flap");
     ensure!(matches!(
-        timeout(Duration::from_secs(3), a.route_change()).await?,
+        timeout(Duration::from_secs(3), a.route_change()).await?.1,
         Event::Unavailable { scope: s } if s == scope
     ));
     ensure!(a.schedule(Some(ea), &mut jobs, &mut events)?.is_none() && jobs.is_empty());

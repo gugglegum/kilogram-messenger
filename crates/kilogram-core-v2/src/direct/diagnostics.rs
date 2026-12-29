@@ -278,6 +278,10 @@ fn discovery(ep: &Endpoint) -> serde_json::Value {
         "trial_probes":m.qad4_refresh_probes.get(),
         "stun_checks":m.stun4_checks.get(),"stun_replies":m.stun4_replies.get(),
         "stun_agreed":m.stun4_agreed.get(),"stun_conflicts":m.stun4_conflicts.get(),
+        "stun_split":{"same_network":m.stun4_same_network.get(),
+            "ip":m.stun4_diff_ip.get(),"port":m.stun4_diff_port.get(),"both":m.stun4_diff_both.get(),
+            "rechecks":m.stun4_rechecks.get(),"recovered":m.stun4_recovered.get(),
+            "repeated":m.stun4_repeat_split.get()},
         "ip_change":m.qad4_ip_changes.get(),"port_change":m.qad4_port_changes.get()
     })
 }

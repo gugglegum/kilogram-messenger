@@ -77,11 +77,13 @@ Fast,Direct,direct::diagnostics::direct_idle_recheck_requires_fresh_binding,idle
 Fast,Direct,direct::routes::direct_recent_is_scoped_and_expires,one shot address restricted by endpoint profile network and lifetime
 Integration,Direct,direct::nat_lab::direct_nat_mapping_matrix,two UDP loopback gateways with fixed allowed sources and distinct mapping and filter behavior
 Integration,Direct,direct::nat_lab::traversal::direct_quic_through_gateways,real relay to QUIC via translated UDP ports with simultaneous filtering and strict fallback
+Integration,Direct,direct::nat_lab::traversal::direct_reciprocal_upgrades_original_relay,authenticated reverse QNT unlocks translated UDP and upgrades the original live chat connection
 Integration,Direct,direct::mapping::protocol::tests::direct_short_udp_lease,isolated PCP NAT-PMP and UPnP leases with expiry consent and revocation
 Integration,Direct,direct::nat_lab::direct_new_relay_during_old_ip,relay only replacement with previous direct connection still selected on another socket
 Integration,Direct,direct::nat_lab::direct_recent_reconnect_and_fallback,fresh QUIC on a confirmed IP and a stale candidate with simultaneous relay
 Fast,Direct,direct::diagnostics::direct_relay_watch_on_demand,offline relay health deadline and matching pong
 Fast,Direct,direct::diagnostics::direct_traversal_coalesces_new_addresses,offline scheduling of successive address announcements
+Fast,Direct,direct::reciprocal::direct_reciprocal_scales_with_relay_latency,reverse opportunity grows with latency and preserves the first QNT burst
 Fast,Direct,direct::diagnostics::stun::direct_stun_binding_is_scoped_and_bounded,offline IPv4 Binding parser and changes of response source
 Scale,Direct,direct::relay_tests::direct_qad_reuses_live_observation,loopback QUIC report over one real periodic refresh without a repeated handshake
 Scale,Direct,direct::relay_tests::direct_qad_moves_only_after_fresh_observation,loopback QAD drops the old source port while a live relay connection must survive

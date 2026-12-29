@@ -115,11 +115,47 @@ impl Socket {
         let connected = Instant::now();
         echo(&c, dial, 1).await?;
         snapshot(&self.ep, stage, start, Some(&c), "first")?;
-        for secs in [1, 3, 7] {
-            sleep_until((connected + Duration::from_secs(secs)).into()).await;
-            snapshot(&self.ep, stage, start, Some(&c), "sample")?;
+        // The first echo authenticates this particular pair. The auxiliary
+        // is allowed only on the same pair and ALPN, without a data stream.
+        let observe = async {
+            for secs in [1, 3, 7, 11] {
+                sleep_until((connected + Duration::from_secs(secs)).into()).await;
+                snapshot(&self.ep, stage, start, Some(&c), "sample")?;
+            }
+            echo(&c, dial, 2).await
+        };
+        let assist = async {
+            if dial {
+                let aux = connect(&self.ep, peer, DATA, false).await?;
+                snapshot(&self.ep, stage, start, Some(&aux), "aux_accept")?;
+                let _ = aux.closed().await;
+                let stats = aux.stats();
+                emit(
+                    json!({"stage":stage,"event":"aux_closed","ms":start.elapsed().as_millis(),
+                    "reach":stats.frame_rx.reach_out,"streams":stats.frame_rx.stream+stats.frame_tx.stream}),
+                )?;
+            } else {
+                let mut log = Ok(());
+                reciprocal::probe(&self.ep, c.weak_handle(), Network::internet(), |kind| {
+                    if log.is_ok() {
+                        log = emit(
+                            json!({"stage":stage,"event":kind,"ms":start.elapsed().as_millis()}),
+                        );
+                    }
+                })
+                .await;
+                log?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::pin!(observe);
+        tokio::select! {
+            result=&mut observe => result?,
+            done=assist => {
+                done?;
+                observe.await?;
+            },
         }
-        echo(&c, dial, 2).await?;
         snapshot(&self.ep, stage, start, Some(&c), "echo")?;
         // Let the client prove receipt before the server drops its handle.
         if dial {
@@ -148,7 +184,7 @@ async fn series(
             (sockets[b], peers[a])
         };
         let probe = socket.probe(stage, peer, pc == pc_dials);
-        let result = match timeout(Duration::from_secs(17), probe).await {
+        let result = match timeout(Duration::from_secs(21), probe).await {
             Ok(Ok(())) => "complete",
             Ok(Err(_)) => "probe_error",
             Err(_) => "timeout",
@@ -229,6 +265,10 @@ pub(super) async fn run(
                     series(&c, false, [&kept, &fresh], &peers[1..]),
                 )
                 .await??;
+                tokio::try_join!(
+                    stun::compare_pair(&kept.ep, "kept"),
+                    stun::compare_pair(&fresh.ep, "fresh")
+                )?;
                 fresh.ep.close().await;
             }
             timeout(WAIT, echo(&c, true, 2)).await??;

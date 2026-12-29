@@ -20,6 +20,20 @@ pub struct Metrics {
     pub stun4_agreed: Counter,
     /// Two replies with inconsistent mappings or insufficient independence.
     pub stun4_conflicts: Counter,
+    /// Both services resolved into the same /24.
+    pub stun4_same_network: Counter,
+    /// Mapped IPv4 addresses differed, ports matched.
+    pub stun4_diff_ip: Counter,
+    /// Mapped ports differed, IPv4 addresses matched.
+    pub stun4_diff_port: Counter,
+    /// Both components differed.
+    pub stun4_diff_both: Counter,
+    /// Additional comparisons after two different valid mappings.
+    pub stun4_rechecks: Counter,
+    /// Additional comparisons yielding a fresh agreement.
+    pub stun4_recovered: Counter,
+    /// The two different mappings were both reproduced on recheck.
+    pub stun4_repeat_split: Counter,
     /// Lost IPv4, attempted one speculative binding.
     pub qad4_refresh_started: Counter,
     /// Dedicated IPv4 probe tasks on speculative sockets.

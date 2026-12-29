@@ -88,6 +88,10 @@ are unnecessary for the library build.
   `stun.cloudflare.com` and `global.stun.twilio.com` over UDP 3478.
   Both services see the source endpoint. Require distinct /24s, exact
   source and transaction matching, and the same public IP and port.
+  Distinguish same-subnet replies and IP-only, port-only or combined
+  conflicts. On different mappings try one new pair to the same services
+  within the original time limit and binding epoch. No mixing of samples,
+  no extra retry for the short idle check or its subsequent fallback.
   This is an unauthenticated candidate for normal path validation.
   Refresh from scratch on regular reports until a full QAD report,
   failure or network change. Expire after 60 seconds at the latest.

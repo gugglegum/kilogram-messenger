@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 struct Watch {
     link: WeakConnectionHandle,
     changes: PathEventStream,
+    reciprocal: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Watch {
@@ -27,6 +28,7 @@ impl Watch {
         *slot = Some(Self {
             link: conn.weak_handle(),
             changes: conn.path_events(),
+            reciprocal: None,
         });
     }
 
@@ -148,6 +150,43 @@ fn direct_handover_prefers_a_selected_path() {
 }
 
 impl Routes {
+    // Only the owner of an authenticated incoming chat can arm this.
+    // Replacing, invalidating or dropping the watch cancels the entire
+    // attempt. Keep the token after completion so traffic cannot rearm it.
+    pub(super) fn arm_reciprocal(
+        &mut self,
+        ep: &Endpoint,
+        network: Network,
+        tasks: &mut JoinSet<()>,
+    ) {
+        if !network.uses_relay()
+            || self.shown != Some("relay")
+            || self.outgoing.as_ref().and_then(Watch::current).is_some()
+        {
+            return;
+        }
+        let Some(watch) = &mut self.incoming else {
+            return;
+        };
+        if watch.reciprocal.is_some()
+            || watch.current() != Some("relay")
+            || ep.addr().ip_addrs().next().is_none()
+        {
+            return;
+        }
+        let (cancel, rx) = tokio::sync::oneshot::channel();
+        watch.reciprocal = Some(cancel);
+        let ep = ep.clone();
+        let weak = watch.link.clone();
+        tasks.spawn(async move {
+            tokio::select! {
+                biased;
+                _=rx=>{},
+                _=reciprocal::probe(&ep,weak,network,phase)=>{},
+            }
+        });
+    }
+
     pub(super) fn take_recent(&mut self, network: Network, endpoint: Id) -> Option<SocketAddr> {
         self.recent
             .take()
@@ -215,6 +254,11 @@ impl Routes {
         let kind = preferred_path(self.outgoing.as_ref().and_then(Watch::current), || {
             self.incoming.as_ref().and_then(Watch::current)
         });
+        if (kind == "direct" || self.outgoing.as_ref().and_then(Watch::current).is_some())
+            && let Some(watch) = &mut self.incoming
+        {
+            watch.reciprocal = None;
+        }
         self.change(scope, kind)
     }
 
@@ -455,7 +499,7 @@ impl Node {
         Ok(())
     }
 
-    pub(super) async fn route_change(&mut self) -> Event {
+    pub(super) async fn route_change(&mut self) -> (Id, Event) {
         std::future::poll_fn(|cx| {
             for (&scope, peer) in &mut self.peers {
                 if let Some(rx) = &mut peer.stalled
@@ -466,7 +510,7 @@ impl Node {
                         && peer.active
                         && let Some(event) = peer.routes.invalidate(scope, false, true)
                     {
-                        return Poll::Ready(event);
+                        return Poll::Ready((scope, event));
                     }
                 }
                 if let Some(event) = peer.routes.poll(scope, cx) {
@@ -477,7 +521,7 @@ impl Node {
                     {
                         peer.last_path_lost();
                     }
-                    return Poll::Ready(event);
+                    return Poll::Ready((scope, event));
                 }
             }
             Poll::Pending

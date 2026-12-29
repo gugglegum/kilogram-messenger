@@ -117,7 +117,7 @@ pub use self::{
     },
 };
 #[cfg(all(not(wasm_browser), feature = "unstable-net-report"))]
-pub use crate::net_report::stun::Reply as StunReply;
+pub use crate::net_report::stun::{Conflict as StunConflict, Reply as StunReply};
 
 #[cfg(feature = "unstable-net-report")]
 #[doc(hidden)]
