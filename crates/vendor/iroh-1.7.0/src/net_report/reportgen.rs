@@ -119,6 +119,7 @@ impl Client {
     /// it shuts down.  Dropping this handle will abort the actor.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
+        startup_listener: Option<crate::socket::transports::NetworkChangeSender>,
         last_report: Option<Report>,
         relay_map: RelayMap,
         protocols: BTreeSet<Probe>,
@@ -130,6 +131,7 @@ impl Client {
     ) -> (Self, mpsc::Receiver<ProbeFinished>) {
         let (msg_tx, msg_rx) = mpsc::channel(32);
         let actor = Actor {
+            startup_listener,
             msg_tx,
             last_report,
             relay_map,
@@ -160,6 +162,7 @@ impl Client {
 /// This actor starts, generates a single report and exits.
 #[derive(Debug)]
 struct Actor {
+    startup_listener: Option<crate::socket::transports::NetworkChangeSender>,
     msg_tx: mpsc::Sender<ProbeFinished>,
 
     // Provided state
@@ -230,7 +233,7 @@ impl Actor {
     ///   - Receives actor messages (sent by those futures).
     ///   - Updates the report, cancels unneeded futures.
     /// - Sends the report to the net_report actor.
-    async fn run_inner(self) {
+    async fn run_inner(mut self) {
         trace!("reportgen actor starting");
 
         let mut probes = JoinSet::default();
@@ -250,6 +253,13 @@ impl Actor {
                 Ok(report) => {
                     #[cfg_attr(wasm_browser, allow(irrefutable_let_patterns))]
                     if let ProbeFinished::Regular(report) = &report {
+                        // Prepare to receive the first Initial while QAD is
+                        // running. Do not publish a partial report or a home.
+                        if let Ok(ProbeReport::Https(web)) = report
+                            && let Some(listener) = self.startup_listener.take()
+                        {
+                            listener.listen_early(&web.relay);
+                        }
                         have_udp |= report.as_ref().map(|r| r.is_udp()).unwrap_or_default();
                         num_probes -= 1;
 

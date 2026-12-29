@@ -162,7 +162,7 @@ struct ActiveRelayActor {
     metrics: Arc<SocketMetrics>,
     my_relay: HomeRelayWatch,
     // Nonblocking, endpoint-local feedback. Never block reconnect on ranking.
-    failures: Option<mpsc::Sender<RelayFailure>>,
+    feedback: Option<mpsc::Sender<RelayFeedback>>,
 }
 
 #[derive(Debug)]
@@ -294,7 +294,7 @@ impl ActiveRelayActor {
             stop_token,
             metrics,
             my_relay,
-            failures: None,
+            feedback: None,
         }
     }
 
@@ -458,7 +458,7 @@ impl ActiveRelayActor {
             Some(Err(err)) => {
                 #[cfg(feature = "unstable-net-report")]
                 crate::endpoint::relay_mark(&self.url, "dial_err", 0);
-                self.note_failure(false);
+                self.note_failure(false, false);
                 self.metrics.relay_conns_failed.inc();
                 return Err(e!(RelayConnectionError::Dial, err));
             }
@@ -479,10 +479,11 @@ impl ActiveRelayActor {
         res
     }
 
-    fn note_failure(&self, interrupted_peer: bool) {
-        if let Some(tx) = &self.failures {
-            let _ = tx.try_send(RelayFailure {
+    fn note_failure(&self, timed_out: bool, interrupted_peer: bool) {
+        if let Some(tx) = &self.feedback {
+            let _ = tx.try_send(RelayFeedback::Failed {
                 url: self.url.clone(),
+                timed_out,
                 interrupted_peer,
             });
         }
@@ -679,6 +680,11 @@ impl ActiveRelayActor {
                 } => {
                     if state.watch.pending() { continue; }
                     state.last_ping = Instant::now();
+                    if state.watch.expect_retry(state.last_ping) {
+                        if let Some(tx) = &self.feedback {
+                            let _ = tx.try_send(RelayFeedback::ExpectRetry);
+                        }
+                    }
                     #[cfg(feature = "unstable-net-report")]
                     crate::endpoint::relay_mark(&self.url, "ping", 0);
                     let data = state.ping_tracker.new_ping();
@@ -742,8 +748,16 @@ impl ActiveRelayActor {
                         break Ok(());
                     };
                     self.reset_inactive_timeout();
-                    let known = send_datagrams_buf.iter().any(|d| state.endpoints_present.contains_key(&d.remote_endpoint));
-                    state.watch.wrote(Instant::now(), known);
+                    let mut known = false;
+                    let mut large_reply = false;
+                    for d in &send_datagrams_buf {
+                        if state.endpoints_present.contains_key(&d.remote_endpoint) {
+                            known = true;
+                            large_reply |= d.datagrams.contents.len() >= 1200
+                                && state.has_recent_route(&d.remote_endpoint);
+                        }
+                    }
+                    state.watch.wrote(Instant::now(), known, large_reply, state.ping_tracker.ping_timeout());
                     // TODO(frando): can we avoid the clone here?
                     let metrics = self.metrics.clone();
                     #[cfg(feature = "unstable-net-report")]
@@ -793,10 +807,8 @@ impl ActiveRelayActor {
                 err,
                 RunError::LocalIpInvalid { .. } | RunError::LocalAddrMissing { .. }
             ) {
-                self.note_failure(
-                    matches!(err, RunError::PingTimeout { .. })
-                        && !state.endpoints_present.is_empty(),
-                );
+                let timed_out = matches!(err, RunError::PingTimeout { .. });
+                self.note_failure(timed_out, timed_out && !state.endpoints_present.is_empty());
             }
             state.map_err(err)
         })
@@ -888,6 +900,8 @@ impl ActiveRelayActor {
                     // on the remote for the metric to count connections.
                     if !state.rate_limited {
                         state.rate_limited = true;
+                        #[cfg(feature = "unstable-net-report")]
+                        crate::endpoint::relay_mark(&self.url, "limited", 0);
                         self.metrics.relay_conns_ratelimited.inc();
                     }
                 }
@@ -1027,6 +1041,7 @@ impl ConnectedRelayState {
 }
 
 pub(super) enum RelayActorMessage {
+    ListenEarly(RelayUrl),
     MaybeCloseRelaysOnRebind,
     NetworkChange {
         report: Report,
@@ -1051,8 +1066,7 @@ pub(crate) struct RelaySendItem {
 }
 
 pub(super) struct RelayActor {
-    // Only relay transport failures count, never an offline remote peer.
-    failures: (mpsc::Sender<RelayFailure>, mpsc::Receiver<RelayFailure>),
+    feedback: (mpsc::Sender<RelayFeedback>, mpsc::Receiver<RelayFeedback>),
     ranking: RelayRanking,
     config: Config,
     /// Queue on which to put received datagrams.
@@ -1068,9 +1082,15 @@ pub(super) struct RelayActor {
 }
 
 #[derive(Debug)]
-struct RelayFailure {
-    url: RelayUrl,
-    interrupted_peer: bool,
+enum RelayFeedback {
+    // Only transport failures affect ranking. A missing peer reply
+    // can justify listening elsewhere but never demotes a healthy relay.
+    Failed {
+        url: RelayUrl,
+        timed_out: bool,
+        interrupted_peer: bool,
+    },
+    ExpectRetry,
 }
 
 // Preserve the upstream RTT/hysteresis choice while it is healthy. On
@@ -1319,12 +1339,14 @@ impl FailureKind {
 #[derive(Debug, Clone)]
 pub(crate) struct HomeRelayWatch {
     inner: Watchable<Option<RelayStatus>>,
+    pub(crate) timeouts: tokio::sync::broadcast::Sender<RelayUrl>,
 }
 
 impl Default for HomeRelayWatch {
     fn default() -> Self {
         Self {
             inner: Watchable::new(None),
+            timeouts: tokio::sync::broadcast::channel(8).0,
         }
     }
 }
@@ -1368,7 +1390,7 @@ impl RelayActor {
         cancel_token: CancellationToken,
     ) -> Self {
         Self {
-            failures: mpsc::channel(16),
+            feedback: mpsc::channel(16),
             ranking: RelayRanking::default(),
             config,
             relay_datagram_recv_queue,
@@ -1394,10 +1416,20 @@ impl RelayActor {
                     log_active_relay_task_result(res);
                     self.reap_active_relays();
                 }
-                Some(RelayFailure { url, interrupted_peer }) = self.failures.1.recv() => {
+                Some(feedback) = self.feedback.1.recv() => {
+                    let RelayFeedback::Failed { url, timed_out, interrupted_peer } = feedback else {
+                        self.listen_for_retry(Instant::now());
+                        continue;
+                    };
                     if self.config.relay_map.contains(&url) {
                         let now = Instant::now();
+                        let newly_lost = timed_out && self.ranking.healthy(now, &url);
                         self.ranking.failure(now, url.clone());
+                        if newly_lost {
+                            // Send only after the new ranking is in effect.
+                            // No receiver or retained backlog during idle.
+                            let _ = self.config.my_relay.timeouts.send(url.clone());
+                        }
                         if self.config.my_relay.get().as_ref().map(RelayStatus::url) == Some(&url) {
                             let token = self.cancel_token.child_token();
                             token.run_until_cancelled(self.select_home(Some(url))).await;
@@ -1437,6 +1469,19 @@ impl RelayActor {
 
     async fn handle_msg(&mut self, msg: RelayActorMessage) {
         match msg {
+            RelayActorMessage::ListenEarly(url) => {
+                // A tentative listener only. The full report still chooses
+                // the home. A different winner lets this actor expire.
+                if self.config.my_relay.get().is_none()
+                    && self.config.relay_map.contains(&url)
+                    && self.ranking.healthy(Instant::now(), &url)
+                    && !self.active_relays.contains_key(&url)
+                {
+                    #[cfg(feature = "unstable-net-report")]
+                    crate::endpoint::relay_mark(&url, "early", 0);
+                    self.active_relay_handle(url);
+                }
+            }
             RelayActorMessage::NetworkChange { report } => {
                 self.on_network_change(report).await;
             }
@@ -1450,7 +1495,8 @@ impl RelayActor {
     }
 
     // The peer can retry via a different relay only if we are listening
-    // there too. After a lost Pong during peer traffic, cover up to two
+    // there too. Start listening during the health check for a stalled
+    // reply, keeping the current home eligible. Cover at most three
     // other permitted, healthy servers in addition to the selected home.
     // Shared across peers; never reset an existing actor's idle deadline.
     fn listen_for_retry(&mut self, now: Instant) {
@@ -1462,7 +1508,7 @@ impl RelayActor {
         candidates.sort_by_key(|url| {
             self.ranking.measured.get(url).map_or(Duration::MAX, |(_, rtt)| *rtt)
         });
-        for url in candidates.into_iter().take(2) {
+        for url in candidates.into_iter().take(3) {
             if !self.active_relays.contains_key(&url) {
                 #[cfg(feature = "unstable-net-report")]
                 crate::endpoint::relay_mark(&url, "listen", 0);
@@ -1675,7 +1721,7 @@ impl RelayActor {
             my_relay: self.config.my_relay.clone(),
         };
         let mut actor = ActiveRelayActor::new(opts);
-        actor.failures = Some(self.failures.0.clone());
+        actor.feedback = Some(self.feedback.0.clone());
         self.active_relay_tasks.spawn(
             async move {
                 actor.run().await;

@@ -167,6 +167,7 @@ const ENOUGH_ENDPOINTS: usize = 3;
 #[derive(Debug)]
 pub(crate) struct Client {
     prefer_https_relay: bool,
+    pub(crate) startup_listener: Option<crate::socket::transports::NetworkChangeSender>,
     #[cfg(not(wasm_browser))]
     stun_ipv4: bool,
     #[cfg(not(wasm_browser))]
@@ -359,6 +360,7 @@ impl Client {
         };
 
         Client {
+            startup_listener: None,
             prefer_https_relay: opts.user_config.prefer_https_relay
                 && opts.user_config.https_probes,
             #[cfg(not(wasm_browser))]
@@ -446,6 +448,7 @@ impl Client {
 
         // Start the reportgen client to start any needed probes
         let (actor, mut probe_rx) = reportgen::Client::new(
+            self.startup_listener.take(),
             self.reports.last.clone(),
             self.relay_map.clone(),
             self.probes.clone(),

@@ -1361,7 +1361,9 @@ fn dual_relay(case: RelayCase) -> Result<()> {
                         // Neither handshake is an answer. Make both requests
                         // reach the peer, then only reply on one leg. Test
                         // both orders, keeping the other stream silent.
-                        for primary_wins in [true, false] {
+                        for (primary_wins, awaiting_hello) in
+                            [(true, false), (false, false), (false, true)]
+                        {
                             let packet = Packet::Chat {
                                 scope: [9; 32],
                                 signature: vec![8; 64],
@@ -1372,27 +1374,44 @@ fn dual_relay(case: RelayCase) -> Result<()> {
                                 }),
                             };
                             let original = postcard::to_allocvec(&packet)?;
-                            let (notify, _rx) = tokio::sync::oneshot::channel();
+                            let (notify, mut started) = tokio::sync::oneshot::channel();
                             let client = transport::attempt(
                                 a.clone(),
                                 net,
                                 route,
-                                None,
+                                awaiting_hello.then(|| c.clone()),
                                 packet,
                                 false,
                                 transport::Signals {
                                     stalled: Some(transport::Standby {
                                         notify,
                                         incoming: None,
+                                        awaiting_hello,
                                     }),
                                     ..Default::default()
                                 },
                             );
                             let respond = async {
-                                let one = b.accept().await.context("cold primary")?.await?;
+                                let one = if awaiting_hello {
+                                    s.clone()
+                                } else {
+                                    b.accept().await.context("cold primary")?.await?
+                                };
                                 let (tx1, mut rx1) = one.accept_bi().await?;
                                 ensure!(rx1.read_to_end(4096).await? == original);
+                                // The caller must commit to a competing dial
+                                // before the peer even processes the first Push.
+                                if awaiting_hello {
+                                    ensure!(matches!(started.try_recv(), Ok(None)));
+                                }
                                 let two = b.accept().await.context("cold backup")?.await?;
+                                if awaiting_hello {
+                                    let (mut tx, mut rx) = two.accept_bi().await?;
+                                    ensure!(rx.id().index() == 0);
+                                    ensure!(rx.read_to_end(4096).await? == transport::CHECK);
+                                    tx.write_all(transport::CHECK).await?;
+                                    tx.finish()?;
+                                }
                                 let (tx2, mut rx2) = two.accept_bi().await?;
                                 ensure!(rx2.read_to_end(4096).await? == original);
                                 let selected = |c: &Connection| {

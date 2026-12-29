@@ -260,6 +260,10 @@ pub(super) struct RelayNetworkChangeSender {
 }
 
 impl RelayNetworkChangeSender {
+    pub(super) fn listen_early(&self, url: &RelayUrl) {
+        self.send_relay_actor(RelayActorMessage::ListenEarly(url.clone()));
+    }
+
     pub(super) fn on_network_change(&self, report: &crate::socket::Report) {
         self.send_relay_actor(RelayActorMessage::NetworkChange {
             report: report.clone(),

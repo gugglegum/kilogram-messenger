@@ -505,6 +505,12 @@ pub(crate) struct NetworkChangeSender {
 }
 
 impl NetworkChangeSender {
+    pub(crate) fn listen_early(&self, url: &RelayUrl) {
+        for relay in &self.relay {
+            relay.listen_early(url);
+        }
+    }
+
     pub(crate) fn on_network_change(&self, report: &Report) {
         #[cfg(not(wasm_browser))]
         for ip in &self.ip {

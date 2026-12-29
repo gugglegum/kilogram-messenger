@@ -364,6 +364,7 @@ pub(crate) struct Socket {
     /// Local addresses
     local_addrs_watch: LocalAddrsWatch,
     home_relay_watch: HomeRelayWatcher,
+    pub(crate) relay_timeouts: tokio::sync::broadcast::Sender<RelayUrl>,
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
@@ -944,6 +945,7 @@ impl EndpointInner {
             relay_map: relay_map.clone(),
         };
 
+        let relay_timeouts = relay_actor_config.my_relay.timeouts.clone();
         let shutdown_state = ShutdownState::default();
         let shutdown_token = shutdown_state.at_endpoint_closed.child_token();
 
@@ -1015,6 +1017,7 @@ impl EndpointInner {
             metrics: metrics.clone(),
             local_addrs_watch: transports.local_addrs_watch(),
             home_relay_watch,
+            relay_timeouts,
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
             tls_config: tls_config.clone(),
@@ -1034,6 +1037,9 @@ impl EndpointInner {
 
         let local_addrs_watch = transports.local_addrs_watch();
         let transports_network_change = transports.create_network_change_sender();
+        let startup_listener = net_report_config
+            .prefer_https_relay
+            .then(|| transports.create_network_change_sender());
 
         let runtime = Arc::new(Runtime::new(secret_key.public()));
 
@@ -1077,13 +1083,14 @@ impl EndpointInner {
         #[cfg(wasm_browser)]
         let net_report_config = net_report::Options::default().net_report_config(net_report_config);
 
-        let net_reporter = net_report::Client::new(
+        let mut net_reporter = net_report::Client::new(
             #[cfg(not(wasm_browser))]
             dns_resolver,
             relay_map.clone(),
             net_report_config,
             metrics.net_report.clone(),
         );
+        net_reporter.startup_listener = startup_listener;
 
         #[cfg(not(wasm_browser))]
         let net_reporter = {

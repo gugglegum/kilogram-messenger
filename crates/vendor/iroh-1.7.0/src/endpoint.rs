@@ -1502,6 +1502,13 @@ impl Endpoint {
         self.inner.home_relay_status()
     }
 
+    /// Subscribe to newly timed-out relay connections, including non-home
+    /// routes. A subscription only observes changes after it is created.
+    #[cfg(feature = "unstable-net-report")]
+    pub fn relay_timeouts(&self) -> tokio::sync::broadcast::Receiver<RelayUrl> {
+        self.inner.relay_timeouts.subscribe()
+    }
+
     /// Returns a [`Watcher`] for any net report runs from this [`Endpoint`].
     ///
     /// <div class="warning">

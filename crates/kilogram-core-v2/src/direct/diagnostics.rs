@@ -100,31 +100,67 @@ fn direct_relay_comparable_web_probes() {
 }
 
 #[test]
-fn direct_relay_watch_on_demand() {
+fn direct_relay_watch_on_demand() -> Result<()> {
+    use super::transport::RelayRetries;
     use iroh::endpoint::route_policy::RelayWatch;
+    let a = "https://a.invalid".parse::<iroh::RelayUrl>()?;
+    let b = "https://b.invalid".parse::<iroh::RelayUrl>()?;
+    let c = "https://c.invalid".parse::<iroh::RelayUrl>()?;
+    let d = "https://d.invalid".parse::<iroh::RelayUrl>()?;
+    let all = [&a, &b, &c, &d];
+    let mut limited = RelayRetries::new(all.into_iter(), Some(&a));
+    assert!(!limited.lost(&a));
+    assert!(limited.lost(&b));
+    assert!(!limited.lost(&b));
+    assert!(limited.lost(&c));
+    assert!(!limited.lost(&d));
+    let mut full = RelayRetries::new(all.into_iter(), None);
+    assert!(full.lost(&a));
+    assert!(!full.lost(&b));
+    assert!(full.lost(&c));
+    assert!(!full.lost(&d));
     let mut watch = RelayWatch::default();
     let start = tokio::time::Instant::now();
     let ms = Duration::from_millis;
-    watch.wrote(start, true);
+    watch.wrote(start, true, false, ms(1000));
     assert!(watch.deadline().is_none());
-    watch.wrote(start + ms(549), true);
-    watch.wrote(start + ms(564), true);
+    watch.wrote(start + ms(549), true, false, ms(1000));
+    watch.wrote(start + ms(564), true, true, ms(1000));
     assert_eq!(watch.deadline(), Some(start + ms(1000)));
+    assert!(!watch.expect_retry(start + ms(1000)));
     assert!(!watch.received(None));
     assert!(watch.deadline().is_none());
-    watch.wrote(start + ms(2000), false);
-    watch.wrote(start + ms(2001), false);
+    watch.wrote(start + ms(2000), false, true, ms(500));
+    watch.wrote(start + ms(2001), false, true, ms(500));
     assert!(watch.deadline().is_none());
-    watch.wrote(start + ms(3200), false);
+    watch.wrote(start + ms(3200), false, true, ms(500));
     assert_eq!(watch.deadline(), Some(start + ms(3000)));
+    assert!(!watch.expect_retry(start + ms(3200)));
     watch.sent([1; 8]);
     assert!(!watch.received(Some([2; 8])));
     assert!(!watch.received(None));
-    watch.wrote(start + ms(3300), true);
-    watch.wrote(start + ms(3500), true);
+    watch.wrote(start + ms(3300), true, true, ms(500));
+    watch.wrote(start + ms(3500), true, false, ms(500));
     assert!(watch.pending() && watch.deadline().is_none());
     assert!(watch.received(Some([1; 8])));
     assert!(!watch.pending() && watch.deadline().is_none());
+    // A reply already large enough for an Initial does not wait for a
+    // QUIC retransmit. Keep the measured budget even on a slow route.
+    for budget in [ms(500), ms(1750)] {
+        watch.wrote(start, true, true, budget);
+        assert_eq!(watch.deadline(), Some(start + budget));
+        watch.wrote(start + ms(7), true, true, ms(500));
+        assert_eq!(watch.deadline(), Some(start + budget));
+        assert!(!watch.expect_retry(start + budget - ms(1)));
+        assert!(watch.expect_retry(start + budget));
+        assert!(!watch.received(None));
+        assert!(watch.deadline().is_none());
+        assert!(!watch.expect_retry(start + budget));
+    }
+    watch.wrote(start, true, true, ms(500));
+    watch.sent([3; 8]);
+    assert!(!watch.expect_retry(start + ms(500)));
+    Ok(())
 }
 
 #[test]

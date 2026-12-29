@@ -67,35 +67,47 @@ pub fn idle_recheck(
     }
 }
 
-/// One optional deadline on a busy WebSocket. A single outgoing batch
-/// may just be a QUIC ACK. Do not expect any reply to it.
+/// One optional deadline on a busy WebSocket. A single small outgoing
+/// batch may just be a QUIC ACK. Do not expect any reply to it.
 #[derive(Debug, Default)]
 pub struct RelayWatch {
     first: Option<Instant>,
     due: Option<Instant>,
+    reply: bool,
     pending: Option<[u8; 8]>,
 }
 
 impl RelayWatch {
-    /// Two writes without an intervening read arm one demand check.
-    /// For speculative paths retain the previous sustained-silence rule.
-    pub fn wrote(&mut self, now: Instant, known_peer: bool) {
+    /// An unanswered full-sized reply to a peer we have heard from can
+    /// already mean a stalled handshake. Use the existing relay RTT budget
+    /// for the health check. An ordinary read still cancels it. Speculative
+    /// dials and isolated small ACKs retain the sustained-silence rule.
+    pub fn wrote(&mut self, now: Instant, known_peer: bool, large_reply: bool, budget: Duration) {
         if self.pending.is_some() || self.due.is_some() {
             return;
         }
-        if let Some(first) = self.first {
+        let prior = self.first;
+        let first = *self.first.get_or_insert(now);
+        if known_peer && (large_reply || prior.is_some()) {
+            self.due = Some(first + budget);
+            self.reply = large_reply;
+        } else if prior.is_some() {
             let deadline = first + Duration::from_secs(1);
-            if known_peer || now >= deadline {
+            if now >= deadline {
                 self.due = Some(deadline);
             }
-        } else {
-            self.first = Some(now);
         }
     }
 
     /// Absent while idle or waiting for the current ping.
     pub fn deadline(&self) -> Option<Instant> {
         self.due
+    }
+
+    /// A peer may need to reach us via another relay while this ping
+    /// is in flight. Never expand listeners on an idle or speculative dial.
+    pub fn expect_retry(&self, now: Instant) -> bool {
+        self.reply && self.due.is_some_and(|at| at <= now)
     }
 
     /// Never replace a live PingTracker timeout with a later one.
@@ -108,12 +120,14 @@ impl RelayWatch {
         self.pending = Some(ping);
         self.first = None;
         self.due = None;
+        self.reply = false;
     }
 
     /// Any read cancels demand. Only the matching pong clears a sent ping.
     pub fn received(&mut self, pong: Option<[u8; 8]>) -> bool {
         self.first = None;
         self.due = None;
+        self.reply = false;
         if pong.is_some() && self.pending == pong {
             self.pending = None;
             return true;

@@ -1014,6 +1014,7 @@ impl Node {
                     Some(transport::Standby {
                         notify: tx,
                         incoming: peer.return_path(network),
+                        awaiting_hello: greeting.is_some(),
                     })
                 } else {
                     None
