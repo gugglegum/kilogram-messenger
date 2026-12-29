@@ -23,6 +23,7 @@ pub enum Wait {
     Profile,
     SaveProfile,
     Typing,
+    Quick(WeakEntity<notices::Notices>),
     Attach,
     Download,
     Ports,
@@ -454,6 +455,7 @@ impl Messenger {
         cx.notify();
     }
     pub fn closing(&mut self, _w: &mut Window, cx: &mut Cx) -> bool {
+        self.hide_notifications(cx);
         if self.live.port.is_none() {
             return true;
         }
@@ -528,7 +530,7 @@ impl Messenger {
             }
             "port_mapping"=>self.ports.receive(&msg),
             "incoming"=>{
-                self.notify_message(&msg,w);
+                self.notify_message(&msg,w,cx);
                 self.cards();
             }
             "typing"=>self.observe_typing(&msg,w,cx),
@@ -617,6 +619,16 @@ impl Messenger {
         if matches!(wait, Wait::Page(g, ..) if g != self.live.generation)
             || matches!(wait, Wait::Search(e, _) if e != self.live.search_epoch)
         {
+            return;
+        }
+        if let Wait::Quick(popup) = wait {
+            let sent = a["event"] == "sent";
+            let _ = popup.update(cx, |v, cx| v.result(sent, cx));
+            if sent {
+                self.cards();
+            } else {
+                self.alert("Не удалось отправить быстрый ответ.", cx);
+            }
             return;
         }
         if matches!(wait, Wait::Ports) {

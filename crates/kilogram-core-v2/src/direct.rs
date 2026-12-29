@@ -108,6 +108,11 @@ pub enum Command {
         view: u64,
         active: bool,
     },
+    QuickReply {
+        scope: String,
+        request: String,
+        text: String,
+    },
     SendFile {
         scope: String,
         view: u64,

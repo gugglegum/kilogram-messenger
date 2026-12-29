@@ -3705,6 +3705,7 @@ dependencies = [
  "image",
  "jiff 0.2.46",
  "kilogram-core-v2",
+ "kilogram-native",
  "rust-embed",
  "serde_json",
  "tokio",
@@ -3725,6 +3726,13 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "zeroize",
+]
+
+[[package]]
+name = "kilogram-native"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

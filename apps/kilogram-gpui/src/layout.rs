@@ -550,6 +550,16 @@ impl Messenger {
                     Action::FocusFilter,
                 ))
                 .child(theme)
+                .child(entry(
+                    "corner",
+                    "bell",
+                    if self.presence.left {
+                        "Уведомления слева"
+                    } else {
+                        "Уведомления справа"
+                    },
+                    Action::Corner,
+                ))
                 .child(network)
                 .child(entry(
                     "logs",

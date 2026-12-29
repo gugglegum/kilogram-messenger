@@ -5,6 +5,7 @@ mod actions;
 mod contacts;
 mod layout;
 mod media;
+mod notices;
 mod paint;
 mod ports;
 mod presence;
@@ -152,7 +153,10 @@ impl Messenger {
             active: None,
             dark: account::dark(),
             account: account::Account::new(window, cx),
-            presence: Default::default(),
+            presence: presence::Activity {
+                left: account::left_corner(),
+                ..Default::default()
+            },
             transfer: None,
             live: Live::new(window, cx),
             ports: Default::default(),

@@ -61,6 +61,23 @@ impl Node {
         jobs: &mut JoinSet<Outcome>,
         events: &mut Vec<Event>,
     ) -> Result<Event> {
+        let quick = matches!(command, Command::QuickReply { .. });
+        let command = match command {
+            Command::QuickReply {
+                scope,
+                request,
+                text,
+            } => {
+                ensure!(desktop, "requires desktop");
+                Command::Send {
+                    scope,
+                    view: 0,
+                    request,
+                    text,
+                }
+            }
+            cmd => cmd,
+        };
         let upload = matches!(command, Command::SendFile { .. });
         match command {
             Command::Typing {
@@ -334,7 +351,11 @@ impl Node {
             } => {
                 let id = parse(&scope)?;
                 let key = parse(&request)?;
-                let owner = self.selected(&scope, view)?;
+                let owner = if quick {
+                    self.dialog(id)?
+                } else {
+                    self.selected(&scope, view)?
+                };
                 ensure!(
                     !desktop || !text.contains("\u{1f}kg-file-1 "),
                     "reserved file marker"
@@ -347,7 +368,7 @@ impl Node {
                 } else {
                     text
                 };
-                owner.storage.clear_draft = desktop && !upload;
+                owner.storage.clear_draft = desktop && !upload && !quick;
                 let result = owner.send(key, text);
                 owner.storage.upload = None;
                 owner.storage.clear_draft = false;

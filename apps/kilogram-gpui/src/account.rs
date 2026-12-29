@@ -51,11 +51,22 @@ pub fn dark() -> bool {
         .is_some_and(|s| s["theme"] == "dark")
 }
 
-pub fn save_theme(dark: bool) -> io::Result<()> {
+pub fn left_corner() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| fs::read(p.with_file_name("settings.json")).ok())
+        .and_then(|s| serde_json::from_slice::<Value>(&s).ok())
+        .is_some_and(|s| s["notification_corner"] == "left")
+}
+pub fn save_theme(dark: bool, left: bool) -> io::Result<()> {
     let path = std::env::current_exe()?.with_file_name("settings.json");
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut out = fs::File::create_new(&temp)?;
-    writeln!(out, "{}", json!({"theme":if dark{"dark"}else{"light"}}))?;
+    writeln!(
+        out,
+        "{}",
+        json!({"theme":if dark{"dark"}else{"light"},"notification_corner":if left{"left"}else{"right"}})
+    )?;
     out.sync_all()?;
     drop(out);
     fs::rename(temp, path)

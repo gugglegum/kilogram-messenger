@@ -4,9 +4,10 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct Activity {
     pub input: Option<Instant>,
-    sent: Option<(usize, Instant)>,
+    pub(super) sent: Option<(usize, Instant)>,
     pub remote: std::collections::BTreeMap<String, Instant>,
-    notification: Option<Instant>,
+    pub popups: Option<WeakEntity<notices::Notices>>,
+    pub left: bool,
 }
 
 fn should_notify(active: bool, idle: Option<Duration>) -> bool {
@@ -67,7 +68,7 @@ impl Messenger {
         .detach();
     }
 
-    pub fn notify_message(&mut self, msg: &Value, w: &Window) {
+    pub fn notify_message(&mut self, msg: &Value, w: &Window, cx: &mut Cx) {
         if let Some(scope) = msg["scope"].as_str() {
             self.presence.remote.remove(scope);
         }
@@ -77,16 +78,7 @@ impl Messenger {
         ) {
             return;
         }
-        // Group bursts. Never copy sender names or message contents to the lock screen.
-        if self
-            .presence
-            .notification
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
-        {
-            return;
-        }
-        self.presence.notification = Some(Instant::now());
-        let _ = media::helper("notify", &[], &[]);
+        self.popup_message(msg, w, cx);
     }
 }
 

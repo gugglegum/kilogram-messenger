@@ -9,6 +9,7 @@ pub(crate) enum Action {
     Toggle(Popup),
     Back,
     Theme,
+    Corner,
     New,
     Search,
     CloseSearch,
@@ -146,9 +147,15 @@ impl Messenger {
                     self.popup = Some(menu);
                 }
             }
+            Corner => {
+                self.presence.left = !self.presence.left;
+                if account::save_theme(self.dark, self.presence.left).is_err() {
+                    self.alert("Не удалось сохранить настройки уведомлений.", cx)
+                }
+            }
             Theme => {
                 self.dark = !self.dark;
-                if account::save_theme(self.dark).is_err() {
+                if account::save_theme(self.dark, self.presence.left).is_err() {
                     self.alert("Не удалось сохранить тему рядом с программой.", cx);
                 }
                 gpui_component::Theme::change(
