@@ -601,6 +601,13 @@ impl Node {
                         && link.side() == iroh::endpoint::Side::Server
                         && transport::matches_route(self.network, link, peer.contact.remote)
                     {
+                        if field::enabled() {
+                            let trace = field::Trace::peer(&scope);
+                            trace.mark("hello_accepted");
+                            if peer.return_path(self.network).is_some() {
+                                trace.mark("return_available");
+                            }
+                        }
                         if peer.read.pending {
                             peer.read.replay_on = Some(link.stable_id());
                         }
@@ -1005,7 +1012,10 @@ impl Node {
                 let stalled = if matches!(flight, Flight::Push(_)) && network.uses_relay() {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     peer.stalled = Some(rx);
-                    Some(tx)
+                    Some(transport::Standby {
+                        notify: tx,
+                        incoming: peer.return_path(network),
+                    })
                 } else {
                     None
                 };

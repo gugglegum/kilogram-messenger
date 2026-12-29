@@ -37,6 +37,9 @@ EVENTS = {
     "fresh_order_deadline", "fresh_order_failed", "fresh_peer_retired",
     "fresh_order_reversed", "fresh_order_reused", "fresh_confirmed",
     "reciprocal_start", "reciprocal_connected", "reciprocal_expired",
+    "hello_accepted", "return_available", "standby_return", "standby_dial",
+    "fresh_wait_offer", "fresh_control_stream", "fresh_control_incomplete",
+    "fresh_offer", "fresh_deadline", "fresh_failed",
     "exchange_error", "exchange_timeout", "exchange_refused", "exchange_yielded",
 }
 
@@ -182,6 +185,12 @@ def summarize(paths):
             counts["relay_trials"] += 1
             if "fresh_bound" not in seen:
                 counts["trials_without_new_socket"] += 1
+                # Both ends can miss each other on a live relay. Neither
+                # a late offer nor an ordinary QNT upgrade is a UDP failure.
+                if "fresh_deadline" in seen:
+                    counts["deadline_before_socket"] += 1
+                elif "fresh_failed" in seen:
+                    counts["failed_before_socket"] += 1
                 continue
             counts["fresh_trials"] += 1
             if "fresh_confirmed" in seen:

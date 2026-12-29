@@ -453,7 +453,7 @@ struct Peer {
     probe: Option<delivery::BoundedRetry>,
     last_path_recovery: Option<Instant>,
     handover: Option<Instant>,
-    stalled: Option<tokio::sync::oneshot::Receiver<()>>,
+    stalled: Option<tokio::sync::oneshot::Receiver<Option<usize>>>,
     flight: Option<Flight>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     link: Option<Connection>,

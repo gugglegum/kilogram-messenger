@@ -489,6 +489,22 @@ pub(super) struct Reverse {
 }
 
 impl Peer {
+    // Only a live, authenticated incoming chat can rescue an outgoing
+    // stream. A raw QUIC handshake or an invitation must never qualify.
+    pub(super) fn return_path(&self, network: Network) -> Option<Connection> {
+        if !self.active || self.verified.is_none() || self.greeting.is_some() {
+            return None;
+        }
+        let current = self.link.as_ref()?;
+        let remote = self.contact.remote;
+        self.routes.accepted().filter(|c| {
+            c.stable_id() != current.stable_id()
+                && c.close_reason().is_none()
+                && c.remote_id().as_bytes() == &remote.endpoint
+                && transport::matches_route(network, c, remote)
+        })
+    }
+
     pub(super) fn for_send(&self, local: Id, network: Network) -> Option<Connection> {
         let route = self.contact.remote;
         let usable = |c: &Connection| {
@@ -601,11 +617,26 @@ impl Node {
                     && let Poll::Ready(result) = std::pin::Pin::new(rx).poll(cx)
                 {
                     peer.stalled = None;
-                    if result.is_ok()
+                    if let Ok(reused) = result
                         && peer.active
-                        && let Some(event) = peer.routes.invalidate(scope, false, true)
                     {
-                        return Poll::Ready((scope, event));
+                        // The failed IP and a verified return path may coexist
+                        // after the other device changes networks. Only retire
+                        // the old sender. Never erase a newer incoming route.
+                        let event = if let Some(inbound) = peer.return_path(self.network) {
+                            peer.reverse = None;
+                            if reused == Some(inbound.stable_id()) {
+                                peer.link = Some(inbound.clone());
+                                peer.routes.sent(scope, &inbound)
+                            } else {
+                                peer.routes.failed(scope, None)
+                            }
+                        } else {
+                            peer.routes.invalidate(scope, false, true)
+                        };
+                        if let Some(event) = event {
+                            return Poll::Ready((scope, event));
+                        }
                     }
                 }
                 if let Some(event) = peer.routes.poll(scope, cx) {

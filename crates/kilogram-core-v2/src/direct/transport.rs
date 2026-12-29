@@ -553,7 +553,12 @@ pub(super) struct Signals {
     pub crossed: Option<oneshot::Receiver<Connection>>,
     pub recent: Option<SocketAddr>,
     pub priority: Option<tokio::sync::watch::Receiver<Greeting>>,
-    pub stalled: Option<oneshot::Sender<()>>,
+    pub stalled: Option<Standby>,
+}
+
+pub(super) struct Standby {
+    pub notify: oneshot::Sender<Option<usize>>,
+    pub incoming: Option<Connection>,
 }
 
 const STALL: Duration = Duration::from_secs(2);
@@ -789,17 +794,25 @@ impl Request<'_> {
         &self,
         link: Option<Connection>,
         after: Duration,
-        stalled: oneshot::Sender<()>,
+        stalled: Standby,
+        trace: field::Trace,
         stage: &mut Stage,
     ) -> Result<Completion> {
         let fresh = {
-            // Exactly one standby dial. Do not combine with the separate
+            // At most one standby dial. Do not combine with the separate
             // relay-ready handshake race used by probes and other traffic.
             let primary = self.transmit(link, false, None, stage);
             let standby = async {
                 tokio::time::sleep(after).await;
                 phase("peer_stalled");
-                let _ = stalled.send(());
+                if let Some(conn) = stalled.incoming.filter(|c| {
+                    c.close_reason().is_none() && matches_route(self.network, c, self.route)
+                }) {
+                    let _ = stalled.notify.send(Some(conn.stable_id()));
+                    trace.mark("standby_return");
+                    return Ok(conn);
+                }
+                let _ = stalled.notify.send(None);
                 phase("standby_dial");
                 connect(self.ep, self.network, self.route, false, None).await
             };
@@ -929,7 +942,9 @@ pub(super) async fn attempt(
         if let Some(tx) = stalled {
             ensure!(push && network.uses_relay());
             let after = standby_after(link.as_ref(), handover);
-            request.recover_push(link, after, tx, &mut stage).await
+            request
+                .recover_push(link, after, tx, trace, &mut stage)
+                .await
         } else if network.uses_relay()
             && let Some(interest) = priority
         {

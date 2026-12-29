@@ -40,6 +40,8 @@ const PHASES: &[&str] = &[
     "fresh_bound",
     "fresh_client_won",
     "fresh_confirmed",
+    "fresh_control_incomplete",
+    "fresh_control_stream",
     "fresh_deadline",
     "fresh_dial",
     "fresh_failed",
@@ -86,6 +88,7 @@ const PHASES: &[&str] = &[
     "fresh_translated",
     "fresh_tx",
     "fresh_tx_before_dial",
+    "fresh_wait_offer",
     "fresh_wait_start",
     "greeting_fallback",
     "greeting_fallback_failed",
@@ -94,6 +97,7 @@ const PHASES: &[&str] = &[
     "greeting_relay_ready",
     "greeting_stalled",
     "greeting_yielded",
+    "hello_accepted",
     "idle_release",
     "incoming_connected",
     "incoming_handshake_deadline",
@@ -121,6 +125,7 @@ const PHASES: &[&str] = &[
     "reciprocal_no_round",
     "reciprocal_start",
     "relay_ready",
+    "return_available",
     "route_connecting",
     "route_direct",
     "route_relay",
@@ -128,6 +133,7 @@ const PHASES: &[&str] = &[
     "route_unknown",
     "standby_dial",
     "standby_failed",
+    "standby_return",
     "standby_selected",
     "start_offline",
     "start_online",
@@ -305,7 +311,7 @@ impl Journal {
                     && s.bytes()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
             })
-            .unwrap_or("friends-01");
+            .unwrap_or("friends-02");
         let header = json!({
             "event":"session","run":run,"app":"Kilogram","format":1,"utc":jiff::Timestamp::now().as_second(),
             "version":env!("CARGO_PKG_VERSION"),"build":build,
@@ -505,6 +511,18 @@ mod tests {
             Some(json!({"event":"compare"}))
         );
         let mut bytes = vec![b'x'; MAX_RECORD as usize];
+        for event in [
+            "hello_accepted",
+            "return_available",
+            "standby_return",
+            "fresh_wait_offer",
+            "fresh_control_stream",
+            "fresh_control_incomplete",
+        ] {
+            let line = format!("kgd 2 3 4 {event}");
+            assert_eq!(parse(line.as_bytes()).unwrap()["event"], event);
+            assert!(parse(format!("{line} {secret}").as_bytes()).is_none());
+        }
         bytes.extend_from_slice(b"kgd 2 3 4 fresh_confirmed\nkgd 3 3 4 private\nkgd 4 3 4 trial 1 1\nkgd 5 3 4 trial 1 1 0 42\nkgd 6 3 4 fresh_bound 192.0.2.1\nkgd 7 3 4 fresh_stun_agree\nkgd 8 3 4 fresh_failed");
         let mut rows = vec![];
         drain(&bytes[..], |v| rows.push(v));

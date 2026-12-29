@@ -574,9 +574,13 @@ async fn negotiate(
         tx.write_all(OFFER).await?;
         tx.write_all(&[hint]).await?;
     }
+    trace("fresh_wait_offer");
     let mut rx = base.accept_uni().await?;
+    trace("fresh_control_stream");
     let mut magic = [0; OFFER.len()];
-    rx.read_exact(&mut magic).await?;
+    rx.read_exact(&mut magic)
+        .await
+        .inspect_err(|_| trace("fresh_control_incomplete"))?;
     ensure!(magic == OFFER);
     let mut other = [0];
     rx.read_exact(&mut other).await?;

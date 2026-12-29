@@ -2209,6 +2209,85 @@ async fn duplex(network: Network) -> Result<()> {
                 == 1
         );
     }
+    // B moves. A's outgoing IP still claims to be direct while B's new
+    // authenticated Hello arrives over a relay. Keep the old stream silent
+    // after application, and never accept another dial on either endpoint.
+    b.network_changed(true, &mut bo)?;
+    b.schedule(Some(eb), &mut jb, &mut bo)?;
+    let returning = ea.accept().await.context("returning relay")?.await?;
+    let hello = answer(&returning, &mut a, &mut ao).await?;
+    ensure!(matches!(
+        decode::<Packet>(&hello)?,
+        Packet::Chat {
+            action: Action::Hello,
+            ..
+        }
+    ));
+    b.complete_and_listen(
+        jb.join_next().await.context("returning Hello")??,
+        &mut bo,
+        &mut readers,
+        &tb,
+    )?;
+    let standby = b.peers[&id].link.clone().context("returning client")?;
+    ensure!(transport::selected(&standby) == "relay");
+    a.control(
+        Command::Send {
+            view: a.selected.context("view")?.1,
+            scope: scope.clone(),
+            request: encode(&[3; 16]),
+            text: "handover".to_owned(),
+        },
+        false,
+        Some(ea),
+        &mut ja,
+        &mut ao,
+    )?;
+    a.schedule(Some(ea), &mut ja, &mut ao)?;
+    let silent = rb.recv().await.context("previous IP request")?;
+    ensure!(silent.link.stable_id() == accepted.stable_id());
+    let original = postcard::to_allocvec(&silent.packet)?;
+    ensure!(matches!(
+        silent.packet,
+        Packet::Chat {
+            action: Action::Push(_),
+            ..
+        }
+    ));
+    b.dispatch(&silent.link, silent.packet, &mut bo)?;
+    let (_, change) = timeout(Duration::from_secs(4), a.route_change()).await?;
+    ensure!(
+        matches!(change, Event::Path { kind: "relay", .. }),
+        "lost authenticated return route on stalled IP"
+    );
+    let retry = timeout(Duration::from_secs(2), rb.recv())
+        .await?
+        .context("no reverse push")?;
+    ensure!(retry.link.stable_id() == standby.stable_id());
+    ensure!(postcard::to_allocvec(&retry.packet)? == original);
+    let reply = b.dispatch(&retry.link, retry.packet, &mut bo)?;
+    ensure!(retry.response.send(reply).is_ok());
+    a.complete_and_listen(
+        ja.join_next().await.context("return reply")??,
+        &mut ao,
+        &mut readers,
+        &ta,
+    )?;
+    ensure!(
+        a.peers[&id]
+            .link
+            .as_ref()
+            .context("return link")?
+            .stable_id()
+            == returning.stable_id()
+    );
+    ensure!(
+        bo.iter()
+            .filter(|e| matches!(e, Event::Incoming { .. }))
+            .count()
+            == 2
+    );
+    drop(silent.response);
     // A queued reverse request from the old network must not revive the link.
     let packet = Packet::Chat {
         scope: id,
