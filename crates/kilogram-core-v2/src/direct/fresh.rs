@@ -240,10 +240,36 @@ async fn observe(
             ep.bound_sockets()[0].port(),
         ));
     }
-    let (a, b) = tokio::join!(
-        mapping::binding(ep, "stun.cloudflare.com"),
-        mapping::binding(ep, "global.stun.twilio.com")
-    );
+    observe_pair(net, trace, |host| mapping::binding(ep, host)).await
+}
+
+const STUN_A: &str = "stun.cloudflare.com";
+const STUN_B: &str = "global.stun.twilio.com";
+
+async fn observe_pair<F>(
+    net: Network,
+    trace: &mut impl FnMut(&'static str),
+    request: impl Fn(&'static str) -> F,
+) -> Option<SocketAddrV4>
+where
+    F: Future<Output = Option<(SocketAddrV4, StunReply)>>,
+{
+    let (mut a, mut b) = tokio::join!(request(STUN_A), request(STUN_B));
+    // Keep an actual response from this socket. Retry only an absent
+    // counterpart once with a new transaction ID. Never shop for agreement
+    // after receiving two different observations.
+    match (a.is_some(), b.is_some()) {
+        (false, true) => {
+            trace("fresh_stun_retry_a");
+            a = request(STUN_A).await;
+        }
+        (true, false) => {
+            trace("fresh_stun_retry_b");
+            b = request(STUN_B).await;
+        }
+        (false, false) => trace("fresh_stun_both_missing"),
+        (true, true) => {}
+    }
     let (Some(a), Some(b)) = (a, b) else {
         trace("fresh_stun_missing");
         return None;
@@ -264,6 +290,45 @@ async fn observe(
             None
         }
     }
+}
+
+#[test]
+fn direct_fresh_retries_only_missing_stun() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let mapped: SocketAddrV4 = "1.1.1.1:56000".parse()?;
+    let servers: [SocketAddrV4; 2] = ["8.8.8.8:3478".parse()?, "9.9.9.9:3478".parse()?];
+    for (misses, conflict, expected, success) in [
+        ([0, 0], false, [1, 1], true),
+        ([1, 0], false, [2, 1], true),
+        ([0, 1], false, [1, 2], true),
+        ([0, 2], false, [1, 2], false),
+        ([1, 1], false, [1, 1], false),
+        ([0, 0], true, [1, 1], false),
+        ([1, 0], true, [2, 1], false),
+    ] {
+        let calls = std::cell::Cell::new([0, 0]);
+        let mut log = Vec::new();
+        let value = runtime.block_on(observe_pair(
+            Network::internet(),
+            &mut |m| log.push(m),
+            |host| {
+                let i = usize::from(host == STUN_B);
+                let mut n = calls.get();
+                n[i] += 1;
+                calls.set(n);
+                let mut reply = StunReply::default();
+                let mut addr = mapped;
+                if i == 1 && conflict {
+                    addr.set_port(mapped.port() + 1)
+                }
+                reply.mapped = Some(addr);
+                std::future::ready((n[i] > misses[i]).then_some((servers[i], reply)))
+            },
+        ));
+        ensure!(calls.get() == expected && value == success.then_some(mapped));
+        ensure!(log.contains(&"fresh_stun_port") == conflict);
+    }
+    Ok(())
 }
 
 struct Round<'a> {

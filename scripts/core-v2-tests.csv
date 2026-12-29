@@ -85,6 +85,7 @@ Fast,Direct,direct::diagnostics::direct_relay_watch_on_demand,offline relay heal
 Fast,Direct,direct::diagnostics::direct_traversal_coalesces_new_addresses,offline scheduling of successive address announcements
 Fast,Direct,direct::reciprocal::direct_reciprocal_scales_with_relay_latency,reverse opportunity grows with latency and preserves the first QNT burst
 Fast,Direct,direct::fresh::direct_fresh_candidate_requires_public_address,one-shot UDP rejects non-public or privileged destinations
+Fast,Direct,direct::fresh::direct_fresh_retries_only_missing_stun,one missing STUN response on a fresh socket and conflicting port after retry without network
 Fast,Direct,direct::pool::direct_idle_budget_and_priority,demand-driven startup and deadline eviction with active streams and selected view protected
 Integration,Direct,direct::relay_tests::direct_thousand_quiet_contacts_one_view,idle directory and selection through the real scheduler with local relay idle release and reopen
 Integration,Direct,direct::nat_lab::traversal::direct_fresh_socket_and_parent_fallback,blocked original sockets and bidirectional direct streams with exact relay fallback on lost reply
