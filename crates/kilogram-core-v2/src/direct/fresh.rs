@@ -495,17 +495,29 @@ async fn negotiate(
     let addr = SocketAddrV4::new(ip.into(), u16::from_be_bytes(port));
     ensure!(valid(addr, net) && addr != local && peer != challenge);
     ensure!(transport::selected(base) == "relay" && socket.bound_sockets() == bound);
-    // Controlled experiment only. Neither the order nor a port-preservation
-    // heuristic should delay a normal dial. Order the calls, not the results.
+    // Controlled experiment only. This endpoint has finished both STUN
+    // transactions and has just one QUIC destination. IpSender updates
+    // send_ipv4 only on a successful UDP send. Queueing a dial is not
+    // enough to release the other peer, which may run on a faster CPU.
     #[cfg(feature = "direct-diagnostics")]
     let started = match mode.starts_first(server) {
         Some(true) => {
+            ensure!(counters(&socket).0 == before.0, "UDP sent before trial");
             let target =
                 EndpointAddr::from_parts(base.remote_id(), [TransportAddr::Ip(addr.into())]);
             let connecting = socket
                 .connect_with_opts(target, base.alpn(), Default::default())
                 .await?;
             trace("fresh_dial");
+            tokio::task::yield_now().await;
+            // Only a diagnostic waits for this counter. The enclosing
+            // deadline bounds a stalled OS send. Never spin in the runtime.
+            let mut gap = Duration::from_millis(1);
+            while counters(&socket).0 == before.0 {
+                tokio::time::sleep(gap).await;
+                gap *= 2;
+            }
+            trace("fresh_first_tx");
             tx.write_all(&[3]).await?;
             trace("fresh_start_sent");
             Some(connecting)
@@ -514,6 +526,14 @@ async fn negotiate(
             trace("fresh_wait_start");
             rx.read_exact(&mut ready).await?;
             ensure!(ready == [3] && transport::selected(base) == "relay");
+            trace("fresh_start_received");
+            let (sent, received) = counters(&socket);
+            if received > before.1 {
+                trace("fresh_rx_before_dial");
+            }
+            if sent > before.0 {
+                trace("fresh_tx_before_dial");
+            }
             None
         }
         None => None,
@@ -590,7 +610,9 @@ pub(super) async fn run(
     } else {
         budget
     };
-    match timeout(budget, negotiate(ep, base, net, mode, &mut trace)).await {
+    // This one-shot fallback includes endpoint creation and two QUIC
+    // handshakes. Keep its large state out of the parent task's stack.
+    match timeout(budget, Box::pin(negotiate(ep, base, net, mode, &mut trace))).await {
         Ok(Ok(path)) => Some(path),
         Ok(Err(_)) => {
             trace("fresh_failed");

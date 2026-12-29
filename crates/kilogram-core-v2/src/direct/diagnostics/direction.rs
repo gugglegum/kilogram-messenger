@@ -80,12 +80,16 @@ async fn controls(ep: &Endpoint, c: &Connection, dial: bool) -> Result<()> {
         ("laptop_first_1", ClientFirst),
         ("laptop_first_2", ClientFirst),
         ("pc_first_2", ServerFirst),
+        ("laptop_first_3", ClientFirst),
+        ("pc_first_3", ServerFirst),
+        ("pc_first_4", ServerFirst),
+        ("laptop_first_4", ClientFirst),
         ("pc_only_1", ServerOnly),
         ("laptop_only_1", ClientOnly),
         ("both_1", ObserveBoth),
         ("control_udp", Race),
     ] {
-        check_new(ep, c, stage, Instant::now(), dial, mode).await?;
+        Box::pin(check_new(ep, c, stage, Instant::now(), dial, mode)).await?;
     }
     Ok(())
 }
@@ -113,7 +117,7 @@ async fn check_new(
         },
         fresh::run(ep, c, Network::internet(), mode, |kind| {
             marks.push((start.elapsed().as_millis(), kind));
-            if progress.is_ok() && matches!(kind, "fresh_bound" | "fresh_dial" | "fresh_initial" | "fresh_confirmed") {
+            if progress.is_ok() && matches!(kind, "fresh_bound" | "fresh_dial" | "fresh_first_tx" | "fresh_initial" | "fresh_confirmed") {
                 progress = emit(json!({"stage":stage,"event":"fresh_progress","phase":kind,"ms":start.elapsed().as_millis()}));
             }
         }),
@@ -262,7 +266,7 @@ async fn series(
         } else {
             (sockets[b], peers[a])
         };
-        let probe = socket.probe(stage, peer, pc == pc_dials);
+        let probe = Box::pin(socket.probe(stage, peer, pc == pc_dials));
         let result = match timeout(Duration::from_secs(36), probe).await {
             Ok(Ok(())) => "complete",
             Ok(Err(_)) => "probe_error",
@@ -279,92 +283,114 @@ pub(super) async fn run(
     pc: bool,
     keys: Vec<SecretKey>,
     peers: Vec<EndpointId>,
-    mut rx: mpsc::Receiver<String>,
+    rx: mpsc::Receiver<String>,
 ) -> Result<()> {
-    // Both controllers opt into the same short schedule. Isolate the
-    // ordering experiment from failures in unrelated primary connections.
+    // Run the two roles in separate poll frames. In unoptimized Windows
+    // builds the combined frame alone occupied over 300 KiB, even while
+    // polling a child that didn't use most of those temporaries.
     let order_only = std::env::var("KILOGRAM_DIRECTION_ORDER_ONLY").as_deref() == Ok("1");
     if pc {
-        let (control, first, second) = tokio::try_join!(
-            bind(&keys[0], true),
-            bind(&keys[1], false),
-            bind(&keys[2], false)
-        )?;
-        let sockets = [Socket::new(first), Socket::new(second)];
-        emit(json!({"event":"ready"}))?;
-        for (i, stage) in PHASES.into_iter().enumerate() {
-            tokio::select! {
-                _=rx.recv()=>break,
-                session=connect(&control,peers[i],CONTROL,false)=>{
-                    let c = session?;
-                    emit(json!({"stage":stage,"event":"accept"}))?;
-                    timeout(WAIT,echo(&c,false,1)).await??;
-                    if stage=="mobile" {
-                        if !order_only {
-                            timeout(Duration::from_secs(165),series(&c,true,[&sockets[0],&sockets[1]],&peers[3..])).await??;
-                        }
-                        controls(&control,&c,false).await?;
-                    }
-                    timeout(WAIT,echo(&c,false,2)).await??;
-                    emit(json!({"stage":stage,"event":"reply"}))?;
-                    let _ = timeout(Duration::from_secs(2),c.closed()).await;
-                    if stage == "back" {
-                        let _ = rx.recv().await;
-                    }
-                }
-            }
-        }
-        let _ = tokio::join!(
-            control.close(),
-            sockets[0].ep.close(),
-            sockets[1].ep.close()
-        );
-        emit(json!({"event":"end"}))
+        Box::pin(receive(keys, peers, rx, order_only)).await
     } else {
-        ensure!(rx.recv().await.as_deref() == Some("home"));
-        let (home, kept) = tokio::try_join!(bind(&keys[0], true), bind(&keys[3], false))?;
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let kept = Socket::new(kept);
-        let mut home = Some(home);
-        for (i, stage) in PHASES.into_iter().enumerate() {
-            if i != 0 {
-                let cmd = rx.recv().await;
-                if cmd.as_deref() == Some("stop") {
-                    break;
-                }
-                ensure!(cmd.as_deref() == Some(stage));
-            }
-            let control = match home.take() {
-                Some(ep) => ep,
-                None => bind(&keys[i], true).await?,
-            };
-            let c = timeout(WAIT, connect(&control, peers[0], CONTROL, true)).await??;
-            timeout(WAIT, echo(&c, true, 1)).await??;
-            snapshot(&kept.ep, stage, Instant::now(), None, "retained")?;
-            let mut ok = true;
-            if stage == "mobile" && order_only {
-                controls(&control, &c, true).await?;
-            } else if stage == "mobile" {
-                let fresh = Socket::new(bind(&keys[4], false).await?);
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                ok = timeout(
-                    Duration::from_secs(155),
-                    series(&c, false, [&kept, &fresh], &peers[1..]),
-                )
-                .await??;
-                controls(&control, &c, true).await?;
-                tokio::try_join!(
-                    stun::compare_pair(&kept.ep, "kept"),
-                    stun::compare_pair(&fresh.ep, "fresh")
-                )?;
-                fresh.ep.close().await;
-            }
-            timeout(WAIT, echo(&c, true, 2)).await??;
-            c.close(0u32.into(), b"done");
-            control.close().await;
-            emit(json!({"completed":stage,"ok":ok}))?;
-        }
-        kept.ep.close().await;
-        Ok(())
+        Box::pin(initiate(keys, peers, rx, order_only)).await
     }
+}
+
+async fn receive(
+    keys: Vec<SecretKey>,
+    peers: Vec<EndpointId>,
+    mut rx: mpsc::Receiver<String>,
+    order_only: bool,
+) -> Result<()> {
+    let (control, first, second) = tokio::try_join!(
+        Box::pin(bind(&keys[0], true)),
+        Box::pin(bind(&keys[1], false)),
+        Box::pin(bind(&keys[2], false))
+    )?;
+    let sockets = [Socket::new(first), Socket::new(second)];
+    emit(json!({"event":"ready"}))?;
+    for (i, stage) in PHASES.into_iter().enumerate() {
+        tokio::select! {
+            _=rx.recv()=>break,
+            session=Box::pin(connect(&control,peers[i],CONTROL,false))=>{
+                let c = session?;
+                emit(json!({"stage":stage,"event":"accept"}))?;
+                timeout(WAIT,echo(&c,false,1)).await??;
+                if stage=="mobile" {
+                    if !order_only {
+                        timeout(Duration::from_secs(165),Box::pin(series(&c,true,[&sockets[0],&sockets[1]],&peers[3..]))).await??;
+                    }
+                    controls(&control,&c,false).await?;
+                }
+                timeout(WAIT,echo(&c,false,2)).await??;
+                emit(json!({"stage":stage,"event":"reply"}))?;
+                let _ = timeout(Duration::from_secs(2),c.closed()).await;
+                if stage == "back" {
+                    let _ = rx.recv().await;
+                }
+            }
+        }
+    }
+    let _ = tokio::join!(
+        control.close(),
+        sockets[0].ep.close(),
+        sockets[1].ep.close()
+    );
+    emit(json!({"event":"end"}))
+}
+
+async fn initiate(
+    keys: Vec<SecretKey>,
+    peers: Vec<EndpointId>,
+    mut rx: mpsc::Receiver<String>,
+    order_only: bool,
+) -> Result<()> {
+    ensure!(rx.recv().await.as_deref() == Some("home"));
+    let (home, kept) = tokio::try_join!(
+        Box::pin(bind(&keys[0], true)),
+        Box::pin(bind(&keys[3], false))
+    )?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let kept = Socket::new(kept);
+    let mut home = Some(home);
+    for (i, stage) in PHASES.into_iter().enumerate() {
+        if i != 0 {
+            let cmd = rx.recv().await;
+            if cmd.as_deref() == Some("stop") {
+                break;
+            }
+            ensure!(cmd.as_deref() == Some(stage));
+        }
+        let control = match home.take() {
+            Some(ep) => ep,
+            None => Box::pin(bind(&keys[i], true)).await?,
+        };
+        let c = timeout(WAIT, Box::pin(connect(&control, peers[0], CONTROL, true))).await??;
+        timeout(WAIT, echo(&c, true, 1)).await??;
+        snapshot(&kept.ep, stage, Instant::now(), None, "retained")?;
+        let mut ok = true;
+        if stage == "mobile" && order_only {
+            controls(&control, &c, true).await?;
+        } else if stage == "mobile" {
+            let fresh = Socket::new(Box::pin(bind(&keys[4], false)).await?);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            ok = timeout(
+                Duration::from_secs(155),
+                Box::pin(series(&c, false, [&kept, &fresh], &peers[1..])),
+            )
+            .await??;
+            controls(&control, &c, true).await?;
+            tokio::try_join!(
+                Box::pin(stun::compare_pair(&kept.ep, "kept")),
+                Box::pin(stun::compare_pair(&fresh.ep, "fresh"))
+            )?;
+            fresh.ep.close().await;
+        }
+        timeout(WAIT, echo(&c, true, 2)).await??;
+        c.close(0u32.into(), b"done");
+        control.close().await;
+        emit(json!({"completed":stage,"ok":ok}))?;
+    }
+    kept.ep.close().await;
+    Ok(())
 }

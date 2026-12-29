@@ -201,6 +201,16 @@ async fn exercise(net: Network, left: Policy, right: Policy, reach: bool, seed: 
 #[test]
 #[ignore = "integration"]
 fn direct_fresh_elects_one_verified_direction() -> Result<()> {
+    // Rust tests normally have a larger thread stack than our Windows
+    // executable. Exercise both live QUIC peers together on its 1 MiB budget.
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(direction_round)?
+        .join()
+        .map_err(|_| anyhow::anyhow!("direction worker panicked"))?
+}
+
+fn direction_round() -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -269,6 +279,16 @@ fn direct_fresh_elects_one_verified_direction() -> Result<()> {
                             late.contains(&"fresh_wait_start")
                                 && !late.contains(&"fresh_start_sent")
                         );
+                        let ordered = |events: &[&str], a, b| {
+                            matches!((events.iter().position(|&x| x == a), events.iter().position(|&x| x == b)),
+                                (Some(i), Some(j)) if i < j)
+                        };
+                        ensure!(ordered(early, "fresh_first_tx", "fresh_start_sent"));
+                        ensure!(ordered(late, "fresh_start_received", "fresh_dial"));
+                    } else if client == Race {
+                        for log in [&left, &right] {
+                            ensure!(!log.contains(&"fresh_start_sent") && !log.contains(&"fresh_wait_start"));
+                        }
                     }
                     if client == ObserveBoth {
                         for log in [&left, &right] {

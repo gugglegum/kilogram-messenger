@@ -235,28 +235,33 @@ fn session(role: &str, relay: Option<&str>, directions: bool) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    // The Windows executable has a 1 MiB main stack. Do not copy the
+    // largest diagnostic state through both block_on and Timeout.
     runtime.block_on(async move {
-        timeout(Duration::from_secs(1800), async move {
-            let line = rx.recv().await.context("missing peer")?;
-            let peers: Vec<_> = line
-                .split_ascii_whitespace()
-                .map(|s| Ok(EndpointId::from_bytes(&parse::<32>(s)?)?))
-                .collect::<Result<_>>()?;
-            ensure!(
-                peers.len() == if listener { STAGES.len() } else { pc_keys },
-                "wrong peer count"
-            );
-            if directions {
-                for (i, peer) in peers.iter().enumerate() {
-                    ensure!(!peers[..i].contains(peer), "duplicate peer");
+        timeout(
+            Duration::from_secs(1800),
+            Box::pin(async move {
+                let line = rx.recv().await.context("missing peer")?;
+                let peers: Vec<_> = line
+                    .split_ascii_whitespace()
+                    .map(|s| Ok(EndpointId::from_bytes(&parse::<32>(s)?)?))
+                    .collect::<Result<_>>()?;
+                ensure!(
+                    peers.len() == if listener { STAGES.len() } else { pc_keys },
+                    "wrong peer count"
+                );
+                if directions {
+                    for (i, peer) in peers.iter().enumerate() {
+                        ensure!(!peers[..i].contains(peer), "duplicate peer");
+                    }
+                    Box::pin(direction::run(listener, keys, peers, rx)).await
+                } else if listener {
+                    Box::pin(listen(keys[0].clone(), peers, rx, forced)).await
+                } else {
+                    Box::pin(dial(keys, peers[0], rx, forced)).await
                 }
-                direction::run(listener, keys, peers, rx).await
-            } else if listener {
-                listen(keys[0].clone(), peers, rx, forced).await
-            } else {
-                dial(keys, peers[0], rx, forced).await
-            }
-        })
+            }),
+        )
         .await?
     })
 }
