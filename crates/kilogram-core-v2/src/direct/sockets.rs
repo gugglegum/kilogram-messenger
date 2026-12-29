@@ -132,13 +132,20 @@ impl Sockets {
     }
 
     pub async fn close(mut self) -> Result<()> {
+        async fn finish(ep: Endpoint) {
+            // The profile is already flushed. Allow the usual three
+            // initial PTOs, but never cancel the Iroh close future.
+            if !ep.close_with_drain_budget(Duration::from_secs(3)).await {
+                phase("close_drain_expired");
+            }
+        }
         if let Some(done) = self.transition.join_next().await
             && let Ok(Some(ep)) = done?
         {
-            ep.close().await;
+            finish(ep).await;
         }
         if let Some(ep) = self.active {
-            ep.close().await;
+            finish(ep).await;
         }
         Ok(())
     }
@@ -200,7 +207,11 @@ fn direct_outage_release_before_same_identity_rebind() -> Result<()> {
                 let ep = owner.endpoint().context("missing replacement")?;
                 ensure!(ep.id() == id);
                 ep.online().await;
-                owner.close().await
+                let observer = ep.clone();
+                owner.close().await?;
+                ensure!(observer.is_closed());
+                observer.closed().await;
+                Ok::<_, anyhow::Error>(())
             })
             .await;
             relay.shutdown().await?;

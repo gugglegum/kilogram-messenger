@@ -1862,6 +1862,14 @@ impl Endpoint {
         self.inner.close().await;
     }
 
+    /// Like `close`, but limit the wait for peer acknowledgement of
+    /// connection close frames. Always finish local shutdown. Returns
+    /// false when the grace period expires or shutdown already started.
+    /// Call only after application writes and receipts are complete.
+    pub async fn close_with_drain_budget(&self, grace: std::time::Duration) -> bool {
+        self.inner.close_with_drain_budget(Some(grace)).await
+    }
+
     /// Check if this endpoint is still alive, or already closed.
     pub fn is_closed(&self) -> bool {
         self.inner.is_closed()

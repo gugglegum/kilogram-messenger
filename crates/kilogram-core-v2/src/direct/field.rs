@@ -301,6 +301,7 @@ pub(super) fn system(tag: &str) {
         "close_receipt_timeout",
         "close_mapping_begin",
         "close_endpoint_begin",
+        "close_drain_expired",
         "close_endpoint_done",
         "close_profile_done",
     ];

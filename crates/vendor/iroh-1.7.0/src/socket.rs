@@ -1174,8 +1174,12 @@ impl EndpointInner {
     /// [`Poll::Pending`]: std::task::Poll::Pending
     #[instrument(skip_all, parent = self.sock.span.clone())]
     pub(crate) async fn close(&self) {
+        self.close_with_drain_budget(None).await;
+    }
+
+    pub(crate) async fn close_with_drain_budget(&self, budget: Option<Duration>) -> bool {
         if self.sock.is_closed() || self.sock.is_closing() {
-            return;
+            return false;
         }
         trace!("socket closing...");
 
@@ -1204,7 +1208,18 @@ impl EndpointInner {
         // If this call is skipped, then connections that protocols close just shortly before the
         // call to `Endpoint::close` will in most cases cause connection time-outs on remote ends.
         trace!("wait_all_draining start");
-        self.noq_endpoint().wait_all_draining().await;
+        // A lost relay may inflate the QUIC close PTO long after the
+        // application has finished. Bound only this courtesy wait. In
+        // particular the actor cancellation and driver joins must run.
+        let endpoint = self.noq_endpoint();
+        let draining = endpoint.wait_all_draining();
+        let drained = match budget {
+            Some(limit) => time::timeout(limit, draining).await.is_ok(),
+            None => {
+                draining.await;
+                true
+            }
+        };
         trace!("wait_all_draining done");
 
         // Start cancellation of all actors.
@@ -1237,6 +1252,7 @@ impl EndpointInner {
         self.sock.shutdown.closed.store(true, Ordering::SeqCst);
 
         trace!("socket closed");
+        drained
     }
 
     /// Aborts the endpoint ungracefully:

@@ -21,6 +21,7 @@ const PHASES: &[&str] = &[
     "bind_retry",
     "chat_idle_release",
     "close_begin",
+    "close_drain_expired",
     "close_endpoint_begin",
     "close_endpoint_done",
     "close_local_begin",
