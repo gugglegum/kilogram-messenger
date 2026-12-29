@@ -1366,9 +1366,18 @@ impl EndpointInner {
             .ok();
         let reply = rx.await.map_err(|_| RemoteStateActorStoppedError::new())?;
         match reply {
-            Ok(()) => Ok(Ok(self.mapped_addrs.endpoint_addrs.get(&remote_id))),
+            Ok(()) => Ok(Ok(self.mapped_addrs.endpoint_addrs.get(&(remote_id, None)))),
             Err(err) => Ok(Err(err)),
         }
+    }
+
+    pub(crate) fn alternative_addr(
+        &self,
+        remote: EndpointId,
+        excluded: RelayUrl,
+    ) -> EndpointIdMappedAddr {
+        let excluded = self.relay_map.contains(&excluded).then_some(excluded);
+        self.mapped_addrs.endpoint_addrs.get(&(remote, excluded))
     }
 
     /// Fetches the [`RemoteInfo`] about a remote from the `RemoteStateActor`.

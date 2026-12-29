@@ -236,6 +236,21 @@ async fn relay_edge(ep: &Endpoint, start: Instant) -> Duration {
     std::future::pending().await
 }
 
+// Use a distinct mixed destination for this handshake and its retransmits.
+// The first connection remains eligible, including any upgrade to a direct path.
+pub(super) async fn alternative(
+    ep: &Endpoint,
+    addr: EndpointAddr,
+    alpn: &[u8],
+    current: iroh::RelayUrl,
+) -> Result<Connection> {
+    let opts = iroh::endpoint::ConnectOptions::new().alternative_to(current);
+    let id = addr.id;
+    let conn = ep.connect_with_opts(addr, alpn, opts).await?.await?;
+    ensure!(conn.remote_id() == id && conn.alpn() == alpn);
+    Ok(conn)
+}
+
 pub(super) async fn connect(
     ep: &Endpoint,
     network: Network,
@@ -648,8 +663,44 @@ impl Request<'_> {
         let start = Instant::now();
         // No nested handshake race. The original remains eligible even if
         // the second dial fails, or if work arrives while both are running.
-        let primary = self.transmit(link, false, Some(interest.clone()), stage);
+        let (opened, path) = oneshot::channel();
+        let primary_interest = interest.clone();
+        let primary = async move {
+            let conn = match link {
+                Some(c) if c.close_reason().is_none() => c,
+                _ => connect(self.ep, self.network, self.route, false, self.recent).await?,
+            };
+            let _ = opened.send(conn.clone());
+            self.on_link(conn, Some(primary_interest), stage).await
+        };
         tokio::pin!(primary);
+        let mut view = interest.clone();
+        let parallel = async {
+            // Only a visible, already paired conversation gets a second
+            // relay greeting. Do not spend a dial for a direct, background
+            // or single-relay path. Urgent work keeps its existing priority.
+            if let Ok(conn) = path.await
+                && view.wait_for(|v| *v == Greeting::Visible).await.is_ok()
+                && conn.close_reason().is_none()
+                && let Some(url) = conn.paths().iter().find_map(|p| match p.remote_addr() {
+                    iroh::TransportAddr::Relay(url) if p.is_selected() => Some(url.clone()),
+                    _ => None,
+                })
+                && self.route.ip.is_unspecified()
+                && self.route.port == 1
+                && relay_allowed(self.network, &url)
+                && self
+                    .network
+                    .relay_mode()
+                    .relay_map()
+                    .urls::<Vec<_>>()
+                    .iter()
+                    .any(|other| other != &url)
+            {
+                return url;
+            }
+            std::future::pending().await
+        };
         let ready = async {
             loop {
                 if interest
@@ -665,13 +716,14 @@ impl Request<'_> {
                 }
             }
         };
-        tokio::select! {
+        let excluded = tokio::select! {
             biased;
             result = &mut primary => return result,
-            () = ready => phase("greeting_stalled"),
-            _ = relay_edge(self.ep, start), if handover => phase("greeting_relay_ready"),
-        }
-        if start.elapsed() > WAIT - Duration::from_secs(1) {
+            url = parallel => {phase("greeting_parallel"); Some(url)},
+            () = ready => {phase("greeting_stalled"); None},
+            _ = relay_edge(self.ep, start), if handover => {phase("greeting_relay_ready"); None},
+        };
+        if excluded.is_none() && start.elapsed() > WAIT - Duration::from_secs(1) {
             return primary.await;
         }
         // A recent IP hint is deliberately single use. All endpoint,
@@ -683,9 +735,18 @@ impl Request<'_> {
         let mut next = Stage::Dial;
         phase("greeting_fallback");
         let fresh = async {
-            let result = backup
-                .transmit(None, false, Some(interest), &mut next)
-                .await;
+            let result = if let Some(url) = excluded {
+                let id = iroh::EndpointId::from_bytes(&self.route.endpoint)?;
+                let addr = via_relays(id, self.network);
+                let conn = alternative(self.ep, addr, ALPN, url).await?;
+                #[cfg(debug_assertions)]
+                super::wire_trace::watch(&conn);
+                backup.on_link(conn, Some(interest), &mut next).await
+            } else {
+                backup
+                    .transmit(None, false, Some(interest), &mut next)
+                    .await
+            };
             if result.is_ok() {
                 phase("greeting_fallback_reply");
             } else {

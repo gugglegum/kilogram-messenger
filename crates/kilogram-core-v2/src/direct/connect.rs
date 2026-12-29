@@ -17,6 +17,8 @@ pub struct Network {
     mode: Mode,
     #[cfg(all(test, feature = "direct-tests"))]
     pub(super) relay_port: Option<u16>,
+    #[cfg(all(test, feature = "direct-tests"))]
+    pub(super) second_relay_port: Option<u16>,
 }
 
 impl Network {
@@ -27,6 +29,8 @@ impl Network {
             mode: Mode::Fixed,
             #[cfg(all(test, feature = "direct-tests"))]
             relay_port: None,
+            #[cfg(all(test, feature = "direct-tests"))]
+            second_relay_port: None,
         }
     }
     pub fn lan(bind: Ipv4Addr, peer: Ipv4Addr) -> Result<Self> {
@@ -43,6 +47,8 @@ impl Network {
             mode: Mode::Fixed,
             #[cfg(all(test, feature = "direct-tests"))]
             relay_port: None,
+            #[cfg(all(test, feature = "direct-tests"))]
+            second_relay_port: None,
         })
     }
 
@@ -58,6 +64,8 @@ impl Network {
             mode: Mode::Nearby(net),
             #[cfg(all(test, feature = "direct-tests"))]
             relay_port: None,
+            #[cfg(all(test, feature = "direct-tests"))]
+            second_relay_port: None,
         }
     }
 
@@ -70,6 +78,8 @@ impl Network {
             mode: Mode::Internet,
             #[cfg(all(test, feature = "direct-tests"))]
             relay_port: None,
+            #[cfg(all(test, feature = "direct-tests"))]
+            second_relay_port: None,
         }
     }
 
@@ -115,6 +125,13 @@ impl Network {
             let Ok(url) = format!("http://127.0.0.1:{port}/").parse::<iroh::RelayUrl>() else {
                 return iroh::RelayMode::Disabled;
             };
+            if let Some(other) = self.second_relay_port {
+                let Ok(second) = format!("http://127.0.0.1:{other}/").parse::<iroh::RelayUrl>()
+                else {
+                    return iroh::RelayMode::Disabled;
+                };
+                return iroh::RelayMode::custom([url, second]);
+            }
             return iroh::RelayMode::custom([url]);
         }
         iroh::RelayMode::Default

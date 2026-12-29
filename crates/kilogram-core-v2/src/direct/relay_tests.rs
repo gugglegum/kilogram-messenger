@@ -1188,7 +1188,7 @@ enum RelayCase {
 
 fn dual_relay(case: RelayCase) -> Result<()> {
     use iroh::{EndpointAddr, RelayUrl, TransportAddr, Watcher};
-    const TEST: &[u8] = b"kilogram/test/relay-change";
+    const TEST: &[u8] = transport::ALPN;
 
     async fn relay() -> Result<(Server, RelayUrl)> {
         let mut config = ServerConfig::default();
@@ -1286,7 +1286,68 @@ fn dual_relay(case: RelayCase) -> Result<()> {
                         ensure!(c.stats().frame_rx.stream == 0 && c.stats().frame_tx.stream > 0);
                         ensure!(c.paths().iter().any(|p| p.is_selected()
                             && p.remote_addr() == &TransportAddr::Relay(y.clone())));
-                        let fresh = echo(&a, &b, urls.to_vec(), 9).await?;
+                        // Use the real visible-chat greeting path. Hold the
+                        // first request open until the alternative has replied.
+                        // Only the transport is under test here. The owner
+                        // separately checks the contact proof before adoption.
+                        let mut net = Network::internet();
+                        net.relay_port = x.port();
+                        net.second_relay_port = y.port();
+                        ensure!(net.relay_port.is_some() && net.second_relay_port.is_some());
+                        let route = Route {
+                            ip: Ipv4Addr::UNSPECIFIED,
+                            port: 1,
+                            device: DeviceIdentity::generate()?.device_id(),
+                            endpoint: *b.id().as_bytes(),
+                        };
+                        let packet = Packet::Chat {
+                            scope: [9; 32],
+                            action: Action::Hello,
+                            signature: vec![8; 64],
+                        };
+                        let expected = postcard::to_allocvec(&packet)?;
+                        let (_view, priority) =
+                            tokio::sync::watch::channel(transport::Greeting::Visible);
+                        let client = transport::attempt(
+                            a.clone(),
+                            net,
+                            route,
+                            Some(c.clone()),
+                            packet,
+                            false,
+                            transport::Signals {
+                                priority: Some(priority),
+                                ..Default::default()
+                            },
+                        );
+                        let reply = async {
+                            let (held, mut original) = s.accept_bi().await?;
+                            ensure!(original.read_to_end(4096).await? == expected);
+                            let new = b.accept().await.context("missing alternative")?.await?;
+                            ensure!(new.remote_id() == a.id() && new.alpn() == TEST);
+                            let (mut send, mut rx) = new.accept_bi().await?;
+                            ensure!(rx.read_to_end(4096).await? == expected);
+                            send.write_all(&postcard::to_allocvec(&Response::Chat {
+                                signature: vec![7; 64],
+                                reply: Reply::Ready,
+                            })?)
+                            .await?;
+                            send.finish()?;
+                            Ok::<_, anyhow::Error>((new, held))
+                        };
+                        let (result, (server, _held)) = tokio::try_join!(client, reply)?;
+                        let transport::Completion::Reply((
+                            winner,
+                            Response::Chat {
+                                reply: Reply::Ready,
+                                ..
+                            },
+                        )) = result
+                        else {
+                            anyhow::bail!("no greeting response");
+                        };
+                        ensure!(winner.stable_id() != c.stable_id());
+                        let fresh = (winner, server);
                         for conn in [&fresh.0, &fresh.1] {
                             ensure!(
                                 conn.paths().iter().any(|p| p.is_selected()

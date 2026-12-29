@@ -1032,6 +1032,8 @@ pub(super) enum RelayActorMessage {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RelaySendItem {
+    /// Do not coalesce an alternate Initial back onto the original relay.
+    pub(crate) exact: bool,
     /// The destination for the datagrams.
     pub(crate) remote_endpoint: EndpointId,
     /// The home relay of the remote endpoint.
@@ -1057,8 +1059,6 @@ pub(super) struct RelayActor {
     cancel_token: CancellationToken,
 }
 
-pub(super) type RelayBackoff = BTreeMap<RelayUrl, Instant>;
-
 // Preserve the upstream RTT/hysteresis choice while it is healthy. On
 // failure, prefer a recently measured alternative and avoid oscillating
 // between broken servers. No disk state or timer for expiry.
@@ -1080,13 +1080,12 @@ impl RelayRanking {
         }
     }
 
-    fn failure(&mut self, now: Instant, url: RelayUrl) -> Instant {
+    fn failure(&mut self, now: Instant, url: RelayUrl) {
         let entry = self.failed.entry(url).or_insert((now, 0));
         if now.duration_since(entry.0) > Duration::from_secs(300) {
             entry.1 = 0;
         }
         *entry = (now, (entry.1 + 1).min(4));
-        now + Self::cooldown(entry.1)
     }
 
     fn cooldown(n: u32) -> Duration {
@@ -1384,13 +1383,7 @@ impl RelayActor {
                 Some(url) = self.failures.1.recv() => {
                     if self.config.relay_map.contains(&url) {
                         let now = Instant::now();
-                        let until = self.ranking.failure(now, url.clone());
-                        // Share only local transport failures with Initial senders.
-                        // No timer, no global history and no penalty for offline peers.
-                        datagram_send_channel.updates.send_modify(|map| {
-                            map.retain(|_, expiry| *expiry > now);
-                            map.insert(url.clone(), until);
-                        });
+                        self.ranking.failure(now, url.clone());
                         if self.config.my_relay.get().as_ref().map(RelayStatus::url) == Some(&url) {
                             let token = self.cancel_token.child_token();
                             token.run_until_cancelled(self.select_home(Some(url))).await;
@@ -1442,9 +1435,12 @@ impl RelayActor {
     /// Sends datagrams to the correct [`ActiveRelayActor`], or drops them if its queue is full.
     async fn try_send_datagram(&mut self, item: RelaySendItem) {
         let url = item.url.clone();
-        let handle = self
-            .active_relay_handle_for_endpoint(&item.url, &item.remote_endpoint)
-            .await;
+        let handle = if item.exact {
+            self.active_relay_handle(url.clone())
+        } else {
+            self.active_relay_handle_for_endpoint(&item.url, &item.remote_endpoint)
+                .await
+        };
         match handle.datagrams_send_queue.try_send(item) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -1942,6 +1938,7 @@ mod tests {
                         } = recv;
                         info!(from = %src.fmt_short(), "Received datagram");
                         let send = RelaySendItem {
+                            exact: false,
                             remote_endpoint: src,
                             url: relay_url.clone(),
                             datagrams,
@@ -2065,6 +2062,7 @@ mod tests {
         // Send a datagram to our echo endpoint.
         info!("first echo");
         let hello_send_item = RelaySendItem {
+            exact: false,
             remote_endpoint: peer_endpoint,
             url: relay_url.clone(),
             datagrams: Datagrams::from(b"hello"),
@@ -2249,6 +2247,7 @@ mod tests {
         let (msg_tx, datagram_send_tx, mut datagram_recv_rx, _task) =
             setup_relay_actor(Default::default());
         let undialable = RelaySendItem {
+            exact: false,
             remote_endpoint: SecretKey::from_bytes(&[2u8; 32]).public(),
             url: "x://h/".parse().unwrap(),
             datagrams: Datagrams::from(b"lost"),
@@ -2258,6 +2257,7 @@ mod tests {
             .await
             .std_context("relay actor alive")?;
         let hello = RelaySendItem {
+            exact: false,
             remote_endpoint: peer_endpoint,
             url: relay_url,
             datagrams: Datagrams::from(b"hello"),
@@ -2389,6 +2389,7 @@ mod tests {
         let (_msg_tx, datagram_send_tx, mut datagram_recv_rx, _task) =
             setup_relay_actor(metrics.clone());
         let hello = RelaySendItem {
+            exact: false,
             remote_endpoint: peer_endpoint,
             url: relay_url,
             datagrams: Datagrams::from(b"hello"),
@@ -2396,6 +2397,7 @@ mod tests {
         send_recv_echo(hello.clone(), &datagram_send_tx, &mut datagram_recv_rx).await?;
 
         let undialable = RelaySendItem {
+            exact: false,
             remote_endpoint: SecretKey::from_bytes(&[2u8; 32]).public(),
             url: "foo://x/".parse().unwrap(),
             datagrams: Datagrams::from(b"lost"),

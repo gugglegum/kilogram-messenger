@@ -101,7 +101,7 @@ fn direct_relay_comparable_web_probes() {
 
 #[test]
 fn direct_relay_watch_on_demand() {
-    use iroh::endpoint::route_policy::{InitialRank::*, RelayWatch};
+    use iroh::endpoint::route_policy::RelayWatch;
     let mut watch = RelayWatch::default();
     let start = tokio::time::Instant::now();
     let ms = Duration::from_millis;
@@ -125,13 +125,6 @@ fn direct_relay_watch_on_demand() {
     assert!(watch.pending() && watch.deadline().is_none());
     assert!(watch.received(Some([1; 8])));
     assert!(!watch.pending() && watch.deadline().is_none());
-    for best in [Normal, Unanswered, Backoff] {
-        assert_eq!(best.delay(best), Duration::ZERO);
-        assert_eq!(Normal.delay(best), Duration::ZERO);
-    }
-    assert_eq!(Unanswered.delay(Normal), ms(650));
-    assert_eq!(Backoff.delay(Normal), ms(650));
-    assert_eq!(Backoff.delay(Unanswered), ms(650));
 }
 
 #[test]

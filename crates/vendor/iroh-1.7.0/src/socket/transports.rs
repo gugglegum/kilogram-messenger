@@ -961,10 +961,10 @@ pub(crate) struct TransportsSender {
 }
 
 impl TransportsSender {
-    pub(crate) fn relay_backed_off(&self, url: &RelayUrl) -> bool {
-        self.relay
-            .first()
-            .is_some_and(|sender| sender.backed_off(url))
+    pub(crate) fn require_requested_relays(&mut self) {
+        for relay in &mut self.relay {
+            relay.exact = true;
+        }
     }
 
     /// The IP sockets' limit is read on each call: noq-udp lowers it after the kernel refuses a
@@ -1198,7 +1198,8 @@ impl noq::UdpSender for Sender {
 
         let network_path = match mapped_addr {
             MultipathMappedAddr::Mixed(mapped_addr) => {
-                let Some(endpoint_id) = self.sock.mapped_addrs.endpoint_addrs.lookup(&mapped_addr)
+                let Some((endpoint_id, excluded)) =
+                    self.sock.mapped_addrs.endpoint_addrs.lookup(&mapped_addr)
                 else {
                     error!(dst = ?mapped_addr, "unknown NodeIdMappedAddr, dropped transmit");
                     return Poll::Ready(Ok(()));
@@ -1217,6 +1218,7 @@ impl noq::UdpSender for Sender {
                     super::RemoteStateMessage::SendDatagram(
                         Box::new(self.sender.clone()),
                         OwnedTransmit::from(noq_transmit),
+                        excluded,
                     ),
                 ) {
                     Ok(()) => {

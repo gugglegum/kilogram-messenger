@@ -297,7 +297,7 @@ impl RelayNetworkChangeSender {
 #[derive(Debug)]
 pub(crate) struct RelaySender {
     sender: mpsc::Sender<RelaySendItem>,
-    backoff: tokio::sync::watch::Receiver<actor::RelayBackoff>,
+    pub(super) exact: bool,
     /// Wakes the waiting senders whenever the [`RelaySendReceiver`] frees a slot.
     space: Arc<Notify>,
     /// Registration for a wakeup once the full queue frees a slot.
@@ -308,7 +308,7 @@ impl Clone for RelaySender {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
-            backoff: self.backoff.clone(),
+            exact: self.exact,
             space: self.space.clone(),
             waiting: None,
         }
@@ -319,29 +319,14 @@ impl RelaySender {
     /// Creates a queue of `capacity` datagrams for the [`RelayActor`] to send.
     pub(super) fn channel(capacity: usize) -> (Self, RelaySendReceiver) {
         let (sender, receiver) = mpsc::channel(capacity);
-        let (updates, backoff) = tokio::sync::watch::channel(Default::default());
         let space = Arc::new(Notify::new());
         let sender = Self {
             sender,
-            backoff,
+            exact: false,
             space: space.clone(),
             waiting: None,
         };
-        (
-            sender,
-            RelaySendReceiver {
-                receiver,
-                space,
-                updates,
-            },
-        )
-    }
-
-    pub(super) fn backed_off(&self, url: &RelayUrl) -> bool {
-        self.backoff
-            .borrow()
-            .get(url)
-            .is_some_and(|until| *until > n0_future::time::Instant::now())
+        (sender, RelaySendReceiver { receiver, space })
     }
 
     pub(super) fn is_valid_send_addr(&self, _url: &RelayUrl, _endpoint_id: &EndpointId) -> bool {
@@ -362,6 +347,7 @@ impl RelaySender {
                     #[cfg(feature = "unstable-net-report")]
                     crate::endpoint::relay_mark(&dest_url, "queue", transmit.contents.len());
                     permit.send(RelaySendItem {
+                        exact: self.exact,
                         remote_endpoint: dest_endpoint,
                         url: dest_url,
                         datagrams: datagrams_from_transmit(transmit),
@@ -392,7 +378,6 @@ impl RelaySender {
 /// Receiver of the datagrams queued by [`RelaySender`]s.
 #[derive(Debug)]
 pub(super) struct RelaySendReceiver {
-    updates: tokio::sync::watch::Sender<actor::RelayBackoff>,
     receiver: mpsc::Receiver<RelaySendItem>,
     space: Arc<Notify>,
 }

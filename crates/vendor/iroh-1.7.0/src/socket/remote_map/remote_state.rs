@@ -6,7 +6,7 @@ use std::{
     task::Poll,
 };
 
-use iroh_base::{EndpointId, TransportAddr};
+use iroh_base::{EndpointId, RelayUrl, TransportAddr};
 use n0_error::StackResultExt;
 use n0_future::{
     FuturesUnordered, FuturesUnorderedBounded, MaybeFuture, MergeUnbounded, Stream, StreamExt,
@@ -45,7 +45,7 @@ mod path_state;
 mod path_watcher;
 mod remote_info;
 
-use crate::endpoint::route_policy::{Decision, Discovery, InitialRank, Trigger, next_round};
+use crate::endpoint::route_policy::{Decision, Discovery, Trigger, next_round};
 
 // TODO: use this
 // /// How long since the last activity we try to keep an established endpoint peering alive.
@@ -377,27 +377,9 @@ impl RemoteStateActor {
         send_tasks: &mut FuturesUnorderedBounded<Boxed<()>>,
     ) {
         match msg {
-            RemoteStateMessage::SendDatagram(sender, transmit) => {
-                let unanswered = self
-                    .state
-                    .selected_path
-                    .as_ref()
-                    .filter(|path| {
-                        path.is_relay()
-                            && self.connections.values().any(|state| {
-                                state.paths.values().any(|p| p == *path)
-                                    && state.handle.upgrade().is_some_and(|conn| {
-                                        if !conn.side().is_client() {
-                                            return false;
-                                        }
-                                        let stats = conn.stats();
-                                        stats.frame_tx.stream > 0 && stats.frame_rx.stream == 0
-                                    })
-                            })
-                    })
-                    .cloned();
+            RemoteStateMessage::SendDatagram(sender, transmit, excluded) => {
                 self.state
-                    .handle_msg_send_datagram(sender, transmit, send_tasks, unanswered);
+                    .handle_msg_send_datagram(sender, transmit, send_tasks, excluded);
             }
             RemoteStateMessage::AddConnection(handle, tx) => {
                 self.handle_msg_add_connection(handle, tx);
@@ -905,7 +887,7 @@ impl State {
         sender: Box<TransportsSender>,
         transmit: OwnedTransmit,
         send_tasks: &mut FuturesUnorderedBounded<Boxed<()>>,
-        unanswered: Option<transports::FourTuple>,
+        excluded: Option<RelayUrl>,
     ) {
         // Sending datagrams might fail, e.g. because we don't have the right transports set
         // up to handle sending this owned transmit to.
@@ -968,7 +950,7 @@ impl State {
             async move {
                 if time::timeout(
                     DATAGRAM_SEND_TIMEOUT,
-                    send_datagram_to_targets(sender, transmit, targets, unanswered),
+                    send_datagram_to_targets(sender, transmit, targets, excluded),
                 )
                 .await
                 .is_err()
@@ -1319,45 +1301,26 @@ async fn send_datagram_to_targets(
     sender: Box<TransportsSender>,
     transmit: OwnedTransmit,
     targets: SmallVec<[transports::FourTuple; 8]>,
-    unanswered: Option<transports::FourTuple>,
+    excluded: Option<RelayUrl>,
 ) {
-    // Take one snapshot per race. A relay which won a previous handshake
-    // can still lose every subsequent STREAM. Never delay the IP branch
-    // or a lone relay, even if an IP hint is also present.
-    let mut best = InitialRank::Backoff;
-    let ranked: SmallVec<[_; 8]> = targets
+    // Only the extra handshake has an exclusion. Never drop the last
+    // relay or delay an IP path. Decide anew for every retransmission.
+    let mut sender = sender;
+    let excluded = excluded.filter(|old| {
+        targets
+            .iter()
+            .any(|target| matches!(target, transports::FourTuple::Relay { url, .. } if url != old))
+    });
+    if excluded.is_some() {
+        sender.require_requested_relays();
+    }
+    let mut sends = targets
         .into_iter()
+        .filter(|target| !matches!(target, transports::FourTuple::Relay { url, .. } if Some(url) == excluded.as_ref()))
         .map(|target| {
-            let rank = if let transports::FourTuple::Relay { url, .. } = &target {
-                let rank = if sender.relay_backed_off(url) {
-                    InitialRank::Backoff
-                } else if Some(&target) == unanswered.as_ref() {
-                    InitialRank::Unanswered
-                } else {
-                    InitialRank::Normal
-                };
-                best = best.min(rank);
-                rank
-            } else {
-                InitialRank::Normal
-            };
-            (target, rank)
-        })
-        .collect();
-    let mut sends = ranked
-        .into_iter()
-        .map(|(target, rank)| {
             let mut sender = sender.clone();
             let transmit = transmit.clone();
             async move {
-                let delay = rank.delay(best);
-                if !delay.is_zero() {
-                    #[cfg(feature = "unstable-net-report")]
-                    if let transports::FourTuple::Relay { url, .. } = &target {
-                        crate::endpoint::relay_mark(url, "defer", 0);
-                    }
-                    time::sleep(delay).await;
-                }
                 if let Err(err) = send_datagram(&mut sender, target.clone(), transmit).await {
                     debug!(?target, "failed to send datagram: {err:#}");
                 }
@@ -1379,7 +1342,7 @@ pub(crate) enum RemoteStateMessage {
     /// operation with a bunch more copying.  So it should only be used for sending QUIC
     /// Initial packets.
     #[debug("SendDatagram(..)")]
-    SendDatagram(Box<TransportsSender>, OwnedTransmit),
+    SendDatagram(Box<TransportsSender>, OwnedTransmit, Option<RelayUrl>),
     /// Adds an active connection to this remote endpoint.
     ///
     /// The actor will downgrade the connection to a [`noq::WeakConnectionHandle`] as soon

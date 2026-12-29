@@ -78,7 +78,7 @@ pub(crate) type IpGate = Arc<std::sync::Mutex<Arc<()>>>;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MappedAddrs {
     /// The mapping between [`EndpointId`]s and [`EndpointIdMappedAddr`]s.
-    pub(super) endpoint_addrs: AddrMap<EndpointId, EndpointIdMappedAddr>,
+    pub(super) endpoint_addrs: AddrMap<(EndpointId, Option<RelayUrl>), EndpointIdMappedAddr>,
     /// The mapping between endpoints via a relay and their [`RelayMappedAddr`]s.
     pub(super) relay_addrs: AddrMap<(RelayUrl, EndpointId), RelayMappedAddr>,
     /// The mapping between custom transport addresses and their [`CustomMappedAddr`]s.
@@ -384,7 +384,7 @@ impl Tasks {
         mapped_addrs: &MappedAddrs,
     ) -> mpsc::Sender<RemoteStateMessage> {
         // Ensure there is a RemoteMappedAddr for this EndpointId.
-        mapped_addrs.endpoint_addrs.get(&eid);
+        mapped_addrs.endpoint_addrs.get(&(eid, None));
         let sender = RemoteStateActor::new(
             eid,
             self.local_direct_addrs.clone(),
@@ -571,6 +571,7 @@ mod tests {
                             contents: Bytes::from_static(b"initial"),
                             segment_size: None,
                         },
+                        None,
                     ),
                 )
                 .await;

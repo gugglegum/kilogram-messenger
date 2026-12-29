@@ -2,30 +2,6 @@
 use n0_future::time::Instant;
 use std::time::Duration;
 
-/// One race for a mixed QUIC Initial. Never delay a sole relay, an IP,
-/// or all relays at once. A slow copy remains available if it turns out
-/// to be the only way to reach this particular peer.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum InitialRank {
-    /// No current evidence of a fault.
-    Normal,
-    /// The peer has not answered any stream on this open connection yet.
-    Unanswered,
-    /// The local relay actor recently lost its underlying connection.
-    Backoff,
-}
-
-impl InitialRank {
-    /// Grant alternatives a head start, within the existing send timeout.
-    pub fn delay(self, best: Self) -> Duration {
-        if self > best {
-            Duration::from_millis(650)
-        } else {
-            Duration::ZERO
-        }
-    }
-}
-
 /// Candidate quality only. Neither an identity check nor a routing decision.
 pub(crate) fn public_v4(ip: std::net::Ipv4Addr) -> bool {
     let [x, y, z, _] = ip.octets();

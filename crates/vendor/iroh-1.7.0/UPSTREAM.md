@@ -51,12 +51,14 @@ are unnecessary for the library build.
   side of a connection. Remember the submitted families across withdrawals
   and port changes. Reconsider traversal when the client owning the
   previous round closes and a replacement connection remains.
-* Share the relay actor's local failure deadlines with senders on the same
-  endpoint. For mixed QUIC Initials only, let working alternatives lead a
-  backed-off relay or a previous unanswered relay by 650 ms. Do not delay
-  IP paths or all relays, suppress the fallback, retry application data
-  or equate an offline peer with a failed relay. The original bounded
-  send tasks own any stagger, with no background polling.
+* Send mixed Initials concurrently. For the one extra greeting handshake,
+  `ConnectOptions::alternative_to` maps the peer and an excluded configured
+  relay to a separate mixed address. Filter only that handshake when
+  another relay is available. Keep IP paths and the original connection.
+  The relay actor must send these Initials via the requested relays even
+  when it previously heard the peer on the excluded one. This setting
+  has no effect on a single-relay dial or established streams. Local
+  relay failures still inform the choice of home relay.
 * With `unstable-net-report`, an optional process observer can trace
   transport boundaries in the two-device diagnostic. The consumer
   uses a bounded buffer of phase, time, region and counts, enabled by

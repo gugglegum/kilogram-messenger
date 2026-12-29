@@ -1227,7 +1227,14 @@ impl Endpoint {
             "connecting",
         );
 
-        let mapped_addr = self.inner.resolve_remote(endpoint_addr).await??;
+        let alternative = options.alternative_to.filter(|url| {
+            endpoint_addr.relay_urls().any(|other| other == url)
+                && endpoint_addr.relay_urls().any(|other| other != url)
+        });
+        let mut mapped_addr = self.inner.resolve_remote(endpoint_addr).await??;
+        if let Some(excluded) = alternative {
+            mapped_addr = self.inner.alternative_addr(endpoint_id, excluded);
+        }
 
         let transport_config = options
             .transport_config
@@ -1899,6 +1906,7 @@ impl Endpoint {
 /// Options for the [`Endpoint::connect_with_opts`] function.
 #[derive(Default, Debug, Clone)]
 pub struct ConnectOptions {
+    alternative_to: Option<RelayUrl>,
     transport_config: Option<QuicTransportConfig>,
     additional_alpns: Vec<Vec<u8>>,
 }
@@ -1910,6 +1918,14 @@ impl ConnectOptions {
     /// as [`Endpoint::connect`], e.g. a default [`QuicTransportConfig`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Race a separate handshake alongside an existing relay connection.
+    /// Only affects mixed Initials. Requires two distinct relay URLs in
+    /// the supplied address. Does not remove any path from the peer cache.
+    pub fn alternative_to(mut self, relay: RelayUrl) -> Self {
+        self.alternative_to = Some(relay);
+        self
     }
 
     /// Sets the QUIC transport config options for this connection.
