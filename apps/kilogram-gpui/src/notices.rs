@@ -46,7 +46,7 @@ pub struct Notices {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Duration, Instant, Stack};
     #[test]
     fn lifetime_starts_at_input_after_arrival_and_hover_pauses_it() {
         let mut s = Stack::default();

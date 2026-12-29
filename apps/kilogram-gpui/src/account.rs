@@ -122,10 +122,6 @@ fn thumbnail(path: &Path) -> Option<String> {
 }
 
 fn import(from: &Path, to: &Path) -> io::Result<()> {
-    use std::{
-        os::windows::process::CommandExt,
-        process::{Command, Stdio},
-    };
     if to.exists()
         || from.join("history.db-wal").exists()
         || from.join("history.db-journal").exists()
@@ -156,18 +152,8 @@ fn import(from: &Path, to: &Path) -> io::Result<()> {
             io::copy(&mut fs::File::open(path)?, &mut out)?;
             out.sync_all()?;
         }
-        let status =
-            Command::new(std::env::current_exe()?.with_file_name("kilogram-direct-v2.exe"))
-                .creation_flags(0x0800_0000)
-                .arg("check-copy")
-                .arg(&tmp)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()?;
-        if !status.success() {
-            return Err(io::Error::other("copy failed validation"));
-        }
+        kilogram_core_v2::direct::Network::check_copy(&tmp)
+            .map_err(|_| io::Error::other("copy failed validation"))?;
         fs::rename(&tmp, to)
     })();
     if result.is_err() {
@@ -184,6 +170,22 @@ fn import(from: &Path, to: &Path) -> io::Result<()> {
         let _ = fs::remove_dir(tmp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "requires a closed test profile for this Windows account"]
+    fn import_closed_profile_without_helper() -> std::io::Result<()> {
+        let from = std::path::PathBuf::from(
+            std::env::var_os("KILOGRAM_IMPORT_FIXTURE").expect("test profile"),
+        );
+        let dir = tempfile::tempdir()?;
+        let copy = dir.path().join("Data");
+        super::import(&from, &copy)?;
+        assert!(super::import(&from, &copy).is_err());
+        kilogram_core_v2::direct::Network::check_copy(&copy).map_err(std::io::Error::other)
+    }
 }
 
 impl Messenger {

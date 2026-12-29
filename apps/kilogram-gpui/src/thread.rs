@@ -126,18 +126,98 @@ impl Messenger {
         let context = owner.clone();
         let body = if let Some((name, size)) = media::label(&m.text) {
             let number = m.number;
+            let event = m.event.clone();
             let open = owner.clone();
-            strip().gap(px(10.)).cursor_pointer().id(("file",token))
-                .child(strip().flex_shrink_0().size(px(38.)).rounded_full().justify_center().bg(p.active)
-                    .child(icon("download",20.,rgb(0xffffff).into())))
-                .child(column().gap(px(3.)).child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(name))
-                    .child(div().text_size(px(13.)).text_color(p.muted).child(format!("{size} · Открыть"))))
-                .on_click(move |_,_,cx|open.update(cx,|s,cx|{
-                    if s.active==Some(id) && s.epoch==epoch && s.live.ready() && !s.live.busy() {
-                        if s.transfer.is_some(){s.alert("Дождитесь окончания загрузки файла.",cx);return}
-                        s.ask(json!({"op":"get_file","scope":s.chats[id].scope,"view":s.live.view,"number":number,"outgoing":own}),Wait::Download);
-                    }
-                })).into_any_element()
+            let save = owner.clone();
+            let key = event.clone();
+            let suggested = name.clone();
+            let preview = self.previews.images.get(&m.event).cloned().flatten();
+            let picture = preview.is_some();
+            column()
+                .gap(px(5.))
+                .cursor_pointer()
+                .id(("file", token))
+                .when_some(preview, |s, image| {
+                    s.child(
+                        img(image)
+                            .w(px(224.))
+                            .h(px(155.))
+                            .object_fit(ObjectFit::Contain)
+                            .rounded(px(7.)),
+                    )
+                })
+                .child(
+                    strip()
+                        .gap(px(10.))
+                        .child(
+                            strip()
+                                .flex_shrink_0()
+                                .size(px(38.))
+                                .rounded_full()
+                                .justify_center()
+                                .bg(p.active)
+                                .child(icon("download", 20., rgb(0xffffff).into()))
+                                .id(("save-file", token))
+                                .on_click(move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    save.update(cx, |s, cx| {
+                                        if s.active == Some(id)
+                                            && s.epoch == epoch
+                                            && s.live.ready()
+                                            && !s.live.busy()
+                                        {
+                                            s.open_attachment(
+                                                key.clone(),
+                                                suggested.clone(),
+                                                number,
+                                                own,
+                                                true,
+                                                w,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }),
+                        )
+                        .child(
+                            column()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(name.clone()),
+                                )
+                                .child(div().text_size(px(13.)).text_color(p.muted).child(
+                                    if picture {
+                                        size
+                                    } else {
+                                        format!("{size} · Открыть")
+                                    },
+                                )),
+                        ),
+                )
+                .on_click(move |_, w, cx| {
+                    open.update(cx, |s, cx| {
+                        if s.active == Some(id)
+                            && s.epoch == epoch
+                            && s.live.ready()
+                            && !s.live.busy()
+                        {
+                            s.open_attachment(
+                                event.clone(),
+                                name.clone(),
+                                number,
+                                own,
+                                false,
+                                w,
+                                cx,
+                            );
+                        }
+                    })
+                })
+                .into_any_element()
         } else {
             Label::new(m.text)
                 .id(("body", token))

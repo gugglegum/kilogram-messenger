@@ -26,6 +26,7 @@ pub enum Wait {
     Quick(WeakEntity<notices::Notices>),
     Attach,
     Download,
+    Inspect(String, bool),
     Ports,
     Init,
     Pair,
@@ -62,7 +63,7 @@ pub struct Live {
     pub copied: bool,
     serial: u64,
     requests: BTreeMap<u64, Wait>,
-    port: Option<Port>,
+    pub(super) port: Option<Port>,
     generation: u64,
     refresh: bool,
     open_next: Option<String>,
@@ -173,7 +174,7 @@ impl Messenger {
             return;
         };
         let Ok(port) = worker::launch(path, mode) else {
-            self.alert("Не удалось запустить фоновый процесс.", cx);
+            self.alert("Не удалось запустить ядро мессенджера.", cx);
             return;
         };
         self.live.flow = Flow::Starting;
@@ -534,7 +535,7 @@ impl Messenger {
                 self.cards();
             }
             "typing"=>self.observe_typing(&msg,w,cx),
-            "file_ready"|"transfer"|"file_failed"=>self.file_event(&msg,w,cx),
+            "file_saved"|"file_paused"|"file_cached"|"transfer"|"file_failed"=>self.file_event(&msg,w,cx),
             "peer_read"=>{
                 if let Some(c)=self.chats.iter_mut().find(|c|msg["scope"]==c.scope){
                     let through=num(&msg["through"]) as u64;
@@ -621,6 +622,10 @@ impl Messenger {
         {
             return;
         }
+        if let Wait::Inspect(key, preview) = wait {
+            self.inspected(&a, key, preview, w, cx);
+            return;
+        }
         if let Wait::Quick(popup) = wait {
             let sent = a["event"] == "sent";
             let _ = popup.update(cx, |v, cx| v.result(sent, cx));
@@ -659,7 +664,7 @@ impl Messenger {
                     "Не удалось получить файл. Проверьте соединение и дождитесь завершения другой загрузки."
                 }
                 Wait::Attach => {
-                    "Не удалось прикрепить файл. Выберите доступный непустой файл до 16 МиБ."
+                    "Не удалось прикрепить файл. Выберите доступный непустой файл до 512 МиБ."
                 }
                 Wait::SaveProfile => {
                     self.live.flow = Flow::Account;
@@ -869,6 +874,7 @@ impl Messenger {
                 } else {
                     self.splice(page, cx);
                 }
+                self.load_previews();
                 if behind {
                     self.place(None, cx);
                 }

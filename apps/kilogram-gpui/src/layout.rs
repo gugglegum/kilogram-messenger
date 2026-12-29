@@ -423,7 +423,7 @@ impl Messenger {
                     .child(tool(
                         "attach",
                         "paperclip",
-                        "Прикрепить файл до 16 МиБ",
+                        "Прикрепить файл до 512 МиБ",
                         Action::File,
                         p,
                         cx,

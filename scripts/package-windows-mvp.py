@@ -16,12 +16,9 @@ APP = ROOT / "apps/kilogram-gpui"
 TARGET = "x86_64-pc-windows-msvc"
 
 
-def graph(desktop):
-    args = ["cargo"] + (["+1.100.0"] if desktop else [])
-    args += ["tree", "--offline", "--locked", "--prefix", "none", "--target", TARGET,
-             "--edges", "normal,build"]
-    args += (["--manifest-path", str(APP / "Cargo.toml")] if desktop else
-             ["-p", "kilogram-core-v2", "--features", "direct"])
+def graph():
+    args = ["cargo", "+1.100.0", "tree", "--offline", "--locked", "--prefix", "none",
+            "--target", TARGET, "--edges", "normal,build", "--manifest-path", str(APP / "Cargo.toml")]
     text = subprocess.check_output(args, cwd=ROOT, encoding="utf-8")
     return set(re.findall(r"^([a-zA-Z0-9_-]+) v(\S+)", text, re.M))
 
@@ -31,7 +28,7 @@ def check_icons(image, source):
     names = ("check", "check-check", "clock", "menu", "send-horizontal", "search",
              "face-slightly-smiling", "ellipsis-vertical", "chevron-up", "chevron-down",
              "x", "pin", "arrow-left", "sun", "moon", "plus", "copy", "reply", "message-circle",
-             "pencil", "user-plus", "user-minus", "paperclip", "download", "folder-open", "user")
+             "pencil", "user-plus", "user-minus", "paperclip", "bell", "download", "folder-open", "user")
     for name in names:
         svg = (source / "assets/icons" / (name + ".svg")).read_bytes()
         if not svg or svg not in image:
@@ -40,17 +37,19 @@ def check_icons(image, source):
 
 def notices(gui):
     registry = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/src"
-    desktop, core = graph(True), graph(False)
+    desktop = graph()
+    if not {"kilogram-core-v2", "kilogram-native", "iroh", "rusqlite"} <= {name for name, _ in desktop}:
+        raise ValueError("Incomplete embedded build")
     if not any(name == "gpui-kit-assets" for name, _ in desktop):
         raise ValueError("Missing GPUI icon source")
     output = ["Windows x64. Cargo dependencies (including build dependencies).",
               "Project sources: https://github.com/gugglegum/kilogram-messenger",
               "Local Kilogram crates are covered by LICENSE.", ""]
     texts = {}
-    for name, version in sorted(desktop | core):
-        if name in {"kilogram-core-v2", "kilogram-identity", "kilogram-crypto", "kilogram-gpui"}:
+    for name, version in sorted(desktop):
+        if name in {"kilogram-core-v2", "kilogram-identity", "kilogram-crypto", "kilogram-gpui", "kilogram-native"}:
             continue
-        if name == "iroh" and (name, version) in core:
+        if name == "iroh":
             # Match the code we ship, including the local fork's notices.
             folder = ROOT / "crates/vendor" / f"iroh-{version}"
         else:
@@ -71,12 +70,11 @@ def notices(gui):
         for f in sorted(files):
             body = f.read_bytes().decode("utf-8-sig", "replace").replace("\r\n", "\n").strip()
             refs.append(str(texts.setdefault(body, len(texts) + 1)))
-        parts = [key for key, items in [("GUI", desktop), ("Core", core)] if (name, version) in items]
         path = info.get("repository", f"https://crates.io/crates/{name}/{version}")
-        if name == "iroh" and (name, version) in core:
+        if name == "iroh":
             path += f" (Kilogram changes in crates/vendor/iroh-{version}, see UPSTREAM.md)"
         license_id = info.get("license", info.get("license-file", "see upstream"))
-        output.append(f"{name} {version} ({', '.join(parts)}) | {license_id} | {path} | "
+        output.append(f"{name} {version} | {license_id} | {path} | "
                       + (", ".join(refs) if refs else "see original crate"))
     for body, number in texts.items():
         output.extend(["", f"--- {number} ---", body])
@@ -120,14 +118,14 @@ def main():
     target = parser.parse_args().archive.resolve()
     if target.suffix.lower() != ".zip" or target.exists():
         raise ValueError("Choose a fresh .zip path")
-    images = {"Kilogram.exe": APP / "target/verification/kilogram-gpui.exe",
-              "Kilogram.Media.exe": APP / "target/verification/Kilogram.Media.exe",
-              "kilogram-direct-v2.exe": ROOT / "target/verification/kilogram-direct-v2.exe"}
+    images = {"Kilogram.exe": APP / "target/verification/kilogram-gpui.exe"}
     files = {name: path.read_bytes() for name, path in images.items()}
     manifest = {"target": TARGET, "profile": "verification",
                 "imports": {name: sorted(imports(data)) for name, data in files.items()}}
     if b"--trace-profile" in files["Kilogram.exe"] or b"--local-profile" in files["Kilogram.exe"]:
         raise ValueError("Rebuild GPUI without the lab feature")
+    if any(token in files["Kilogram.exe"] for token in (b"kilogram-direct-v2.exe", b"Kilogram.Media.exe")):
+        raise ValueError("External desktop helper reference")
     for name, source in {"README.txt": APP / "FRIENDS.txt",
                          "LICENSE": ROOT / "LICENSE",
                          "LICENSE-LUCIDE": APP / "LICENSE-LUCIDE"}.items():

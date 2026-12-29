@@ -17,3 +17,5 @@ pub fn last_input() -> Option<u32> {
     // SAFETY: correct size, writable struct and no retained pointers.
     (unsafe { GetLastInputInfo(&mut state) } != 0).then_some(state.dwTime)
 }
+
+pub mod video;

@@ -32,6 +32,9 @@ gpui-kit-assets = { version = "=1.1.0", features = ["bundled"] }
 # The portable verification build must not open the builder's Cargo registry.
 rust-embed = { version = "=8.14.0", features = ["debug-embed"] }
 
+[dev-dependencies]
+tempfile = "3"
+
 [profile.verification]
 inherits = "dev"
 debug = "line-tables-only"

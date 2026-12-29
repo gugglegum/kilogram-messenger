@@ -4,9 +4,24 @@ use kilogram_core_v2::direct::{self, Command, Event, Network};
 use serde_json::{Value, json};
 use std::{path::PathBuf, thread};
 
+#[derive(Clone)]
 pub struct Commands(tokio::sync::mpsc::Sender<Command>);
 
 impl Commands {
+    // Only called by decoder threads, never from the GPUI event loop.
+    pub fn block(&self, scope: &str, token: &str, outgoing: bool, part: u32) -> Option<Vec<u8>> {
+        let (answer, rx) = std::sync::mpsc::channel();
+        self.0
+            .try_send(Command::MediaBlock {
+                scope: scope.into(),
+                token: token.into(),
+                outgoing,
+                part,
+                answer,
+            })
+            .ok()?;
+        rx.recv_timeout(std::time::Duration::from_secs(8)).ok()
+    }
     pub fn try_send(&self, value: Value) -> Result<(), ()> {
         self.0
             .try_send(serde_json::from_value(value).map_err(|_| ())?)

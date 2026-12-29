@@ -13,6 +13,7 @@ mod session;
 mod setup;
 mod story;
 mod thread;
+mod viewer;
 mod worker;
 use serde_json::{Value, json};
 use session::{Flow, Live, Wait};
@@ -46,6 +47,7 @@ struct Messenger {
     dark: bool,
     account: account::Account,
     presence: presence::Activity,
+    previews: media::Cache,
     transfer: Option<(String, usize, usize)>,
     live: Live,
     ports: ports::Ports,
@@ -157,6 +159,7 @@ impl Messenger {
                 left: account::left_corner(),
                 ..Default::default()
             },
+            previews: Default::default(),
             transfer: None,
             live: Live::new(window, cx),
             ports: Default::default(),

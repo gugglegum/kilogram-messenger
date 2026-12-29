@@ -18,7 +18,8 @@ mod device;
 mod field;
 pub use field::with_diagnostics;
 pub(crate) mod files;
-pub use files::FILE_LIMIT;
+pub use files::{FILE_LIMIT, attachment_label};
+pub const FILE_PART: usize = sqlcipher::PART;
 mod fresh;
 mod mapping;
 pub use mapping::{PortAdapter, PortMethod};
@@ -119,7 +120,18 @@ pub enum Command {
         request: String,
         path: String,
     },
+    // Never accepted over the serialized UI command port.
+    #[serde(skip)]
+    MediaBlock {
+        scope: String,
+        token: String,
+        outgoing: bool,
+        part: u32,
+        answer: std::sync::mpsc::Sender<Vec<u8>>,
+    },
     GetFile {
+        #[serde(default)]
+        inspect: bool,
         #[serde(default)]
         destination: Option<String>,
         scope: String,
@@ -287,6 +299,13 @@ pub enum Event {
         scope: String,
         received: usize,
         total: usize,
+    },
+    FileHandle {
+        scope: String,
+        token: String,
+        name: String,
+        len: usize,
+        outgoing: bool,
     },
     FileCached {
         scope: String,
@@ -582,6 +601,14 @@ async fn run_watched(
             tokio::select! {
                 cmd=commands.recv()=>{
                     let Some(command)=cmd else {break;};
+                    if let Command::MediaBlock{scope,token,outgoing,part,answer}=command{
+                        if let (Ok(scope),Ok(token))=(parse(&scope),parse(&token))
+                            && let Ok(true)=node.database.contains_file(scope,token,outgoing)
+                            && let Ok(Some(bytes))=node.database.file_part(scope,token,outgoing,part){
+                            let _=answer.send(bytes);
+                        }
+                        continue;
+                    }
                     if matches!(command,Command::Stop|Command::Finish){finish=matches!(command,Command::Finish);break;}
                     let (serial,body)=match command {
                         Command::Ui{serial,body}=>(Some(serial),*body),

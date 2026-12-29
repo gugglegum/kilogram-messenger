@@ -16,6 +16,10 @@ struct Offer {
     digest: Id,
 }
 
+pub fn attachment_label(text: &str) -> Option<(String, usize)> {
+    Offer::parse(text).ok().map(|o| (o.name, o.len))
+}
+
 pub(crate) fn attachment(text: &str) -> Option<Id> {
     Offer::parse(text).ok().map(|o| o.token)
 }
@@ -135,6 +139,7 @@ impl Node {
         outgoing: bool,
         number: u64,
         destination: Option<String>,
+        inspect: bool,
     ) -> Result<Event> {
         let dialog = self.selected(&scope, view)?;
         let id = dialog.scope();
@@ -145,6 +150,15 @@ impl Node {
         };
         let offer = Offer::parse(&text)?;
         if self.database.contains_file(id, offer.token, outgoing)? {
+            if inspect {
+                return Ok(Event::FileHandle {
+                    scope,
+                    token: encode(&offer.token),
+                    name: offer.name,
+                    len: offer.len,
+                    outgoing,
+                });
+            }
             if let Some(path) = destination {
                 let target = Path::new(&path);
                 ensure!(target.is_absolute());
@@ -167,6 +181,9 @@ impl Node {
                 name: offer.name,
                 data: encode(&data),
             });
+        }
+        if inspect {
+            return Ok(Event::Updated);
         }
         ensure!(!outgoing, "not found");
         self.database.queue_file(id, offer.token, &text)?;

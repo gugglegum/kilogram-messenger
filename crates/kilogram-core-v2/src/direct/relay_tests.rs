@@ -645,9 +645,22 @@ fn direct_relay_attachment_resume() -> Result<()> {
                 let Event::Transfer{received,..}=b.next(|e|matches!(e,Event::Transfer{..})).await? else{unreachable!()};
                 ensure!(received>4*sqlcipher::PART,"download started over");
                 b.next(|e|matches!(e,Event::FileCached{..})).await?;
+                // Reply without selecting a chat, exactly like the popup.
+                b.send(Command::Ui{serial:73,body:Box::new(Command::QuickReply{
+                    scope:scope.clone(),request:encode(&[11;16]),text:"из уведомления".into()
+                })}).await?;
+                b.next(|e|matches!(e,Event::Result{serial:73,response} if matches!(&**response, Event::Sent{number:1,..}))).await?;
+                a.next(|e|matches!(e,Event::Incoming{item,..} if item.text=="из уведомления")).await?;
                 b.send(Command::Select{scope:scope.clone()}).await?;
                 let Event::Selected{view,..}=b.next(|e|matches!(e,Event::Selected{..})).await? else{unreachable!()};
-                b.send(Command::GetFile{scope,view,number:1,outgoing:false,destination:Some(target.to_string_lossy().into())}).await?;
+                b.send(Command::GetFile{inspect:true,scope:scope.clone(),view,number:1,outgoing:false,destination:None}).await?;
+                let Event::FileHandle{token,len,..}=b.next(|e|matches!(e,Event::FileHandle{..})).await? else{unreachable!()};
+                ensure!(len==257*65536);
+                let (answer,block)=std::sync::mpsc::channel();
+                b.send(Command::MediaBlock{scope:scope.clone(),token,outgoing:false,part:2,answer}).await?;
+                let bytes=tokio::task::spawn_blocking(move||block.recv_timeout(Duration::from_secs(5))).await??;
+                ensure!(bytes.len()==sqlcipher::PART && bytes[0]==1 && bytes[bytes.len()-1]==2);
+                b.send(Command::GetFile{inspect:false,scope,view,number:1,outgoing:false,destination:Some(target.to_string_lossy().into())}).await?;
                 b.next(|e|matches!(e,Event::FileSaved{..})).await?;
                 let mut actual=blake3::Hasher::new();
                 std::io::copy(&mut std::fs::File::open(&target)?,&mut actual)?;

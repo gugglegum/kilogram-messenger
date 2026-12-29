@@ -3708,6 +3708,7 @@ dependencies = [
  "kilogram-native",
  "rust-embed",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -3732,6 +3733,9 @@ dependencies = [
 name = "kilogram-native"
 version = "0.1.0"
 dependencies = [
+ "raw-window-handle",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
  "windows-sys 0.61.2",
 ]
 
