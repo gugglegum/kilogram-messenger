@@ -198,6 +198,99 @@ async fn exercise(net: Network, left: Policy, right: Policy, reach: bool, seed: 
     }
 }
 
+#[test]
+#[ignore = "integration"]
+fn direct_fresh_elects_one_verified_direction() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut cfg = ServerConfig::default();
+            cfg.relay = Some(relay_tests::local_relay_config()?);
+            let relay = Server::spawn(cfg).await?;
+            let mut net = Network::internet();
+            net.relay_port = Some(relay.http_addr().context("listener")?.port());
+            let (a, b) = tokio::try_join!(
+                endpoint(111, Some(net), false),
+                endpoint(112, Some(net), false)
+            )?;
+            let run = async {
+                tokio::join!(a.online(), b.online());
+                let (ca, cb) = tokio::try_join!(
+                    async {
+                        Ok::<_, anyhow::Error>(
+                            a.connect(transport::via_relays(b.id(), net), transport::ALPN)
+                                .await?,
+                        )
+                    },
+                    async { Ok::<_, anyhow::Error>(b.accept().await.context("original")?.await?) }
+                )?;
+                use fresh::Mode::*;
+                // Block one acceptor at a time. Both peers still initiate and
+                // the surviving connection must carry streams in both directions.
+                for (client, server, winner) in [
+                    (ClientOnly, ClientOnly, Some("fresh_client_won")),
+                    (ServerOnly, ServerOnly, Some("fresh_server_won")),
+                    (ServerFirst, ServerFirst, None),
+                    (ClientFirst, ClientFirst, None),
+                    (ObserveBoth, ObserveBoth, None),
+                    (Race, Race, None),
+                ] {
+                    let (mut left, mut right) = (Vec::new(), Vec::new());
+                    let (pa, pb) = tokio::join!(
+                        fresh::run(&a, &ca, net, client, |m| left.push(m)),
+                        fresh::run(&b, &cb, net, server, |m| right.push(m))
+                    );
+                    let (Some(pa), Some(pb)) = (pa, pb) else {
+                        anyhow::bail!("no winner: {left:?} {right:?}")
+                    };
+                    ensure!(pa.link.side() != pb.link.side());
+                    let chosen = if pa.link.side() == iroh::endpoint::Side::Client {
+                        "fresh_client_won"
+                    } else {
+                        "fresh_server_won"
+                    };
+                    ensure!(
+                        winner.is_none_or(|w| w == chosen)
+                            && left.contains(&chosen)
+                            && right.contains(&chosen)
+                    );
+                    if matches!(client, ClientFirst | ServerFirst) {
+                        let (early, late) = if client == ClientFirst {
+                            (&left, &right)
+                        } else {
+                            (&right, &left)
+                        };
+                        ensure!(
+                            early.contains(&"fresh_start_sent")
+                                && !early.contains(&"fresh_wait_start")
+                        );
+                        ensure!(
+                            late.contains(&"fresh_wait_start")
+                                && !late.contains(&"fresh_start_sent")
+                        );
+                    }
+                    if client == ObserveBoth {
+                        for log in [&left, &right] {
+                            ensure!(
+                                log.contains(&"fresh_out_proof") && log.contains(&"fresh_in_proof")
+                            );
+                        }
+                    }
+                    round_trip(&pa.link, &pb.link, 10).await?;
+                    round_trip(&pb.link, &pa.link, 13).await?;
+                    drop((pa, pb));
+                    round_trip(&ca, &cb, 15).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let result = timeout(Duration::from_secs(16), run).await;
+            tokio::join!(a.close(), b.close());
+            relay.shutdown().await?;
+            result.context("direction comparison timed out")?
+        })
+}
+
 async fn fresh_round(net: Network) -> Result<()> {
     // Neither gateway forwards anything. Only a separate socket can work.
     let ga = Gateway::new(Policy::Blocked).await?;

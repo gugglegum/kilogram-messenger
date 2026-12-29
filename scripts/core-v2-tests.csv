@@ -88,6 +88,7 @@ Fast,Direct,direct::fresh::direct_fresh_candidate_requires_public_address,one-sh
 Fast,Direct,direct::pool::direct_idle_budget_and_priority,demand-driven startup and deadline eviction with active streams and selected view protected
 Integration,Direct,direct::relay_tests::direct_thousand_quiet_contacts_one_view,idle directory and selection through the real scheduler with local relay idle release and reopen
 Integration,Direct,direct::nat_lab::traversal::direct_fresh_socket_and_parent_fallback,blocked original sockets and bidirectional direct streams with exact relay fallback on lost reply
+Integration,Direct,direct::nat_lab::traversal::direct_fresh_elects_one_verified_direction,forced single direction each way and simultaneous QUIC proofs on the same pair of UDP ports
 Fast,Direct,direct::diagnostics::stun::direct_stun_binding_is_scoped_and_bounded,offline IPv4 Binding parser and changes of response source
 Scale,Direct,direct::relay_tests::direct_qad_reuses_live_observation,loopback QUIC report over one real periodic refresh without a repeated handshake
 Scale,Direct,direct::relay_tests::direct_qad_moves_only_after_fresh_observation,loopback QAD drops the old source port while a live relay connection must survive

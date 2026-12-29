@@ -214,7 +214,7 @@ async fn on_ready<T, E, F: Future<Output = std::result::Result<T, E>>>(
     first_success(first, dial()).await
 }
 
-async fn first_success<T, E>(
+pub(super) async fn first_success<T, E>(
     first: impl Future<Output = std::result::Result<T, E>>,
     fresh: impl Future<Output = std::result::Result<T, E>>,
 ) -> std::result::Result<T, E> {

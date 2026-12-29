@@ -71,29 +71,58 @@ async fn echo(c: &Connection, dial: bool, tag: u8) -> Result<()> {
     Ok(())
 }
 
-// Preserve the original measurement and the fallback. A second, isolated
-// positive control exercises discovery even if all ordinary legs went direct.
+// The control connection is always relayed. Neither the Wi-Fi network
+// nor the parent changes between controls. Each trial has new UDP ports.
+async fn controls(ep: &Endpoint, c: &Connection, dial: bool) -> Result<()> {
+    use fresh::Mode::*;
+    for (stage, mode) in [
+        ("pc_first_1", ServerFirst),
+        ("laptop_first_1", ClientFirst),
+        ("laptop_first_2", ClientFirst),
+        ("pc_first_2", ServerFirst),
+        ("pc_only_1", ServerOnly),
+        ("laptop_only_1", ClientOnly),
+        ("both_1", ObserveBoth),
+        ("control_udp", Race),
+    ] {
+        check_new(ep, c, stage, Instant::now(), dial, mode).await?;
+    }
+    Ok(())
+}
+
 async fn check_new(
     ep: &Endpoint,
     c: &Connection,
     stage: &str,
     start: Instant,
     dial: bool,
+    mode: fresh::Mode,
 ) -> Result<()> {
     let trace = |event: &'static str| {
         emit(json!({"stage":stage,"event":event,"ms":start.elapsed().as_millis()}))
     };
-    let mut log = Ok(());
+    let mut marks = Vec::new();
+    // A process exit before the buffered summary used to erase the last
+    // known phase. Record only coarse milestones, with no endpoint data.
+    let mut progress = Ok(());
     let trial = timeout(
-        WAIT,
-        fresh::attempt(ep, c, Network::internet(), |kind| {
-            if log.is_ok() {
-                log = trace(kind);
+        if mode == fresh::Mode::ObserveBoth {
+            WAIT * 2
+        } else {
+            WAIT
+        },
+        fresh::run(ep, c, Network::internet(), mode, |kind| {
+            marks.push((start.elapsed().as_millis(), kind));
+            if progress.is_ok() && matches!(kind, "fresh_bound" | "fresh_dial" | "fresh_initial" | "fresh_confirmed") {
+                progress = emit(json!({"stage":stage,"event":"fresh_progress","phase":kind,"ms":start.elapsed().as_millis()}));
             }
         }),
     )
     .await;
-    log?;
+    if !marks.is_empty() {
+        emit(json!({"stage":stage,"event":"fresh_marks","marks":marks}))?;
+    }
+    progress?;
     let path = match trial {
         Ok(path) => path,
         Err(_) => {
@@ -206,7 +235,7 @@ impl Socket {
             },
         }
         snapshot(&self.ep, stage, start, Some(&c), "echo")?;
-        check_new(&self.ep, &c, stage, start, dial).await?;
+        check_new(&self.ep, &c, stage, start, dial, fresh::Mode::Race).await?;
         // Let the client prove receipt before the server drops its handle.
         if dial {
             c.close(0u32.into(), b"done");
@@ -252,6 +281,9 @@ pub(super) async fn run(
     peers: Vec<EndpointId>,
     mut rx: mpsc::Receiver<String>,
 ) -> Result<()> {
+    // Both controllers opt into the same short schedule. Isolate the
+    // ordering experiment from failures in unrelated primary connections.
+    let order_only = std::env::var("KILOGRAM_DIRECTION_ORDER_ONLY").as_deref() == Ok("1");
     if pc {
         let (control, first, second) = tokio::try_join!(
             bind(&keys[0], true),
@@ -268,8 +300,10 @@ pub(super) async fn run(
                     emit(json!({"stage":stage,"event":"accept"}))?;
                     timeout(WAIT,echo(&c,false,1)).await??;
                     if stage=="mobile" {
-                        timeout(Duration::from_secs(165),series(&c,true,[&sockets[0],&sockets[1]],&peers[3..])).await??;
-                        check_new(&control,&c,"control_udp",Instant::now(),false).await?;
+                        if !order_only {
+                            timeout(Duration::from_secs(165),series(&c,true,[&sockets[0],&sockets[1]],&peers[3..])).await??;
+                        }
+                        controls(&control,&c,false).await?;
                     }
                     timeout(WAIT,echo(&c,false,2)).await??;
                     emit(json!({"stage":stage,"event":"reply"}))?;
@@ -308,7 +342,9 @@ pub(super) async fn run(
             timeout(WAIT, echo(&c, true, 1)).await??;
             snapshot(&kept.ep, stage, Instant::now(), None, "retained")?;
             let mut ok = true;
-            if stage == "mobile" {
+            if stage == "mobile" && order_only {
+                controls(&control, &c, true).await?;
+            } else if stage == "mobile" {
                 let fresh = Socket::new(bind(&keys[4], false).await?);
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 ok = timeout(
@@ -316,7 +352,7 @@ pub(super) async fn run(
                     series(&c, false, [&kept, &fresh], &peers[1..]),
                 )
                 .await??;
-                check_new(&control, &c, "control_udp", Instant::now(), true).await?;
+                controls(&control, &c, true).await?;
                 tokio::try_join!(
                     stun::compare_pair(&kept.ep, "kept"),
                     stun::compare_pair(&fresh.ep, "fresh")

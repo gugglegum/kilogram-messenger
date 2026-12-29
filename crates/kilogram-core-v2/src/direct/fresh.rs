@@ -11,7 +11,51 @@ use std::sync::{Arc, OnceLock};
 use tokio::time::timeout;
 use transport::WAIT;
 
-const OFFER: &[u8] = b"KG/udp/1";
+const OFFER: &[u8] = b"KG/udp/2";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Race,
+    // Controlled comparisons only. Both endpoints still send Initials,
+    // but just one accepts, reproducing the original role restriction.
+    #[cfg(any(feature = "direct-diagnostics", all(test, feature = "direct-tests")))]
+    ServerOnly,
+    #[cfg(any(feature = "direct-diagnostics", all(test, feature = "direct-tests")))]
+    ClientOnly,
+    #[cfg(feature = "direct-diagnostics")]
+    ServerFirst,
+    #[cfg(feature = "direct-diagnostics")]
+    ClientFirst,
+    #[cfg(any(feature = "direct-diagnostics", all(test, feature = "direct-tests")))]
+    ObserveBoth,
+}
+
+impl Mode {
+    fn listens(self, _server: bool) -> bool {
+        match self {
+            Self::Race => true,
+            #[cfg(any(feature = "direct-diagnostics", all(test, feature = "direct-tests")))]
+            Self::ServerOnly => !_server,
+            #[cfg(any(feature = "direct-diagnostics", all(test, feature = "direct-tests")))]
+            Self::ClientOnly => _server,
+            #[cfg(any(feature = "direct-diagnostics", all(test, feature = "direct-tests")))]
+            Self::ObserveBoth => true,
+            #[cfg(feature = "direct-diagnostics")]
+            Self::ServerFirst | Self::ClientFirst => true,
+        }
+    }
+
+    #[cfg(feature = "direct-diagnostics")]
+    fn starts_first(self, server: bool) -> Option<bool> {
+        match self {
+            Self::ServerFirst => Some(server),
+            // Hold the opening order constant when isolating which QUIC
+            // connection can be used after the exchange has started.
+            Self::ClientFirst | Self::ServerOnly | Self::ClientOnly => Some(!server),
+            Self::Race | Self::ObserveBoth => None,
+        }
+    }
+}
 
 // Only the owner holds the receiver. Dropping it cancels even a pending
 // DNS lookup or stream read. Retain the spent slot until its parent changes.
@@ -179,37 +223,188 @@ async fn observe(
     }
 }
 
-async fn connect(ep: &Endpoint, base: &Connection, remote: SocketAddrV4) -> Result<Connection> {
-    let addr = EndpointAddr::from_parts(base.remote_id(), [TransportAddr::Ip(remote.into())]);
-    let dial = ep.connect(addr, base.alpn());
-    // The original server initiates. The other end sends QUIC Initials
-    // concurrently to open its NAT filter, but keeps only the incoming link.
-    let link = if base.side() == Side::Server {
-        dial.await?
-    } else {
-        let accept = async {
-            loop {
-                let incoming = ep.accept().await.context("socket closed")?;
-                if matches!(incoming.remote_addr(), IncomingAddr::Ip(SocketAddr::V4(a)) if a == remote)
-                {
-                    break Ok::<_, anyhow::Error>(incoming.await?);
+struct Round<'a> {
+    socket: &'a Endpoint,
+    parent: &'a Connection,
+    remote: SocketAddrV4,
+    challenge: [u8; 16],
+    peer: [u8; 16],
+    mode: Mode,
+    #[cfg(feature = "direct-diagnostics")]
+    before: (u64, u64),
+}
+
+// Sample after STUN and before announcing this port. Keep even a timed-out
+// trial observable, without recording addresses or datagram contents.
+#[cfg(feature = "direct-diagnostics")]
+fn counters(ep: &Endpoint) -> (u64, u64) {
+    let m = &ep.metrics().socket;
+    (m.send_ipv4.get(), m.recv_data_ipv4.get())
+}
+
+#[cfg(feature = "direct-diagnostics")]
+struct Observe<'a, F: Fn(&'static str)>(&'a Round<'a>, &'a F);
+
+#[cfg(feature = "direct-diagnostics")]
+impl<F: Fn(&'static str)> Drop for Observe<'_, F> {
+    fn drop(&mut self) {
+        let (tx, rx) = counters(self.0.socket);
+        (self.1)(if tx > self.0.before.0 {
+            "fresh_tx"
+        } else {
+            "fresh_no_tx"
+        });
+        (self.1)(if rx > self.0.before.1 {
+            "fresh_rx"
+        } else {
+            "fresh_no_rx"
+        });
+    }
+}
+
+impl Round<'_> {
+    fn leader(&self) -> bool {
+        self.parent.side() == Side::Server
+    }
+
+    async fn accept(&self, trace: &impl Fn(&'static str)) -> Result<Connection> {
+        let mut reported = false;
+        loop {
+            let incoming = self.socket.accept().await.context("socket closed")?;
+            if matches!(incoming.remote_addr(),IncomingAddr::Ip(SocketAddr::V4(a)) if a==self.remote)
+            {
+                trace("fresh_initial");
+                if !self.mode.listens(self.leader()) {
+                    // This is the opportunity the previous dial-only side
+                    // left in the accept queue. Do not send a refusal.
+                    trace("fresh_initial_held");
+                    std::future::pending::<()>().await;
                 }
-                incoming.ignore();
+                return Ok(incoming.await?);
             }
-        };
-        tokio::pin!(accept);
-        tokio::select! {
-            c=&mut accept=>c?,
-            _=dial=>accept.await?,
+            if !reported {
+                trace(match incoming.remote_addr() {
+                    IncomingAddr::Ip(SocketAddr::V4(a)) if a.ip() == self.remote.ip() => {
+                        "fresh_initial_other_port"
+                    }
+                    _ => "fresh_initial_other_ip",
+                });
+                reported = true;
+            }
+            incoming.ignore();
         }
-    };
-    ensure!(link.remote_id() == base.remote_id() && link.alpn() == base.alpn());
-    ensure!(
-        link.paths()
-            .iter()
-            .any(|p| p.is_selected() && p.remote_addr() == &TransportAddr::Ip(remote.into()))
-    );
-    Ok(link)
+    }
+
+    // The original server coordinates both candidates. It sends a proof
+    // first on each authenticated link. Its peer must verify and answer
+    // on that same link before the coordinator can choose it.
+    async fn candidate(
+        &self,
+        link: Connection,
+        trace: &impl Fn(&'static str),
+    ) -> Result<Connection> {
+        let outbound = link.side() == Side::Client;
+        ensure!(link.remote_id() == self.parent.remote_id() && link.alpn() == self.parent.alpn());
+        ensure!(
+            link.paths()
+                .iter()
+                .any(|p| p.is_selected()
+                    && p.remote_addr() == &TransportAddr::Ip(self.remote.into()))
+        );
+        trace(if outbound {
+            "fresh_out_quic"
+        } else {
+            "fresh_in_quic"
+        });
+        let direction = if self.leader() == outbound { 1 } else { 2 };
+        let send = async {
+            let mut proof = link.open_uni().await?;
+            proof.write_all(&[direction]).await?;
+            proof.write_all(&self.peer).await?;
+            proof.finish()?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let check = async {
+            let proof = link.accept_uni().await?.read_to_end(17).await?;
+            ensure!(proof.len() == 17 && proof[0] == direction && proof[1..] == self.challenge);
+            Ok::<_, anyhow::Error>(())
+        };
+        if self.leader() {
+            send.await?;
+            check.await?;
+        } else {
+            check.await?;
+            send.await?;
+        }
+        trace(if outbound {
+            "fresh_out_proof"
+        } else {
+            "fresh_in_proof"
+        });
+        if !self.leader() {
+            // Do not race independently: opposite local winners can strand
+            // both peers. Wait for the coordinator on the winning QUIC link.
+            ensure!(link.accept_uni().await?.read_to_end(2).await? == [3, direction]);
+        }
+        Ok(link)
+    }
+
+    async fn connect(
+        &self,
+        #[cfg(feature = "direct-diagnostics")] started: Option<iroh::endpoint::Connecting>,
+        trace: impl Fn(&'static str),
+    ) -> Result<Connection> {
+        #[cfg(feature = "direct-diagnostics")]
+        let _observe = Observe(self, &trace);
+        let dial = async {
+            #[cfg(feature = "direct-diagnostics")]
+            if let Some(connecting) = started {
+                return self.candidate(connecting.await?, &trace).await;
+            }
+            trace("fresh_dial");
+            let addr = EndpointAddr::from_parts(
+                self.parent.remote_id(),
+                [TransportAddr::Ip(self.remote.into())],
+            );
+            let link = self.socket.connect(addr, self.parent.alpn()).await?;
+            self.candidate(link, &trace).await
+        };
+        let accept = async {
+            let link = self.accept(&trace).await?;
+            self.candidate(link, &trace).await
+        };
+        let dial = async { dial.await.inspect_err(|_| trace("fresh_out_failed")) };
+        let accept = async { accept.await.inspect_err(|_| trace("fresh_in_failed")) };
+        let choose = async {
+            #[cfg(any(feature = "direct-diagnostics", all(test, feature = "direct-tests")))]
+            if self.mode == Mode::ObserveBoth && self.leader() {
+                // Measurement only. Allow both handshakes on the same pair
+                // of ports to finish, including the normally cancelled one.
+                let (outbound, incoming) = tokio::join!(timeout(WAIT, dial), timeout(WAIT, accept));
+                return outbound
+                    .ok()
+                    .and_then(Result::ok)
+                    .or_else(|| incoming.ok().and_then(Result::ok))
+                    .context("neither direction verified");
+            }
+            transport::first_success(dial, accept).await
+        };
+        let link = choose.await?;
+        let original = self.leader() == (link.side() == Side::Client);
+        if self.leader() {
+            let mut selected = link.open_uni().await?;
+            selected
+                .write_all(&[3, if original { 1 } else { 2 }])
+                .await?;
+            selected.finish()?;
+        }
+        trace(if original {
+            "fresh_server_won"
+        } else {
+            "fresh_client_won"
+        });
+        Ok(link)
+    }
 }
 
 pub(super) struct Path {
@@ -229,6 +424,7 @@ async fn negotiate(
     ep: &Endpoint,
     base: &Connection,
     net: Network,
+    mode: Mode,
     trace: &mut impl FnMut(&'static str),
 ) -> Result<Path> {
     let server = base.side() == Side::Server;
@@ -271,7 +467,15 @@ async fn negotiate(
         anyhow::bail!("no consistent mapping");
     };
     let mut challenge = [0; 16];
+    #[cfg(feature = "direct-diagnostics")]
+    let before = counters(&socket);
     getrandom::fill(&mut challenge).map_err(|_| anyhow::anyhow!("randomness unavailable"))?;
+    #[cfg(feature = "direct-diagnostics")]
+    trace(if local.port() != bound[0].port() {
+        "fresh_translated"
+    } else {
+        "fresh_preserved"
+    });
     tx.write_all(&[1]).await?;
     tx.write_all(&local.ip().octets()).await?;
     tx.write_all(&local.port().to_be_bytes()).await?;
@@ -291,18 +495,59 @@ async fn negotiate(
     let addr = SocketAddrV4::new(ip.into(), u16::from_be_bytes(port));
     ensure!(valid(addr, net) && addr != local && peer != challenge);
     ensure!(transport::selected(base) == "relay" && socket.bound_sockets() == bound);
+    // Controlled experiment only. Neither the order nor a port-preservation
+    // heuristic should delay a normal dial. Order the calls, not the results.
+    #[cfg(feature = "direct-diagnostics")]
+    let started = match mode.starts_first(server) {
+        Some(true) => {
+            let target =
+                EndpointAddr::from_parts(base.remote_id(), [TransportAddr::Ip(addr.into())]);
+            let connecting = socket
+                .connect_with_opts(target, base.alpn(), Default::default())
+                .await?;
+            trace("fresh_dial");
+            tx.write_all(&[3]).await?;
+            trace("fresh_start_sent");
+            Some(connecting)
+        }
+        Some(false) => {
+            trace("fresh_wait_start");
+            rx.read_exact(&mut ready).await?;
+            ensure!(ready == [3] && transport::selected(base) == "relay");
+            None
+        }
+        None => None,
+    };
     trace("fresh_punch");
-    let link = connect(&socket, base, addr).await?;
-    trace("fresh_handshake");
-    // Prove both directions on the new connection and bind it to this
-    // particular parent before either side permits any chat bytes.
-    let mut proof = link.open_uni().await?;
-    proof.write_all(&peer).await?;
-    proof.finish()?;
-    ensure!(link.accept_uni().await?.read_to_end(16).await? == challenge);
-    tx.write_all(&[2]).await?;
+    let round = Round {
+        socket: &socket,
+        parent: base,
+        remote: addr,
+        challenge,
+        peer,
+        mode,
+        #[cfg(feature = "direct-diagnostics")]
+        before,
+    };
+    let link = {
+        let log = std::sync::Mutex::new(&mut *trace);
+        round
+            .connect(
+                #[cfg(feature = "direct-diagnostics")]
+                started,
+                |label| {
+                    if let Ok(mut f) = log.lock() {
+                        f(label);
+                    }
+                },
+            )
+            .await?
+    };
+    // Confirm the same winning direction on the authenticated parent.
+    let direction = if link.side() != base.side() { 1 } else { 2 };
+    tx.write_all(&[2, direction]).await?;
     tx.finish()?;
-    ensure!(rx.read_to_end(1).await? == [2]);
+    ensure!(rx.read_to_end(2).await? == [2, direction]);
     ensure!(
         socket.bound_sockets() == bound
             && transport::selected(&link) == "direct"
@@ -318,6 +563,16 @@ pub(super) async fn attempt(
     ep: &Endpoint,
     base: &Connection,
     net: Network,
+    trace: impl FnMut(&'static str),
+) -> Option<Path> {
+    run(ep, base, net, Mode::Race, trace).await
+}
+
+pub(super) async fn run(
+    ep: &Endpoint,
+    base: &Connection,
+    net: Network,
+    mode: Mode,
     mut trace: impl FnMut(&'static str),
 ) -> Option<Path> {
     if !net.uses_relay() || base.close_reason().is_some() || transport::selected(base) != "relay" {
@@ -329,7 +584,13 @@ pub(super) async fn attempt(
     } else {
         WAIT
     };
-    match timeout(budget, negotiate(ep, base, net, &mut trace)).await {
+    #[cfg(any(feature = "direct-diagnostics", all(test, feature = "direct-tests")))]
+    let budget = if mode == Mode::ObserveBoth {
+        WAIT * 2
+    } else {
+        budget
+    };
+    match timeout(budget, negotiate(ep, base, net, mode, &mut trace)).await {
         Ok(Ok(path)) => Some(path),
         Ok(Err(_)) => {
             trace("fresh_failed");
