@@ -38,6 +38,8 @@ EVENTS = {
     "fresh_order_reversed", "fresh_order_reused", "fresh_confirmed",
     "reciprocal_start", "reciprocal_connected", "reciprocal_expired",
     "hello_accepted", "return_available", "standby_return", "standby_dial",
+    "push_primary_lost", "push_parallel", "push_leg", "reciprocal_overlap",
+    "join_parallel", "join_alternative", "relay_redial", "probe_parked",
     "fresh_wait_offer", "fresh_control_stream", "fresh_control_incomplete",
     "fresh_offer", "fresh_deadline", "fresh_failed",
     "exchange_error", "exchange_timeout", "exchange_refused", "exchange_yielded",
@@ -129,6 +131,14 @@ def summarize(paths):
             ev = row["event"]
             if ev in EVENTS:
                 events[ev] += 1
+            if ev == "push_leg" and number(row, "answered"):
+                leg = "backup" if number(row, "backup") else "primary"
+                counts["push_answer_" + leg] += 1
+            if ev == "relay_health":
+                # This is an endpoint snapshot. Repeated samples overlap.
+                counts["max_relay_ping_timeouts_on_one_endpoint"] = max(
+                    counts["max_relay_ping_timeouts_on_one_endpoint"], number(row, "ping_timeouts")
+                )
             if ev in ("exchange_timeout", "exchange_error", "exchange_refused"):
                 stage = number(row, "stage")
                 failures[STAGES[stage] if stage < len(STAGES) else "unknown"] += 1
@@ -153,13 +163,13 @@ def summarize(paths):
                 region = number(row, "region")
                 suffix = "_" + REGION[region] if ev == "via_relay" and region < len(REGION) else ""
                 samples[ev + suffix + "_rtt"].append(number(row, "rtt_ms"))
-            if ev not in ROUTES | INACTIVE | {"idle_release", "end_idle"}:
+            if ev not in ROUTES | INACTIVE | {"idle_release", "end_idle", "probe_parked"}:
                 continue
             previous = route.pop(peer, None)
             if previous:
                 kind, since = previous
                 counts[kind + "_observed_ms"] += max(0, now - since)
-            if ev in ("idle_release", "end_idle"):
+            if ev in ("idle_release", "end_idle", "probe_parked"):
                 outage.pop(peer, None)
                 began.pop(peer, None)
             elif ev in INACTIVE:

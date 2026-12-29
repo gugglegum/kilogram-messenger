@@ -12,6 +12,9 @@ use tokio::{sync::oneshot, time::timeout};
 // Both QUIC roles must service streams opened by the peer.
 pub(super) const ALPN: &[u8] = b"kilogram/direct/v2/local/2";
 const MAX_FRAME: usize = MAX_BYTES + 4096;
+// Outside the postcard packet discriminants. A bidirectional transport
+// check contains no invitation, identity material, or application operation.
+const CHECK: &[u8] = b"\xffKG/check/1";
 pub(super) const WAIT: Duration = Duration::from_secs(8);
 
 #[derive(Serialize, Deserialize)]
@@ -197,7 +200,7 @@ pub(super) fn matches_route(network: Network, conn: &Connection, r: Route) -> bo
     })
 }
 
-// For non-greeting traffic only race handshakes, never the application request.
+// For non-replayable traffic only race handshakes.
 async fn on_ready<T, E, F: Future<Output = std::result::Result<T, E>>>(
     mut dial: impl FnMut() -> F,
     ready: impl Future<Output = Duration>,
@@ -410,7 +413,17 @@ async fn receive(
     let (mut send, mut receive) = conn.accept_bi().await?;
     phase("incoming_stream");
     timeout(WAIT, async {
-        let packet = decode::<Packet>(&receive.read_to_end(MAX_FRAME).await?)?;
+        let frame = receive.read_to_end(MAX_FRAME).await?;
+        if frame == CHECK
+            && receive.id().index() == 0
+            && !callback && fresh.is_none() && network.uses_relay()
+            && conn.side() == iroh::endpoint::Side::Server
+        {
+            send.write_all(CHECK).await?;
+            send.finish()?;
+            return Ok(());
+        }
+        let packet = decode::<Packet>(&frame)?;
         if let Some((parent,expected))=fresh {
             ensure!(matches!(&packet,Packet::Chat{scope,action:Action::Push(_)|Action::Saved(_)|Action::Read{..}|Action::Fetch{..}|Action::Typing(_),..} if *scope==expected)
                 && parent.close_reason().is_none() && selected(conn)=="direct");
@@ -609,7 +622,155 @@ struct Request<'a> {
     bytes: &'a [u8],
 }
 
+// Never identify a connection outside this request. A stalled stream
+// and a stalled dial need different recovery, including on the second leg.
+struct PushLeg {
+    trace: field::Trace,
+    backup: bool,
+    link: Option<Connection>,
+    answered: bool,
+}
+
+impl PushLeg {
+    fn new(trace: field::Trace, backup: bool) -> Self {
+        Self {
+            trace,
+            backup,
+            link: None,
+            answered: false,
+        }
+    }
+
+    fn opened(&mut self, c: &Connection) {
+        if field::enabled() {
+            self.link = Some(c.clone());
+        }
+    }
+}
+
+impl Drop for PushLeg {
+    fn drop(&mut self) {
+        if !field::enabled() {
+            return;
+        }
+        let mut region = 0;
+        let mut path = 0;
+        let mut closed = false;
+        if let Some(c) = &self.link {
+            closed = c.close_reason().is_some();
+            if let Some(p) = c.paths().iter().find(|p| p.is_selected()) {
+                match p.remote_addr() {
+                    iroh::TransportAddr::Ip(_) => path = 1,
+                    iroh::TransportAddr::Relay(url) => {
+                        path = 2;
+                        region = field::region(url);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.trace.record(
+            "push_leg",
+            &[
+                self.backup.into(),
+                self.link.is_some().into(),
+                path,
+                region,
+                closed.into(),
+                self.answered.into(),
+            ],
+        );
+    }
+}
+
+fn other_relay(network: Network, c: &Connection) -> Option<iroh::RelayUrl> {
+    let paths = c.paths();
+    let path = paths.iter().find(|p| p.is_selected())?;
+    let iroh::TransportAddr::Relay(url) = path.remote_addr() else {
+        return None;
+    };
+    (relay_allowed(network, url)
+        && network
+            .relay_mode()
+            .relay_map()
+            .urls::<Vec<_>>()
+            .iter()
+            .any(|other| other != url))
+    .then(|| url.clone())
+}
+
 impl Request<'_> {
+    // At most one extra handshake on a confirmed transport failure. QUIC
+    // can keep retransmitting an Initial whose server response is pinned
+    // to the old relay, even after both endpoints changed home. Keep both
+    // pending handshakes eligible, but give just one winner a stream.
+    async fn backup_dial(&self, excluded: Option<iroh::RelayUrl>) -> Result<Connection> {
+        use iroh::Watcher;
+        if !self.route.ip.is_unspecified() || self.route.port != 1 {
+            return connect(self.ep, self.network, self.route, false, None).await;
+        }
+        let id = iroh::EndpointId::from_bytes(&self.route.endpoint)?;
+        let addr = via_relays(id, self.network);
+        let mut status = self.ep.home_relay_status();
+        let home = status.get().first().map(|s| s.url().clone());
+        let timeouts = &self.ep.metrics().socket.relay_ping_timeouts;
+        let before = timeouts.get();
+        let pending = async {
+            match excluded.clone() {
+                Some(url) => alternative(self.ep, addr.clone(), ALPN, url).await,
+                None => connect(self.ep, self.network, self.route, false, None).await,
+            }
+        };
+        tokio::pin!(pending);
+        let Some(old) = home else {
+            return pending.await;
+        };
+        loop {
+            let change = tokio::select! {
+                biased;
+                result = &mut pending => return result,
+                update = status.updated() => update,
+            };
+            let Ok(servers) = change else {
+                return pending.await;
+            };
+            if timeouts.get() > before
+                && servers.iter().any(|s| s.is_connected() && s.url() != &old)
+            {
+                phase("relay_redial");
+                let retry =
+                    alternative(self.ep, addr.clone(), ALPN, excluded.clone().unwrap_or(old));
+                return first_success(pending, retry).await;
+            }
+        }
+    }
+
+    // A Join is single use. Race only an empty-of-user-data stream,
+    // and send the proposal once over the first responsive path.
+    async fn joining(&self, stage: &mut Stage) -> Result<Completion> {
+        async fn check(c: Connection) -> Result<Connection> {
+            let (mut send, mut receive) = c.open_bi().await?;
+            send.write_all(CHECK).await?;
+            send.finish()?;
+            ensure!(receive.read_to_end(CHECK.len()).await? == CHECK);
+            Ok(c)
+        }
+        let first = connect(self.ep, self.network, self.route, false, None).await?;
+        let Some(url) = other_relay(self.network, &first) else {
+            return self.on_link(first, None, stage).await;
+        };
+        *stage = Stage::Path;
+        phase("join_parallel");
+        let second = async {
+            let c = self.backup_dial(Some(url)).await?;
+            let conn = check(c).await?;
+            phase("join_alternative");
+            Ok(conn)
+        };
+        let selected = first_success(check(first.clone()), second).await?;
+        self.on_link(selected, None, stage).await
+    }
+
     async fn transmit(
         &self,
         link: Option<Connection>,
@@ -694,7 +855,7 @@ impl Request<'_> {
         stage: &mut Stage,
     ) -> Result<Completion> {
         let start = Instant::now();
-        // No nested handshake race. The original remains eligible even if
+        // The original remains eligible even if
         // the second dial fails, or if work arrives while both are running.
         let (opened, path) = oneshot::channel();
         let primary_interest = interest.clone();
@@ -715,20 +876,9 @@ impl Request<'_> {
             if let Ok(conn) = path.await
                 && view.wait_for(|v| *v == Greeting::Visible).await.is_ok()
                 && conn.close_reason().is_none()
-                && let Some(url) = conn.paths().iter().find_map(|p| match p.remote_addr() {
-                    iroh::TransportAddr::Relay(url) if p.is_selected() => Some(url.clone()),
-                    _ => None,
-                })
                 && self.route.ip.is_unspecified()
                 && self.route.port == 1
-                && relay_allowed(self.network, &url)
-                && self
-                    .network
-                    .relay_mode()
-                    .relay_map()
-                    .urls::<Vec<_>>()
-                    .iter()
-                    .any(|other| other != &url)
+                && let Some(url) = other_relay(self.network, &conn)
             {
                 return url;
             }
@@ -761,25 +911,13 @@ impl Request<'_> {
         }
         // A recent IP hint is deliberately single use. All endpoint,
         // route and application checks still run on the winning response.
-        let backup = Request {
-            recent: None,
-            ..*self
-        };
         let mut next = Stage::Dial;
         phase("greeting_fallback");
         let fresh = async {
-            let result = if let Some(url) = excluded {
-                let id = iroh::EndpointId::from_bytes(&self.route.endpoint)?;
-                let addr = via_relays(id, self.network);
-                let conn = alternative(self.ep, addr, ALPN, url).await?;
-                #[cfg(debug_assertions)]
-                super::wire_trace::watch(&conn);
-                backup.on_link(conn, Some(interest), &mut next).await
-            } else {
-                backup
-                    .transmit(None, false, Some(interest), &mut next)
-                    .await
-            };
+            let conn = self.backup_dial(excluded).await?;
+            #[cfg(debug_assertions)]
+            super::wire_trace::watch(&conn);
+            let result = self.on_link(conn, Some(interest), &mut next).await;
             if result.is_ok() {
                 phase("greeting_fallback_reply");
             } else {
@@ -798,44 +936,85 @@ impl Request<'_> {
         trace: field::Trace,
         stage: &mut Stage,
     ) -> Result<Completion> {
-        let fresh = {
-            // At most one standby dial. Do not combine with the separate
-            // relay-ready handshake race used by probes and other traffic.
-            let primary = self.transmit(link, false, None, stage);
-            let standby = async {
-                tokio::time::sleep(after).await;
-                phase("peer_stalled");
-                if let Some(conn) = stalled.incoming.filter(|c| {
-                    c.close_reason().is_none() && matches_route(self.network, c, self.route)
-                }) {
-                    let _ = stalled.notify.send(Some(conn.stable_id()));
-                    trace.mark("standby_return");
-                    return Ok(conn);
-                }
-                let _ = stalled.notify.send(None);
-                phase("standby_dial");
-                connect(self.ep, self.network, self.route, false, None).await
+        // Only a Push can enter here. Keep its exact encoded original and
+        // a single overall deadline even if both peers see both streams.
+        let cold = link.is_none();
+        let (opened, mut path) = oneshot::channel();
+        let primary = async {
+            let mut leg = PushLeg::new(trace, false);
+            let conn = match link {
+                Some(c) if c.close_reason().is_none() => c,
+                _ => connect(self.ep, self.network, self.route, false, self.recent).await?,
             };
-            tokio::pin!(primary);
+            leg.opened(&conn);
+            let _ = opened.send(conn.clone());
+            let result = self.on_link(conn, None, stage).await;
+            leg.answered = result.is_ok();
+            result
+        };
+        tokio::pin!(primary);
+        let incoming = stalled
+            .incoming
+            .filter(|c| c.close_reason().is_none() && matches_route(self.network, c, self.route));
+        let delay = tokio::time::sleep(after);
+        tokio::pin!(delay);
+        let mut excluded = None;
+        let mut failed = false;
+        // Don't cancel a possible reply when the second handshake succeeds.
+        // On cold relay starts, like a visible Hello, use the other relay
+        // immediately. A working direct connection never pays for a race.
+        let mut waiting = true;
+        loop {
             tokio::select! {
                 biased;
-                result = &mut primary => return result,
-                alternative = standby => match alternative {
-                    Ok(conn) => conn,
-                    Err(_) => {
-                        phase("standby_failed");
-                        return primary.await;
+                result = &mut primary => {
+                    if result.is_ok() || incoming.is_none() {
+                        return result;
+                    }
+                    failed = true;
+                    trace.mark("push_primary_lost");
+                    break;
+                }
+                ready = &mut path, if waiting => {
+                    waiting = false;
+                    if let Ok(c) = ready {
+                        excluded = other_relay(self.network, &c);
+                        if cold && excluded.is_some() {
+                            trace.mark("push_parallel");
+                            break;
+                        }
                     }
                 }
+                () = &mut delay => {
+                    phase("peer_stalled");
+                    break;
+                }
             }
+        }
+        let mut next = Stage::Dial;
+        let backup = async {
+            let mut leg = PushLeg::new(trace, true);
+            let fresh = if let Some(conn) = incoming.filter(|c| c.close_reason().is_none()) {
+                let _ = stalled.notify.send(Some(conn.stable_id()));
+                trace.mark("standby_return");
+                conn
+            } else {
+                let _ = stalled.notify.send(None);
+                phase("standby_dial");
+                let dial = self.backup_dial(excluded).await;
+                dial.inspect_err(|_| phase("standby_failed"))?
+            };
+            leg.opened(&fresh);
+            phase("standby_selected");
+            let result = self.on_link(fresh, None, &mut next).await;
+            leg.answered = result.is_ok();
+            result
         };
-        // The first stream can have reached its peer. Resend the exact same
-        // encoded envelope. The receiver deduplicates by original; delivery
-        // still needs its authenticated receipt, never merely a completed FIN.
-        stage.trace();
-        phase("standby_selected");
-        *stage = Stage::Dial;
-        self.transmit(Some(fresh), false, None, stage).await
+        if failed {
+            backup.await
+        } else {
+            first_success(primary, backup).await
+        }
     }
 }
 
@@ -939,7 +1118,9 @@ pub(super) async fn attempt(
             trace.mark("fresh_fallback");
             direct.close(0u32.into(), b"retry via parent");
         }
-        if let Some(tx) = stalled {
+        if joining && network.uses_relay() && link.is_none() {
+            request.joining(&mut stage).await
+        } else if let Some(tx) = stalled {
             ensure!(push && network.uses_relay());
             let after = standby_after(link.as_ref(), handover);
             request

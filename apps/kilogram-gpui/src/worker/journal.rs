@@ -134,6 +134,12 @@ const PHASES: &[&str] = &[
     "standby_dial",
     "standby_failed",
     "standby_return",
+    "join_parallel",
+    "join_alternative",
+    "relay_redial",
+    "push_primary_lost",
+    "push_parallel",
+    "reciprocal_overlap",
     "standby_selected",
     "start_offline",
     "start_online",
@@ -173,10 +179,12 @@ fn parse(bytes: &[u8]) -> Option<Value> {
         "qad" => "started4 ok4 timeout4 resolve4 quic4 empty4 found4 lost4 no_route6",
         "stun" => "checks replies agreed overlap ip port both rechecks recovered",
         "relay" => "up fail down limited changes",
+        "relay_health" => "ping_timeouts",
         "punch" => {
             "attempts started targets direct_skip deferred no_local lookup_error no_addresses refused"
         }
         "join_start" | "hello_start" => "handover reused recent",
+        "push_leg" => "backup opened path region closed answered",
         "exchange_timeout" | "exchange_error" | "exchange_refused" | "exchange_yielded"
         | "exchange_reply" => "op stage duration_ms",
         other if PHASES.contains(&other) => "",
@@ -311,7 +319,7 @@ impl Journal {
                     && s.bytes()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
             })
-            .unwrap_or("friends-02");
+            .unwrap_or("friends-03");
         let header = json!({
             "event":"session","run":run,"app":"Kilogram","format":1,"utc":jiff::Timestamp::now().as_second(),
             "version":env!("CARGO_PKG_VERSION"),"build":build,
@@ -511,10 +519,22 @@ mod tests {
             Some(json!({"event":"compare"}))
         );
         let mut bytes = vec![b'x'; MAX_RECORD as usize];
+        assert_eq!(
+            parse(b"kgd 2 3 0 relay_health 5").unwrap()["ping_timeouts"],
+            5
+        );
+        assert_eq!(
+            parse(b"kgd 2 3 0 push_leg 1 1 2 4 0 1").unwrap()["region"],
+            4
+        );
+        assert!(parse(b"kgd 2 3 0 push_leg 1 1 2 4 0 1 private").is_none());
         for event in [
             "hello_accepted",
             "return_available",
             "standby_return",
+            "push_primary_lost",
+            "push_parallel",
+            "reciprocal_overlap",
             "fresh_wait_offer",
             "fresh_control_stream",
             "fresh_control_incomplete",

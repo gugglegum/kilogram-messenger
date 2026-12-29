@@ -209,6 +209,7 @@ impl Trace {
             ],
         );
         let m = &ep.metrics().socket;
+        self.record("relay_health", &[m.relay_ping_timeouts.get()]);
         self.record(
             "relay",
             &[
@@ -236,7 +237,7 @@ impl Trace {
     }
 }
 
-fn region(url: &iroh::RelayUrl) -> u64 {
+pub(super) fn region(url: &iroh::RelayUrl) -> u64 {
     match url.host_str().unwrap_or_default().trim_end_matches('.') {
         "euc1-1.relay.n0.iroh.link" => 1,
         "use1-1.relay.n0.iroh.link" => 2,
@@ -272,6 +273,9 @@ pub(super) fn system(tag: &str) {
         "incoming_handshake_deadline",
         "incoming_handshake_error",
         "incoming_connected",
+        "join_parallel",
+        "join_alternative",
+        "relay_redial",
         "fresh_handshake",
         "greeting_yielded",
         "greeting_parallel",
@@ -287,7 +291,6 @@ pub(super) fn system(tag: &str) {
         "probe_reverse",
         "probe_reverse_reply",
         "probe_retry",
-        "probe_parked",
         "last_path_lost",
         "chat_idle_release",
         "mapping_same_port",

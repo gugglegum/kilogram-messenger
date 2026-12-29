@@ -174,14 +174,45 @@ impl Trial {
                 phase(tag);
             };
             let work = async {
-                reciprocal::probe(&ep, weak.clone(), net, crossed, log).await;
+                // Give reverse QNT a full RTT-scaled burst. A slow reverse
+                // handshake may still upgrade the parent while the separate
+                // socket negotiates. Never detach either from its trial.
+                let (started, retry) = tokio::sync::oneshot::channel();
+                let mut reverse = Box::pin(reciprocal::probe(&ep, weak.clone(), net, crossed, Some(started), log));
+                let next = async {
+                    if let Ok(burst) = retry.await {
+                        tokio::time::sleep(burst).await;
+                    }
+                };
+                let mut pending = tokio::select! {
+                    biased;
+                    _ = &mut reverse => false,
+                    _ = next => true,
+                };
                 let Some(parent) = weak.upgrade() else { return };
                 trial.connection(&parent);
-                let Some(path) = run(&ep, &parent, net, Mode::Adaptive(preferred), log).await
-                else {
+                if pending {
+                    log("reciprocal_overlap");
+                }
+                let negotiate = run(&ep, &parent, net, Mode::Adaptive(preferred), log);
+                tokio::pin!(negotiate);
+                let path = tokio::select! {
+                    biased;
+                    _ = &mut reverse, if pending => {
+                        pending = false;
+                        if transport::selected(&parent) != "relay" || parent.close_reason().is_some() {
+                            return;
+                        }
+                        negotiate.await
+                    }
+                    path = &mut negotiate => path,
+                };
+                let Some(path) = path else {
+                    if pending { reverse.await; }
                     trial.network(&ep);
                     return;
                 };
+                drop(reverse);
                 let Some(order) = path.order else { return };
                 if direct.set((path.link.weak_handle(), order)).is_err() || tx.try_send(()).is_err()
                 {

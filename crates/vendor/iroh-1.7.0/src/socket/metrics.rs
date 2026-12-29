@@ -54,6 +54,8 @@ pub struct Metrics {
     /// Paired with [`Self::relay_conns_success`], so the number of current connections is
     /// `relay_conns_success` - `relay_conns_closed`.
     pub relay_conns_closed: Counter,
+    /// Connections closed because the relay did not answer a health ping in time.
+    pub relay_ping_timeouts: Counter,
     /// Number of relay connections on which the relay reported rate limiting.
     ///
     /// This is incremented at most once per connection, so it counts the affected

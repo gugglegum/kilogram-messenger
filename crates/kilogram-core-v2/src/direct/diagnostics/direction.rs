@@ -261,7 +261,7 @@ impl Socket {
                 )?;
             } else {
                 let mut log = Ok(());
-                reciprocal::probe(&self.ep, c.weak_handle(), Network::internet(), false, |kind| {
+                reciprocal::probe(&self.ep, c.weak_handle(), Network::internet(), false, None, |kind| {
                     if log.is_ok() {
                         log = emit(
                             json!({"stage":stage,"event":kind,"ms":start.elapsed().as_millis()}),

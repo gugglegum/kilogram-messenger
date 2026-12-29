@@ -28,7 +28,8 @@ fn record(url: &RelayUrl, label: &'static str, value: usize) {
     // Length bucket in 32-byte units. Control events have no datagram size.
     let size = match label {
         "write" | "rx" | "queue" | "read" => value.div_ceil(32),
-        "up" | "home" | "drop" | "closed" | "dial_err" | "ping_timeout" | "defer" | "flush" => 0,
+        "up" | "home" | "drop" | "closed" | "dial_err" | "ping_timeout" | "defer" | "flush"
+        | "listen" => 0,
         _ => return,
     };
     let _ = tx.try_send((origin.elapsed().as_millis(), region(url), label, size));

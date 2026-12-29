@@ -458,6 +458,7 @@ impl Peer {
                 self.probe = Some(next);
             } else {
                 phase("probe_parked");
+                field::Trace::peer(&self.contact.scope).mark("probe_parked");
             }
         }
         if debt != 0 || (!self.active && self.backoff < 3) {
@@ -727,10 +728,7 @@ impl Node {
         self.pool.view_changed(id, Instant::now());
         if let Some(peer) = self.peers.get(&id)
             && let Some(tx) = &peer.expedite
-            && matches!(
-                peer.flight,
-                Some(Flight::Hello | Flight::Probe(BoundedRetry::Ready))
-            )
+            && matches!(peer.flight, Some(Flight::Hello | Flight::Probe(_)))
         {
             let _ = tx.send(transport::Greeting::for_view(visible));
         }
@@ -983,8 +981,9 @@ impl Node {
                 let greeting = peer.greeting.take();
                 let priority = if peer.active && matches!(flight, Flight::Hello | Flight::Probe(_))
                 {
-                    let visible = self.selected.is_some_and(|(id, _)| id == scope)
-                        && matches!(flight, Flight::Hello | Flight::Probe(BoundedRetry::Ready));
+                    // A retry is still interactive while the same chat is
+                    // visible. The existing limit on attempts still applies.
+                    let visible = self.selected.is_some_and(|(id, _)| id == scope);
                     let (tx, rx) =
                         tokio::sync::watch::channel(transport::Greeting::for_view(visible));
                     peer.expedite = Some(tx);

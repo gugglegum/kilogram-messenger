@@ -72,6 +72,10 @@ impl Watch {
 pub(super) struct Routes {
     outgoing: Option<Watch>,
     incoming: Option<Watch>,
+    // Two Hellos can reach us before the caller chooses its winning
+    // stream. The most recent arrival need not be the winner. Keep one
+    // weak, authenticated sibling for a replay, never a second reader.
+    sibling: Option<(WeakConnectionHandle, Instant)>,
     shown: Option<&'static str>,
     recent: Option<Recent>,
     trial: Option<fresh::Trial>,
@@ -299,6 +303,7 @@ impl Routes {
         redial: bool,
     ) -> Option<Event> {
         self.recent = None;
+        self.sibling = None;
         self.trial = None;
         if disconnected {
             // Give established QUIC connections the whole outage grace period
@@ -360,6 +365,13 @@ impl Routes {
             self.remember(recent);
         }
         if conn.side() == Side::Server {
+            if let Some(old) = self.accepted()
+                && old.stable_id() != conn.stable_id()
+                && old.remote_id() == conn.remote_id()
+                && old.close_reason().is_none()
+            {
+                self.sibling = Some((old.weak_handle(), Instant::now()));
+            }
             Watch::attach(&mut self.incoming, conn, scope);
         } else {
             Watch::attach(&mut self.outgoing, conn, scope);
@@ -497,11 +509,18 @@ impl Peer {
         }
         let current = self.link.as_ref()?;
         let remote = self.contact.remote;
-        self.routes.accepted().filter(|c| {
+        let eligible = |c: &Connection| {
             c.stable_id() != current.stable_id()
                 && c.close_reason().is_none()
                 && c.remote_id().as_bytes() == &remote.endpoint
                 && transport::matches_route(network, c, remote)
+        };
+        self.routes.accepted().filter(eligible).or_else(|| {
+            let (link, saved) = self.routes.sibling.as_ref()?;
+            if saved.elapsed() >= transport::WAIT {
+                return None;
+            }
+            link.upgrade().filter(eligible)
         })
     }
 

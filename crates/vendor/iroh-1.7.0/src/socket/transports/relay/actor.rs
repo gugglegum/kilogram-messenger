@@ -162,7 +162,7 @@ struct ActiveRelayActor {
     metrics: Arc<SocketMetrics>,
     my_relay: HomeRelayWatch,
     // Nonblocking, endpoint-local feedback. Never block reconnect on ranking.
-    failures: Option<mpsc::Sender<RelayUrl>>,
+    failures: Option<mpsc::Sender<RelayFailure>>,
 }
 
 #[derive(Debug)]
@@ -458,7 +458,7 @@ impl ActiveRelayActor {
             Some(Err(err)) => {
                 #[cfg(feature = "unstable-net-report")]
                 crate::endpoint::relay_mark(&self.url, "dial_err", 0);
-                self.note_failure();
+                self.note_failure(false);
                 self.metrics.relay_conns_failed.inc();
                 return Err(e!(RelayConnectionError::Dial, err));
             }
@@ -479,9 +479,12 @@ impl ActiveRelayActor {
         res
     }
 
-    fn note_failure(&self) {
+    fn note_failure(&self, interrupted_peer: bool) {
         if let Some(tx) = &self.failures {
-            let _ = tx.try_send(self.url.clone());
+            let _ = tx.try_send(RelayFailure {
+                url: self.url.clone(),
+                interrupted_peer,
+            });
         }
     }
 
@@ -663,6 +666,7 @@ impl ActiveRelayActor {
                     }
                 }
                 _ = state.ping_tracker.timeout() => {
+                    self.metrics.relay_ping_timeouts.inc();
                     #[cfg(feature = "unstable-net-report")]
                     crate::endpoint::relay_mark(&self.url, "ping_timeout", state.last_ping.elapsed().as_millis() as usize);
                     break Err(e!(RunError::PingTimeout));
@@ -789,7 +793,10 @@ impl ActiveRelayActor {
                 err,
                 RunError::LocalIpInvalid { .. } | RunError::LocalAddrMissing { .. }
             ) {
-                self.note_failure();
+                self.note_failure(
+                    matches!(err, RunError::PingTimeout { .. })
+                        && !state.endpoints_present.is_empty(),
+                );
             }
             state.map_err(err)
         })
@@ -950,6 +957,7 @@ impl ActiveRelayActor {
                     }
                 }
                 _ = state.ping_tracker.timeout() => {
+                    self.metrics.relay_ping_timeouts.inc();
                     #[cfg(feature = "unstable-net-report")]
                     crate::endpoint::relay_mark(&self.url, "ping_timeout", state.last_ping.elapsed().as_millis() as usize);
                     break Err(e!(RunError::PingTimeout));
@@ -1033,7 +1041,7 @@ pub(super) enum RelayActorMessage {
 #[derive(Debug, Clone)]
 pub(crate) struct RelaySendItem {
     /// Do not coalesce an alternate Initial back onto the original relay.
-    pub(crate) exact: bool,
+    pub(crate) exact: Option<Arc<[RelayUrl]>>,
     /// The destination for the datagrams.
     pub(crate) remote_endpoint: EndpointId,
     /// The home relay of the remote endpoint.
@@ -1044,7 +1052,7 @@ pub(crate) struct RelaySendItem {
 
 pub(super) struct RelayActor {
     // Only relay transport failures count, never an offline remote peer.
-    failures: (mpsc::Sender<RelayUrl>, mpsc::Receiver<RelayUrl>),
+    failures: (mpsc::Sender<RelayFailure>, mpsc::Receiver<RelayFailure>),
     ranking: RelayRanking,
     config: Config,
     /// Queue on which to put received datagrams.
@@ -1057,6 +1065,12 @@ pub(super) struct RelayActor {
     /// The tasks for the [`ActiveRelayActor`]s in `active_relays` above.
     active_relay_tasks: JoinSet<()>,
     cancel_token: CancellationToken,
+}
+
+#[derive(Debug)]
+struct RelayFailure {
+    url: RelayUrl,
+    interrupted_peer: bool,
 }
 
 // Preserve the upstream RTT/hysteresis choice while it is healthy. On
@@ -1092,6 +1106,10 @@ impl RelayRanking {
         Duration::from_secs(30 << (n - 1))
     }
 
+    fn healthy(&self, now: Instant, url: &RelayUrl) -> bool {
+        self.failed.get(url).is_none_or(|(at, n)| now.duration_since(*at) >= Self::cooldown(*n))
+    }
+
     fn choose(
         &mut self,
         now: Instant,
@@ -1105,11 +1123,7 @@ impl RelayRanking {
         self.failed.retain(|url, (at, _)| {
             map.contains(url) && now.duration_since(*at) < Duration::from_secs(300)
         });
-        let healthy = |url: &RelayUrl| {
-            self.failed
-                .get(url)
-                .is_none_or(|(at, n)| now.duration_since(*at) >= Self::cooldown(*n))
-        };
+        let healthy = |url: &RelayUrl| self.healthy(now, url);
         if healthy(preferred) {
             return preferred.clone();
         }
@@ -1380,13 +1394,16 @@ impl RelayActor {
                     log_active_relay_task_result(res);
                     self.reap_active_relays();
                 }
-                Some(url) = self.failures.1.recv() => {
+                Some(RelayFailure { url, interrupted_peer }) = self.failures.1.recv() => {
                     if self.config.relay_map.contains(&url) {
                         let now = Instant::now();
                         self.ranking.failure(now, url.clone());
                         if self.config.my_relay.get().as_ref().map(RelayStatus::url) == Some(&url) {
                             let token = self.cancel_token.child_token();
                             token.run_until_cancelled(self.select_home(Some(url))).await;
+                        }
+                        if interrupted_peer {
+                            self.listen_for_retry(now);
                         }
                     }
                 }
@@ -1432,10 +1449,45 @@ impl RelayActor {
         }
     }
 
+    // The peer can retry via a different relay only if we are listening
+    // there too. After a lost Pong during peer traffic, cover up to two
+    // other permitted, healthy servers in addition to the selected home.
+    // Shared across peers; never reset an existing actor's idle deadline.
+    fn listen_for_retry(&mut self, now: Instant) {
+        let home = self.config.my_relay.get();
+        let mut candidates = self.config.relay_map.urls::<Vec<_>>();
+        candidates.retain(|url| {
+            Some(url) != home.as_ref().map(RelayStatus::url) && self.ranking.healthy(now, url)
+        });
+        candidates.sort_by_key(|url| {
+            self.ranking.measured.get(url).map_or(Duration::MAX, |(_, rtt)| *rtt)
+        });
+        for url in candidates.into_iter().take(2) {
+            if !self.active_relays.contains_key(&url) {
+                #[cfg(feature = "unstable-net-report")]
+                crate::endpoint::relay_mark(&url, "listen", 0);
+                self.active_relay_handle(url);
+            }
+        }
+    }
+
     /// Sends datagrams to the correct [`ActiveRelayActor`], or drops them if its queue is full.
     async fn try_send_datagram(&mut self, item: RelaySendItem) {
         let url = item.url.clone();
-        let handle = if item.exact {
+        let handle = if let Some(candidates) = &item.exact {
+            // Only a competing Initial. The original still contacts every
+            // path. Do not let another recently broken WebSocket win this
+            // race by RTT alone. Never filter the last alternative.
+            let now = Instant::now();
+            if !self.ranking.healthy(now, &url)
+                && candidates.iter().any(|other| {
+                    self.config.relay_map.contains(other) && self.ranking.healthy(now, other)
+                })
+            {
+                #[cfg(feature = "unstable-net-report")]
+                crate::endpoint::relay_mark(&url, "defer", 0);
+                return;
+            }
             self.active_relay_handle(url.clone())
         } else {
             self.active_relay_handle_for_endpoint(&item.url, &item.remote_endpoint)
@@ -1938,7 +1990,7 @@ mod tests {
                         } = recv;
                         info!(from = %src.fmt_short(), "Received datagram");
                         let send = RelaySendItem {
-                            exact: false,
+                            exact: None,
                             remote_endpoint: src,
                             url: relay_url.clone(),
                             datagrams,
@@ -2062,7 +2114,7 @@ mod tests {
         // Send a datagram to our echo endpoint.
         info!("first echo");
         let hello_send_item = RelaySendItem {
-            exact: false,
+            exact: None,
             remote_endpoint: peer_endpoint,
             url: relay_url.clone(),
             datagrams: Datagrams::from(b"hello"),
@@ -2247,7 +2299,7 @@ mod tests {
         let (msg_tx, datagram_send_tx, mut datagram_recv_rx, _task) =
             setup_relay_actor(Default::default());
         let undialable = RelaySendItem {
-            exact: false,
+            exact: None,
             remote_endpoint: SecretKey::from_bytes(&[2u8; 32]).public(),
             url: "x://h/".parse().unwrap(),
             datagrams: Datagrams::from(b"lost"),
@@ -2257,7 +2309,7 @@ mod tests {
             .await
             .std_context("relay actor alive")?;
         let hello = RelaySendItem {
-            exact: false,
+            exact: None,
             remote_endpoint: peer_endpoint,
             url: relay_url,
             datagrams: Datagrams::from(b"hello"),
@@ -2389,7 +2441,7 @@ mod tests {
         let (_msg_tx, datagram_send_tx, mut datagram_recv_rx, _task) =
             setup_relay_actor(metrics.clone());
         let hello = RelaySendItem {
-            exact: false,
+            exact: None,
             remote_endpoint: peer_endpoint,
             url: relay_url,
             datagrams: Datagrams::from(b"hello"),
@@ -2397,7 +2449,7 @@ mod tests {
         send_recv_echo(hello.clone(), &datagram_send_tx, &mut datagram_recv_rx).await?;
 
         let undialable = RelaySendItem {
-            exact: false,
+            exact: None,
             remote_endpoint: SecretKey::from_bytes(&[2u8; 32]).public(),
             url: "foo://x/".parse().unwrap(),
             datagrams: Datagrams::from(b"lost"),

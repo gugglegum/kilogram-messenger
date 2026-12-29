@@ -59,6 +59,7 @@ pub(super) async fn probe(
     link: WeakConnectionHandle,
     network: Network,
     crossed: bool,
+    started: Option<tokio::sync::oneshot::Sender<Duration>>,
     mut trace: impl FnMut(&'static str),
 ) {
     let Some((_, rtt)) = link.upgrade().and_then(|c| relay(&c, network)) else {
@@ -81,7 +82,7 @@ pub(super) async fn probe(
         }
         let (target, alpn) = {
             let c = link.upgrade()?;
-            let (url, _) = relay(&c, network)?;
+            let (url, sampled) = relay(&c, network)?;
             let s = c.stats();
             if s.frame_rx.reach_out == 0
                 || s.frame_tx.path_challenge == 0
@@ -89,6 +90,9 @@ pub(super) async fn probe(
             {
                 trace("reciprocal_no_round");
                 return None;
+            }
+            if let Some(tx) = started {
+                let _ = tx.send(opportunity(sampled));
             }
             (
                 EndpointAddr::from_parts(c.remote_id(), [TransportAddr::Relay(url)]),

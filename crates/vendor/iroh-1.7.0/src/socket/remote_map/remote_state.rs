@@ -1311,8 +1311,12 @@ async fn send_datagram_to_targets(
             .iter()
             .any(|target| matches!(target, transports::FourTuple::Relay { url, .. } if url != old))
     });
-    if excluded.is_some() {
-        sender.require_requested_relays();
+    if let Some(old) = &excluded {
+        let alternatives = targets.iter().filter_map(|t| match t {
+            transports::FourTuple::Relay { url, .. } if url != old => Some(url.clone()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        sender.require_requested_relays(alternatives.into());
     }
     let mut sends = targets
         .into_iter()

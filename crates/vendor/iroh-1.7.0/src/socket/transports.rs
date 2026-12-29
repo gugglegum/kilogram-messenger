@@ -961,9 +961,9 @@ pub(crate) struct TransportsSender {
 }
 
 impl TransportsSender {
-    pub(crate) fn require_requested_relays(&mut self) {
+    pub(crate) fn require_requested_relays(&mut self, alternatives: Arc<[RelayUrl]>) {
         for relay in &mut self.relay {
-            relay.exact = true;
+            relay.exact = Some(alternatives.clone());
         }
     }
 

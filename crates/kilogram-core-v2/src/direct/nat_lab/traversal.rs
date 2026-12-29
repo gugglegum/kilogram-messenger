@@ -411,24 +411,31 @@ async fn fresh_round(net: Network) -> Result<()> {
             r.arm_reciprocal(ep, net, &mut tasks, scope, &tx);
         }
         ensure!(tasks.len() == 2);
-        // Refuse the reverse round. The original remains usable while
-        // the two one-shot sockets are being established.
-        let reject = async {
-            if let Some(incoming) = a.accept().await {
-                incoming.refuse();
-            }
-            std::future::pending::<()>().await
-        };
+        // Hold the reverse handshake open instead of rejecting it. The
+        // old serial scheduler waited for its full deadline before even
+        // offering the new socket. Both directions must upgrade earlier.
+        let held = a.accept().await.context("missing reverse attempt")?;
+        round_trip(&ca, &cb, 4).await?;
         let change = |r: &mut routes::Routes, cx: &mut std::task::Context<'_>| {
             r.poll(scope, cx)
                 .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
         };
-        tokio::select! {
-            _=reject=>unreachable!(),
-            ready=async {
-                tokio::join!(std::future::poll_fn(|cx|change(&mut ra,cx)),std::future::poll_fn(|cx|change(&mut rb,cx)))
-            }=>ensure!(matches!(ready,(Event::Path{kind:"direct",..},Event::Path{kind:"direct",..}))),
-        }
+        let ready = timeout(transport::WAIT / 2, async {
+            tokio::join!(
+                std::future::poll_fn(|cx| change(&mut ra, cx)),
+                std::future::poll_fn(|cx| change(&mut rb, cx))
+            )
+        })
+        .await
+        .context("fresh socket waited for the reverse timeout")?;
+        ensure!(matches!(
+            ready,
+            (
+                Event::Path { kind: "direct", .. },
+                Event::Path { kind: "direct", .. }
+            )
+        ));
+        held.refuse();
         let fa = ra.fresh_for(&ca).context("missing client path")?;
         let fb = rb.fresh_for(&cb).context("missing server path")?;
         ensure!(fa.remote_id() == b.id() && fb.remote_id() == a.id());

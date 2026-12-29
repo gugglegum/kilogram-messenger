@@ -297,7 +297,7 @@ impl RelayNetworkChangeSender {
 #[derive(Debug)]
 pub(crate) struct RelaySender {
     sender: mpsc::Sender<RelaySendItem>,
-    pub(super) exact: bool,
+    pub(super) exact: Option<Arc<[RelayUrl]>>,
     /// Wakes the waiting senders whenever the [`RelaySendReceiver`] frees a slot.
     space: Arc<Notify>,
     /// Registration for a wakeup once the full queue frees a slot.
@@ -308,7 +308,7 @@ impl Clone for RelaySender {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
-            exact: self.exact,
+            exact: self.exact.clone(),
             space: self.space.clone(),
             waiting: None,
         }
@@ -322,7 +322,7 @@ impl RelaySender {
         let space = Arc::new(Notify::new());
         let sender = Self {
             sender,
-            exact: false,
+            exact: None,
             space: space.clone(),
             waiting: None,
         };
@@ -347,7 +347,7 @@ impl RelaySender {
                     #[cfg(feature = "unstable-net-report")]
                     crate::endpoint::relay_mark(&dest_url, "queue", transmit.contents.len());
                     permit.send(RelaySendItem {
-                        exact: self.exact,
+                        exact: self.exact.clone(),
                         remote_endpoint: dest_endpoint,
                         url: dest_url,
                         datagrams: datagrams_from_transmit(transmit),

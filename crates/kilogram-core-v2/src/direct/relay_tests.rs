@@ -1358,6 +1358,79 @@ fn dual_relay(case: RelayCase) -> Result<()> {
                         }
                         // A late reply on the first connection is still possible.
                         relay_sample(&s, &c, 10).await?;
+                        // Neither handshake is an answer. Make both requests
+                        // reach the peer, then only reply on one leg. Test
+                        // both orders, keeping the other stream silent.
+                        for primary_wins in [true, false] {
+                            let packet = Packet::Chat {
+                                scope: [9; 32],
+                                signature: vec![8; 64],
+                                action: Action::Push(Envelope {
+                                    number: 1,
+                                    kind: 1,
+                                    bytes: vec![11; 86],
+                                }),
+                            };
+                            let original = postcard::to_allocvec(&packet)?;
+                            let (notify, _rx) = tokio::sync::oneshot::channel();
+                            let client = transport::attempt(
+                                a.clone(),
+                                net,
+                                route,
+                                None,
+                                packet,
+                                false,
+                                transport::Signals {
+                                    stalled: Some(transport::Standby {
+                                        notify,
+                                        incoming: None,
+                                    }),
+                                    ..Default::default()
+                                },
+                            );
+                            let respond = async {
+                                let one = b.accept().await.context("cold primary")?.await?;
+                                let (tx1, mut rx1) = one.accept_bi().await?;
+                                ensure!(rx1.read_to_end(4096).await? == original);
+                                let two = b.accept().await.context("cold backup")?.await?;
+                                let (tx2, mut rx2) = two.accept_bi().await?;
+                                ensure!(rx2.read_to_end(4096).await? == original);
+                                let selected = |c: &Connection| {
+                                    c.paths()
+                                        .iter()
+                                        .find(|p| p.is_selected())
+                                        .map(|p| p.remote_addr().clone())
+                                };
+                                ensure!(selected(&one) != selected(&two), "repeated relay");
+                                let (mut send, held, winner) = if primary_wins {
+                                    (tx1, tx2, selected(&one))
+                                } else {
+                                    (tx2, tx1, selected(&two))
+                                };
+                                send.write_all(&postcard::to_allocvec(&Response::Chat {
+                                    signature: vec![7; 64],
+                                    reply: Reply::Buffered,
+                                })?)
+                                .await?;
+                                send.finish()?;
+                                Ok::<_, anyhow::Error>((one, two, held, winner))
+                            };
+                            let (reply, (_one, _two, _held, winner)) =
+                                tokio::try_join!(client, respond)?;
+                            let transport::Completion::Reply((
+                                conn,
+                                Response::Chat {
+                                    reply: Reply::Buffered,
+                                    ..
+                                },
+                            )) = reply
+                            else {
+                                anyhow::bail!("missing cold reply")
+                            };
+                            ensure!(conn.paths().iter().any(
+                                |p| p.is_selected() && Some(p.remote_addr()) == winner.as_ref()
+                            ));
+                        }
                         drop(warm);
                         witness.close().await;
                         return Ok(());
@@ -1372,6 +1445,18 @@ fn dual_relay(case: RelayCase) -> Result<()> {
                 })
                 .await;
                 tokio::join!(a.close(), b.close());
+                if matches!(case, RelayCase::Silent) && matches!(&result, Ok(Ok(()))) {
+                    // A single-use invitation must survive competing transport
+                    // checks without ever presenting two proposals to an owner.
+                    let area = tempfile::tempdir()?;
+                    let mut net = Network::internet();
+                    net.relay_port = x.port();
+                    net.second_relay_port = y.port();
+                    ensure!(net.relay_port.is_some() && net.second_relay_port.is_some());
+                    let scope =
+                        establish(&area.path().join("a"), &area.path().join("b"), net).await?;
+                    ensure!(!scope.is_empty());
+                }
                 tokio::try_join!(first.shutdown(), second.shutdown())?;
                 return result.context("distinct homes")?;
             }
@@ -2288,6 +2373,55 @@ async fn duplex(network: Network) -> Result<()> {
             == 2
     );
     drop(silent.response);
+    // Both parallel Hellos have been authenticated, but the second
+    // arrival loses at the client. A Push already sent on it must move
+    // back to the first one without a new dial or a new chat item.
+    let (loser, late) = tokio::try_join!(
+        transport::connect(eb, network, b.peers[&id].contact.remote, false, None),
+        async { Ok::<_, anyhow::Error>(ea.accept().await.context("late Hello")?.await?) },
+    )?;
+    let packet = Packet::Chat {
+        scope: id,
+        signature: b.peers[&id].signature.clone(),
+        action: Action::Hello,
+    };
+    a.handle(&late, packet, &mut ao)?;
+    a.schedule(Some(ea), &mut ja, &mut ao)?;
+    let (_send, mut rx) = loser.accept_bi().await?;
+    let raw = rx.read_to_end(MAX_BYTES + 4096).await?;
+    ensure!(matches!(
+        decode::<Packet>(&raw)?,
+        Packet::Chat {
+            action: Action::Push(_),
+            ..
+        }
+    ));
+    loser.close(0u32.into(), b"lost parallel Hello");
+    let fallback = timeout(Duration::from_secs(3), rb.recv())
+        .await?
+        .context("no sibling replay")?;
+    ensure!(fallback.link.stable_id() == standby.stable_id());
+    ensure!(postcard::to_allocvec(&fallback.packet)? == raw);
+    let response = b.dispatch(&fallback.link, fallback.packet, &mut bo)?;
+    ensure!(fallback.response.send(response).is_ok());
+    a.complete_and_listen(
+        ja.join_next().await.context("sibling response")??,
+        &mut ao,
+        &mut readers,
+        &ta,
+    )?;
+    ensure!(
+        a.peers[&id]
+            .link
+            .as_ref()
+            .is_some_and(|c| c.stable_id() == returning.stable_id())
+    );
+    ensure!(
+        bo.iter()
+            .filter(|e| matches!(e, Event::Incoming { .. }))
+            .count()
+            == 2
+    );
     // A queued reverse request from the old network must not revive the link.
     let packet = Packet::Chat {
         scope: id,
