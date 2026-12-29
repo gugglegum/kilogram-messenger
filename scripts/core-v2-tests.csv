@@ -84,6 +84,8 @@ Integration,Direct,direct::nat_lab::direct_recent_reconnect_and_fallback,fresh Q
 Fast,Direct,direct::diagnostics::direct_relay_watch_on_demand,offline relay health deadline and matching pong
 Fast,Direct,direct::diagnostics::direct_traversal_coalesces_new_addresses,offline scheduling of successive address announcements
 Fast,Direct,direct::reciprocal::direct_reciprocal_scales_with_relay_latency,reverse opportunity grows with latency and preserves the first QNT burst
+Fast,Direct,direct::fresh::direct_fresh_candidate_requires_public_address,one-shot UDP rejects non-public or privileged destinations
+Integration,Direct,direct::nat_lab::traversal::direct_fresh_socket_and_parent_fallback,blocked original sockets and bidirectional direct streams with exact relay fallback on lost reply
 Fast,Direct,direct::diagnostics::stun::direct_stun_binding_is_scoped_and_bounded,offline IPv4 Binding parser and changes of response source
 Scale,Direct,direct::relay_tests::direct_qad_reuses_live_observation,loopback QUIC report over one real periodic refresh without a repeated handshake
 Scale,Direct,direct::relay_tests::direct_qad_moves_only_after_fresh_observation,loopback QAD drops the old source port while a live relay connection must survive

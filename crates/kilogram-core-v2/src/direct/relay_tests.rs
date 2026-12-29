@@ -1574,6 +1574,7 @@ async fn crossed_probe(network: Network) -> Result<()> {
         &requests,
     )?;
     let RequestIn {
+        fresh: _,
         link,
         packet,
         response,

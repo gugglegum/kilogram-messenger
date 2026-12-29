@@ -11,7 +11,6 @@ use std::task::{Context, Poll};
 struct Watch {
     link: WeakConnectionHandle,
     changes: PathEventStream,
-    reciprocal: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Watch {
@@ -28,7 +27,6 @@ impl Watch {
         *slot = Some(Self {
             link: conn.weak_handle(),
             changes: conn.path_events(),
-            reciprocal: None,
         });
     }
 
@@ -61,6 +59,7 @@ pub(super) struct Routes {
     incoming: Option<Watch>,
     shown: Option<&'static str>,
     recent: Option<Recent>,
+    trial: Option<fresh::Trial>,
 }
 
 // Only a selected IP path of an authenticated contact can populate this
@@ -150,41 +149,49 @@ fn direct_handover_prefers_a_selected_path() {
 }
 
 impl Routes {
-    // Only the owner of an authenticated incoming chat can arm this.
-    // Replacing, invalidating or dropping the watch cancels the entire
-    // attempt. Keep the token after completion so traffic cannot rearm it.
+    // Both ends must choose the same authenticated parent on crossed dials.
+    // Follow the same ordering as Peer::for_send.
     pub(super) fn arm_reciprocal(
         &mut self,
         ep: &Endpoint,
         network: Network,
         tasks: &mut JoinSet<()>,
+        scope: Id,
+        tx: &mpsc::Sender<RequestIn>,
     ) {
         if !network.uses_relay()
             || self.shown != Some("relay")
-            || self.outgoing.as_ref().and_then(Watch::current).is_some()
-        {
-            return;
-        }
-        let Some(watch) = &mut self.incoming else {
-            return;
-        };
-        if watch.reciprocal.is_some()
-            || watch.current() != Some("relay")
             || ep.addr().ip_addrs().next().is_none()
         {
             return;
         }
-        let (cancel, rx) = tokio::sync::oneshot::channel();
-        watch.reciprocal = Some(cancel);
-        let ep = ep.clone();
-        let weak = watch.link.clone();
-        tasks.spawn(async move {
-            tokio::select! {
-                biased;
-                _=rx=>{},
-                _=reciprocal::probe(&ep,weak,network,phase)=>{},
-            }
-        });
+        let live = |slot: &Option<Watch>| {
+            slot.as_ref()?
+                .link
+                .upgrade()
+                .filter(|c| c.close_reason().is_none() && transport::selected(c) == "relay")
+        };
+        let (parent, crossed) = match (live(&self.outgoing), live(&self.incoming)) {
+            (Some(a), Some(b)) => (if ep.id() < a.remote_id() { a } else { b }, true),
+            (Some(c), None) | (None, Some(c)) => (c, false),
+            _ => return,
+        };
+        if self
+            .trial
+            .as_ref()
+            .and_then(fresh::Trial::parent)
+            .is_some_and(|p| p.stable_id() == parent.stable_id())
+        {
+            return;
+        }
+        self.trial = Some(fresh::Trial::start(
+            ep, &parent, network, crossed, tasks, scope, tx,
+        ));
+    }
+
+    pub(super) fn fresh_for(&self, parent: &Connection) -> Option<Connection> {
+        let trial = self.trial.as_ref()?;
+        (trial.parent()?.stable_id() == parent.stable_id()).then(|| trial.selected())?
     }
 
     pub(super) fn take_recent(&mut self, network: Network, endpoint: Id) -> Option<SocketAddr> {
@@ -221,6 +228,7 @@ impl Routes {
         redial: bool,
     ) -> Option<Event> {
         self.recent = None;
+        self.trial = None;
         if disconnected {
             // Give established QUIC connections the whole outage grace period
             // to notify the other side. Neither close nor timeouts imply ACK.
@@ -254,10 +262,19 @@ impl Routes {
         let kind = preferred_path(self.outgoing.as_ref().and_then(Watch::current), || {
             self.incoming.as_ref().and_then(Watch::current)
         });
-        if (kind == "direct" || self.outgoing.as_ref().and_then(Watch::current).is_some())
-            && let Some(watch) = &mut self.incoming
-        {
-            watch.reciprocal = None;
+        if let Some(trial) = &self.trial {
+            let current = trial.parent().is_some_and(|p| {
+                [&self.incoming, &self.outgoing]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|w| w.link.upgrade())
+                    .any(|c| c.stable_id() == p.stable_id())
+            });
+            if !current || kind != "relay" {
+                self.trial = None;
+            } else if trial.selected().is_some() {
+                return self.change(scope, "direct");
+            }
         }
         self.change(scope, kind)
     }
@@ -307,10 +324,11 @@ impl Routes {
         self.incoming.as_ref()?.link.upgrade()
     }
 
-    fn poll(&mut self, scope: Id, cx: &mut Context<'_>) -> Option<Event> {
+    pub(super) fn poll(&mut self, scope: Id, cx: &mut Context<'_>) -> Option<Event> {
         let out = Watch::drain(&mut self.outgoing, cx);
         let incoming = Watch::drain(&mut self.incoming, cx);
-        if out || incoming {
+        let trial = self.trial.as_mut().is_some_and(|t| t.poll(cx));
+        if out || incoming || trial {
             // A relay connection can migrate to IP after the authenticated
             // reply. Do not refresh the lifetime on unrelated path events.
             let mut observed = None;

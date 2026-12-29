@@ -58,6 +58,7 @@ pub(super) async fn probe(
     ep: &Endpoint,
     link: WeakConnectionHandle,
     network: Network,
+    crossed: bool,
     mut trace: impl FnMut(&'static str),
 ) {
     let Some((_, rtt)) = link.upgrade().and_then(|c| relay(&c, network)) else {
@@ -72,6 +73,11 @@ pub(super) async fn probe(
         let (_, fresh) = link.upgrade().and_then(|c| relay(&c, network))?;
         if opportunity(fresh) > grace {
             tokio::time::sleep_until(start + opportunity(fresh)).await;
+        }
+        // A crossed greeting already supplied the other QUIC client.
+        // Still give both normal punch rounds their RTT-dependent grace.
+        if crossed {
+            return None;
         }
         let (target, alpn) = {
             let c = link.upgrade()?;

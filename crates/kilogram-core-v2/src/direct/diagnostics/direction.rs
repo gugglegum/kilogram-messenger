@@ -1,4 +1,5 @@
-//! Cross the dialer role without reusing a peer pair or sending address hints.
+//! Cross the dialer role without reusing a peer pair. The initial and
+//! reciprocal rounds never receive hints from the fresh-socket trial.
 //! Only the control streams disable UDP. Each measured leg starts via the same
 //! built-in relay and uses normal Internet discovery and path selection.
 use super::*;
@@ -70,6 +71,54 @@ async fn echo(c: &Connection, dial: bool, tag: u8) -> Result<()> {
     Ok(())
 }
 
+// Preserve the original measurement and the fallback. A second, isolated
+// positive control exercises discovery even if all ordinary legs went direct.
+async fn check_new(
+    ep: &Endpoint,
+    c: &Connection,
+    stage: &str,
+    start: Instant,
+    dial: bool,
+) -> Result<()> {
+    let trace = |event: &'static str| {
+        emit(json!({"stage":stage,"event":event,"ms":start.elapsed().as_millis()}))
+    };
+    let mut log = Ok(());
+    let trial = timeout(
+        WAIT,
+        fresh::attempt(ep, c, Network::internet(), |kind| {
+            if log.is_ok() {
+                log = trace(kind);
+            }
+        }),
+    )
+    .await;
+    log?;
+    let path = match trial {
+        Ok(path) => path,
+        Err(_) => {
+            trace("fresh_control_deadline")?;
+            None
+        }
+    };
+    if let Some(path) = &path {
+        let exercise = async {
+            echo(&path.link, dial, 3).await?;
+            echo(&path.link, !dial, 4).await
+        };
+        if matches!(timeout(WAIT, exercise).await, Ok(Ok(()))) {
+            snapshot(&path.socket, stage, start, Some(&path.link), "fresh_echo")?;
+        } else {
+            trace("fresh_echo_failed")?;
+        }
+    }
+    // Both sides finish the two direct streams before releasing the socket.
+    timeout(WAIT * 3, echo(c, dial, 5)).await??;
+    drop(path);
+    timeout(WAIT, echo(c, dial, 6)).await??;
+    trace("fresh_parent_ok")
+}
+
 struct Socket {
     ep: Endpoint,
     bound: Vec<SocketAddr>,
@@ -136,7 +185,7 @@ impl Socket {
                 )?;
             } else {
                 let mut log = Ok(());
-                reciprocal::probe(&self.ep, c.weak_handle(), Network::internet(), |kind| {
+                reciprocal::probe(&self.ep, c.weak_handle(), Network::internet(), false, |kind| {
                     if log.is_ok() {
                         log = emit(
                             json!({"stage":stage,"event":kind,"ms":start.elapsed().as_millis()}),
@@ -157,6 +206,7 @@ impl Socket {
             },
         }
         snapshot(&self.ep, stage, start, Some(&c), "echo")?;
+        check_new(&self.ep, &c, stage, start, dial).await?;
         // Let the client prove receipt before the server drops its handle.
         if dial {
             c.close(0u32.into(), b"done");
@@ -184,7 +234,7 @@ async fn series(
             (sockets[b], peers[a])
         };
         let probe = socket.probe(stage, peer, pc == pc_dials);
-        let result = match timeout(Duration::from_secs(21), probe).await {
+        let result = match timeout(Duration::from_secs(36), probe).await {
             Ok(Ok(())) => "complete",
             Ok(Err(_)) => "probe_error",
             Err(_) => "timeout",
@@ -218,7 +268,8 @@ pub(super) async fn run(
                     emit(json!({"stage":stage,"event":"accept"}))?;
                     timeout(WAIT,echo(&c,false,1)).await??;
                     if stage=="mobile" {
-                        timeout(Duration::from_secs(110),series(&c,true,[&sockets[0],&sockets[1]],&peers[3..])).await??;
+                        timeout(Duration::from_secs(165),series(&c,true,[&sockets[0],&sockets[1]],&peers[3..])).await??;
+                        check_new(&control,&c,"control_udp",Instant::now(),false).await?;
                     }
                     timeout(WAIT,echo(&c,false,2)).await??;
                     emit(json!({"stage":stage,"event":"reply"}))?;
@@ -261,10 +312,11 @@ pub(super) async fn run(
                 let fresh = Socket::new(bind(&keys[4], false).await?);
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 ok = timeout(
-                    Duration::from_secs(100),
+                    Duration::from_secs(155),
                     series(&c, false, [&kept, &fresh], &peers[1..]),
                 )
                 .await??;
+                check_new(&control, &c, "control_udp", Instant::now(), true).await?;
                 tokio::try_join!(
                     stun::compare_pair(&kept.ep, "kept"),
                     stun::compare_pair(&fresh.ep, "fresh")

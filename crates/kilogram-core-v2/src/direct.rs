@@ -15,6 +15,7 @@ mod control;
 mod delivery;
 mod desktop;
 mod device;
+mod fresh;
 mod mapping;
 pub use mapping::{PortAdapter, PortMethod};
 #[cfg(feature = "direct-diagnostics")]
@@ -608,16 +609,23 @@ async fn run_watched(
                     if let Some(ep) = endpoint.as_ref()
                         && let Some(peer) = node.peers.get_mut(&scope)
                     {
-                        peer.routes.arm_reciprocal(ep,network,&mut readers);
+                        peer.routes.arm_reciprocal(ep,network,&mut readers,scope,&tx);
                     }
                     events.push(event);
                 }
                 Some(request)=incoming.recv()=>{
-                    let RequestIn{link,packet,response}=request;
+                    let RequestIn{link,packet,response,fresh}=request;
                     let chat = match &packet {
                         Packet::Chat {scope,..} => Some(*scope),
                         Packet::Join(_) => None,
                     };
+                    if let Some(id)=fresh
+                        && !chat.and_then(|scope|node.peers.get(&scope))
+                            .filter(|p|p.active && p.verified.is_some())
+                            .and_then(|p|p.routes.fresh_for(&link))
+                            .is_some_and(|c|c.stable_id()==id) {
+                        continue;
+                    }
                     let reply=match node.dispatch(&link,packet,&mut events) {
                         Ok(reply)=>reply,
                         Err(err)=>{
@@ -633,11 +641,19 @@ async fn run_watched(
                         && let Some(ep) = endpoint.as_ref()
                         && let Some(peer) = node.peers.get_mut(&scope)
                     {
-                        peer.routes.arm_reciprocal(ep,network,&mut readers);
+                        peer.routes.arm_reciprocal(ep,network,&mut readers,scope,&tx);
                     }
                 }
                 Some(done)=outbound.join_next(), if !outbound.is_empty()=>{
-                    node.complete_and_listen(done?,&mut events,&mut readers,&tx)?;
+                    let outcome=done?;
+                    let scope=outcome.scope;
+                    node.complete_and_listen(outcome,&mut events,&mut readers,&tx)?;
+                    if let (Some(scope),Some(ep))=(scope,endpoint.as_ref())
+                        && let Some(peer)=node.peers.get_mut(&scope)
+                        && peer.active && peer.verified.is_some()
+                    {
+                        peer.routes.arm_reciprocal(ep,network,&mut readers,scope,&tx);
+                    }
                 }
                 ()=async{
                     if let Some(deadline)=next{tokio::time::sleep_until(deadline.into()).await;}

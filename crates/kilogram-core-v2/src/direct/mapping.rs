@@ -164,6 +164,13 @@ async fn current(target: Router) -> bool {
 // Use the chat socket and its normal routing policy. Never force a public
 // probe onto the selected LAN, which could bypass the user's VPN.
 async fn fresh_ip(ep: &Endpoint, host: &'static str) -> Option<Ipv4Addr> {
+    Some(*binding(ep, host).await?.1.mapped?.ip())
+}
+
+pub(super) async fn binding(
+    ep: &Endpoint,
+    host: &'static str,
+) -> Option<(SocketAddrV4, iroh::endpoint::StunReply)> {
     let dst = tokio::net::lookup_host((host, 3478))
         .await
         .ok()?
@@ -174,11 +181,7 @@ async fn fresh_ip(ep: &Endpoint, host: &'static str) -> Option<Ipv4Addr> {
     let mut nonce = [0u8; 12];
     getrandom::fill(&mut nonce).ok()?;
     let data = ep.diagnostic_stun(dst, nonce).await?;
-    Some(
-        *iroh::endpoint::StunReply::decode(&data, nonce, dst)?
-            .mapped?
-            .ip(),
-    )
+    Some((dst, iroh::endpoint::StunReply::decode(&data, nonce, dst)?))
 }
 
 fn verify_exit(outside: Ipv4Addr, answers: [Option<Ipv4Addr>; 2]) -> Attempt<()> {

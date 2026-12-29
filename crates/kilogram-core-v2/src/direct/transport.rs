@@ -47,6 +47,7 @@ pub(super) enum Response {
 }
 
 pub(super) struct RequestIn {
+    pub fresh: Option<usize>,
     pub link: Connection,
     pub packet: Packet,
     pub response: oneshot::Sender<Response>,
@@ -324,7 +325,7 @@ pub(super) async fn connect_back(
 ) -> Result<()> {
     timeout(Duration::from_secs(24), async {
         let c = connect(&ep, network, route, false, None).await?;
-        receive(&c, network, &tx, true).await
+        receive(&c, network, &tx, true, None).await
     })
     .await?
 }
@@ -369,15 +370,30 @@ pub(super) async fn serve(
     tx: mpsc::Sender<RequestIn>,
 ) -> Result<()> {
     loop {
-        receive(&conn, network, &tx, false).await.inspect_err(|_| {
-            phase(if conn.close_reason().is_some() {
-                "incoming_closed"
-            } else {
-                // A cached sending handle must never keep a broken reader alive.
-                conn.close(0u32.into(), b"stream failed");
-                "incoming_failed"
-            });
-        })?;
+        receive(&conn, network, &tx, false, None)
+            .await
+            .inspect_err(|_| {
+                phase(if conn.close_reason().is_some() {
+                    "incoming_closed"
+                } else {
+                    // A cached sending handle must never keep a broken reader alive.
+                    conn.close(0u32.into(), b"stream failed");
+                    "incoming_failed"
+                });
+            })?;
+    }
+}
+
+pub(super) async fn serve_fresh(
+    conn: &Connection,
+    parent: &Connection,
+    scope: Id,
+    network: Network,
+    tx: &mpsc::Sender<RequestIn>,
+) -> Result<()> {
+    ensure!(conn.remote_id() == parent.remote_id() && conn.alpn() == parent.alpn());
+    loop {
+        receive(conn, network, tx, false, Some((parent, scope))).await?;
     }
 }
 
@@ -386,11 +402,16 @@ async fn receive(
     network: Network,
     tx: &mpsc::Sender<RequestIn>,
     callback: bool,
+    fresh: Option<(&Connection, Id)>,
 ) -> Result<()> {
     let (mut send, mut receive) = conn.accept_bi().await?;
     phase("incoming_stream");
     timeout(WAIT, async {
         let packet = decode::<Packet>(&receive.read_to_end(MAX_FRAME).await?)?;
+        if let Some((parent,expected))=fresh {
+            ensure!(matches!(&packet,Packet::Chat{scope,action:Action::Push(_)|Action::Saved(_)|Action::Read{..},..} if *scope==expected)
+                && parent.close_reason().is_none() && selected(conn)=="direct");
+        }
         if conn.side() == iroh::endpoint::Side::Client {
             ensure!(
                 callback == matches!(packet, Packet::Join(_)),
@@ -444,7 +465,8 @@ async fn receive(
         });
         let (response, rx) = oneshot::channel();
         tx.send(RequestIn {
-            link: conn.clone(),
+            fresh: fresh.map(|_|conn.stable_id()),
+            link: fresh.map_or(conn,|(base,_)| base).clone(),
             packet,
             response,
         })
@@ -522,6 +544,7 @@ impl Greeting {
 
 #[derive(Default)]
 pub(super) struct Signals {
+    pub fresh: Option<Connection>,
     pub crossed: Option<oneshot::Receiver<Connection>>,
     pub recent: Option<SocketAddr>,
     pub priority: Option<tokio::sync::watch::Receiver<Greeting>>,
@@ -808,6 +831,7 @@ pub(super) async fn attempt(
     signals: Signals,
 ) -> Result<Completion> {
     let Signals {
+        fresh,
         crossed,
         priority,
         stalled,
@@ -841,6 +865,34 @@ pub(super) async fn attempt(
     };
     let mut stage = Stage::Dial;
     let result = timeout(WAIT, async {
+        if let (Some(direct), Some(parent)) = (fresh, link.as_ref())
+            && priority.is_none()
+            && !handover
+            && network.uses_relay()
+            && matches!(
+                packet,
+                Packet::Chat {
+                    action: Action::Push(_) | Action::Saved(_) | Action::Read { .. },
+                    ..
+                }
+            )
+            && parent.close_reason().is_none()
+            && selected(parent) == "relay"
+            && direct.close_reason().is_none()
+            && selected(&direct) == "direct"
+        {
+            // Only replayable work. A lost reply can mean the peer already
+            // applied the envelope. Reuse exactly the same bytes and deadline.
+            phase("fresh_send");
+            let budget = standby_after(Some(&direct), false);
+            if let Ok(Ok(Completion::Reply((_, reply)))) =
+                timeout(budget, request.on_link(direct.clone(), None, &mut stage)).await
+            {
+                return Ok(Completion::Reply((parent.clone(), reply)));
+            }
+            phase("fresh_fallback");
+            direct.close(0u32.into(), b"retry via parent");
+        }
         if let Some(tx) = stalled {
             ensure!(push && network.uses_relay());
             let after = standby_after(link.as_ref(), handover);

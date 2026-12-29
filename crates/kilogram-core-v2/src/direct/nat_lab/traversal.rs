@@ -198,6 +198,167 @@ async fn exercise(net: Network, left: Policy, right: Policy, reach: bool, seed: 
     }
 }
 
+async fn fresh_round(net: Network) -> Result<()> {
+    // Neither gateway forwards anything. Only a separate socket can work.
+    let ga = Gateway::new(Policy::Blocked).await?;
+    let gb = Gateway::new(Policy::Blocked).await?;
+    let (a, b) = tokio::try_join!(
+        behind(net, ga.public[0].local_addr()?, 141),
+        behind(net, gb.public[0].local_addr()?, 142)
+    )?;
+    let mut tasks = JoinSet::new();
+    let run = async {
+        let (ca, cb) = tokio::try_join!(
+            async {
+                Ok::<_, anyhow::Error>(
+                    a.connect(transport::via_relays(b.id(), net), transport::ALPN)
+                        .await?,
+                )
+            },
+            async { Ok::<_, anyhow::Error>(b.accept().await.context("original")?.await?) }
+        )?;
+        round_trip(&ca, &cb, 3).await?;
+        let scope = [7; 32];
+        let (tx, mut requests) = mpsc::channel(4);
+        let mut ra = routes::Routes::default();
+        let mut rb = routes::Routes::default();
+        ra.sent(scope, &ca);
+        rb.received(scope, &cb);
+        for (r, ep) in [(&mut ra, &a), (&mut rb, &b)] {
+            r.arm_reciprocal(ep, net, &mut tasks, scope, &tx);
+            r.arm_reciprocal(ep, net, &mut tasks, scope, &tx);
+        }
+        ensure!(tasks.len() == 2);
+        // Refuse the reverse round. The original remains usable while
+        // the two one-shot sockets are being established.
+        let reject = async {
+            if let Some(incoming) = a.accept().await {
+                incoming.refuse();
+            }
+            std::future::pending::<()>().await
+        };
+        let change = |r: &mut routes::Routes, cx: &mut std::task::Context<'_>| {
+            r.poll(scope, cx)
+                .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+        };
+        tokio::select! {
+            _=reject=>unreachable!(),
+            ready=async {
+                tokio::join!(std::future::poll_fn(|cx|change(&mut ra,cx)),std::future::poll_fn(|cx|change(&mut rb,cx)))
+            }=>ensure!(matches!(ready,(Event::Path{kind:"direct",..},Event::Path{kind:"direct",..}))),
+        }
+        let fa = ra.fresh_for(&ca).context("missing client path")?;
+        let fb = rb.fresh_for(&cb).context("missing server path")?;
+        ensure!(fa.remote_id() == b.id() && fb.remote_id() == a.id());
+        ensure!(transport::selected(&ca) == "relay" && transport::selected(&cb) == "relay");
+        round_trip(&cb, &ca, 5).await?;
+        let listener = cb.clone();
+        let reader = tx.clone();
+        tasks.spawn(async move {
+            let _ = transport::serve(listener, net, reader).await;
+        });
+        for (i, (ep, parent, direct, other, remote)) in [
+            (&a, &ca, &fa, &cb, &fb),
+            (&b, &cb, &fb, &ca, &fa),
+            (&a, &ca, &fa, &cb, &fb),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let route = Route {
+                ip: Ipv4Addr::UNSPECIFIED,
+                port: 1,
+                device: DeviceIdentity::generate()?.device_id(),
+                endpoint: *parent.remote_id().as_bytes(),
+            };
+            let packet = Packet::Chat {
+                scope,
+                signature: vec![7],
+                action: Action::Read {
+                    through: 1,
+                    event: [1; 32],
+                },
+            };
+            let expected = postcard::to_allocvec(&packet)?;
+            let send = transport::attempt(
+                ep.clone(),
+                net,
+                route,
+                Some(parent.clone()),
+                packet,
+                false,
+                transport::Signals {
+                    fresh: Some(direct.clone()),
+                    ..Default::default()
+                },
+            );
+            let handle = async {
+                let mut req = requests.recv().await.context("no direct request")?;
+                ensure!(
+                    req.link.stable_id() == other.stable_id()
+                        && req.fresh == Some(remote.stable_id())
+                );
+                ensure!(postcard::to_allocvec(&req.packet)? == expected);
+                if i == 2 {
+                    // Lose the direct reply. The original must carry only
+                    // the very same request, without another fresh trial.
+                    drop(req);
+                    req = requests.recv().await.context("no fallback")?;
+                    ensure!(req.fresh.is_none() && req.link.stable_id() == other.stable_id());
+                    ensure!(postcard::to_allocvec(&req.packet)? == expected);
+                }
+                ensure!(
+                    req.response
+                        .send(Response::Chat {
+                            signature: vec![1],
+                            reply: Reply::Ready
+                        })
+                        .is_ok()
+                );
+                Ok::<_, anyhow::Error>(())
+            };
+            let (answer, ()) = tokio::try_join!(send, handle)?;
+            ensure!(
+                matches!(answer,transport::Completion::Reply((c,Response::Chat{reply:Reply::Ready,..})) if c.stable_id()==parent.stable_id())
+            );
+        }
+        for (r, ep) in [(&mut ra, &a), (&mut rb, &b)] {
+            ensure!(matches!(
+                std::future::poll_fn(|cx| change(r, cx)).await,
+                Event::Path { kind: "relay", .. }
+            ));
+            let count = tasks.len();
+            r.arm_reciprocal(ep, net, &mut tasks, scope, &tx);
+            ensure!(tasks.len() == count);
+        }
+        ensure!(fa.close_reason().is_some() && fb.close_reason().is_some());
+        ensure!(ca.close_reason().is_none() && cb.close_reason().is_none());
+        Ok::<_, anyhow::Error>(())
+    };
+    let result = timeout(Duration::from_secs(14), run).await;
+    tasks.shutdown().await;
+    tokio::join!(a.close(), b.close());
+    result.context("fresh UDP round deadline")?
+}
+
+#[test]
+#[ignore = "integration"]
+fn direct_fresh_socket_and_parent_fallback() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut cfg = ServerConfig::default();
+            cfg.relay = Some(relay_tests::local_relay_config()?);
+            let relay = Server::spawn(cfg).await?;
+            let mut net = Network::internet();
+            net.relay_port = Some(relay.http_addr().context("listener")?.port());
+            let result = fresh_round(net).await;
+            relay.shutdown().await?;
+            result
+        })
+}
+
 async fn reverse_round(net: Network) -> Result<()> {
     let gw = [
         Gateway::new(Policy::Restricted).await?,
@@ -224,13 +385,14 @@ async fn reverse_round(net: Network) -> Result<()> {
         ensure!(rx.borrow().passed == [0, 0]);
         let mut routes = routes::Routes::default();
         routes.received([3; 32], &cb);
-        routes.arm_reciprocal(&b, net, &mut tasks);
+        let (requests, _) = mpsc::channel(1);
+        routes.arm_reciprocal(&b, net, &mut tasks, [3; 32], &requests);
         ensure!(tasks.len() == 1);
         routes.invalidate([3; 32], false, true);
         tasks.join_next().await.context("cancelled probe")??;
         routes.received([3; 32], &cb);
-        routes.arm_reciprocal(&b, net, &mut tasks);
-        routes.arm_reciprocal(&b, net, &mut tasks);
+        routes.arm_reciprocal(&b, net, &mut tasks, [3; 32], &requests);
+        routes.arm_reciprocal(&b, net, &mut tasks, [3; 32], &requests);
         ensure!(tasks.len() == 1);
         round_trip(&ca, &cb, 10).await?;
         let aux = a
@@ -254,7 +416,7 @@ async fn reverse_round(net: Network) -> Result<()> {
         round_trip(&cb, &ca, 16).await?;
         let after = rx.borrow().passed;
         ensure!(after[0] > before[0] && after[1] > before[1]);
-        routes.arm_reciprocal(&b, net, &mut tasks);
+        routes.arm_reciprocal(&b, net, &mut tasks, [3; 32], &requests);
         ensure!(tasks.is_empty());
         Ok::<_, anyhow::Error>(())
     };

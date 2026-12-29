@@ -976,6 +976,7 @@ impl Node {
                         None
                     };
                 let signals = transport::Signals {
+                    fresh: link.as_ref().and_then(|c| peer.routes.fresh_for(c)),
                     crossed,
                     priority,
                     stalled,
