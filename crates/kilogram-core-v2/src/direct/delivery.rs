@@ -157,6 +157,7 @@ impl Peer {
             read: ReadProgress::default(),
             typing: None,
             download: None,
+            check_files: true,
         }
     }
 
@@ -313,7 +314,7 @@ impl Peer {
                 events.push(Event::Typing { scope, active });
                 Ok(Reply::Ready)
             }
-            Action::Fetch { token, part } => {
+            Action::Fetch { token, part, .. } => {
                 let part = db.file_part(self.contact.scope, token, true, part)?;
                 Ok(part.map_or(Reply::Gap, Reply::Part))
             }
@@ -344,7 +345,7 @@ impl Peer {
                     return Ok(Reply::Gap);
                 }
                 let event = owner.receive(Instant::now(), wire)?;
-                let ack = owner.receipt(n)?;
+                let mut ack = owner.receipt(n)?;
                 if n > end {
                     let row = if owner.buffered(n)?.is_some() {
                         owner
@@ -356,6 +357,11 @@ impl Peer {
                     } else {
                         owner.row(false, n)?.0
                     };
+                    if files::attachment(&row.text).is_some() {
+                        owner.flush()?;
+                        ack = owner.receipt(n)?;
+                        self.check_files = true;
+                    }
                     events.push(Event::Incoming {
                         scope,
                         item: Item::new((row, event)),
@@ -917,6 +923,11 @@ impl Node {
             }
             if peer.flight.is_some() {
                 continue;
+            }
+            if peer.resume_file(&self.database).is_err() {
+                events.push(Event::FileFailed {
+                    scope: encode(&scope),
+                });
             }
             let receipt_due = peer.saved.is_some() && peer.receipt_retry.due(now, &mut wake);
             if let Some(at) = peer.retry {

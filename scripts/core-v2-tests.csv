@@ -98,6 +98,7 @@ Scale,Direct,direct::relay_tests::direct_qad_remaps_external_port,external mappi
 Integration,Direct,direct::relay_tests::direct_known_ip_skips_rounds,known loopback address and two authenticated directions without NAT traversal rounds
 Integration,Direct,direct::relay_tests::direct_ipv6_loopback_no_relay,real IPv6-only sockets with authenticated duplex QUIC and no relay
 Integration,Direct,direct::transport::tests::direct_return_connection_carries_original_proposal,one callback between two loopback endpoints
+Integration,Direct,direct::relay_tests::direct_relay_attachment_resume,encrypted attachment across profile reopen on isolated relay
 Integration,Direct,direct::relay_tests::direct_relay_only_pair_post_reopen_reverse,isolated relay with interface refinements and offline replay in both directions
 Integration,Direct,direct::sockets::direct_outage_release_before_same_identity_rebind,loopback relay with a held old handle and immediate return during retirement
 Integration,Direct,direct::relay_tests::direct_saved_retry_after_failed_dial,isolated relay with a refused receipt dial and lost response after durable delivery

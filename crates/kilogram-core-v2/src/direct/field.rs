@@ -7,32 +7,50 @@ use std::{
     fmt::Write,
     hash::{BuildHasher, RandomState},
     net::SocketAddr,
-    sync::{
-        OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 struct Session {
     start: Instant,
     aliases: RandomState,
+    output: Box<dyn Fn(&str)>,
 }
 
-fn session() -> Option<&'static Session> {
-    static SESSION: OnceLock<Option<Session>> = OnceLock::new();
-    SESSION
-        .get_or_init(|| {
-            (std::env::var_os("KILOGRAM_FIELD_LOG").as_deref() == Some(std::ffi::OsStr::new("1")))
-                .then(|| Session {
-                    start: Instant::now(),
-                    aliases: RandomState::new(),
-                })
-        })
-        .as_ref()
+impl Session {
+    fn new(output: impl Fn(&str) + 'static) -> Self {
+        Self {
+            start: Instant::now(),
+            aliases: RandomState::new(),
+            output: Box::new(output),
+        }
+    }
+}
+
+thread_local! {
+    static SESSION: std::cell::RefCell<Option<Session>> = std::cell::RefCell::new(
+        (std::env::var_os("KILOGRAM_FIELD_LOG").as_deref() == Some(std::ffi::OsStr::new("1")))
+        .then(|| Session::new(|line| {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }))
+    );
+}
+
+/// Run one single-threaded Direct owner with a scoped, numeric diagnostic
+/// stream. No process-wide environment changes or shared profile aliases.
+pub fn with_diagnostics<T>(output: impl Fn(&str) + 'static, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Session>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SESSION.set(self.0.take());
+        }
+    }
+    let _reset = Restore(SESSION.replace(Some(Session::new(output))));
+    run()
 }
 
 pub(super) fn enabled() -> bool {
-    session().is_some()
+    SESSION.with_borrow(Option::is_some)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -44,7 +62,10 @@ pub(super) struct Trace {
 impl Trace {
     pub fn peer(scope: &Id) -> Self {
         Self {
-            peer: session().map_or(0, |s| s.aliases.hash_one(scope).max(1)),
+            peer: SESSION.with_borrow(|slot| {
+                slot.as_ref()
+                    .map_or(0, |s| s.aliases.hash_one(scope).max(1))
+            }),
             trial: 0,
         }
     }
@@ -62,18 +83,19 @@ impl Trace {
     }
 
     pub fn record(self, tag: &'static str, numbers: &[u64]) {
-        let Some(s) = session() else { return };
-        let mut line = format!(
-            "kgd {} {} {} {tag}",
-            s.start.elapsed().as_millis(),
-            self.peer,
-            self.trial
-        );
-        for n in numbers {
-            let _ = write!(line, " {n}");
-        }
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), "{line}");
+        SESSION.with_borrow(|slot| {
+            let Some(s) = slot else { return };
+            let mut line = format!(
+                "kgd {} {} {} {tag}",
+                s.start.elapsed().as_millis(),
+                self.peer,
+                self.trial
+            );
+            for n in numbers {
+                let _ = write!(line, " {n}");
+            }
+            (s.output)(&line);
+        });
     }
 
     pub fn closed(self, reason: &ConnectionError) {

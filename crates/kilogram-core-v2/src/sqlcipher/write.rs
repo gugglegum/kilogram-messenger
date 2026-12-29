@@ -141,6 +141,10 @@ impl Rows {
         );
         let mut prefix = self.state.prefix;
         for row in messages.received {
+            #[cfg(all(windows, feature = "direct"))]
+            if let Some(token) = crate::direct::files::attachment(&row.original.row.text) {
+                files::enqueue(tx, self.state.scope, token, &row.original.row.text)?;
+            }
             self.append(
                 tx,
                 &mut prefix.received,
@@ -163,7 +167,7 @@ impl Rows {
             && let Some((token, content)) = &self.upload
         {
             ensure!(messages.sent.len() == 1, "ambiguous attachment");
-            files::insert(tx, self.state.scope, *token, true, content)?;
+            files::insert(tx, self.state.scope, *token, content)?;
         }
         if self.clear_draft && !messages.sent.is_empty() {
             tx.execute(

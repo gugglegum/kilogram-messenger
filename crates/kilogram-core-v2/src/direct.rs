@@ -16,7 +16,9 @@ mod delivery;
 mod desktop;
 mod device;
 mod field;
-mod files;
+pub use field::with_diagnostics;
+pub(crate) mod files;
+pub use files::FILE_LIMIT;
 mod fresh;
 mod mapping;
 pub use mapping::{PortAdapter, PortMethod};
@@ -113,6 +115,8 @@ pub enum Command {
         path: String,
     },
     GetFile {
+        #[serde(default)]
+        destination: Option<String>,
         scope: String,
         view: u64,
         outgoing: bool,
@@ -279,6 +283,16 @@ pub enum Event {
         received: usize,
         total: usize,
     },
+    FileCached {
+        scope: String,
+        token: String,
+    },
+    FileSaved {
+        scope: String,
+    },
+    FilePaused {
+        scope: String,
+    },
     FileReady {
         scope: String,
         name: String,
@@ -444,6 +458,7 @@ struct Node {
 struct Peer {
     typing: Option<(bool, Instant)>,
     download: Option<files::Download>,
+    check_files: bool,
     contact: Contact,
     active: bool,
     owner: Option<Dialog<Rows>>,

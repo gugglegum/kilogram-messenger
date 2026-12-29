@@ -431,6 +431,7 @@ def friends(a, b, start):
     a.call("send_file", "sent", scope=scope, view=a.view, request=request(2), path=str(sample))
     sample.unlink()
     b.wait("incoming", scope=scope)
+    b.wait("file_cached", scope=scope)
     def check(c, outgoing):
         c.send("get_file", scope=scope, view=c.view, number=2, outgoing=outgoing)
         event = c.wait("file_ready", scope=scope)

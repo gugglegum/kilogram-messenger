@@ -31,7 +31,7 @@ fn sql_contact_upgrade_and_times() -> Result<()> {
     let conn = &db.database.0.db;
     conn.execute_batch(
         "DROP INDEX proof_owner; DROP INDEX proof_references;
-         DROP TABLE file_parts; ALTER TABLE profile DROP COLUMN presentation;
+         DROP TABLE file_queue; DROP TABLE file_parts; ALTER TABLE profile DROP COLUMN presentation;
          ALTER TABLE contacts DROP COLUMN presentation;
          DROP TABLE receipt_times; ALTER TABLE proofs DROP COLUMN observed; PRAGMA user_version=4;",
     )?;

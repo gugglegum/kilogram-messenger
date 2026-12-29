@@ -22,9 +22,17 @@ pub(super) enum Action {
     Hello,
     Push(Envelope),
     Saved(RangeReceipt),
-    Read { through: u64, event: Id },
+    Read {
+        through: u64,
+        event: Id,
+    },
     Typing(bool),
-    Fetch { token: Id, part: u32 },
+    Fetch {
+        token: Id,
+        part: u32,
+        #[serde(skip)]
+        window: u8,
+    },
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Reply {
@@ -623,6 +631,7 @@ struct Request<'a> {
     network: Network,
     route: Route,
     bytes: &'a [u8],
+    following: &'a [Vec<u8>],
 }
 
 // Never identify a connection outside this request. A stalled stream
@@ -861,6 +870,63 @@ impl Request<'_> {
             "unexpected path"
         );
         phase(selected(&link));
+        if !self.following.is_empty() {
+            *stage = Stage::Read;
+            let part = |index: usize| {
+                let link = link.clone();
+                async move {
+                    let Some(bytes) = self.following.get(index) else {
+                        return Ok(None);
+                    };
+                    let (mut send, mut recv) = link.open_bi().await?;
+                    send.write_all(bytes).await?;
+                    send.finish()?;
+                    Ok::<_, anyhow::Error>(Some(decode::<Response>(
+                        &recv.read_to_end(MAX_FRAME).await?,
+                    )?))
+                }
+            };
+            let (mut first, b, c, d) = tokio::try_join!(
+                self.single(link.clone(), priority, stage),
+                part(0),
+                part(1),
+                part(2)
+            )?;
+            if let Completion::Reply((
+                _,
+                Response::Chat {
+                    signature,
+                    reply: Reply::Part(data),
+                },
+            )) = &mut first
+            {
+                for response in [b, c, d].into_iter().flatten() {
+                    match response {
+                        Response::Chat {
+                            signature: other,
+                            reply: Reply::Part(bytes),
+                        } if other == *signature => {
+                            ensure!(
+                                data.len().is_multiple_of(sqlcipher::PART)
+                                    && bytes.len() <= sqlcipher::PART
+                            );
+                            data.extend(bytes);
+                        }
+                        _ => anyhow::bail!("missing file part"),
+                    }
+                }
+            }
+            return Ok(first);
+        }
+        self.single(link, priority, stage).await
+    }
+
+    async fn single(
+        &self,
+        link: Connection,
+        priority: Option<tokio::sync::watch::Receiver<Greeting>>,
+        stage: &mut Stage,
+    ) -> Result<Completion> {
         *stage = Stage::Open;
         let (mut send, mut recv) = link.open_bi().await?;
         *stage = Stage::Write;
@@ -1128,6 +1194,32 @@ pub(super) async fn attempt(
                 }
             )
     );
+    // Each part is an ordinary bounded request, including over a relay.
+    // The local window length is never controlled by the remote endpoint.
+    let mut following = Vec::new();
+    if let Packet::Chat {
+        scope,
+        signature,
+        action: Action::Fetch {
+            token,
+            part,
+            window,
+        },
+    } = &packet
+    {
+        ensure!(*window <= 4);
+        for offset in 1..*window {
+            following.push(postcard::to_allocvec(&Packet::Chat {
+                scope: *scope,
+                signature: signature.clone(),
+                action: Action::Fetch {
+                    token: *token,
+                    part: part.checked_add(offset.into()).context("part index")?,
+                    window: 0,
+                },
+            })?);
+        }
+    }
     let bytes = postcard::to_allocvec(&packet)?;
     ensure!(bytes.len() <= MAX_FRAME, "oversize packet");
     let request = Request {
@@ -1136,6 +1228,7 @@ pub(super) async fn attempt(
         network,
         route,
         bytes: &bytes,
+        following: &following,
     };
     let mut stage = Stage::Dial;
     let trace = match &packet {

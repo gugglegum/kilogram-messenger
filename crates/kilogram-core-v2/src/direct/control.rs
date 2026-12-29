@@ -76,11 +76,12 @@ impl Node {
                 Ok(Event::Updated)
             }
             Command::GetFile {
+                destination,
                 scope,
                 view,
                 outgoing,
                 number,
-            } => self.get_file(scope, view, outgoing, number),
+            } => self.get_file(scope, view, outgoing, number, destination),
             Command::GetProfile => Ok(Event::Profile {
                 profile: self.database.presentation()?,
             }),

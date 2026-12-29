@@ -1,11 +1,12 @@
-//! File offers travel inside normal Olm messages. Data is pulled on demand
-//! on the same authenticated QUIC connection. Only complete, verified
-//! downloads enter the encrypted database. No remote paths or URLs.
+//! File offers travel inside normal Olm messages. Fetches use the very same
+//! authenticated route as text. Never follow a remote path or launch a file.
 use super::*;
-use std::io::Read;
+use std::io::{Read, Write};
 
-const LIMIT: usize = 16 * 1024 * 1024;
+pub const FILE_LIMIT: usize = 512 * 1024 * 1024;
+const INLINE: usize = 16 * 1024 * 1024;
 use sqlcipher::PART;
+const WINDOW: usize = 4;
 const MARK: &str = "\n\u{1f}kg-file-1 ";
 
 struct Offer {
@@ -13,6 +14,10 @@ struct Offer {
     len: usize,
     token: Id,
     digest: Id,
+}
+
+pub(crate) fn attachment(text: &str) -> Option<Id> {
+    Offer::parse(text).ok().map(|o| o.token)
 }
 
 fn filename(name: &str) -> Result<()> {
@@ -25,34 +30,57 @@ fn filename(name: &str) -> Result<()> {
                 || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
         "unsafe filename"
     );
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    ensure!(
+        !matches!(
+            base.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) && !["COM", "LPT"]
+            .iter()
+            .any(|p| base
+                .strip_prefix(p)
+                .is_some_and(|s| s.chars().count() == 1 && "0123456789¹²³".contains(s))),
+        "device name"
+    );
     Ok(())
 }
 
-pub(super) fn prepare(path: &str) -> Result<(String, Id, Vec<u8>)> {
+pub(super) fn prepare(path: &str) -> Result<(String, Id, sqlcipher::Upload)> {
     let path = Path::new(path);
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .context("bad filename")?;
     filename(name)?;
-    let input = std::fs::File::open(path)?;
-    let meta = input.metadata()?;
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && (1..=LIMIT as u64).contains(&meta.len()),
+        meta.is_file() && (1..=FILE_LIMIT as u64).contains(&meta.len()),
         "file size"
     );
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    input.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 == meta.len(), "file changed");
+    let len = usize::try_from(meta.len())?;
+    let mut hash = blake3::Hasher::new();
+    ensure!(
+        std::io::copy(&mut (&file).take(meta.len() + 1), &mut hash)? == meta.len(),
+        "file changed"
+    );
+    let digest = *hash.finalize().as_bytes();
     let mut token = [0; 32];
     getrandom::fill(&mut token).map_err(|_| anyhow::anyhow!("random unavailable"))?;
-    let offer = format!(
-        "📎 {name}{MARK}{} {} {}",
-        bytes.len(),
-        encode(&token),
-        encode(blake3::hash(&bytes).as_bytes())
-    );
-    Ok((offer, token, bytes))
+    Ok((
+        format!(
+            "📎 {name}{MARK}{len} {} {}",
+            encode(&token),
+            encode(&digest)
+        ),
+        token,
+        sqlcipher::Upload { file, len, digest },
+    ))
 }
 
 impl Offer {
@@ -64,7 +92,7 @@ impl Offer {
         filename(name)?;
         let mut fields = data.split(' ');
         let len = fields.next().context("missing size")?.parse()?;
-        ensure!((1..=LIMIT).contains(&len));
+        ensure!((1..=FILE_LIMIT).contains(&len));
         let token = parse(fields.next().context("missing token")?)?;
         let digest = parse(fields.next().context("missing digest")?)?;
         ensure!(fields.next().is_none());
@@ -76,26 +104,25 @@ impl Offer {
         })
     }
 
-    fn verify(&self, data: &[u8]) -> Result<()> {
-        ensure!(
-            data.len() == self.len && blake3::hash(data).as_bytes() == &self.digest,
-            "bad file"
-        );
-        Ok(())
-    }
-
-    fn ready(self, scope: String, data: &[u8]) -> Event {
-        Event::FileReady {
-            scope,
-            name: self.name,
-            data: encode(data),
+    fn read(&self, db: &WindowsProfile, id: Id, source: bool, out: &mut impl Write) -> Result<()> {
+        let mut hash = blake3::Hasher::new();
+        for start in (0..self.len).step_by(PART) {
+            let part = db
+                .file_part(id, self.token, source, (start / PART) as u32)?
+                .context("missing cached part")?;
+            ensure!(part.len() == (self.len - start).min(PART));
+            hash.update(&part);
+            out.write_all(&part)?;
         }
+        ensure!(hash.finalize().as_bytes() == &self.digest, "bad file");
+        Ok(())
     }
 }
 
 pub(super) struct Download {
     offer: Offer,
-    data: Vec<u8>,
+    received: usize,
+    hash: Box<blake3::Hasher>,
     failures: u32,
     after: Option<Instant>,
 }
@@ -107,47 +134,87 @@ impl Node {
         view: u64,
         outgoing: bool,
         number: u64,
+        destination: Option<String>,
     ) -> Result<Event> {
         let dialog = self.selected(&scope, view)?;
         let id = dialog.scope();
-        let offer = if !outgoing && let Some(row) = dialog.buffered(number)? {
-            Offer::parse(&row.text)?
+        let text = if !outgoing && let Some(row) = dialog.buffered(number)? {
+            row.text.clone()
         } else {
-            Offer::parse(&dialog.row(outgoing, number)?.0.text)?
+            dialog.row(outgoing, number)?.0.text
         };
-        if let Some(mut data) = self.database.file_part(id, offer.token, outgoing, 0)? {
-            for part in 1..offer.len.div_ceil(PART) {
-                data.extend(
-                    self.database
-                        .file_part(id, offer.token, outgoing, part as u32)?
-                        .context("missing cached part")?,
-                );
+        let offer = Offer::parse(&text)?;
+        if self.database.contains_file(id, offer.token, outgoing)? {
+            if let Some(path) = destination {
+                let target = Path::new(&path);
+                ensure!(target.is_absolute());
+                filename(
+                    target
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .context("invalid destination")?,
+                )?;
+                let mut file = std::fs::File::create_new(target)?;
+                offer.read(&self.database, id, outgoing, &mut file)?;
+                file.sync_all()?;
+                return Ok(Event::FileSaved { scope });
             }
-            offer.verify(&data)?;
-            return Ok(offer.ready(scope, &data));
+            ensure!(offer.len <= INLINE, "choose destination");
+            let mut data = Vec::with_capacity(offer.len);
+            offer.read(&self.database, id, outgoing, &mut data)?;
+            return Ok(Event::FileReady {
+                scope,
+                name: offer.name,
+                data: encode(&data),
+            });
         }
-        ensure!(
-            !outgoing && self.peers.values().all(|p| p.download.is_none()),
-            "no file or busy"
-        );
+        ensure!(!outgoing, "not found");
+        self.database.queue_file(id, offer.token, &text)?;
         let peer = self.peers.get_mut(&id).context("no peer")?;
-        let total = offer.len;
-        peer.download = Some(Download {
-            offer,
-            data: Vec::new(),
-            failures: 0,
-            after: None,
-        });
-        peer.prioritize_work();
+        peer.check_files = true;
+        let received = peer
+            .download
+            .as_ref()
+            .filter(|d| d.offer.token == offer.token)
+            .map_or(0, |d| d.received);
         Ok(Event::Transfer {
             scope,
-            received: 0,
-            total,
+            received,
+            total: offer.len,
         })
     }
 }
 
 impl Peer {
+    pub(super) fn resume_file(&mut self, db: &WindowsProfile) -> Result<()> {
+        if self.download.is_some() || !self.check_files {
+            return Ok(());
+        }
+        let id = self.contact.scope;
+        self.check_files = false;
+        let Some((text, received)) = db.next_file(id)? else {
+            return Ok(());
+        };
+        let offer = Offer::parse(&text)?;
+        ensure!(received < offer.len && received.is_multiple_of(PART));
+        let mut hash = Box::new(blake3::Hasher::new());
+        for part in 0..received / PART {
+            let bytes = db
+                .file_part(id, offer.token, false, part as u32)?
+                .context("missing checkpoint")?;
+            ensure!(bytes.len() == PART);
+            hash.update(&bytes);
+        }
+        self.download = Some(Download {
+            offer,
+            received,
+            hash,
+            failures: 0,
+            after: None,
+        });
+        Ok(())
+    }
+
     pub(super) fn extra_work(
         &mut self,
         now: Instant,
@@ -159,8 +226,8 @@ impl Peer {
         {
             return Some((Flight::Typing, Action::Typing(active)));
         }
-        let download = self.download.as_ref()?;
-        if let Some(at) = download.after
+        let d = self.download.as_ref()?;
+        if let Some(at) = d.after
             && now < at
         {
             wake(at);
@@ -169,14 +236,16 @@ impl Peer {
         Some((
             Flight::Fetch,
             Action::Fetch {
-                token: download.offer.token,
-                part: (download.data.len() / PART) as u32,
+                token: d.offer.token,
+                part: (d.received / PART) as u32,
+                window: (d.offer.len - d.received).div_ceil(PART).min(WINDOW) as u8,
             },
         ))
     }
 
     pub(super) fn stop_download(&mut self, events: &mut Vec<Event>) {
         if self.download.take().is_some() {
+            self.check_files = false;
             events.push(Event::FileFailed {
                 scope: encode(&self.contact.scope),
             });
@@ -184,12 +253,13 @@ impl Peer {
     }
 
     pub(super) fn transfer_failure(&mut self, events: &mut Vec<Event>) {
-        if let Some(download) = self.download.as_mut() {
-            if download.failures >= 3 {
-                self.stop_download(events);
-            } else {
-                download.after = Some(Instant::now() + Duration::from_secs(1 << download.failures));
-                download.failures += 1;
+        if let Some(d) = self.download.as_mut() {
+            d.after = Some(Instant::now() + Duration::from_secs(1 << d.failures.min(6)));
+            d.failures = d.failures.saturating_add(1);
+            if d.failures == 4 {
+                events.push(Event::FilePaused {
+                    scope: encode(&self.contact.scope),
+                });
             }
         }
     }
@@ -200,37 +270,43 @@ impl Peer {
         bytes: Vec<u8>,
         events: &mut Vec<Event>,
     ) {
-        let Some(mut download) = self.download.take() else {
+        let Some(d) = self.download.as_mut() else {
             return;
         };
         let id = self.contact.scope;
         let scope = encode(&id);
-        let total = download.offer.len;
-        if bytes.len() == (total - download.data.len()).min(PART) {
-            download.data.extend(bytes);
-            let received = download.data.len();
-            if received < total {
-                if received.is_multiple_of(4 * PART) {
-                    events.push(Event::Transfer {
-                        scope,
-                        received,
-                        total,
-                    });
-                }
-                download.failures = 0;
-                download.after = None;
-                self.download = Some(download);
-                return;
-            }
-            if download.offer.verify(&download.data).is_ok()
-                && db
-                    .store_file(id, download.offer.token, &download.data)
-                    .is_ok()
-            {
-                events.push(download.offer.ready(scope, &download.data));
-                return;
-            }
+        let total = d.offer.len;
+        let received = d.received + bytes.len();
+        let token = d.offer.token;
+        let last = received == total;
+        d.hash.update(&bytes);
+        if bytes.len() != (total - d.received).min(WINDOW * PART)
+            || (last && d.hash.finalize().as_bytes() != &d.offer.digest)
+        {
+            self.stop_download(events);
+            self.check_files = db.discard_file(id, token).is_ok();
+            return;
         }
-        events.push(Event::FileFailed { scope });
+        if db.save_window(id, token, d.received, &bytes, last).is_err() {
+            self.stop_download(events);
+            return;
+        }
+        if last {
+            self.download = None;
+            self.check_files = true;
+            events.push(Event::FileCached {
+                scope,
+                token: encode(&token),
+            });
+        } else {
+            d.received = received;
+            d.failures = 0;
+            d.after = None;
+            events.push(Event::Transfer {
+                scope,
+                received,
+                total,
+            });
+        }
     }
 }

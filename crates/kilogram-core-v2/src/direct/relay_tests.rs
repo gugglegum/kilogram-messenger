@@ -602,6 +602,69 @@ async fn via_relay(a: &mut Client, b: &mut Client, known: Option<String>) -> Res
 
 #[test]
 #[ignore = "integration"]
+fn direct_relay_attachment_resume() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let mut config=ServerConfig::default();
+        config.relay=Some(local_relay_config()?);
+        let relay=Server::spawn(config).await?;
+        let addr=relay.http_addr().context("missing listener")?;
+        ensure!(addr.ip()==Ipv4Addr::LOCALHOST);
+        let mut network=Network::internet();
+        network.relay_port=Some(addr.port());
+        let area=tempfile::tempdir()?;
+        let (left,right)=(area.path().join("a"),area.path().join("b"));
+        let src=area.path().join("данные.bin");
+        let target=area.path().join("received.bin");
+        let mut file=std::fs::File::create_new(&src)?;
+        let mut hash=blake3::Hasher::new();
+        for n in 0..257usize {
+            let buf=vec![n as u8;65536];
+            std::io::Write::write_all(&mut file,&buf)?;
+            hash.update(&buf);
+        }
+        drop(file);
+        let result=timeout(Duration::from_secs(90),async{
+            let (mut a,oa)=client(&left,network,true);
+            let (mut b,ob)=client(&right,network,true);
+            let (_,_,scope)=tokio::try_join!(oa,ob,async{
+                let scope=opened_pair(&mut a,&mut b,None).await?;
+                a.send(Command::Select{scope:scope.clone()}).await?;
+                let Event::Selected{view,..}=a.next(|e|matches!(e,Event::Selected{..})).await? else{unreachable!()};
+                a.send(Command::SendFile{scope:scope.clone(),view,request:encode(&[10;16]),path:src.to_string_lossy().into()}).await?;
+                a.next(|e| matches!(e,Event::Sent{number:1,..})).await?;
+                // No select or get_file at the receiver. Stop at a durable window.
+                b.next(|e|matches!(e,Event::Transfer{received,..} if *received==4*sqlcipher::PART)).await?;
+                b.send(Command::Stop).await?;
+                a.send(Command::Stop).await?;
+                Ok::<_,anyhow::Error>(scope)
+            })?;
+            let (mut a,oa)=client(&left,network,false);
+            let (mut b,ob)=client(&right,network,false);
+            tokio::try_join!(oa,ob,async{
+                let scope=opened_pair(&mut a,&mut b,Some(scope)).await?;
+                let Event::Transfer{received,..}=b.next(|e|matches!(e,Event::Transfer{..})).await? else{unreachable!()};
+                ensure!(received>4*sqlcipher::PART,"download started over");
+                b.next(|e|matches!(e,Event::FileCached{..})).await?;
+                b.send(Command::Select{scope:scope.clone()}).await?;
+                let Event::Selected{view,..}=b.next(|e|matches!(e,Event::Selected{..})).await? else{unreachable!()};
+                b.send(Command::GetFile{scope,view,number:1,outgoing:false,destination:Some(target.to_string_lossy().into())}).await?;
+                b.next(|e|matches!(e,Event::FileSaved{..})).await?;
+                let mut actual=blake3::Hasher::new();
+                std::io::copy(&mut std::fs::File::open(&target)?,&mut actual)?;
+                ensure!(hash.finalize()==actual.finalize() && b.relayed);
+                a.send(Command::Stop).await?;
+                b.send(Command::Stop).await?;
+                Ok::<_,anyhow::Error>(())
+            })?;
+            Ok::<_,anyhow::Error>(())
+        }).await;
+        relay.shutdown().await?;
+        result.context("attachment resume timed out")?
+    })
+}
+
+#[test]
+#[ignore = "integration"]
 fn direct_relay_only_pair_post_reopen_reverse() -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -1,6 +1,6 @@
 [workspace]
 # Generation one remains in Git as reference source (last shared workspace: 92920a30).
-# GPUI has its own workspace and communicates with the Direct worker over stdio.
+# GPUI has its own workspace and links the Direct library by path.
 members = ["crates/kilogram-core-v2", "crates/kilogram-identity", "crates/kilogram-crypto"]
 exclude = ["crates/vendor/iroh-1.7.0"]
 resolver = "3"

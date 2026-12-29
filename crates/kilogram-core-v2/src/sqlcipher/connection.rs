@@ -28,6 +28,7 @@ fn initialize(db: &mut Connection, local: DeviceId) -> Result<()> {
     install_peer_reads(&tx)?;
     install_receipt_times(&tx)?;
     install_profiles_and_files(&tx)?;
+    install_queue(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -36,7 +37,7 @@ fn validate(db: &Connection, local: DeviceId) -> Result<i64> {
     let app: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        app == 1262965298 && matches!(version, 3..=6),
+        app == 1262965298 && matches!(version, 3..=7),
         "not a supported Kilogram profile"
     );
     let (device, schema): (Vec<u8>, Id) = db.query_row(
@@ -61,11 +62,40 @@ fn validate(db: &Connection, local: DeviceId) -> Result<i64> {
         [],
         |row| row.get(0),
     )?;
+    let has_queue: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='file_queue')",
+        [],
+        |row| row.get(0),
+    )?;
     ensure!(
-        has_reads == (version >= 4) && has_times == (version >= 5) && has_files == (version >= 6),
+        has_queue == (version >= 7)
+            && has_reads == (version >= 4)
+            && has_times == (version >= 5)
+            && has_files == (version >= 6),
         "profile version mismatch"
     );
     Ok(version)
+}
+
+fn install_queue(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE file_queue (
+        id INTEGER PRIMARY KEY,
+        scope BLOB NOT NULL REFERENCES contacts(scope) ON DELETE CASCADE,
+        token BLOB NOT NULL CHECK(length(token)=32),
+        offer TEXT NOT NULL, received INTEGER NOT NULL CHECK(received>=0),
+        UNIQUE(scope,token)
+    ) STRICT;
+    CREATE INDEX file_pending ON file_queue(scope,id);
+    PRAGMA user_version=7;",
+    )?;
+    ensure!(
+        tx.execute(
+            "UPDATE profile SET schema_digest=? WHERE id=1",
+            [schema_digest(tx)?]
+        )? == 1
+    );
+    Ok(())
 }
 
 // Both paths start with the checked v3 schema. No history backfill for reads.
@@ -221,8 +251,8 @@ impl Database {
         db.execute_batch("PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576;")?;
         if create {
             initialize(&mut db, local)?;
-            ensure!(validate(&db, local)? == 6);
-        } else if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 6 {
+            ensure!(validate(&db, local)? == 7);
+        } else if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 7 {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if validate(&tx, local)? == 3 {
                 install_peer_reads(&tx)?;
@@ -230,9 +260,12 @@ impl Database {
             if validate(&tx, local)? == 4 {
                 install_receipt_times(&tx)?;
             }
-            ensure!(validate(&tx, local)? == 5);
-            install_profiles_and_files(&tx)?;
+            if validate(&tx, local)? == 5 {
+                install_profiles_and_files(&tx)?;
+            }
             ensure!(validate(&tx, local)? == 6);
+            install_queue(&tx)?;
+            ensure!(validate(&tx, local)? == 7);
             tx.commit()?;
         }
         Ok(Self(Rc::new(Shared {

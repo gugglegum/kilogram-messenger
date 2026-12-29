@@ -14,7 +14,7 @@ mod connection;
 #[cfg(all(windows, feature = "direct"))]
 mod files;
 #[cfg(all(windows, feature = "direct"))]
-pub(crate) use files::PART;
+pub(crate) use files::{PART, Upload};
 #[cfg(all(windows, feature = "direct"))]
 mod contacts;
 #[cfg(all(windows, feature = "direct"))]
@@ -141,7 +141,7 @@ pub struct Rows {
     pub(crate) arrivals: std::collections::BTreeMap<u64, i64>,
     pub(crate) clear_draft: bool,
     #[cfg(all(windows, feature = "direct"))]
-    pub(crate) upload: Option<(Id, Vec<u8>)>,
+    pub(crate) upload: Option<(Id, Upload)>,
     inner: Rc<Shared>,
     state: State,
 }

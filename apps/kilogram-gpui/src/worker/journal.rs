@@ -4,7 +4,7 @@ use super::Start;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -236,6 +236,9 @@ fn project(msg: &Value) -> Option<Value> {
             Some(json!({"event":"command_error", "class":class}))
         }
         s @ ("file_ready"
+        | "file_cached"
+        | "file_paused"
+        | "file_saved"
         | "file_failed"
         | "opened"
         | "invitation"
@@ -252,8 +255,9 @@ fn project(msg: &Value) -> Option<Value> {
     }
 }
 
-// Bound memory even if the child dies in the middle of a very long diagnostic.
-// Never parse a suffix of an oversized line as a new record.
+// Legacy diagnostic stream fixtures exercise strict record boundaries.
+use std::io::{BufRead, BufReader, Read};
+#[cfg(test)]
 fn drain(input: impl Read, mut send: impl FnMut(Value)) {
     let mut reader = BufReader::new(input);
     let mut line = Vec::new();
@@ -298,8 +302,12 @@ impl Sink {
         }
     }
 
-    pub(super) fn pipe(self, input: impl Read) {
-        drain(input, |row| self.send(row));
+    pub(super) fn trace(&self, line: &str) {
+        if line.len() < MAX_RECORD as usize
+            && let Some(row) = parse(line.as_bytes())
+        {
+            self.send(row);
+        }
     }
 }
 
@@ -320,7 +328,7 @@ impl Journal {
                     && s.bytes()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
             })
-            .unwrap_or("friends-03");
+            .unwrap_or("friends-04");
         let header = json!({
             "event":"session","run":run,"app":"Kilogram","format":1,"utc":jiff::Timestamp::now().as_second(),
             "version":env!("CARGO_PKG_VERSION"),"build":build,
