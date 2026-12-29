@@ -125,22 +125,16 @@ impl ReadProgress {
 }
 
 impl Peer {
-    pub(super) fn new(contact: Contact, active: bool, signer: &DeviceIdentity) -> Result<Self> {
-        let signature = signer
-            .sign(&grant(
-                contact.scope,
-                contact.transcript,
-                signer.device_id(),
-                contact.remote.device,
-            )?)
-            .to_vec();
-        Ok(Self {
+    pub(super) fn new(contact: Contact, active: bool, network: Network, debt: bool) -> Self {
+        Self {
             contact,
             active,
             owner: None,
-            signature,
+            signature: Vec::new(),
             verified: None,
-            hello: true,
+            // A saved contact isn't an instruction to dial. Pairing and
+            // a durable outbox resume even if the chat is never selected.
+            hello: pool::startup(network, active, debt),
             probe: None,
             last_path_recovery: None,
             handover: None,
@@ -161,7 +155,21 @@ impl Peer {
             receipt_retry: BoundedRetry::Ready,
             seen: None,
             read: ReadProgress::default(),
-        })
+        }
+    }
+
+    fn prepare_signature(&mut self, signer: &DeviceIdentity) -> Result<()> {
+        if self.signature.is_empty() {
+            self.signature = signer
+                .sign(&grant(
+                    self.contact.scope,
+                    self.contact.transcript,
+                    signer.device_id(),
+                    self.contact.remote.device,
+                )?)
+                .to_vec();
+        }
+        Ok(())
     }
 
     fn supersede(&mut self) {
@@ -230,6 +238,7 @@ impl Peer {
             )?;
             self.verified = Some(proof);
         }
+        self.prepare_signature(local)?;
         if !self.active {
             db.activate(local, c)?;
             self.active = true;
@@ -567,6 +576,7 @@ impl Node {
                 let reply = peer.incoming(&self.database, &self.signer, action, events)?;
                 if self.online {
                     events.extend(peer.routes.received(scope, link));
+                    self.pool.touch(scope, Instant::now(), true);
                     peer.probe = None;
                     if hello
                         && link.side() == iroh::endpoint::Side::Server
@@ -643,6 +653,7 @@ impl Node {
             // No authenticated application response yet. Don't publish a
             // route, mark anything delivered, or discard a pending receipt.
             peer.link = Some(conn);
+            self.pool.touch(id, Instant::now(), false);
             peer.greeting = Some(greeting);
             peer.probe = None;
             return Ok(None);
@@ -667,6 +678,7 @@ impl Node {
                 peer.reverse = None;
             }
             events.extend(peer.routes.sent(id, &link));
+            self.pool.touch(id, Instant::now(), false);
             peer.link = Some(link);
             peer.probe = None;
             peer.handover = None;
@@ -685,7 +697,8 @@ impl Node {
 
     // At startup a Hello can already be awaiting a reply before the UI
     // requests its first page. Move the extra dial allowance with the view.
-    pub(super) fn select_greeting(&self, id: Id, visible: bool) {
+    pub(super) fn select_greeting(&mut self, id: Id, visible: bool) {
+        self.pool.view_changed(id, Instant::now());
         if let Some(peer) = self.peers.get(&id)
             && let Some(tx) = &peer.expedite
             && matches!(
@@ -717,7 +730,11 @@ impl Node {
                 .unwrap_or(0)
                 == 0
         {
-            peer.probe = Some(BoundedRetry::Ready);
+            if peer.verified.is_none() {
+                peer.hello = true;
+            } else {
+                peer.probe = Some(BoundedRetry::Ready);
+            }
         }
         Ok(())
     }
@@ -761,6 +778,7 @@ impl Node {
 
     pub(super) fn network_changed(&mut self, online: bool, events: &mut Vec<Event>) -> Result<()> {
         let replaced = self.online && online;
+        self.pool = pool::Pool::default();
         self.online = online;
         self.network_epoch = self
             .network_epoch
@@ -778,8 +796,9 @@ impl Node {
             peer.last_path_recovery = None;
             peer.link = None;
             peer.reverse = None;
-            if peer.active {
-                let redial = replaced && self.selected.is_some_and(|(id, _)| id == scope);
+            let selected = self.selected.is_some_and(|(id, _)| id == scope);
+            if peer.active && (selected || peer.routes.announced()) {
+                let redial = replaced && selected;
                 events.extend(peer.routes.invalidate(scope, !online, redial));
             } else {
                 peer.routes = routes::Routes::default();
@@ -829,7 +848,7 @@ impl Node {
         events: &mut Vec<Event>,
     ) -> Result<Option<Instant>> {
         let now = Instant::now();
-        let mut next = None;
+        let mut next = self.retire_idle(now, events);
         let mut wake = |at| next = Some(next.map_or(at, |n: Instant| n.min(at)));
         let expires = match &self.pairing {
             Pairing::Idle => None,
@@ -888,15 +907,18 @@ impl Node {
                 peer.skip = 0;
                 peer.retry_buffer = None;
             }
-            if jobs.len() < 12
-                && let Some((flight, action)) =
-                    peer.action(receipt_due, now, &mut wake)?.or_else(|| {
-                        if peer.active && peer.verified.is_some() {
-                            peer.read.due(now, &mut wake)
-                        } else {
-                            None
-                        }
-                    })
+            if pool::can_start(
+                self.network,
+                jobs.len(),
+                self.selected.is_some_and(|(id, _)| id == scope),
+            ) && let Some((flight, action)) =
+                peer.action(receipt_due, now, &mut wake)?.or_else(|| {
+                    if peer.active && peer.verified.is_some() {
+                        peer.read.due(now, &mut wake)
+                    } else {
+                        None
+                    }
+                })
             {
                 phase(match flight {
                     Flight::Read => "read",
@@ -907,6 +929,7 @@ impl Node {
                     Flight::Superseded => "superseded",
                 });
                 peer.flight = Some(flight);
+                peer.prepare_signature(&self.signer)?;
                 if peer.active {
                     events.extend(peer.routes.starting(scope));
                 }

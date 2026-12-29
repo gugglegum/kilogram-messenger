@@ -128,7 +128,7 @@ impl Node {
                 );
                 let c = review.contact;
                 self.check_new(c.remote)?;
-                let peer = Peer::new(c, false, &self.signer)?;
+                let peer = Peer::new(c, false, self.network, false);
                 let name = name.trim();
                 ensure!(
                     name.chars().count() <= 48 && !name.chars().any(char::is_control),

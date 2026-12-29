@@ -98,7 +98,7 @@ pub(super) async fn open(
             network.compatible(contact.remote.ip, contact.remote.port),
             "contact address not permitted"
         );
-        let mut peer = Peer::new(contact, active, &signer)?;
+        let mut peer = Peer::new(contact, active, network, debt);
         peer.read.remote = peer_read;
         if debt {
             peer.open(&database, &signer)?;
@@ -112,6 +112,7 @@ pub(super) async fn open(
             local: route,
             signer,
             peers,
+            pool: pool::Pool::default(),
             pairing: Pairing::Idle,
             connect_back: None,
             selected: None,

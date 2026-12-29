@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 struct Watch {
     link: WeakConnectionHandle,
     changes: PathEventStream,
+    idle_close: std::pin::Pin<Box<dyn Future<Output = bool> + Send>>,
 }
 
 impl Watch {
@@ -24,9 +25,15 @@ impl Watch {
         }
         // Subscribe before taking the snapshot. Replacement also drops any
         // unconsumed events from the previous connection.
+        // The receive task may drop the final strong reference before
+        // the owner observes the close. Register for its reason now.
+        let closed = conn.weak_handle().closed();
         *slot = Some(Self {
             link: conn.weak_handle(),
             changes: conn.path_events(),
+            idle_close: Box::pin(
+                async move { closed.await.is_some_and(|c| pool::released(&c.reason)) },
+            ),
         });
     }
 
@@ -35,8 +42,13 @@ impl Watch {
         c.close_reason().is_none().then(|| transport::selected(&c))
     }
 
-    fn drain(slot: &mut Option<Self>, cx: &mut Context<'_>) -> bool {
+    fn drain(slot: &mut Option<Self>, cx: &mut Context<'_>, retired: &mut bool) -> bool {
         let Some(watch) = slot else { return false };
+        if let Poll::Ready(idle) = watch.idle_close.as_mut().poll(cx) {
+            *retired |= idle;
+            *slot = None;
+            return true;
+        }
         // Include Lagged. We always read the latest selection from Iroh.
         for n in 0..16 {
             match std::pin::Pin::new(&mut watch.changes).poll_next(cx) {
@@ -60,6 +72,7 @@ pub(super) struct Routes {
     shown: Option<&'static str>,
     recent: Option<Recent>,
     trial: Option<fresh::Trial>,
+    retired: bool,
 }
 
 // Only a selected IP path of an authenticated contact can populate this
@@ -149,6 +162,30 @@ fn direct_handover_prefers_a_selected_path() {
 }
 
 impl Routes {
+    pub(super) fn attempting(&self) -> bool {
+        self.trial.as_ref().is_some_and(fresh::Trial::pending)
+    }
+
+    // Count crossed connections separately. The fresh path only replaces
+    // a relayed path. Its parent can become direct, cancelling the trial.
+    pub(super) fn weight(&self) -> usize {
+        [&self.incoming, &self.outgoing]
+            .into_iter()
+            .flatten()
+            .filter(|w| w.current().is_some())
+            .count()
+            .max(1)
+    }
+
+    pub(super) fn retire(&mut self, scope: Id) -> Option<Event> {
+        for w in [&self.incoming, &self.outgoing].into_iter().flatten() {
+            if let Some(c) = w.link.upgrade() {
+                pool::release(&c);
+            }
+        }
+        self.invalidate(scope, false, false)
+    }
+
     // Both ends must choose the same authenticated parent on crossed dials.
     // Follow the same ordering as Peer::for_send.
     pub(super) fn arm_reciprocal(
@@ -249,6 +286,10 @@ impl Routes {
         matches!(self.shown, Some("direct" | "relay"))
     }
 
+    pub(super) fn announced(&self) -> bool {
+        self.shown.is_some()
+    }
+
     pub(super) fn starting(&mut self, scope: Id) -> Option<Event> {
         if matches!(self.shown, None | Some("unavailable")) {
             self.change(scope, "connecting")
@@ -325,8 +366,9 @@ impl Routes {
     }
 
     pub(super) fn poll(&mut self, scope: Id, cx: &mut Context<'_>) -> Option<Event> {
-        let out = Watch::drain(&mut self.outgoing, cx);
-        let incoming = Watch::drain(&mut self.incoming, cx);
+        self.retired = false;
+        let out = Watch::drain(&mut self.outgoing, cx, &mut self.retired);
+        let incoming = Watch::drain(&mut self.incoming, cx, &mut self.retired);
         let trial = self.trial.as_mut().is_some_and(|t| t.poll(cx));
         if out || incoming || trial {
             // A relay connection can migrate to IP after the authenticated
@@ -533,6 +575,7 @@ impl Node {
                 }
                 if let Some(event) = peer.routes.poll(scope, cx) {
                     if matches!(event, Event::Unavailable { .. })
+                        && !peer.routes.retired
                         && self.network.uses_relay()
                         && self.online
                         && self.selected.is_some_and(|(id, _)| id == scope)

@@ -675,7 +675,7 @@ fn direct_network_epoch_cancels_wait_and_restores_receipts() -> Result<()> {
                 },
                 transcript: [5; 32],
             };
-            let mut peer = Peer::new(contact, true, &node.signer)?;
+            let mut peer = Peer::new(contact, true, node.network, false);
             peer.backoff = 5;
             peer.retry = Some(Instant::now() + Duration::from_secs(16));
             node.peers.insert(scope, peer);
@@ -1454,8 +1454,29 @@ async fn selected_greeting(network: Network) -> Result<()> {
     tokio::join!(ea.online(), eb.online());
     let mut jobs = JoinSet::new();
     let (mut out, mut incoming) = (vec![], vec![]);
-    // Startup work is already in flight when the GUI selects the chat.
+    // Reopening the profile alone must leave this known peer idle. Make
+    // the first selection, then switch away with its Hello still in flight.
+    ensure!(a.schedule(Some(ea), &mut jobs, &mut out)?.is_none() && jobs.is_empty());
+    let Event::Selected { view, .. } = a.control(
+        Command::Select {
+            scope: scope.clone(),
+        },
+        false,
+        Some(ea),
+        &mut jobs,
+        &mut out,
+    )?
+    else {
+        anyhow::bail!("first view")
+    };
     a.schedule(Some(ea), &mut jobs, &mut out)?;
+    a.control(
+        Command::LeaveView { view },
+        false,
+        Some(ea),
+        &mut jobs,
+        &mut out,
+    )?;
     let silent = eb.accept().await.context("startup")?.await?;
     let (held, mut rx) = silent.accept_bi().await?;
     let original = rx.read_to_end(MAX_BYTES + 4096).await?;
@@ -1562,7 +1583,17 @@ async fn crossed_probe(network: Network) -> Result<()> {
         }
     ));
     b.network_changed(true, &mut bo)?;
+    // Both sides must actually request a connection. With no open view
+    // B would correctly keep the dormant contact offline after roaming.
+    b.control(
+        Command::Select { scope: encode(&id) },
+        false,
+        Some(eb),
+        &mut jb,
+        &mut bo,
+    )?;
     b.schedule(Some(eb), &mut jb, &mut bo)?;
+    ensure!(jb.len() == 1 && matches!(b.peers[&id].flight, Some(Flight::Probe(_))));
     let incoming = ea.accept().await.context("crossed")?.await?;
     let mut readers = JoinSet::new();
     let (requests, mut pending) = mpsc::channel(2);
@@ -1818,7 +1849,6 @@ async fn receipt_retry(network: Network) -> Result<()> {
     let mut out = vec![];
     for (node, ep) in [(&mut a, ea), (&mut b, eb)] {
         ensure!(node.peers[&id].active);
-        node.peers.get_mut(&id).context("missing contact")?.hello = false;
         node.control(
             Command::Select {
                 scope: scope.clone(),
@@ -1828,6 +1858,8 @@ async fn receipt_retry(network: Network) -> Result<()> {
             &mut jobs,
             &mut out,
         )?;
+        // Exercise the first Push without a preceding greeting.
+        node.peers.get_mut(&id).context("missing contact")?.hello = false;
     }
     let view = a.selected.context("no view")?.1;
     let v = b.selected.context("no view")?.1;
@@ -2193,6 +2225,112 @@ async fn duplex(network: Network) -> Result<()> {
     tokio::join!(ip_a.close(), ip_b.close());
     tokio::try_join!(sa.close(), sb.close())?;
     Ok(())
+}
+
+#[test]
+#[ignore = "integration"]
+fn direct_thousand_quiet_contacts_one_view() -> Result<()> {
+    isolated(|network| async move {
+        let area = tempfile::tempdir()?;
+        let (left, right) = (area.path().join("a"), area.path().join("b"));
+        let scope = establish(&left, &right, network).await?;
+        let id = parse(&scope)?;
+        let (mut a, sa) = device::open(&left, false, network, true).await?;
+        let (mut b, sb) = device::open(&right, false, network, true).await?;
+        let ea = sa.endpoint().context("missing client")?;
+        let eb = sb.endpoint().context("missing server")?;
+        tokio::join!(ea.online(), eb.online());
+        // One real, reopened SQLCipher pair plus 999 dormant routing
+        // entries. No extra accounts or setup traffic for the idle peers.
+        let template = a.peers[&id].contact;
+        for i in 1u32..1000 {
+            let mut contact = template;
+            contact.scope[31] ^= 1;
+            contact.remote.endpoint[31] ^= 1;
+            contact.scope[..4].copy_from_slice(&i.to_be_bytes());
+            contact.remote.endpoint[..4].copy_from_slice(&i.to_be_bytes());
+            ensure!(
+                a.peers
+                    .insert(contact.scope, Peer::new(contact, true, network, false))
+                    .is_none()
+            );
+        }
+        let mut jobs = JoinSet::new();
+        let mut out = Vec::new();
+        let mut other = Vec::new();
+        for switch in [false, true] {
+            if switch {
+                a.network_changed(true, &mut out)?;
+            }
+            ensure!(out.is_empty(), "idle contacts emitted a route update");
+            ensure!(a.schedule(Some(ea), &mut jobs, &mut out)?.is_none() && jobs.is_empty());
+            ensure!(
+                a.peers.len() == 1000
+                    && a.peers
+                        .values()
+                        .all(|p| p.signature.is_empty() && p.owner.is_none() && p.link.is_none())
+            );
+        }
+        let Event::Selected { view, .. } = a.control(
+            Command::Select {
+                scope: scope.clone(),
+            },
+            false,
+            Some(ea),
+            &mut jobs,
+            &mut out,
+        )?
+        else {
+            anyhow::bail!("selection")
+        };
+        a.schedule(Some(ea), &mut jobs, &mut out)?;
+        ensure!(
+            jobs.len() == 1 && a.peers.values().filter(|p| !p.signature.is_empty()).count() == 1
+        );
+        let remote = eb.accept().await.context("selected chat")?.await?;
+        answer(&remote, &mut b, &mut other).await?;
+        ensure!(a.complete(jobs.join_next().await.context("greeting")??, &mut out)? == Some(id));
+        let conn = a.peers[&id].link.clone().context("live")?;
+        // The open chat is pinned locally. The remote idle expiry is
+        // intentional and must not arm a background reconnection burst.
+        let later = Instant::now() + Duration::from_secs(180);
+        a.retire_idle(later, &mut out);
+        ensure!(conn.close_reason().is_none());
+        b.retire_idle(later, &mut other);
+        let _ = conn.closed().await;
+        ensure!(conn.close_reason().as_ref().is_some_and(pool::released));
+        let (lost, event) = a.route_change().await;
+        ensure!(
+            lost == id
+                && matches!(event, Event::Unavailable { .. })
+                && a.peers[&id].probe.is_none()
+        );
+        a.control(
+            Command::LeaveView { view },
+            false,
+            Some(ea),
+            &mut jobs,
+            &mut out,
+        )?;
+        a.schedule(Some(ea), &mut jobs, &mut out)?;
+        ensure!(jobs.is_empty());
+        a.control(
+            Command::Select { scope },
+            false,
+            Some(ea),
+            &mut jobs,
+            &mut out,
+        )?;
+        a.schedule(Some(ea), &mut jobs, &mut out)?;
+        ensure!(jobs.len() == 1);
+        let resumed = eb.accept().await.context("reopened chat")?.await?;
+        answer(&resumed, &mut b, &mut other).await?;
+        ensure!(a.complete(jobs.join_next().await.context("reconnected")??, &mut out)? == Some(id));
+        a.shutdown(None, false).await?;
+        b.shutdown(None, false).await?;
+        tokio::try_join!(sa.close(), sb.close())?;
+        Ok(())
+    })
 }
 
 async fn answer(c: &Connection, node: &mut Node, events: &mut Vec<Event>) -> Result<Vec<u8>> {

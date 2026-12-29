@@ -24,6 +24,7 @@ use std::net::Ipv4Addr;
 #[cfg(all(test, feature = "direct-tests"))]
 mod nat_lab;
 mod pair;
+mod pool;
 mod reciprocal;
 #[cfg(all(test, feature = "direct-tests"))]
 mod relay_tests;
@@ -373,6 +374,7 @@ struct Node {
     local: Route,
     signer: DeviceIdentity,
     peers: BTreeMap<Id, Peer>,
+    pool: pool::Pool,
     pairing: Pairing,
     connect_back: Option<(Route, Id)>,
     selected: Option<(Id, u64)>,
@@ -506,6 +508,7 @@ async fn run_watched(
                         body=>(None,body)
                     };
                     let cancelling=matches!(body,Command::Cancel);
+                    let selecting=matches!(body,Command::Select{..});
                     let parking=matches!(body,Command::Park{..});
                     if parking {phase("park_begin");}
                     let can_map=monitor.is_some() && network.uses_relay() && endpoint.is_some();
@@ -520,6 +523,10 @@ async fn run_watched(
                         node.control(body,serial.is_some(),endpoint.as_ref(),&mut outbound,&mut events)
                             .unwrap_or_else(|err|Event::Error{reason:err.to_string()})
                     };
+                    if selecting && matches!(answer,Event::Selected{..})
+                        && let Some((id,_))=node.selected {
+                        node.try_direct(id,endpoint.as_ref(),&mut readers,&tx);
+                    }
                     if let Some((route,challenge))=node.connect_back.take() {
                         let call=transport::connect_back(endpoint.context("network unavailable")?,route,network,tx.clone());
                         callbacks.spawn(async move { let _=call.await; challenge });
@@ -606,11 +613,7 @@ async fn run_watched(
                 (scope,event)=node.route_change()=>{
                     // A previously direct path can fall back to a live relay
                     // without a new chat stream (for instance after roaming).
-                    if let Some(ep) = endpoint.as_ref()
-                        && let Some(peer) = node.peers.get_mut(&scope)
-                    {
-                        peer.routes.arm_reciprocal(ep,network,&mut readers,scope,&tx);
-                    }
+                    node.try_direct(scope,endpoint.as_ref(),&mut readers,&tx);
                     events.push(event);
                 }
                 Some(request)=incoming.recv()=>{
@@ -638,21 +641,16 @@ async fn run_watched(
                     let accepted = matches!(reply,Response::Chat{..});
                     if response.send(reply).is_ok() && accepted
                         && let Some(scope) = chat
-                        && let Some(ep) = endpoint.as_ref()
-                        && let Some(peer) = node.peers.get_mut(&scope)
                     {
-                        peer.routes.arm_reciprocal(ep,network,&mut readers,scope,&tx);
+                        node.try_direct(scope,endpoint.as_ref(),&mut readers,&tx);
                     }
                 }
                 Some(done)=outbound.join_next(), if !outbound.is_empty()=>{
                     let outcome=done?;
                     let scope=outcome.scope;
                     node.complete_and_listen(outcome,&mut events,&mut readers,&tx)?;
-                    if let (Some(scope),Some(ep))=(scope,endpoint.as_ref())
-                        && let Some(peer)=node.peers.get_mut(&scope)
-                        && peer.active && peer.verified.is_some()
-                    {
-                        peer.routes.arm_reciprocal(ep,network,&mut readers,scope,&tx);
+                    if let Some(scope)=scope {
+                        node.try_direct(scope,endpoint.as_ref(),&mut readers,&tx);
                     }
                 }
                 ()=async{

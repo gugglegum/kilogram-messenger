@@ -23,6 +23,10 @@ pub(super) struct Trial {
 }
 
 impl Trial {
+    pub fn pending(&self) -> bool {
+        !self.events.is_closed() && self.direct.get().is_none()
+    }
+
     pub fn parent(&self) -> Option<Connection> {
         self.parent
             .upgrade()
