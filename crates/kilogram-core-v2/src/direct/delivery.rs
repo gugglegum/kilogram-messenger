@@ -799,6 +799,7 @@ impl Node {
             let selected = self.selected.is_some_and(|(id, _)| id == scope);
             if peer.active && (selected || peer.routes.announced()) {
                 let redial = replaced && selected;
+                peer.routes.forget_order();
                 events.extend(peer.routes.invalidate(scope, !online, redial));
             } else {
                 peer.routes = routes::Routes::default();

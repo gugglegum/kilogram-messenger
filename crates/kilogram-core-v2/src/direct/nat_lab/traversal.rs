@@ -302,13 +302,82 @@ fn direction_round() -> Result<()> {
                     drop((pa, pb));
                     round_trip(&ca, &cb, 15).await?;
                 }
-                Ok::<_, anyhow::Error>(())
+                Box::pin(adaptive_orders(&a, &b, &ca, &cb, net)).await
             };
             let result = timeout(Duration::from_secs(16), run).await;
             tokio::join!(a.close(), b.close());
             relay.shutdown().await?;
             result.context("direction comparison timed out")?
         })
+}
+
+async fn adaptive_orders(
+    a: &Endpoint,
+    b: &Endpoint,
+    ca: &Connection,
+    cb: &Connection,
+    net: Network,
+) -> Result<()> {
+    use fresh::Mode::*;
+    let client = fresh::Preference::new(ca, false);
+    let server = fresh::Preference::new(cb, true);
+    let mut remembered = (None, None);
+    for i in 0..5 {
+        let (ma, mb) = match i {
+            // One side misses the winning result. Both must retry in reverse
+            // order even when the other already has a verified candidate.
+            0 => (LoseResult(1), Adaptive(None)),
+            1 => (Adaptive(remembered.0), Adaptive(remembered.1)),
+            // Only one peer changed networks.
+            2 => (Adaptive(None), Adaptive(remembered.1)),
+            // Mismatched preferences must not deadlock.
+            3 => (Adaptive(Some(client)), Adaptive(remembered.1)),
+            _ => (Adaptive(None), LoseResult(2)),
+        };
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        let (pa, pb, relay) = tokio::join!(
+            fresh::run(a, ca, net, ma, |m| left.push(m)),
+            fresh::run(b, cb, net, mb, |m| right.push(m)),
+            round_trip(ca, cb, 21)
+        );
+        relay?;
+        round_trip(cb, ca, 22).await?;
+        for log in [&left, &right] {
+            let retried = i == 0 || i == 4;
+            ensure!(log.contains(&"fresh_order_reused") == (i == 1));
+            ensure!(log.contains(&"fresh_order_reversed") == retried);
+            ensure!(
+                log.iter().filter(|&&m| m == "fresh_bound").count() == 1 + usize::from(retried)
+            );
+            ensure!(
+                log.contains(&"fresh_confirmed") == (i != 4),
+                "case {i}: {log:?}"
+            );
+            ensure!(!log.contains(&"fresh_deadline"));
+        }
+        if i == 4 {
+            ensure!(pa.is_none() && pb.is_none());
+            break;
+        }
+        let (Some(pa), Some(pb)) = (pa, pb) else {
+            anyhow::bail!("split winner")
+        };
+        remembered = (pa.order, pb.order);
+        ensure!(
+            remembered
+                == if i < 2 {
+                    (Some(client), Some(server))
+                } else {
+                    (
+                        Some(fresh::Preference::new(ca, true)),
+                        Some(fresh::Preference::new(cb, false)),
+                    )
+                }
+        );
+        round_trip(&pa.link, &pb.link, 23).await?;
+        round_trip(&pb.link, &pa.link, 24).await?;
+    }
+    Ok(())
 }
 
 async fn fresh_round(net: Network) -> Result<()> {

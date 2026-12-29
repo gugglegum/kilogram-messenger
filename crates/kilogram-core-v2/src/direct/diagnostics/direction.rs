@@ -1,7 +1,7 @@
 //! Cross the dialer role without reusing a peer pair. The initial and
 //! reciprocal rounds never receive hints from the fresh-socket trial.
-//! Only the control streams disable UDP. Each measured leg starts via the same
-//! built-in relay and uses normal Internet discovery and path selection.
+//! Only the control streams disable UDP. Direction comparisons use a fixed
+//! relay. Adaptive trials share one control connection for the entire series.
 use super::*;
 
 const CONTROL: &[u8] = b"kilogram/direction/control/1";
@@ -17,20 +17,34 @@ const LEGS: [(&str, usize, usize, bool); 4] = [
     ("pc_to_new", 1, 1, true),
 ];
 
+fn adaptive() -> bool {
+    std::env::var("KILOGRAM_DIRECTION_ADAPTIVE").as_deref() == Ok("1")
+}
+
+// On an unstable relay path, isolate the UDP experiment from changes in
+// the home relay. Only the built-in region labels are accepted.
+fn relays(control: bool) -> Result<RelayMode> {
+    if control && adaptive() {
+        relay_only(&std::env::var("KILOGRAM_DIRECTION_RELAY").unwrap_or_else(|_| "auto".into()))
+    } else {
+        relay_only(RELAY)
+    }
+}
+
 async fn bind(key: &SecretKey, control: bool) -> Result<Endpoint> {
     let builder = if control {
         transport::builder(key.clone(), CONTROL).clear_ip_transports()
     } else {
         transport::internet(transport::builder(key.clone(), DATA))
     };
-    let ep = builder.relay_mode(relay_only(RELAY)?).bind().await?;
+    let ep = builder.relay_mode(relays(control)?).bind().await?;
     timeout(WAIT, ep.online()).await?;
     Ok(ep)
 }
 
 async fn connect(ep: &Endpoint, id: EndpointId, alpn: &[u8], dial: bool) -> Result<Connection> {
     let c = if dial {
-        let urls = relay_only(RELAY)?.relay_map().urls::<Vec<_>>();
+        let urls = relays(alpn == CONTROL)?.relay_map().urls::<Vec<_>>();
         let addr = EndpointAddr::from_parts(id, urls.into_iter().map(TransportAddr::Relay));
         ep.connect(addr, alpn).await?
     } else {
@@ -75,6 +89,30 @@ async fn echo(c: &Connection, dial: bool, tag: u8) -> Result<()> {
 // nor the parent changes between controls. Each trial has new UDP ports.
 async fn controls(ep: &Endpoint, c: &Connection, dial: bool) -> Result<()> {
     use fresh::Mode::*;
+    if adaptive() {
+        // A single authenticated relay and fresh sockets throughout. The
+        // synthetic preferences are controls, not evidence of prior success.
+        let mut learned = None;
+        for stage in [
+            "parallel",
+            "cold",
+            "repeat",
+            "seed_server",
+            "after_server",
+            "seed_client",
+            "reset_client",
+        ] {
+            let mode = match stage {
+                "parallel" => Race,
+                "seed_server" => Adaptive(Some(fresh::Preference::new(c, !dial))),
+                "seed_client" => Adaptive(Some(fresh::Preference::new(c, dial))),
+                "reset_client" if dial => Adaptive(None),
+                _ => Adaptive(learned),
+            };
+            learned = Box::pin(check_new(ep, c, stage, Instant::now(), dial, mode)).await?;
+        }
+        return Ok(());
+    }
     for (stage, mode) in [
         ("pc_first_1", ServerFirst),
         ("laptop_first_1", ClientFirst),
@@ -101,7 +139,7 @@ async fn check_new(
     start: Instant,
     dial: bool,
     mode: fresh::Mode,
-) -> Result<()> {
+) -> Result<Option<fresh::Preference>> {
     let trace = |event: &'static str| {
         emit(json!({"stage":stage,"event":event,"ms":start.elapsed().as_millis()}))
     };
@@ -110,7 +148,9 @@ async fn check_new(
     // known phase. Record only coarse milestones, with no endpoint data.
     let mut progress = Ok(());
     let trial = timeout(
-        if mode == fresh::Mode::ObserveBoth {
+        if matches!(mode, fresh::Mode::Adaptive(_)) {
+            WAIT * 3
+        } else if mode == fresh::Mode::ObserveBoth {
             WAIT * 2
         } else {
             WAIT
@@ -134,6 +174,7 @@ async fn check_new(
             None
         }
     };
+    let mut learned = None;
     if let Some(path) = &path {
         let exercise = async {
             echo(&path.link, dial, 3).await?;
@@ -141,6 +182,7 @@ async fn check_new(
         };
         if matches!(timeout(WAIT, exercise).await, Ok(Ok(()))) {
             snapshot(&path.socket, stage, start, Some(&path.link), "fresh_echo")?;
+            learned = path.order;
         } else {
             trace("fresh_echo_failed")?;
         }
@@ -149,7 +191,8 @@ async fn check_new(
     timeout(WAIT * 3, echo(c, dial, 5)).await??;
     drop(path);
     timeout(WAIT, echo(c, dial, 6)).await??;
-    trace("fresh_parent_ok")
+    trace("fresh_parent_ok")?;
+    Ok(learned)
 }
 
 struct Socket {
@@ -288,7 +331,8 @@ pub(super) async fn run(
     // Run the two roles in separate poll frames. In unoptimized Windows
     // builds the combined frame alone occupied over 300 KiB, even while
     // polling a child that didn't use most of those temporaries.
-    let order_only = std::env::var("KILOGRAM_DIRECTION_ORDER_ONLY").as_deref() == Ok("1");
+    let order_only =
+        adaptive() || std::env::var("KILOGRAM_DIRECTION_ORDER_ONLY").as_deref() == Ok("1");
     if pc {
         Box::pin(receive(keys, peers, rx, order_only)).await
     } else {
@@ -302,12 +346,16 @@ async fn receive(
     mut rx: mpsc::Receiver<String>,
     order_only: bool,
 ) -> Result<()> {
-    let (control, first, second) = tokio::try_join!(
-        Box::pin(bind(&keys[0], true)),
-        Box::pin(bind(&keys[1], false)),
-        Box::pin(bind(&keys[2], false))
-    )?;
-    let sockets = [Socket::new(first), Socket::new(second)];
+    let (control, sockets) = if order_only {
+        (Box::pin(bind(&keys[0], true)).await?, None)
+    } else {
+        let (control, first, second) = tokio::try_join!(
+            Box::pin(bind(&keys[0], true)),
+            Box::pin(bind(&keys[1], false)),
+            Box::pin(bind(&keys[2], false))
+        )?;
+        (control, Some([Socket::new(first), Socket::new(second)]))
+    };
     emit(json!({"event":"ready"}))?;
     for (i, stage) in PHASES.into_iter().enumerate() {
         tokio::select! {
@@ -315,27 +363,33 @@ async fn receive(
             session=Box::pin(connect(&control,peers[i],CONTROL,false))=>{
                 let c = session?;
                 emit(json!({"stage":stage,"event":"accept"}))?;
+                let accepted = Instant::now();
                 timeout(WAIT,echo(&c,false,1)).await??;
+                if adaptive() {
+                    snapshot(&control, stage, accepted, Some(&c), "control")?;
+                }
                 if stage=="mobile" {
-                    if !order_only {
+                    if let Some(sockets) = &sockets {
                         timeout(Duration::from_secs(165),Box::pin(series(&c,true,[&sockets[0],&sockets[1]],&peers[3..]))).await??;
                     }
                     controls(&control,&c,false).await?;
                 }
                 timeout(WAIT,echo(&c,false,2)).await??;
-                emit(json!({"stage":stage,"event":"reply"}))?;
-                let _ = timeout(Duration::from_secs(2),c.closed()).await;
+                emit(json!({"stage":stage,"event":"reply","ms":accepted.elapsed().as_millis()}))?;
+                // finish() only queued the final reply. Keep the connection
+                // alive for the receiver's full read window, including QUIC
+                // retransmission. The peer closes as soon as it reads it.
+                let _ = timeout(WAIT,c.closed()).await;
                 if stage == "back" {
                     let _ = rx.recv().await;
                 }
             }
         }
     }
-    let _ = tokio::join!(
-        control.close(),
-        sockets[0].ep.close(),
-        sockets[1].ep.close()
-    );
+    if let Some(sockets) = sockets {
+        tokio::join!(sockets[0].ep.close(), sockets[1].ep.close());
+    }
+    control.close().await;
     emit(json!({"event":"end"}))
 }
 
@@ -346,12 +400,16 @@ async fn initiate(
     order_only: bool,
 ) -> Result<()> {
     ensure!(rx.recv().await.as_deref() == Some("home"));
-    let (home, kept) = tokio::try_join!(
-        Box::pin(bind(&keys[0], true)),
-        Box::pin(bind(&keys[3], false))
-    )?;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let kept = Socket::new(kept);
+    let (home, kept) = if order_only {
+        (Box::pin(bind(&keys[0], true)).await?, None)
+    } else {
+        let (home, kept) = tokio::try_join!(
+            Box::pin(bind(&keys[0], true)),
+            Box::pin(bind(&keys[3], false))
+        )?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        (home, Some(Socket::new(kept)))
+    };
     let mut home = Some(home);
     for (i, stage) in PHASES.into_iter().enumerate() {
         if i != 0 {
@@ -367,16 +425,22 @@ async fn initiate(
         };
         let c = timeout(WAIT, Box::pin(connect(&control, peers[0], CONTROL, true))).await??;
         timeout(WAIT, echo(&c, true, 1)).await??;
-        snapshot(&kept.ep, stage, Instant::now(), None, "retained")?;
+        if let Some(kept) = &kept {
+            snapshot(&kept.ep, stage, Instant::now(), None, "retained")?;
+        } else {
+            snapshot(&control, stage, Instant::now(), Some(&c), "control")?;
+        }
         let mut ok = true;
-        if stage == "mobile" && order_only {
+        if stage == "mobile" && kept.is_none() {
             controls(&control, &c, true).await?;
-        } else if stage == "mobile" {
+        } else if stage == "mobile"
+            && let Some(kept) = &kept
+        {
             let fresh = Socket::new(Box::pin(bind(&keys[4], false)).await?);
             tokio::time::sleep(Duration::from_secs(3)).await;
             ok = timeout(
                 Duration::from_secs(155),
-                Box::pin(series(&c, false, [&kept, &fresh], &peers[1..])),
+                Box::pin(series(&c, false, [kept, &fresh], &peers[1..])),
             )
             .await??;
             controls(&control, &c, true).await?;
@@ -391,6 +455,8 @@ async fn initiate(
         control.close().await;
         emit(json!({"completed":stage,"ok":ok}))?;
     }
-    kept.ep.close().await;
+    if let Some(kept) = kept {
+        kept.ep.close().await;
+    }
     Ok(())
 }

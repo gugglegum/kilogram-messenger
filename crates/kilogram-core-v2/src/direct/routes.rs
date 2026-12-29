@@ -72,6 +72,7 @@ pub(super) struct Routes {
     shown: Option<&'static str>,
     recent: Option<Recent>,
     trial: Option<fresh::Trial>,
+    order: Option<fresh::Preference>,
     retired: bool,
 }
 
@@ -222,7 +223,13 @@ impl Routes {
             return;
         }
         self.trial = Some(fresh::Trial::start(
-            ep, &parent, network, crossed, tasks, scope, tx,
+            ep,
+            &parent,
+            network,
+            crossed,
+            tasks,
+            (scope, tx),
+            self.order.take(),
         ));
     }
 
@@ -256,6 +263,10 @@ impl Routes {
             "unavailable" => Event::Unavailable { scope },
             _ => Event::Path { scope, kind },
         })
+    }
+
+    pub(super) fn forget_order(&mut self) {
+        self.order = None;
     }
 
     pub(super) fn invalidate(
@@ -314,6 +325,7 @@ impl Routes {
             if !current || kind != "relay" {
                 self.trial = None;
             } else if trial.selected().is_some() {
+                self.order = trial.preference();
                 return self.change(scope, "direct");
             }
         }

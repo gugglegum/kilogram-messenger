@@ -17,6 +17,7 @@ struct State {
     receiver: Option<Waker>,
 
     stun: Vec<PendingStun>,
+    first_send: Option<(SocketAddr, tokio::sync::oneshot::Sender<()>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +41,7 @@ impl Binding {
             receiver: None,
 
             stun: Vec::new(),
+            first_send: None,
         })))
     }
 
@@ -65,14 +67,46 @@ impl Binding {
             .map_or(current, |(trial, _)| current.min(trial.max_gso_segments()))
     }
 
-    pub(super) fn sender(&self, dest: SocketAddr) -> Arc<UdpSocket> {
+    #[cfg(feature = "unstable-net-report")]
+    pub(crate) fn watch_send(
+        &self,
+        dest: SocketAddrV4,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let mut s = self.state();
+        if s.first_send.is_some() || s.trial.is_some() {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        s.first_send = Some((dest.into(), tx));
+        Some(rx)
+    }
+
+    // Sample the watch under the existing socket-selection lock. Other
+    // destinations, speculative sockets and failed writes cannot release it.
+    pub(super) fn sender(&self, dest: SocketAddr) -> (Arc<UdpSocket>, Option<u64>) {
         let s = self.state();
         if let Some((trial, targets)) = &s.trial
             && targets.contains(&dest)
         {
-            return trial.clone();
+            return (trial.clone(), None);
         }
-        s.primary.clone()
+        let watch = s
+            .first_send
+            .as_ref()
+            .filter(|(addr, _)| *addr == dest)
+            .map(|_| s.epoch);
+        (s.primary.clone(), watch)
+    }
+
+    pub(super) fn sent(&self, epoch: u64, dest: SocketAddr) {
+        let mut s = self.state();
+        if s.epoch == epoch
+            && s.first_send.as_ref().is_some_and(|(addr, _)| *addr == dest)
+            && let Some((_, tx)) = s.first_send.take()
+        {
+            drop(s);
+            let _ = tx.send(());
+        }
     }
 
     pub(crate) fn invalidate(&self, major: bool) {
@@ -84,6 +118,7 @@ impl Binding {
         }
 
         s.stun.clear();
+        s.first_send = None;
         let wake = s.receiver.take();
         drop(s);
         if let Some(w) = wake {
@@ -204,6 +239,7 @@ impl Trial {
         s.epoch += 1;
 
         s.stun.clear();
+        s.first_send = None;
         s.local.set(addr).ok();
         let wake = s.receiver.take();
         drop(s);

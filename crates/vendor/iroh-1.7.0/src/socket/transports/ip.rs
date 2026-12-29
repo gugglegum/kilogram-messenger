@@ -330,7 +330,7 @@ impl IpSender {
     ) -> Poll<io::Result<()>> {
         let total_bytes = transmit.contents.len() as u64;
         let destination = Self::canonical_addr(dst);
-        let socket = self.socket.sender(destination);
+        let (socket, watch) = self.socket.sender(destination);
         let mut sender = self
             .pending
             .take()
@@ -357,6 +357,9 @@ impl IpSender {
                     SocketAddr::V6(_) => {
                         self.metrics.send_ipv6.inc_by(total_bytes);
                     }
+                }
+                if let Some(epoch) = watch {
+                    self.socket.sent(epoch, destination);
                 }
                 Poll::Ready(Ok(res))
             }

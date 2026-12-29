@@ -1551,6 +1551,17 @@ impl Endpoint {
         self.inner.net_report()
     }
 
+    /// Arm one notification before dialing on a dedicated ephemeral IPv4 socket.
+    /// Resolves after a successful OS send to this destination, without claiming
+    /// delivery. A binding change cancels the observation.
+    #[cfg(all(feature = "unstable-net-report", not(wasm_browser)))]
+    pub fn watch_ipv4_send(
+        &self,
+        destination: std::net::SocketAddrV4,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        self.inner.ephemeral_v4.as_ref()?.watch_send(destination)
+    }
+
     /// Issue one IPv4 STUN Binding request on the current ephemeral socket for diagnostics.
     /// Never inserts untrusted responses into the endpoint address set.
     #[cfg(all(feature = "unstable-net-report", not(wasm_browser)))]
