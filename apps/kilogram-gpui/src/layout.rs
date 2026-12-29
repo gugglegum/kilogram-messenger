@@ -109,7 +109,16 @@ impl Messenger {
                                         .child("Черновик:"),
                                 )
                             })
-                            .child(div().truncate().flex_1().child(c.preview()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .flex_1()
+                                    .child(if self.is_typing(&c.scope) {
+                                        "Печатает…".into()
+                                    } else {
+                                        c.preview()
+                                    }),
+                            )
                             .when(c.unread > 0, |s| {
                                 s.child(
                                     strip()
@@ -202,7 +211,7 @@ impl Messenger {
                         .justify_center()
                         .pt(px(28.))
                         .text_color(p.muted)
-                        .child(if self.chats.is_empty() {
+                        .child(if self.chats.iter().all(|c| c.scope.is_empty()) {
                             "Нажмите +, чтобы начать чат"
                         } else {
                             "Чаты не найдены"
@@ -310,7 +319,9 @@ impl Messenger {
             Some(_) => ("Выбор маршрута…", "Проверяем доступные пути связи.", false),
             None => ("", "Сообщения защищены сквозным шифрованием.", false),
         };
-        let status = if label.is_empty() {
+        let status = if self.is_typing(&c.scope) {
+            "Печатает…".to_string()
+        } else if label.is_empty() {
             "Сквозное шифрование".to_string()
         } else if small {
             label.to_string()
@@ -377,6 +388,19 @@ impl Messenger {
             .flex_shrink_0()
             .border_t_1()
             .border_color(p.line)
+            .when_some(
+                self.transfer.as_ref().filter(|t| t.0 == c.scope),
+                |s, (_, done, total)| {
+                    s.child(
+                        div()
+                            .px(px(18.))
+                            .pt(px(6.))
+                            .text_size(px(13.))
+                            .text_color(p.accent)
+                            .child(format!("Загрузка файла · {} %", done * 100 / total.max(&1))),
+                    )
+                },
+            )
             .when(count > story::LIMIT, |s| {
                 s.child(
                     div()
@@ -396,6 +420,14 @@ impl Messenger {
                     .gap(px(5.))
                     .px(px(10.))
                     .py(px(8.))
+                    .child(tool(
+                        "attach",
+                        "paperclip",
+                        "Прикрепить файл до 16 МиБ",
+                        Action::File,
+                        p,
+                        cx,
+                    ))
                     .child(tool(
                         "smiles",
                         "face-slightly-smiling",
@@ -478,14 +510,12 @@ impl Messenger {
                     },
                     Action::ContactDialog(id, false),
                 ))
-                .when(saved, |s| {
-                    s.child(entry(
-                        "remove-contact",
-                        "user-minus",
-                        "Удалить из контактов",
-                        Action::ContactDialog(id, true),
-                    ))
-                })
+                .child(entry(
+                    "remove-contact",
+                    "user-minus",
+                    "Удалить чат и контакт",
+                    Action::ContactDialog(id, true),
+                ))
         };
         let layer = column()
             .absolute()
@@ -512,6 +542,7 @@ impl Messenger {
             Popup::Main => layer
                 .top(px(50.))
                 .left(px(10.))
+                .child(entry("account", "user", "Мой профиль", Action::Account))
                 .child(entry(
                     "find-chat",
                     "search",
@@ -520,6 +551,12 @@ impl Messenger {
                 ))
                 .child(theme)
                 .child(network)
+                .child(entry(
+                    "logs",
+                    "folder-open",
+                    "Журнал соединений",
+                    Action::Logs,
+                ))
                 .when(self.ports.internet, |s| {
                     s.child(entry("ports", "router", self.ports.menu(), Action::Ports))
                 })
@@ -601,14 +638,7 @@ impl Messenger {
                 let size = window.viewport_size();
                 layer
                     .left(at.x.min(size.width - px(256.)))
-                    .top(at.y.min(
-                        size.height
-                            - px(if self.chats[id].saved_contact {
-                                134.
-                            } else {
-                                95.
-                            }),
-                    ))
+                    .top(at.y.min(size.height - px(134.)))
                     .child(entry(
                         "pin-chat",
                         "pin",

@@ -19,52 +19,25 @@ pub struct Port {
     pub events: async_channel::Receiver<Value>,
 }
 
-pub fn local_test() -> bool {
-    std::env::args_os()
-        .nth(1)
-        .is_some_and(|flag| flag == "--local-profile")
-}
+mod journal;
 
-// Field checks on a previously created test profile only. The normal
-// launcher never saves stderr. Keep only the worker's fixed phase markers.
-fn trace_profile() -> bool {
-    cfg!(debug_assertions)
+pub fn local_test() -> bool {
+    cfg!(feature = "lab")
         && std::env::args_os()
             .nth(1)
-            .is_some_and(|s| s == "--trace-profile")
-}
-
-fn record_phases(input: impl Read, mut file: std::fs::File) {
-    let lines = BufReader::new(input.take(256 * 1024)).lines();
-    for line in lines.map_while(Result::ok) {
-        let mut words = line.split_ascii_whitespace();
-        if let (Some("handover"), Some(t), Some(tag), None) =
-            (words.next(), words.next(), words.next(), words.next())
-            && let Ok(ms) = t.parse::<u64>()
-            && tag.len() <= 48
-            && (matches!(tag, "selected_ipv4" | "selected_ipv6")
-                || (tag.starts_with("wire_") || tag.starts_with("quic_"))
-                    && tag
-                        .bytes()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
-                || tag.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'))
-            && writeln!(file, "{ms} {tag}").is_err()
-        {
-            break;
-        }
-    }
+            .is_some_and(|flag| flag == "--local-profile")
 }
 
 pub fn profile() -> Option<PathBuf> {
     let mut args = std::env::args_os().skip(1);
     let path = match args.next() {
-        None => PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("Kilogram")
-            .join("Direct-v2"),
+        None => std::env::current_exe().ok()?.with_file_name("Data"),
+        #[cfg(feature = "lab")]
         Some(flag) if flag == "--profile" || flag == "--local-profile" => {
             PathBuf::from(args.next()?)
         }
-        Some(_) if trace_profile() => {
+        #[cfg(feature = "lab")]
+        Some(flag) if flag == "--trace-profile" => {
             let path = PathBuf::from(args.next()?);
             path.is_dir().then_some(path)?
         }
@@ -79,6 +52,8 @@ pub fn launch(path: PathBuf, mode: Start) -> std::io::Result<Port> {
     thread::Builder::new()
         .name("kilogram-session".into())
         .spawn(move || {
+            let journal = journal::Journal::start(mode);
+            let mut exit_code = None;
             let drive = || -> std::io::Result<bool> {
                 let exe = std::env::current_exe()?.with_file_name("kilogram-direct-v2.exe");
                 let mut cmd = Command::new(exe);
@@ -104,22 +79,22 @@ pub fn launch(path: PathBuf, mode: Start) -> std::io::Result<Port> {
                         }
                     }
                 }
-                let trace = if trace_profile() && matches!(mode, Start::Resume) {
-                    let name = format!("handover-{}.log", std::process::id());
-                    let file = std::fs::File::create_new(path.join(name))?;
-                    cmd.env("KILOGRAM_TRACE_HANDOVER", "1")
-                        .stderr(Stdio::piped());
-                    Some(file)
+                // Lab-only packet tracing is separate from the portable journal.
+                cmd.env_remove("KILOGRAM_TRACE_HANDOVER")
+                    .env_remove("KILOGRAM_TRACE_MAPPING")
+                    .env_remove("KILOGRAM_FIELD_LOG");
+                if journal.is_some() {
+                    cmd.env("KILOGRAM_FIELD_LOG", "1").stderr(Stdio::piped());
                 } else {
                     cmd.stderr(Stdio::null());
-                    None
-                };
+                }
                 let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-                let recorder = trace.and_then(|file| {
+                let recorder = journal.as_ref().and_then(|log| {
+                    let sink = log.sink.clone();
                     let input = child.stderr.take()?;
                     thread::Builder::new()
-                        .name("kilogram-test-phases".into())
-                        .spawn(move || record_phases(input, file))
+                        .name("kilogram-diagnostics".into())
+                        .spawn(move || sink.pipe(input))
                         .ok()
                 });
                 let mut input = child.stdin.take().unwrap();
@@ -158,6 +133,9 @@ pub fn launch(path: PathBuf, mode: Start) -> std::io::Result<Port> {
                         let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
                             break;
                         };
+                        if let Some(log) = &journal {
+                            log.sink.observe(&msg);
+                        }
                         if msg["event"] == "stopped" {
                             stopped = true;
                             break;
@@ -171,13 +149,17 @@ pub fn launch(path: PathBuf, mode: Start) -> std::io::Result<Port> {
                 if !stopped {
                     let _ = events.send_blocking(json!({"event":"disconnected"}));
                 }
-                let success = child.wait()?.success();
+                let status = child.wait()?;
+                exit_code = status.code();
                 if let Some(recorder) = recorder {
                     let _ = recorder.join();
                 }
-                Ok(success && stopped)
+                Ok(status.success() && stopped)
             };
             let success = drive().unwrap_or(false);
+            if let Some(log) = journal {
+                log.finish(success, exit_code);
+            }
             let _ = events.send_blocking(json!({"event":"exit","success":success}));
         })?;
     Ok(Port {

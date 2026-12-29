@@ -30,7 +30,10 @@ fn sql_contact_upgrade_and_times() -> Result<()> {
     // Reconstruct a real encrypted v4 file in this test's temporary directory.
     let conn = &db.database.0.db;
     conn.execute_batch(
-        "DROP TABLE receipt_times; ALTER TABLE proofs DROP COLUMN observed; PRAGMA user_version=4;",
+        "DROP INDEX proof_owner; DROP INDEX proof_references;
+         DROP TABLE file_parts; ALTER TABLE profile DROP COLUMN presentation;
+         ALTER TABLE contacts DROP COLUMN presentation;
+         DROP TABLE receipt_times; ALTER TABLE proofs DROP COLUMN observed; PRAGMA user_version=4;",
     )?;
     conn.execute(
         "UPDATE profile SET schema_digest=? WHERE id=1",
@@ -47,6 +50,13 @@ fn sql_contact_upgrade_and_times() -> Result<()> {
     )?;
     drop(db);
     let db = WindowsProfile::open(&path, device(A))?;
+    assert_eq!(db.presentation()?.name, "");
+    let me = crate::direct::Presentation {
+        name: "Первый".into(),
+        about: "Моя карточка".into(),
+        avatar: String::new(),
+    };
+    db.save_presentation(&me)?;
     assert_eq!(db.receipt_times(scope, 1, &[])?, [None, None]);
     let stamps = [
         Observation {
@@ -84,6 +94,9 @@ fn sql_contact_upgrade_and_times() -> Result<()> {
     drop(db);
     let db = WindowsProfile::open(&path, device(A))?;
     let card = db.snapshot()?.page(4)?.remove(0);
+    assert_eq!(db.presentation()?.name, me.name);
+    assert_eq!(db.presentation()?.about, me.about);
+    assert!(db.details(&card)?.profile.name.is_empty());
     assert!(db.details(&card)?.name.is_empty());
     assert_eq!(card.outstanding, 4);
     let chat = db.open_dialog(DeviceIdentity::from_secret_bytes(A), device(B), scope)?;
@@ -92,6 +105,65 @@ fn sql_contact_upgrade_and_times() -> Result<()> {
     assert_eq!(db.receipt_times(scope, 2, &[])?, [Some(30), Some(40)]);
     assert_eq!(db.receipt_times(scope, 3, &[])?, [None, Some(40)]);
     assert_eq!(db.receipt_times(scope, 4, &[])?, [None, Some(70)]);
+    drop(chat);
+    check_delete_chat(db, &path, scope, first)?;
+    Ok(())
+}
+
+#[cfg(all(windows, feature = "direct"))]
+fn check_delete_chat(db: WindowsProfile, path: &Path, scope: Id, first: Id) -> Result<()> {
+    let [al, _] = sessions()?;
+    let mut other = db.create_dialog(DeviceIdentity::from_secret_bytes(A), device(KEY), al)?;
+    let keep = other.scope();
+    let kept = other.send([3; 16], "keep".into())?;
+    drop(other);
+    let conn = &db.database.0.db;
+    conn.execute(
+        "INSERT INTO contacts(scope,peer,endpoint,ip,port,transcript,alias)
+            VALUES(?,?,?,x'00000000',1,?,'Keep')",
+        params![keep, postcard::to_allocvec(&device(KEY))?, KEY, B],
+    )?;
+    conn.execute(
+        "INSERT INTO file_parts(scope,token,source,part,data) VALUES(?,?,1,0,x'01')",
+        params![scope, B],
+    )?;
+    // Fail on the last write. Neither the old proof clock nor the outgoing
+    // queue can be lost when deletion is refused.
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER reject_delete BEFORE DELETE ON contacts
+         BEGIN SELECT RAISE(ABORT,'test'); END;",
+    )?;
+    assert!(matches!(
+        db.delete_chat(scope),
+        Err(CommitError::Refused(_))
+    ));
+    conn.execute_batch("DROP TRIGGER temp.reject_delete;")?;
+    assert_eq!(db.receipt_times(scope, 2, &[])?, [Some(30), Some(40)]);
+    let chat = db.open_dialog(DeviceIdentity::from_secret_bytes(A), device(B), scope)?;
+    assert_eq!(chat.lookup([3; 16])?, Some((1, first)));
+    drop(chat);
+    db.delete_chat(scope)?;
+    assert!(db.delete_chat(scope).is_err());
+    drop(db);
+    let db = WindowsProfile::open(path, device(A))?;
+    let cards = db.snapshot()?.page(4)?;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].scope, keep);
+    assert_eq!(db.routes()?.len(), 1);
+    let chat = db.open_dialog(DeviceIdentity::from_secret_bytes(A), device(KEY), keep)?;
+    assert_eq!(chat.lookup([3; 16])?, Some((1, kept)));
+    assert!(
+        db.open_dialog(DeviceIdentity::from_secret_bytes(A), device(B), scope)
+            .is_err()
+    );
+    let counts: i64 = db.database.0.db.query_row(
+        "SELECT (SELECT count(*) FROM messages) + (SELECT count(*) FROM outbox)
+         + (SELECT count(*) FROM sessions) + (SELECT count(*) FROM file_parts)
+         + (SELECT count(*) FROM peer_reads) + (SELECT count(*) FROM receipt_times)",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(counts, 3);
     Ok(())
 }
 fn profile(local: Id, peer: Id) -> Profile {

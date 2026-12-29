@@ -47,6 +47,9 @@ fn main() -> anyhow::Result<()> {
         return kilogram_core_v2::direct::diagnostics::run(role, relay.as_deref());
     }
     let path = PathBuf::from(args.next().context("expected a profile directory")?);
+    if mode == "check-copy" && args.next().is_none() {
+        return Network::check_copy(&path);
+    }
     let network = match args.next() {
         None if mode == "resume" => Network::resume(&path)?,
         None => Network::local(),

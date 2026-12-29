@@ -4,6 +4,7 @@ use worker::{Port, Start};
 
 #[derive(PartialEq)]
 pub enum Flow {
+    Account,
     Setup,
     Starting,
     Ready,
@@ -19,12 +20,18 @@ pub enum Flow {
 }
 
 pub enum Wait {
+    Profile,
+    SaveProfile,
+    Typing,
+    Attach,
+    Download,
     Ports,
     Init,
     Pair,
     Cards,
     Pin,
     Contact,
+    Delete(usize),
     Select(usize),
     Leave,
     Read(usize, u64, u64),
@@ -57,7 +64,6 @@ pub struct Live {
     port: Option<Port>,
     generation: u64,
     refresh: bool,
-    initial: bool,
     open_next: Option<String>,
     tail: bool,
     close_after: bool,
@@ -101,7 +107,6 @@ impl Live {
             copied: false,
             generation: 0,
             refresh: false,
-            initial: true,
             open_next: None,
             tail: false,
             close_after: false,
@@ -161,7 +166,7 @@ impl Messenger {
     pub fn launch(&mut self, mode: Start, w: &mut Window, cx: &mut Cx) {
         let Some(path) = self.live.path.clone() else {
             self.alert(
-                "Проверьте путь к профилю. Параметр --profile требует полный путь.",
+                "Откройте Kilogram.exe без параметров из распакованной папки.",
                 cx,
             );
             return;
@@ -230,7 +235,11 @@ impl Messenger {
                 }
                 match ev {
                     InputEvent::Change => {
-                        this.chats[id].draft = e.read(cx).value().to_string();
+                        let text = e.read(cx).value().to_string();
+                        if this.chats[id].draft != text {
+                            this.chats[id].draft = text;
+                            this.publish_typing(id, !this.chats[id].draft.is_empty());
+                        }
                         cx.notify();
                     }
                     InputEvent::PressEnter { shift: false, .. } => this.send(w, cx),
@@ -257,6 +266,8 @@ impl Messenger {
                 id
             });
         let c = &mut self.chats[id];
+        c.avatar = string(&row["profile"]["avatar"]);
+        c.about = string(&row["profile"]["about"]);
         c.set_contact(row["name"].as_str().unwrap_or_default());
         let last = &row["last"];
         let incoming = num(&row["incoming"]) as u64;
@@ -328,6 +339,7 @@ impl Messenger {
     }
     fn park(&mut self, next: Option<usize>, close: bool, cx: &mut Cx) {
         let Some(id) = self.active else { return };
+        self.publish_typing(id, false);
         let draft = self.editors[id].read(cx).value();
         if draft.len() > 32768 {
             self.alert(
@@ -490,6 +502,11 @@ impl Messenger {
                     _=>"Тестовый профиль локальной сети".into(),
                 };
                 self.live.flow=Flow::Ready;
+                if self.account.creating {
+                    self.save_account(cx);
+                } else {
+                    self.ask(json!({"op":"get_profile"}),Wait::Profile);
+                }
                 self.ask(json!({"op":"waiting"}),Wait::Init);
                 self.cards();
             }
@@ -504,12 +521,18 @@ impl Messenger {
             }
             "path" | "connecting" | "unavailable"=>{
                 let scope=string(&msg["scope"]);
+                if msg["event"]=="unavailable" { self.presence.remote.remove(&scope); }
                 let kind=if msg["event"]=="path"{string(&msg["kind"])}else{string(&msg["event"])};
                 if self.live.paths.get(&scope)==Some(&kind){return}
                 self.live.paths.insert(scope,kind);
             }
             "port_mapping"=>self.ports.receive(&msg),
-            "incoming"=>self.cards(),
+            "incoming"=>{
+                self.notify_message(&msg,w);
+                self.cards();
+            }
+            "typing"=>self.observe_typing(&msg,w,cx),
+            "file_ready"|"transfer"|"file_failed"=>self.file_event(&msg,w,cx),
             "peer_read"=>{
                 if let Some(c)=self.chats.iter_mut().find(|c|msg["scope"]==c.scope){
                     let through=num(&msg["through"]) as u64;
@@ -535,7 +558,11 @@ impl Messenger {
             "compare"=>{
                 self.live.flow=Flow::Compare(string(&msg["code"]));
                 self.live.error=None;
-                self.live.fields[2].update(cx,|field,cx|field.focus(w,cx));
+                self.account.remote=msg["profile"].clone();
+                self.live.fields[2].update(cx,|field,cx|{
+                    field.set_value(string(&msg["profile"]["name"]),w,cx);
+                    field.focus(w,cx);
+                });
             }
             "expired"=>{
                 self.live.flow=Flow::Pair;
@@ -562,19 +589,51 @@ impl Messenger {
         cx.notify();
     }
 
+    fn removed_chat(&mut self, id: usize, w: &mut Window, cx: &mut Cx) {
+        let scope = &self.chats[id].scope;
+        if self.transfer.as_ref().is_some_and(|t| t.0 == *scope) {
+            self.transfer = None;
+        }
+        self.presence.remote.remove(scope);
+        self.live.paths.remove(scope);
+        if self.live.open_next.as_ref() == Some(scope) {
+            self.live.open_next = None;
+        }
+        if self.active == Some(id) {
+            self.selected(None, &Value::Null, w, cx);
+            self.return_to = None;
+            self.live.scanning = false;
+            self.search
+                .update(cx, |field, cx| field.set_value("", w, cx));
+        }
+        // Keep indices stable for the other editors, callbacks and in-flight
+        // requests. Empty scopes are never listed or reused in this session.
+        self.chats[id] = Chat::default();
+        self.editors[id] = cx.new(|cx| TextareaState::new(w, cx));
+        self.close_contact(w, cx);
+    }
+
     fn reply(&mut self, wait: Wait, a: Value, w: &mut Window, cx: &mut Cx) {
+        if matches!(wait, Wait::Page(g, ..) if g != self.live.generation)
+            || matches!(wait, Wait::Search(e, _) if e != self.live.search_epoch)
+        {
+            return;
+        }
         if matches!(wait, Wait::Ports) {
             self.ports.receive(&a);
             return;
         }
         if matches!(
             wait,
-            Wait::Park(..)
+            Wait::SaveProfile
+                | Wait::Attach
+                | Wait::Park(..)
                 | Wait::Select(_)
                 | Wait::Leave
                 | Wait::Sent(..)
                 | Wait::Status(..)
                 | Wait::Contact
+                | Wait::Delete(_)
                 | Wait::Pair
         ) {
             self.live.block = false;
@@ -583,6 +642,17 @@ impl Messenger {
         if kind == "error" {
             self.live.close_after = false;
             let reason = match wait {
+                Wait::Typing => return,
+                Wait::Download => {
+                    "Не удалось получить файл. Проверьте соединение и дождитесь завершения другой загрузки."
+                }
+                Wait::Attach => {
+                    "Не удалось прикрепить файл. Выберите доступный непустой файл до 16 МиБ."
+                }
+                Wait::SaveProfile => {
+                    self.live.flow = Flow::Account;
+                    "Проверьте имя, описание и фотографию профиля."
+                }
                 Wait::Sent(id, text, key) => {
                     self.live.block = self.ask(
                         json!({"op":"status","scope":self.chats[id].scope,"request":key}),
@@ -600,6 +670,15 @@ impl Messenger {
                 }
                 Wait::Park(..) => "Не удалось сохранить черновик или позицию. Переход отменён.",
                 Wait::Contact => "Не удалось изменить контакт. Проверьте имя и повторите действие.",
+                Wait::Delete(id) if a["reason"] == "unknown deletion" => {
+                    self.removed_chat(id, w, cx);
+                    self.active = None;
+                    self.live.flow = Flow::Failed;
+                    "Не удалось подтвердить удаление. Перезапустите Kilogram и проверьте список чатов."
+                }
+                Wait::Delete(_) => {
+                    "Не удалось удалить переписку. Проверьте свободное место и повторите действие."
+                }
                 Wait::Read(..) => {
                     // A newer arrival can invalidate the boundary while the
                     // command is in flight. Its next page rearms visibility.
@@ -638,6 +717,19 @@ impl Messenger {
             return;
         }
         match wait {
+            Wait::Download => self.file_event(&a, w, cx),
+            Wait::Attach => {
+                self.live.tail = true;
+                self.cards();
+            }
+            Wait::Profile | Wait::SaveProfile => {
+                self.account.creating = false;
+                self.account.saved = a;
+                if matches!(wait, Wait::SaveProfile) {
+                    self.live.flow = Flow::Ready;
+                    self.focus_input(w, cx);
+                }
+            }
             Wait::Init => {
                 if let Some(s) = a["pending"][0][0].as_str() {
                     self.live.pending = Some(s.into());
@@ -688,18 +780,16 @@ impl Messenger {
                     if next.is_some() {
                         self.live.open_next = None;
                         self.navigate(next, cx);
-                    } else if self.live.initial
-                        && !narrow(w)
-                        && let Some(&id) = self.filtered(cx).first()
-                    {
-                        self.navigate(Some(id), cx);
                     }
                 }
-                self.live.initial = false;
             }
             Wait::Pin => self.cards(),
             Wait::Contact => {
                 self.close_contact(w, cx);
+                self.cards();
+            }
+            Wait::Delete(id) => {
+                self.removed_chat(id, w, cx);
                 self.cards();
             }
             Wait::Park(next, close, place) => {

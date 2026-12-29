@@ -1,5 +1,5 @@
 use super::*;
-use crate::direct::{Contact, Route};
+use crate::direct::{Contact, Presentation, Route};
 
 // Sender-local clock. A buffered acknowledgement covers one message.
 // A read notification covers the newly displayed interval (after, through].
@@ -35,8 +35,41 @@ fn save_observations(tx: &Transaction<'_>, scope: Id, entries: &[Observation]) -
 }
 
 impl WindowsProfile {
-    pub(crate) fn stage(&self, contact: Contact, session: &Session, alias: &str) -> Result<()> {
+    pub(crate) fn presentation(&self) -> Result<Presentation> {
         let db = &self.database.0;
+        db.check()?;
+        Presentation::stored(db.db.query_row(
+            "SELECT presentation FROM profile WHERE id=1",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn save_presentation(&self, profile: &Presentation) -> Result<()> {
+        ensure!(!profile.name.is_empty(), "missing name");
+        profile.check()?;
+        self.database.0.atomic(|tx| {
+            ensure!(
+                tx.execute(
+                    "UPDATE profile SET presentation=? WHERE id=1",
+                    [postcard::to_allocvec(profile)?]
+                )? == 1,
+                "missing profile"
+            );
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn stage(
+        &self,
+        contact: Contact,
+        session: &Session,
+        alias: &str,
+        profile: &Presentation,
+    ) -> Result<()> {
+        let db = &self.database.0;
+        profile.check()?;
         let peer = contact.remote;
         ensure!(
             Profile::generation(db.local, peer.device, session)? == contact.scope,
@@ -45,8 +78,8 @@ impl WindowsProfile {
         let bytes = pickle(session)?;
         db.atomic(|tx| {
             tx.execute(
-                "INSERT INTO contacts(scope,peer,endpoint,port,transcript,pending,ip,alias)
-                 VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO contacts(scope,peer,endpoint,port,transcript,pending,ip,alias,presentation)
+                 VALUES(?,?,?,?,?,?,?,?,?)",
                 params![
                     contact.scope,
                     postcard::to_allocvec(&peer.device)?,
@@ -55,7 +88,8 @@ impl WindowsProfile {
                     contact.transcript,
                     bytes.as_slice(),
                     peer.ip.octets(),
-                    alias
+                    alias,
+                    postcard::to_allocvec(profile)?
                 ],
             )?;
             Ok(())
@@ -210,6 +244,37 @@ impl WindowsProfile {
         Ok(())
     }
 
+    // Called by the exclusive Direct owner. It discards the in-memory dialog
+    // together with its unsaved tail as soon as the transaction succeeds.
+    pub(crate) fn delete_chat(&self, scope: Id) -> CommitResult {
+        self.database.0.atomic(|tx| {
+            let id: i64 = tx.query_row(
+                "SELECT d.id FROM dialogs d JOIN contacts c
+                 ON c.scope=d.scope AND c.peer=d.peer
+                 WHERE d.scope=? AND c.pending IS NULL",
+                [scope],
+                |row| row.get(0),
+            )?;
+            // Delete dependents first. Any failed constraint or absent owner
+            // rolls back the entire operation, including the outgoing queue.
+            tx.execute("DELETE FROM outbox WHERE dialog=?", [id])?;
+            tx.execute("DELETE FROM messages WHERE dialog=?", [id])?;
+            tx.execute("DELETE FROM proofs WHERE dialog=?", [id])?;
+            ensure!(
+                tx.execute("DELETE FROM sessions WHERE dialog=?", [id])? == 1,
+                "missing session"
+            );
+            tx.execute("DELETE FROM receipt_times WHERE scope=?", [scope])?;
+            tx.execute("DELETE FROM peer_reads WHERE scope=?", [scope])?;
+            ensure!(
+                tx.execute("DELETE FROM dialogs WHERE id=?", [id])? == 1
+                    && tx.execute("DELETE FROM contacts WHERE scope=?", [scope])? == 1,
+                "missing chat"
+            );
+            Ok(())
+        })
+    }
+
     pub(crate) fn save_draft(&self, scope: Id, text: &str) -> Result<()> {
         ensure!(text.len() <= MAX_TEXT, "draft too long");
         self.database.0.atomic(|tx| {
@@ -237,6 +302,7 @@ impl WindowsProfile {
 
 pub(crate) struct Details {
     pub name: String,
+    pub profile: Presentation,
     pub pinned: bool,
     pub draft: String,
     pub anchor: Option<(u64, f32)>,
@@ -247,8 +313,8 @@ impl WindowsProfile {
     pub(crate) fn details(&self, card: &Card) -> Result<Details> {
         let db = &self.database.0;
         db.check()?;
-        let (id, name, pinned, draft, anchor) = db.db.query_row(
-            "SELECT d.id,c.alias,c.pinned,substr(c.draft,1,100),c.anchor
+        let (id, name, pinned, draft, anchor, profile) = db.db.query_row(
+            "SELECT d.id,c.alias,c.pinned,substr(c.draft,1,100),c.anchor,c.presentation
              FROM contacts c JOIN dialogs d ON d.scope=c.scope WHERE c.scope=?",
             [card.scope],
             |r| {
@@ -258,6 +324,7 @@ impl WindowsProfile {
                     r.get(2)?,
                     r.get(3)?,
                     r.get::<_, Option<Vec<u8>>>(4)?,
+                    r.get::<_, Option<Vec<u8>>>(5)?,
                 ))
             },
         )?;
@@ -311,6 +378,7 @@ impl WindowsProfile {
         };
         Ok(Details {
             name,
+            profile: Presentation::stored(profile)?,
             pinned,
             draft,
             anchor,

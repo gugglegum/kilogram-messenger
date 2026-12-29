@@ -69,7 +69,7 @@ impl Node {
                         [None, None]
                     };
                     rows.push(json!({"scope":encode(&card.scope),"peer":card.peer.to_string(),"name":info.name,"draft":info.draft,"times":times,
-                       "pinned":info.pinned,"last":info.last,"anchor":info.anchor,"divider":divider,"unread":unread,
+                       "profile":info.profile,"pinned":info.pinned,"last":info.last,"anchor":info.anchor,"divider":divider,"unread":unread,
                        "incoming":incoming,"peer_read":peer.read.remote,"total":incoming+card.outgoing.number,"debt":card.outstanding}));
                 }
                 Ok(Event::Cards { rows })
@@ -80,6 +80,32 @@ impl Node {
             }
             Command::RemoveContact { scope } => {
                 self.database.set_alias(parse(&scope)?, None)?;
+                Ok(Event::Updated)
+            }
+            Command::DeleteChat { scope } => {
+                let id = parse(&scope)?;
+                let peer = self.peers.get_mut(&id).context("unknown contact")?;
+                ensure!(peer.active, "contact not confirmed");
+                let uncertain = match self.database.delete_chat(id) {
+                    Ok(()) => false,
+                    Err(CommitError::Unknown(_)) => true,
+                    Err(err) => return Err(err.into()),
+                };
+                // The owner handles all commands and packets serially. Nothing
+                // else can access the old writer between COMMIT and this drop.
+                // A late packet or completion cannot restore the removed scope.
+                peer.cancel = None;
+                if let Some(link) = peer.link.take() {
+                    pool::release(&link);
+                }
+                peer.routes.retire(id);
+                self.peers.remove(&id);
+                if self.selected.is_some_and(|(selected, _)| selected == id) {
+                    self.selected = None;
+                    self.exposed = None;
+                    self.shown.clear();
+                }
+                ensure!(!uncertain, "unknown deletion");
                 Ok(Event::Updated)
             }
             Command::Pin { scope, pinned } => {

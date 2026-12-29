@@ -71,6 +71,8 @@ impl Message {
 
 #[derive(Default)]
 pub struct Chat {
+    pub avatar: String,
+    pub about: String,
     pub scope: String,
     pub name: String,
     pub saved_contact: bool,
@@ -124,7 +126,13 @@ impl Chat {
         if self.draft.is_empty() {
             self.last
                 .as_ref()
-                .map(|m| line(&m.text))
+                .map(|m| {
+                    line(
+                        m.text
+                            .split_once("\n\u{1f}kg-file-1 ")
+                            .map_or(m.text.as_str(), |v| v.0),
+                    )
+                })
                 .unwrap_or_default()
         } else {
             line(&self.draft)

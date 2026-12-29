@@ -158,6 +158,13 @@ impl Rows {
                 Some(&row.envelope),
             )?;
         }
+        #[cfg(all(windows, feature = "direct"))]
+        if !messages.sent.is_empty()
+            && let Some((token, content)) = &self.upload
+        {
+            ensure!(messages.sent.len() == 1, "ambiguous attachment");
+            files::insert(tx, self.state.scope, *token, true, content)?;
+        }
         if self.clear_draft && !messages.sent.is_empty() {
             tx.execute(
                 "UPDATE contacts SET draft='' WHERE scope=? AND draft<>''",

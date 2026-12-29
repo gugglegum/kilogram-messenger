@@ -123,7 +123,9 @@ pub fn avatar(c: &Chat, d: f32, _background: Hsla) -> Div {
                 1.,
             ),
         ));
-    {
+    if let Some(photo) = account::photo(&c.avatar) {
+        disk = disk.child(img(photo).size_full().rounded_full());
+    } else {
         let initials = c
             .name
             .split_whitespace()

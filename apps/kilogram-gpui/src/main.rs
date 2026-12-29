@@ -1,10 +1,13 @@
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
+mod account;
 mod actions;
 mod contacts;
 mod layout;
+mod media;
 mod paint;
 mod ports;
+mod presence;
 mod session;
 mod setup;
 mod story;
@@ -40,6 +43,9 @@ struct Messenger {
     chats: Vec<Chat>,
     active: Option<usize>,
     dark: bool,
+    account: account::Account,
+    presence: presence::Activity,
+    transfer: Option<(String, usize, usize)>,
     live: Live,
     ports: ports::Ports,
     popup: Option<Popup>,
@@ -144,7 +150,10 @@ impl Messenger {
             search,
             feed,
             active: None,
-            dark: false,
+            dark: account::dark(),
+            account: account::Account::new(window, cx),
+            presence: Default::default(),
+            transfer: None,
             live: Live::new(window, cx),
             ports: Default::default(),
             popup: None,
@@ -181,7 +190,15 @@ fn narrow(window: &Window) -> bool {
 fn main() {
     gpui_platform::application().with_assets(Art).run(|cx| {
         gpui_component::init(cx);
-        Theme::change(ThemeMode::Light, None, cx);
+        Theme::change(
+            if account::dark() {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            None,
+            cx,
+        );
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit()

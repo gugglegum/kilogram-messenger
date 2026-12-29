@@ -2,6 +2,9 @@ use super::*;
 
 #[derive(Clone, Copy)]
 enum Step {
+    Photo,
+    RemovePhoto,
+    Restore,
     Start,
     ConnectBack,
     Invite,
@@ -22,7 +25,10 @@ impl Messenger {
             input.update(cx, |field, cx| field.set_value("", w, cx));
         }
         self.live.flow = self.live.pending.clone().map_or(Flow::Pair, Flow::Waiting);
-        self.live.fields[1].update(cx, |field, cx| field.focus(w, cx));
+        self.account.ticket.update(cx, |field, cx| {
+            field.set_value("", w, cx);
+            field.focus(w, cx);
+        });
         cx.notify();
     }
     pub fn back_setup(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -30,6 +36,10 @@ impl Messenger {
             return;
         }
         match &self.live.flow {
+            Flow::Account => {
+                self.live.flow = Flow::Ready;
+                self.focus_input(w, cx);
+            }
             Flow::Offer(_) | Flow::Joining(_) | Flow::CallingBack | Flow::Compare(_) => {
                 self.live.block = self.ask(json!({"op":"cancel"}), Wait::Pair)
             }
@@ -50,7 +60,20 @@ impl Messenger {
         self.live.error = None;
         let field = |i: usize| self.live.fields[i].read(cx).value().trim().to_owned();
         match step {
-            Step::Start => self.launch(worker::Start::Create, w, cx),
+            Step::Photo => self.pick_account_data(false, w, cx),
+            Step::Restore => self.pick_account_data(true, w, cx),
+            Step::RemovePhoto => self.account.avatar.clear(),
+            Step::Start if self.live.flow == Flow::Account => self.save_account(cx),
+            Step::Start => {
+                if !worker::local_test() {
+                    if self.account.data(cx).is_none() {
+                        self.alert("Введите имя до 48 знаков и описание до 160 знаков.", cx);
+                        return;
+                    }
+                    self.account.creating = true;
+                }
+                self.launch(worker::Start::Create, w, cx)
+            }
             Step::ConnectBack => {
                 let response = field(0);
                 if response.is_empty() || response.len() > 2048 {
@@ -62,7 +85,13 @@ impl Messenger {
             }
             Step::Invite => self.live.block = self.ask(json!({"op":"invite"}), Wait::Pair),
             Step::Join => {
-                let ticket = field(1);
+                let ticket: String = self
+                    .account
+                    .ticket
+                    .read(cx)
+                    .value()
+                    .split_whitespace()
+                    .collect();
                 if ticket.is_empty() || ticket.len() > 8192 {
                     self.alert("Вставьте полное приглашение с другого устройства.", cx);
                     return;
@@ -172,15 +201,25 @@ impl Messenger {
             Flow::Setup if worker::local_test()=>body.child(title("Проверка на одном ПК"))
                 .child(hint("Этот тестовый профиль работает только на вашем компьютере."))
                 .child(button("start","Начать общение",Step::Start,true)),
-            Flow::Setup=>body.child(title("Личные сообщения"))
-                .child(hint("Переписка хранится на ваших устройствах и защищена сквозным шифрованием."))
-                .child(hint("Kilogram подключается автоматически. Если прямой связи нет, зашифрованные сообщения передаются через узлы Iroh (n0)."))
-                .child(hint("При подключении эти узлы видят сетевые адреса и идентификаторы устройств."))
-                .child(button("start","Начать общение",Step::Start,true)),
+            Flow::Setup | Flow::Account=>{
+                let create=self.live.flow==Flow::Setup;
+                body.child(title(if create{"Создайте профиль"}else{"Мой профиль"}))
+                    .child(strip().gap(px(12.)).when_some(account::photo(&self.account.avatar),|s,image|s.child(img(image).size(px(56.)).rounded_full()))
+                         .child(div().flex_1().child(button("photo","Выбрать фото",Step::Photo,false)))
+                         .when(!self.account.avatar.is_empty(),|s|s.child(div().flex_1().child(button("clear-photo","Убрать",Step::RemovePhoto,false)))))
+                    .children(self.account.fields.iter().map(|f|div().child(Input::new(f))))
+                    .child(hint("Имя, фото и описание увидят новые собеседники при сверке кода."))
+                    .when(create,|s|s.child(hint("Сообщения защищены сквозным шифрованием. Ретрансляторы Iroh видят адреса и идентификаторы устройств. Журнал связи хранится в Logs и никуда не отправляется автоматически.")))
+                    .child(button("start",if create{"Создать аккаунт"}else{"Сохранить"},Step::Start,true))
+                    .when(create,|s|s.child(button("restore","Восстановить из папки Data",Step::Restore,false))
+                        .child(hint("Используйте копию закрытого профиля на этом ПК под тем же пользователем Windows.")))
+                    .when(!create,|s|s.child(close()))
+            },
             Flow::Starting=>body.child(title("Открываем профиль…")),
             Flow::Pair=>body.child(title("Новый чат")).child(hint("Создайте приглашение на одном компьютере и вставьте его на другом."))
                 .child(button("invite","Создать приглашение",Step::Invite,true))
-                .child(field(1,"Вставьте приглашение")).child(button("join","Принять приглашение",Step::Join,false)).child(close()),
+                .child(Textarea::new(&self.account.ticket).aria_label("Приглашение"))
+                .child(button("join","Принять приглашение",Step::Join,false)).child(close()),
             Flow::Offer(_)=>body.child(title("Приглашение готово"))
                 .child(hint(if self.live.nearby{"Передайте приглашение лично. Оно содержит адрес в домашней сети и действует 10 минут."}else{"Передайте приглашение лично. Оно действует 10 минут. Оставьте это окно открытым."}))
                 .child(button("copy-ticket",if self.live.copied{"Скопировано · копировать ещё раз"}else{"Копировать приглашение"},Step::Copy,true))
@@ -196,6 +235,8 @@ impl Messenger {
             Flow::Compare(code)=>{
                 let text=code.as_bytes().chunks(4).map(|p|String::from_utf8_lossy(p).to_uppercase()).collect::<Vec<_>>().join(" ");
                 body.child(title("Сверьте код"))
+                    .child(strip().gap(px(12.)).when_some(account::photo(self.account.remote["avatar"].as_str().unwrap_or_default()), |s,image|s.child(img(image).size(px(56.)).rounded_full()))
+                        .child(div().flex_1().child(self.account.remote["about"].as_str().unwrap_or_default().to_owned())))
                     .child(hint("Сравните все шесть групп на обоих экранах лично или по телефону. При любом отличии отмените знакомство."))
                     .child(div().p(px(12.)).rounded_lg().bg(p.field).font_family("Consolas").text_size(px(19.)).text_color(p.accent).child(text))
                     .child(field(2,"Имя собеседника")).child(button("confirm","Коды совпадают",Step::Confirm,true))

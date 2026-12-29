@@ -2,6 +2,9 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
+    Account,
+    File,
+    Logs,
     Ports,
     Toggle(Popup),
     Back,
@@ -22,6 +25,9 @@ pub(crate) enum Action {
 
 impl Messenger {
     pub(crate) fn chat_activity(&mut self, w: &Window, cx: &mut Cx) {
+        if w.is_window_active() {
+            self.presence.input = Some(std::time::Instant::now());
+        }
         if let Some(id) = self.active
             && w.is_window_active()
             && self.live.ready()
@@ -38,9 +44,10 @@ impl Messenger {
         let mut ids: Vec<_> = (0..self.chats.len())
             .filter(|&id| {
                 let c = &self.chats[id];
-                q.is_empty()
-                    || c.name.to_lowercase().contains(&q)
-                    || c.preview().to_lowercase().contains(&q)
+                !c.scope.is_empty()
+                    && (q.is_empty()
+                        || c.name.to_lowercase().contains(&q)
+                        || c.preview().to_lowercase().contains(&q))
             })
             .collect();
         ids.sort_by_key(|&id| std::cmp::Reverse((self.chats[id].pinned, self.chats[id].rank)));
@@ -60,7 +67,7 @@ impl Messenger {
         if !self.live.ready() || self.live.busy() {
             return;
         }
-        // Explicit selection is input. Automatic startup uses navigate directly.
+        // Explicit selection is input.
         if let Some(id) = active
             && window.is_window_active()
         {
@@ -126,6 +133,13 @@ impl Messenger {
         }
         let was = self.popup.take();
         match action {
+            File => self.pick_file(window, cx),
+            Account => self.edit_account(window, cx),
+            Logs => {
+                if let Ok(exe) = std::env::current_exe() {
+                    cx.open_with_system(&exe.with_file_name("Logs"));
+                }
+            }
             Ports => self.open_ports(window, cx),
             Toggle(menu) => {
                 if was != Some(menu) {
@@ -134,6 +148,9 @@ impl Messenger {
             }
             Theme => {
                 self.dark = !self.dark;
+                if account::save_theme(self.dark).is_err() {
+                    self.alert("Не удалось сохранить тему рядом с программой.", cx);
+                }
                 gpui_component::Theme::change(
                     if self.dark {
                         ThemeMode::Dark
@@ -188,7 +205,10 @@ impl Messenger {
                         }
                         Quote(n) | Copy(n) => {
                             if let Some(message) = self.chats[id].get(n) {
-                                let text = message.text.clone();
+                                let text = media::label(&message.text).map_or_else(
+                                    || message.text.clone(),
+                                    |(name, _)| format!("📎 {name}"),
+                                );
                                 if matches!(action, Quote(_)) {
                                     let quote = format!("> {}\n", text.replace('\n', "\n> "));
                                     self.editors[id].update(cx, |e, cx| {

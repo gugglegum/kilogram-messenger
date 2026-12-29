@@ -15,6 +15,8 @@ mod control;
 mod delivery;
 mod desktop;
 mod device;
+mod field;
+mod files;
 mod fresh;
 mod mapping;
 pub use mapping::{PortAdapter, PortMethod};
@@ -25,6 +27,8 @@ use std::net::Ipv4Addr;
 mod nat_lab;
 mod pair;
 mod pool;
+mod presentation;
+pub use presentation::Presentation;
 mod reciprocal;
 #[cfg(all(test, feature = "direct-tests"))]
 mod relay_tests;
@@ -45,6 +49,7 @@ fn trace_start() -> Option<Instant> {
 }
 
 fn phase(label: &str) {
+    field::system(label);
     use std::io::Write;
     if let Some(start) = trace_start() {
         let _ = writeln!(
@@ -96,6 +101,31 @@ pub(crate) struct Contact {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    Typing {
+        scope: String,
+        view: u64,
+        active: bool,
+    },
+    SendFile {
+        scope: String,
+        view: u64,
+        request: String,
+        path: String,
+    },
+    GetFile {
+        scope: String,
+        view: u64,
+        outgoing: bool,
+        number: u64,
+    },
+    GetProfile,
+    SetProfile {
+        name: String,
+        #[serde(default)]
+        about: String,
+        #[serde(default)]
+        avatar: String,
+    },
     PortAdapters,
     /// Local, explicit consent for one short UDP lease on a trusted network.
     MapUdp {
@@ -126,6 +156,10 @@ pub enum Command {
         name: String,
     },
     RemoveContact {
+        scope: String,
+    },
+    /// Explicit local erasure. Removing a saved alias alone never implies this.
+    DeleteChat {
         scope: String,
     },
     Park {
@@ -236,6 +270,27 @@ pub struct Summary {
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
+    Typing {
+        scope: String,
+        active: bool,
+    },
+    Transfer {
+        scope: String,
+        received: usize,
+        total: usize,
+    },
+    FileReady {
+        scope: String,
+        name: String,
+        data: String,
+    },
+    FileFailed {
+        scope: String,
+    },
+    Profile {
+        #[serde(flatten)]
+        profile: Presentation,
+    },
     PortAdapters {
         adapters: Vec<PortAdapter>,
     },
@@ -283,6 +338,7 @@ pub enum Event {
         peer: String,
         code: String,
         expires: u64,
+        profile: Presentation,
     },
     Cancelled,
     Expired,
@@ -386,6 +442,8 @@ struct Node {
 }
 
 struct Peer {
+    typing: Option<(bool, Instant)>,
+    download: Option<files::Download>,
     contact: Contact,
     active: bool,
     owner: Option<Dialog<Rows>>,
@@ -419,6 +477,8 @@ struct Peer {
 
 #[derive(Clone, Copy)]
 enum Flight {
+    Typing,
+    Fetch,
     Superseded,
     Probe(delivery::BoundedRetry),
     Hello,
@@ -571,6 +631,9 @@ async fn run_watched(
                     events.push(state);
                 }
                 change=Monitor::next(&mut monitor)=>{
+                    if change != Change::CheckMapping && let Some(ep) = endpoint.as_ref() {
+                        field::Trace::default().network(ep);
+                    }
                     if change==Change::CheckMapping {
                         if let Some(event) = mapping.revalidate().await { events.push(event); }
                     } else if mapping.cancel(false).await {
@@ -611,6 +674,9 @@ async fn run_watched(
                     }
                 }
                 (scope,event)=node.route_change()=>{
+                    if let Some(ep) = endpoint.as_ref() {
+                        field::Trace::peer(&scope).network(ep);
+                    }
                     // A previously direct path can fall back to a live relay
                     // without a new chat stream (for instance after roaming).
                     node.try_direct(scope,endpoint.as_ref(),&mut readers,&tx);
@@ -669,6 +735,9 @@ async fn run_watched(
     }
     .await;
     phase("close_begin");
+    if let Some(ep) = sockets.endpoint() {
+        field::Trace::default().network(ep);
+    }
     outbound.shutdown().await;
     callbacks.shutdown().await;
     if finish && node.online {

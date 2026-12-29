@@ -7,9 +7,9 @@ use vodozemac::{
 };
 
 const VALID_FOR: u64 = 600;
-const OFFER: &str = "kg.direct.v2.offer.1";
-const PROPOSAL: &str = "kg.direct.v2.proposal.1";
-const ANSWER: &str = "kg.direct.v2.answer.1";
+const OFFER: &str = "kg.direct.v2.offer.2";
+const PROPOSAL: &str = "kg.direct.v2.proposal.2";
+const ANSWER: &str = "kg.direct.v2.answer.2";
 
 #[derive(Serialize, Deserialize)]
 struct Offer {
@@ -26,6 +26,7 @@ struct Ticket {
 }
 
 pub(super) struct Invitation {
+    pub profile: Presentation,
     account: Account,
     hash: Id,
     expires: u64,
@@ -55,6 +56,7 @@ pub(super) struct Joining {
 
 pub(super) struct Review {
     pub contact: Contact,
+    pub profile: Presentation,
     pub session: Session,
     pub expires: u64,
 }
@@ -72,7 +74,9 @@ impl Review {
         session: Session,
         transcript: Id,
         expires: u64,
+        profile: Presentation,
     ) -> Result<Self> {
+        profile.check()?;
         let scope = Profile::generation(local, remote.device, &session)?;
         Ok(Self {
             contact: Contact {
@@ -82,6 +86,7 @@ impl Review {
             },
             session,
             expires,
+            profile,
         })
     }
 
@@ -92,6 +97,7 @@ impl Review {
     }
     pub fn event(&self) -> Event {
         Event::Compare {
+            profile: self.profile.clone(),
             peer: self.contact.remote.device.to_string(),
             code: self.code(),
             expires: self.expires,
@@ -99,20 +105,41 @@ impl Review {
     }
 }
 
+// A manual LAN callback authenticates the same signed challenge as the full
+// proposal without copying the encrypted photo into the return code.
+#[derive(Serialize, Deserialize)]
+struct Callback {
+    ticket: Id,
+    route: Route,
+    first_hash: Id,
+    signature: Vec<u8>,
+}
+
+impl Callback {
+    fn validate(&self, local: DeviceId, hash: Id) -> Result<Id> {
+        ensure!(self.ticket == hash, "wrong invitation");
+        self.route.check(local)?;
+        let challenge = digest(&(PROPOSAL, hash, self.route, self.first_hash))?;
+        self.route.device.verify(&challenge, &self.signature)?;
+        Ok(challenge)
+    }
+}
+
 impl Proposal {
     pub(super) fn route(&self) -> Route {
         self.route
     }
-    pub fn response(&self) -> Result<String> {
-        Ok(encode(&postcard::to_allocvec(self)?))
+    fn callback(&self) -> Result<Callback> {
+        Ok(Callback {
+            ticket: self.ticket,
+            route: self.route,
+            first_hash: digest(&self.first)?,
+            signature: self.signature.clone(),
+        })
     }
 
-    fn validate(&self, local: DeviceId, hash: Id) -> Result<Id> {
-        ensure!(self.ticket == hash, "wrong invitation");
-        self.route.check(local)?;
-        let challenge = digest(&(PROPOSAL, hash, self.route, &self.first))?;
-        self.route.device.verify(&challenge, &self.signature)?;
-        Ok(challenge)
+    pub fn response(&self) -> Result<String> {
+        Ok(encode(&postcard::to_allocvec(&self.callback()?)?))
     }
 }
 
@@ -124,7 +151,7 @@ impl Invitation {
             self.returning.is_none() && now()? < self.expires && text.len() <= 2048,
             "invalid return code"
         );
-        let p: Proposal = decode(&unpack(text)?)?;
+        let p: Callback = decode(&unpack(text)?)?;
         Ok((p.route, p.validate(local, self.hash)?))
     }
 
@@ -160,6 +187,7 @@ impl Invitation {
         let ticket = encode(&postcard::to_allocvec(&Ticket { offer, signature })?);
         Ok((
             Self {
+                profile: Presentation::default(),
                 account,
                 hash,
                 returning: None,
@@ -184,7 +212,7 @@ impl Invitation {
             "inactive invitation"
         );
         ensure!(p.route.endpoint == endpoint, "wrong peer connection");
-        let challenge = p.validate(signer.device_id(), self.hash)?;
+        let challenge = p.callback()?.validate(signer.device_id(), self.hash)?;
         ensure!(
             self.returning.is_none_or(|expected| expected == challenge),
             "different respondent"
@@ -197,11 +225,13 @@ impl Invitation {
             first.identity_key(),
             &first,
         )?;
+        let (proof, profile): (Id, Presentation) = decode(&inbound.plaintext)?;
         ensure!(
-            inbound.plaintext == digest(&(PROPOSAL, self.hash, p.route))?,
+            proof == digest(&(PROPOSAL, self.hash, p.route))?,
             "wrong introduction"
         );
-        let response = inbound.session.encrypt(challenge)?.to_parts();
+        let answer = postcard::to_allocvec(&(challenge, &self.profile))?;
+        let response = inbound.session.encrypt(answer)?.to_parts();
         let transcript = digest(&(ANSWER, challenge, &response))?;
         let signature = signer.sign(&transcript).to_vec();
         Ok((
@@ -211,6 +241,7 @@ impl Invitation {
                 inbound.session,
                 transcript,
                 self.expires,
+                profile,
             )?,
             Answer {
                 response,
@@ -226,11 +257,22 @@ impl Joining {
             && transport::matches_route(network, c, self.route)
     }
 
+    #[cfg(test)]
     pub fn begin(
         local: Route,
         signer: &DeviceIdentity,
         text: &str,
     ) -> Result<(Self, Route, Proposal)> {
+        Self::introduce(local, signer, text, Presentation::default())
+    }
+
+    pub fn introduce(
+        local: Route,
+        signer: &DeviceIdentity,
+        text: &str,
+        profile: Presentation,
+    ) -> Result<(Self, Route, Proposal)> {
+        profile.check()?;
         ensure!(text.len() <= 1024, "oversize ticket");
         let Ticket { offer, signature } = decode::<Ticket>(&unpack(text)?)?;
         let hash = digest(&(OFFER, &offer))?;
@@ -250,11 +292,10 @@ impl Joining {
             Curve25519PublicKey::from_bytes(offer.curve),
             Curve25519PublicKey::from_bytes(offer.one_time),
         )?;
-        let (kind, first) = session
-            .encrypt(digest(&(PROPOSAL, hash, local))?)?
-            .to_parts();
+        let introduction = postcard::to_allocvec(&(digest(&(PROPOSAL, hash, local))?, profile))?;
+        let (kind, first) = session.encrypt(introduction)?.to_parts();
         ensure!(kind == 0, "missing first prekey");
-        let challenge = digest(&(PROPOSAL, hash, local, &first))?;
+        let challenge = digest(&(PROPOSAL, hash, local, digest(&first)?))?;
         let signature = signer.sign(&challenge).to_vec();
         Ok((
             Self {
@@ -278,11 +319,16 @@ impl Joining {
         let transcript = digest(&(ANSWER, self.challenge, &answer.response))?;
         self.route.device.verify(&transcript, &answer.signature)?;
         let response = OlmMessage::from_parts(answer.response.0, &answer.response.1)?;
-        ensure!(
-            self.session.decrypt(&response)? == self.challenge,
-            "wrong response"
-        );
-        Review::new(local, self.route, self.session, transcript, self.expires)
+        let (challenge, profile): (Id, Presentation) = decode(&self.session.decrypt(&response)?)?;
+        ensure!(challenge == self.challenge, "wrong response");
+        Review::new(
+            local,
+            self.route,
+            self.session,
+            transcript,
+            self.expires,
+            profile,
+        )
     }
 }
 
@@ -325,10 +371,33 @@ mod tests {
         let b = DeviceIdentity::generate()?;
         let (ra, rb) = (route(&a, 1), route(&b, 2));
         let (mut invite, text) = Invitation::issue(ra, &a)?;
+        invite.profile.name = "Алиса".into();
+        invite.profile.about = "Проверка представления".into();
+        let visible = Presentation {
+            name: "Борис".into(),
+            about: "Личный профиль".into(),
+            avatar: String::new(),
+        };
+        let mut invalid = visible.clone();
+        invalid.name.push('\u{202e}');
+        assert!(Joining::introduce(rb, &b, &text, invalid).is_err());
+        assert!(
+            !unpack(&text)?
+                .windows("Алиса".len())
+                .any(|s| s == "Алиса".as_bytes())
+        );
         assert!(Joining::begin(ra, &a, &text).is_err());
-        let (join, _, proposal) = Joining::begin(rb, &b, &text)?;
+        let (join, _, proposal) = Joining::introduce(rb, &b, &text, visible.clone())?;
         let bytes = postcard::to_allocvec(&proposal)?;
+        assert!(
+            !bytes
+                .windows(visible.name.len())
+                .any(|s| s == visible.name.as_bytes())
+        );
         assert!(invite.receive(&a, ra.endpoint, decode(&bytes)?).is_err());
+        let mut changed: Proposal = decode(&bytes)?;
+        changed.first[0] ^= 1;
+        assert!(invite.receive(&a, rb.endpoint, changed).is_err());
         let mut changed: Proposal = decode(&bytes)?;
         changed.route.port += 1;
         assert!(invite.receive(&a, rb.endpoint, changed).is_err());
@@ -336,6 +405,16 @@ mod tests {
         assert!(other.receive(&a, rb.endpoint, decode(&bytes)?).is_err());
         let (left, answer) = invite.receive(&a, rb.endpoint, proposal)?;
         let right = join.finish(rb.device, answer)?;
+        assert_eq!(left.profile.name, visible.name);
+        assert_eq!(right.profile.about, invite.profile.about);
+        assert_eq!(
+            serde_json::to_value(left.event())?["profile"]["name"],
+            "Борис"
+        );
+        assert_eq!(
+            serde_json::to_value(Event::Profile { profile: visible })?["name"],
+            "Борис"
+        );
         assert_eq!(left.contact.scope, right.contact.scope);
         assert_eq!(left.code(), right.code());
 
@@ -358,8 +437,18 @@ mod tests {
         let b = DeviceIdentity::generate()?;
         let (ra, rb) = (route(&a, 1), route(&b, 2));
         let (mut invite, text) = Invitation::issue(ra, &a)?;
-        let (join, _, p) = Joining::begin(rb, &b, &text)?;
+        let (join, _, p) = Joining::introduce(
+            rb,
+            &b,
+            &text,
+            Presentation {
+                name: "Участник".into(),
+                about: "🌊".repeat(160),
+                avatar: String::new(),
+            },
+        )?;
         let reply = p.response()?;
+        assert!(reply.len() < 512);
         let (other, _) = Invitation::issue(ra, &a)?;
         assert!(other.return_route(ra.device, &reply).is_err());
         let (_, _, mut changed) = Joining::begin(rb, &b, &text)?;

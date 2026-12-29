@@ -27,6 +27,7 @@ fn initialize(db: &mut Connection, local: DeviceId) -> Result<()> {
     )?;
     install_peer_reads(&tx)?;
     install_receipt_times(&tx)?;
+    install_profiles_and_files(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -35,7 +36,7 @@ fn validate(db: &Connection, local: DeviceId) -> Result<i64> {
     let app: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        app == 1262965298 && matches!(version, 3..=5),
+        app == 1262965298 && matches!(version, 3..=6),
         "not a supported Kilogram profile"
     );
     let (device, schema): (Vec<u8>, Id) = db.query_row(
@@ -55,15 +56,19 @@ fn validate(db: &Connection, local: DeviceId) -> Result<i64> {
         [],
         |row| row.get(0),
     )?;
+    let has_files: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='file_parts')",
+        [],
+        |row| row.get(0),
+    )?;
     ensure!(
-        has_reads == (version >= 4) && has_times == (version == 5),
+        has_reads == (version >= 4) && has_times == (version >= 5) && has_files == (version >= 6),
         "profile version mismatch"
     );
     Ok(version)
 }
 
-// Both paths start with the checked v3 schema. Only a small projection
-// is added. No scan or rewrite of messages, sessions, proofs or the outbox.
+// Both paths start with the checked v3 schema. No history backfill for reads.
 fn install_peer_reads(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE peer_reads (
@@ -96,6 +101,35 @@ fn install_receipt_times(tx: &Transaction<'_>) -> Result<()> {
             PRIMARY KEY(scope,reading,through)
          ) STRICT, WITHOUT ROWID;
          PRAGMA user_version=5;",
+    )?;
+    ensure!(
+        tx.execute(
+            "UPDATE profile SET schema_digest=? WHERE id=1",
+            [schema_digest(tx)?]
+        )? == 1,
+        "missing profile"
+    );
+    Ok(())
+}
+
+// Optional metadata stays inside SQLCipher. Existing contacts retain their local
+// aliases. A transfer is scoped to the paired generation, including on deletion.
+// A one-time index build avoids scanning other chats for each deleted proof.
+fn install_profiles_and_files(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE profile ADD COLUMN presentation BLOB;
+         ALTER TABLE contacts ADD COLUMN presentation BLOB;
+         CREATE INDEX proof_owner ON proofs(dialog);
+         CREATE INDEX proof_references ON messages(proof) WHERE proof IS NOT NULL;
+         CREATE TABLE file_parts (
+            scope BLOB NOT NULL REFERENCES contacts(scope) ON DELETE CASCADE,
+            token BLOB NOT NULL CHECK(length(token)=32),
+            source INTEGER NOT NULL CHECK(source IN (0,1)),
+            part INTEGER NOT NULL,
+            data BLOB NOT NULL,
+            PRIMARY KEY(scope,token,source,part)
+         ) STRICT, WITHOUT ROWID;
+         PRAGMA user_version=6;",
     )?;
     ensure!(
         tx.execute(
@@ -187,15 +221,18 @@ impl Database {
         db.execute_batch("PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576;")?;
         if create {
             initialize(&mut db, local)?;
-            ensure!(validate(&db, local)? == 5);
-        } else if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 5 {
+            ensure!(validate(&db, local)? == 6);
+        } else if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 6 {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if validate(&tx, local)? == 3 {
                 install_peer_reads(&tx)?;
             }
-            ensure!(validate(&tx, local)? == 4);
-            install_receipt_times(&tx)?;
+            if validate(&tx, local)? == 4 {
+                install_receipt_times(&tx)?;
+            }
             ensure!(validate(&tx, local)? == 5);
+            install_profiles_and_files(&tx)?;
+            ensure!(validate(&tx, local)? == 6);
             tx.commit()?;
         }
         Ok(Self(Rc::new(Shared {

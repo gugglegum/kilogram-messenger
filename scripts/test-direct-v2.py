@@ -337,7 +337,19 @@ def desktop(a, b, start):
             "receipt timestamps changed across reopen")
     ui(a, "save_contact", scope=scope, name="Bob")
     require(card(a)["name"] == "Bob" and page(a) == final, "restoring contact altered transcript")
+    ui(a, "delete_chat", scope=scope)
+    ui(a, "page", "error", scope=scope, view=a.view, start=0, limit=1)
+    ui(a, "delete_chat", "error", scope=scope)
+    require(not ui(a, "cards", "cards", more=False)["rows"], "local deletion retained chat")
+    a.close(finish=True)
+    a = start("a")
+    require(not ui(a, "cards", "cards", more=False)["rows"], "local deletion lost on reopen")
+    ui(a, "select", "error", scope=scope)
     a.close()
+    b = start("b")
+    b.select(scope)
+    require(page(b)[-1]["item"] == last, "local deletion touched remote history")
+    b.close()
 
 
 class HoldFirstReceipt(queue.Queue):
@@ -396,6 +408,61 @@ def duplex(root, running):
     print("verified old and new receipts, both queues empty")
 
 
+def friends(a, b, start):
+    a.call("set_profile", "profile", name="Алиса", about="Привет", avatar="")
+    b.call("set_profile", "profile", name="Боб", about="", avatar="")
+    ticket = a.call("invite", "invitation")["ticket"]
+    b.call("join", "joining", ticket=ticket)
+    left, right = a.wait("compare"), b.wait("compare")
+    require(left["profile"]["name"] == "Боб" and right["profile"]["about"] == "Привет"
+            and left["code"] == right["code"], "wrong profiles")
+    scope = a.call("confirm", "confirmed", name="Bob", code=left["code"])["scope"]
+    b.call("confirm", "confirmed", name="Alice", code=right["code"])
+    for c in (a, b):
+        c.wait("paired", scope=scope)
+        c.select(scope)
+    transfer(a, b, scope, 1, "До передачи", 1)
+    for active in (True, False):
+        a.call("typing", scope=scope, view=a.view, active=active)
+        b.wait("typing", scope=scope, active=active)
+    sample = a.path.parent / "проба 1.bin"
+    payload = bytes(range(256)) * 1125 + b"\x00"
+    sample.write_bytes(payload)
+    a.call("send_file", "sent", scope=scope, view=a.view, request=request(2), path=str(sample))
+    sample.unlink()
+    b.wait("incoming", scope=scope)
+    def check(c, outgoing):
+        c.send("get_file", scope=scope, view=c.view, number=2, outgoing=outgoing)
+        event = c.wait("file_ready", scope=scope)
+        require(event["name"] == sample.name and
+                base64.urlsafe_b64decode(event["data"] + "===") == payload, "attachment mismatch")
+    check(b, False)
+    check(a, True)
+    b.close(finish=True)
+    a.close(finish=True)
+    restored = a.path.parent / "restored"
+    restored.mkdir()
+    (restored / "writer.lock").touch()
+    for file in ("device.dpapi", "key.dpapi", "history.db"):
+        (restored / file).write_bytes((a.path / file).read_bytes())
+    subprocess.run([EXE, "check-copy", restored], creationflags=subprocess.CREATE_NO_WINDOW,
+                   check=True, timeout=10)
+    restored_a = Client(restored, False, [])
+    try:
+        restored_a.select(scope)
+        check(restored_a, True)
+    finally:
+        restored_a.close()
+    b = start("b")
+    b.select(scope)
+    check(b, False)
+    require(b.call("get_profile", "profile")["name"] == "Боб", "lost profile")
+    b.call("delete_chat", scope=scope)
+    b.call("get_file", "error", scope=scope, view=b.view, number=2, outgoing=False)
+    b.close()
+
+
+
 def run(root, running, case):
     def start(name, first=False):
         return Client(root / name, first, running)
@@ -407,6 +474,9 @@ def run(root, running, case):
     require(a.ready["device"] != b.ready["device"] and a.ready["endpoint"] != b.ready["endpoint"],
             "shared identity")
     require(a.ready["ip"] == b.ready["ip"] == "127.0.0.1", "unexpected network")
+    if case == "friends":
+        friends(a, b, start)
+        return
     if case == "desktop":
         desktop(a, b, start)
         return
@@ -509,7 +579,7 @@ def run(root, running, case):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--case", required=True, choices=["smoke", "consent", "desktop", "duplex", "full"])
+    parser.add_argument("--case", required=True, choices=["smoke", "consent", "desktop", "friends", "duplex", "full"])
     args = parser.parse_args()
     require(os.name == "nt", "Windows DPAPI required")
     print("image", hashlib.sha256(EXE.read_bytes()).hexdigest(), flush=True)

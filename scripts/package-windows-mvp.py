@@ -1,4 +1,4 @@
-"""Package the two Windows verification images. No profiles, keys or QA files."""
+"""Package only the friends build, public notices and user instructions."""
 import argparse
 import hashlib
 import json
@@ -31,7 +31,7 @@ def check_icons(image, source):
     names = ("check", "check-check", "clock", "menu", "send-horizontal", "search",
              "face-slightly-smiling", "ellipsis-vertical", "chevron-up", "chevron-down",
              "x", "pin", "arrow-left", "sun", "moon", "plus", "copy", "reply", "message-circle",
-             "pencil", "user-plus", "user-minus")
+             "pencil", "user-plus", "user-minus", "paperclip", "download", "folder-open", "user")
     for name in names:
         svg = (source / "assets/icons" / (name + ".svg")).read_bytes()
         if not svg or svg not in image:
@@ -100,7 +100,10 @@ def imports(data):
                 return rva - base + raw
         raise ValueError("invalid PE offset")
 
-    table = offset(u32(pe + 24 + 120))
+    imports_rva = u32(pe + 24 + 120)
+    if not imports_rva:
+        return
+    table = offset(imports_rva)
     while u32(table + 12):
         start = offset(u32(table + 12))
         yield data[start:data.index(b'\0', start)].decode('ascii')
@@ -118,19 +121,18 @@ def main():
     if target.suffix.lower() != ".zip" or target.exists():
         raise ValueError("Choose a fresh .zip path")
     images = {"Kilogram.exe": APP / "target/verification/kilogram-gpui.exe",
+              "Kilogram.Media.exe": APP / "target/verification/Kilogram.Media.exe",
               "kilogram-direct-v2.exe": ROOT / "target/verification/kilogram-direct-v2.exe"}
     files = {name: path.read_bytes() for name, path in images.items()}
     manifest = {"target": TARGET, "profile": "verification",
                 "imports": {name: sorted(imports(data)) for name, data in files.items()}}
-    for name, source in {"README.txt": APP / "TESTING.txt",
+    if b"--trace-profile" in files["Kilogram.exe"] or b"--local-profile" in files["Kilogram.exe"]:
+        raise ValueError("Rebuild GPUI without the lab feature")
+    for name, source in {"README.txt": APP / "FRIENDS.txt",
                          "LICENSE": ROOT / "LICENSE",
                          "LICENSE-LUCIDE": APP / "LICENSE-LUCIDE"}.items():
         files[name] = source.read_bytes()
     files["THIRD-PARTY.txt"] = notices(files["Kilogram.exe"])
-    for side in ("A", "B"):
-        files[f"Local-{side}.cmd"] = (
-            '@echo off\r\nstart "" "%~dp0Kilogram.exe" --local-profile '
-            f'"%LOCALAPPDATA%\\Kilogram\\Local-{side}"\r\n').encode("ascii")
     manifest["sha256"] = {name: digest(raw) for name, raw in files.items()}
     files["SHA256.json"] = json.dumps(manifest, indent=2).encode("utf-8")
     target.parent.mkdir(parents=True, exist_ok=True)

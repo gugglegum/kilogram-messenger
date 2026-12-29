@@ -21,6 +21,15 @@ fn identity(file: &Path) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 impl Network {
+    /// Validate and migrate a private copy without binding a network socket.
+    pub fn check_copy(path: &Path) -> Result<()> {
+        Self::resume(path)?;
+        let bytes = identity(&path.join("device.dpapi"))?;
+        let signer = DeviceIdentity::from_secret_bytes(bytes[PREFIX.len()..][..32].try_into()?);
+        let _profile = WindowsProfile::open(path, signer.device_id())?;
+        Ok(())
+    }
+
     pub fn resume(path: &Path) -> Result<Self> {
         let bytes = identity(&path.join("device.dpapi"))?;
         let ip = &bytes[PREFIX.len() + 66..];

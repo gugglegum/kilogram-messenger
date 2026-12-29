@@ -164,12 +164,22 @@ impl Trial {
             ep.clone(),
             incoming.clone(),
         );
+        let server = base.side() == Side::Server;
         tasks.spawn(async move {
+            let trial = field::Trace::trial(&scope);
+            trial.record("trial", &[server.into(), crossed.into(), preferred.is_some().into()]);
+            trial.network(&ep);
+            let log = |tag: &'static str| {
+                trial.mark(tag);
+                phase(tag);
+            };
             let work = async {
-                reciprocal::probe(&ep, weak.clone(), net, crossed, phase).await;
+                reciprocal::probe(&ep, weak.clone(), net, crossed, log).await;
                 let Some(parent) = weak.upgrade() else { return };
-                let Some(path) = run(&ep, &parent, net, Mode::Adaptive(preferred), phase).await
+                trial.connection(&parent);
+                let Some(path) = run(&ep, &parent, net, Mode::Adaptive(preferred), log).await
                 else {
+                    trial.network(&ep);
                     return;
                 };
                 let Some(order) = path.order else { return };
@@ -178,16 +188,16 @@ impl Trial {
                     return;
                 }
                 tokio::select! {
-                    _=parent.closed()=>{},
-                    _=path.socket.closed()=>{},
-                    _=path.link.closed()=>{},
-                    _=transport::serve_fresh(&path.link,&parent,scope,net,&incoming)=>{},
+                    _=parent.closed()=>trial.mark("trial_parent_closed"),
+                    _=path.socket.closed()=>trial.mark("trial_socket_closed"),
+                    _=path.link.closed()=>trial.mark("trial_link_closed"),
+                    _=transport::serve_fresh(&path.link,&parent,scope,net,&incoming)=>trial.mark("trial_serve_ended"),
                 }
             };
             tokio::select! {
                 biased;
-                _=tx.closed()=>{},
-                _=work=>{},
+                _=tx.closed()=>trial.mark("trial_cancelled"),
+                _=work=>trial.mark("trial_ended"),
             }
         });
         trial
@@ -338,22 +348,18 @@ struct Round<'a> {
     challenge: [u8; 16],
     peer: [u8; 16],
     mode: Mode,
-    #[cfg(feature = "direct-diagnostics")]
     before: (u64, u64),
 }
 
 // Sample after STUN and before announcing this port. Keep even a timed-out
 // trial observable, without recording addresses or datagram contents.
-#[cfg(feature = "direct-diagnostics")]
 fn counters(ep: &Endpoint) -> (u64, u64) {
     let m = &ep.metrics().socket;
     (m.send_ipv4.get(), m.recv_data_ipv4.get())
 }
 
-#[cfg(feature = "direct-diagnostics")]
 struct Observe<'a, F: Fn(&'static str)>(&'a Round<'a>, &'a F);
 
-#[cfg(feature = "direct-diagnostics")]
 impl<F: Fn(&'static str)> Drop for Observe<'_, F> {
     fn drop(&mut self) {
         let (tx, rx) = counters(self.0.socket);
@@ -462,7 +468,6 @@ impl Round<'_> {
         started: Option<iroh::endpoint::Connecting>,
         trace: impl Fn(&'static str),
     ) -> Result<Connection> {
-        #[cfg(feature = "direct-diagnostics")]
         let _observe = Observe(self, &trace);
         let dial = async {
             if let Some(connecting) = started {
@@ -671,10 +676,8 @@ async fn try_order(
         anyhow::bail!("no consistent mapping");
     };
     let mut challenge = [0; 16];
-    #[cfg(feature = "direct-diagnostics")]
     let before = counters(&socket);
     getrandom::fill(&mut challenge).map_err(|_| anyhow::anyhow!("randomness unavailable"))?;
-    #[cfg(feature = "direct-diagnostics")]
     trace(if local.port() != bound[0].port() {
         "fresh_translated"
     } else {
@@ -724,7 +727,6 @@ async fn try_order(
             rx.read_exact(&mut ready).await?;
             ensure!(ready == [3] && transport::selected(base) == "relay");
             trace("fresh_start_received");
-            #[cfg(feature = "direct-diagnostics")]
             {
                 let (sent, received) = counters(&socket);
                 if received > before.1 {
@@ -746,7 +748,6 @@ async fn try_order(
         challenge,
         peer,
         mode,
-        #[cfg(feature = "direct-diagnostics")]
         before,
     };
     let result = {
@@ -789,6 +790,9 @@ async fn try_order(
     rx.read_exact(&mut ack).await?;
     ensure!(ack[0] == 2 && ack[1] <= 2);
     if direction == 0 || ack[1] == 0 {
+        if ack[1] == 0 {
+            trace("fresh_peer_retired");
+        }
         if let Some(link) = link {
             link.close(0u32.into(), b"round retired");
         }

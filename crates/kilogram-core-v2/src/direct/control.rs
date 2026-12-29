@@ -61,14 +61,50 @@ impl Node {
         jobs: &mut JoinSet<Outcome>,
         events: &mut Vec<Event>,
     ) -> Result<Event> {
+        let upload = matches!(command, Command::SendFile { .. });
         match command {
+            Command::Typing {
+                scope,
+                view,
+                active,
+            } => {
+                let id = self.selected(&scope, view)?.scope();
+                let peer = self.peers.get_mut(&id).context("no peer")?;
+                if peer.routes.reachable() {
+                    peer.typing = Some((active, Instant::now()));
+                }
+                Ok(Event::Updated)
+            }
+            Command::GetFile {
+                scope,
+                view,
+                outgoing,
+                number,
+            } => self.get_file(scope, view, outgoing, number),
+            Command::GetProfile => Ok(Event::Profile {
+                profile: self.database.presentation()?,
+            }),
+            Command::SetProfile {
+                name,
+                about,
+                avatar,
+            } => {
+                let profile = Presentation {
+                    name: name.trim().into(),
+                    about: about.trim().into(),
+                    avatar,
+                };
+                self.database.save_presentation(&profile)?;
+                Ok(Event::Profile { profile })
+            }
             Command::Invite => {
                 ensure!(matches!(self.pairing, Pairing::Idle), "pairing in progress");
                 ensure!(
                     self.network.name() != "offline",
                     "no suitable local network"
                 );
-                let (invite, ticket) = pair::Invitation::issue(self.local, &self.signer)?;
+                let (mut invite, ticket) = pair::Invitation::issue(self.local, &self.signer)?;
+                invite.profile = self.database.presentation()?;
                 let expires = invite.expires();
                 self.pairing = Pairing::Offering(invite);
                 Ok(Event::Invitation { ticket, expires })
@@ -77,7 +113,12 @@ impl Node {
                 let ep = ep.context("network unavailable")?;
                 ensure!(matches!(self.pairing, Pairing::Idle), "pairing in progress");
                 ensure!(jobs.len() < 16, "busy");
-                let (join, route, p) = pair::Joining::begin(self.local, &self.signer, &ticket)?;
+                let (join, route, p) = pair::Joining::introduce(
+                    self.local,
+                    &self.signer,
+                    &ticket,
+                    self.database.presentation()?,
+                )?;
                 self.check_new(route)?;
                 let serial = self.serial()?;
                 let (response, sender, reverse) = if self.network.nearby_active() {
@@ -134,7 +175,8 @@ impl Node {
                     name.chars().count() <= 48 && !name.chars().any(char::is_control),
                     "invalid alias"
                 );
-                self.database.stage(c, &review.session, name)?;
+                self.database
+                    .stage(c, &review.session, name, &review.profile)?;
                 self.peers.insert(c.scope, peer);
                 self.pairing = Pairing::Idle;
                 Ok(Event::Confirmed {
@@ -277,7 +319,13 @@ impl Node {
                 }
                 Ok(Event::Updated)
             }
-            Command::Send {
+            Command::SendFile {
+                view,
+                scope,
+                request,
+                path: text,
+            }
+            | Command::Send {
                 view,
                 scope,
                 request,
@@ -286,9 +334,21 @@ impl Node {
                 let id = parse(&scope)?;
                 let key = parse(&request)?;
                 let owner = self.selected(&scope, view)?;
+                ensure!(
+                    !desktop || !text.contains("\u{1f}kg-file-1 "),
+                    "reserved file marker"
+                );
                 let before = owner.frontier()?.number;
-                owner.storage.clear_draft = desktop;
+                let text = if upload {
+                    let (offer, token, data) = files::prepare(&text)?;
+                    owner.storage.upload = Some((token, data));
+                    offer
+                } else {
+                    text
+                };
+                owner.storage.clear_draft = desktop && !upload;
                 let result = owner.send(key, text);
+                owner.storage.upload = None;
                 owner.storage.clear_draft = false;
                 result?;
                 let sent = sent(owner, scope, request, key)?;

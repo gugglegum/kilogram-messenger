@@ -155,6 +155,8 @@ impl Peer {
             receipt_retry: BoundedRetry::Ready,
             seen: None,
             read: ReadProgress::default(),
+            typing: None,
+            download: None,
         }
     }
 
@@ -183,6 +185,9 @@ impl Peer {
     // end. Preserve its write and the dial, but let a checked contact open
     // the next stream without waiting for Ready. Never bypass consent.
     pub(super) fn prioritize_work(&mut self) {
+        if matches!(self.flight, Some(Flight::Typing | Flight::Fetch)) {
+            self.supersede();
+        }
         // A delayed read response cannot hold a user send or a saved proof.
         if matches!(self.flight, Some(Flight::Read)) {
             self.supersede();
@@ -304,6 +309,14 @@ impl Peer {
     ) -> Result<Reply> {
         let scope = encode(&self.contact.scope);
         match action {
+            Action::Typing(active) => {
+                events.push(Event::Typing { scope, active });
+                Ok(Reply::Ready)
+            }
+            Action::Fetch { token, part } => {
+                let part = db.file_part(self.contact.scope, token, true, part)?;
+                Ok(part.map_or(Reply::Gap, Reply::Part))
+            }
             Action::Hello => {
                 // The receiver may have lost the entire volatile suffix.
                 if self.greeting.take().is_some() {
@@ -403,6 +416,9 @@ impl Peer {
     }
 
     fn fail(&mut self, flight: Flight, events: &mut Vec<Event>) -> Result<()> {
+        if matches!(flight, Flight::Fetch) {
+            self.transfer_failure(events);
+        }
         let last = self.link.take().map(|c| c.stable_id());
         self.reverse = None;
         events.extend(self.routes.failed(self.contact.scope, last));
@@ -508,6 +524,9 @@ impl Peer {
         events: &mut Vec<Event>,
     ) -> Result<()> {
         match (flight, reply) {
+            (Flight::Typing, Reply::Ready) => {}
+            (Flight::Fetch, Reply::Part(bytes)) => self.receive_part(db, bytes, events),
+            (Flight::Fetch, _) => self.stop_download(events),
             (Flight::Hello | Flight::Probe(_) | Flight::Saved(..), Reply::Ready) => {}
             (Flight::Read, Reply::Ready) => self.read.retry = BoundedRetry::Ready,
             (Flight::Push(n), Reply::Stored(proof)) => {
@@ -793,6 +812,7 @@ impl Node {
             peer.greeting = None;
             peer.probe = None;
             peer.handover = online.then(Instant::now);
+            peer.typing = None;
             peer.last_path_recovery = None;
             peer.link = None;
             peer.reverse = None;
@@ -912,16 +932,20 @@ impl Node {
                 self.network,
                 jobs.len(),
                 self.selected.is_some_and(|(id, _)| id == scope),
-            ) && let Some((flight, action)) =
-                peer.action(receipt_due, now, &mut wake)?.or_else(|| {
+            ) && let Some((flight, action)) = peer
+                .action(receipt_due, now, &mut wake)?
+                .or_else(|| {
                     if peer.active && peer.verified.is_some() {
                         peer.read.due(now, &mut wake)
                     } else {
                         None
                     }
                 })
+                .or_else(|| peer.extra_work(now, &mut wake))
             {
                 phase(match flight {
+                    Flight::Typing => "typing",
+                    Flight::Fetch => "file",
                     Flight::Read => "read",
                     Flight::Probe(_) => "probe",
                     Flight::Hello => "hello",

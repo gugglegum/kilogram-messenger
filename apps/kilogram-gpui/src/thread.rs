@@ -124,6 +124,30 @@ impl Messenger {
         let time = message_time(&m, status, token, false, stamp);
         let epoch = self.epoch;
         let context = owner.clone();
+        let body = if let Some((name, size)) = media::label(&m.text) {
+            let number = m.number;
+            let open = owner.clone();
+            strip().gap(px(10.)).cursor_pointer().id(("file",token))
+                .child(strip().flex_shrink_0().size(px(38.)).rounded_full().justify_center().bg(p.active)
+                    .child(icon("download",20.,rgb(0xffffff).into())))
+                .child(column().gap(px(3.)).child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(name))
+                    .child(div().text_size(px(13.)).text_color(p.muted).child(format!("{size} · Открыть"))))
+                .on_click(move |_,_,cx|open.update(cx,|s,cx|{
+                    if s.active==Some(id) && s.epoch==epoch && s.live.ready() && !s.live.busy() {
+                        if s.transfer.is_some(){s.alert("Дождитесь окончания загрузки файла.",cx);return}
+                        s.ask(json!({"op":"get_file","scope":s.chats[id].scope,"view":s.live.view,"number":number,"outgoing":own}),Wait::Download);
+                    }
+                })).into_any_element()
+        } else {
+            Label::new(m.text)
+                .id(("body", token))
+                .selectable(true)
+                .text_size(px(15.))
+                .line_height(px(20.))
+                .text_color(p.text)
+                .when(highlight, |s| s.highlights(self.search.read(cx).value()))
+                .into_any_element()
+        };
         let bubble = column()
             .relative()
             .max_w(relative(0.82))
@@ -151,17 +175,7 @@ impl Messenger {
                     .items_end()
                     .gap(px(9.))
                     .min_w_0()
-                    .child(
-                        div().min_w_0().flex_shrink(1.).child(
-                            Label::new(m.text)
-                                .id(("body", token))
-                                .selectable(true)
-                                .text_size(px(15.))
-                                .line_height(px(20.))
-                                .text_color(p.text)
-                                .when(highlight, |s| s.highlights(self.search.read(cx).value())),
-                        ),
-                    )
+                    .child(div().min_w_0().flex_shrink(1.).child(body))
                     .child(time),
             );
         let edge = (self.slice.0.start > 0 && n <= self.slice.0.start + 3)

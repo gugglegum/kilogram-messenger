@@ -40,7 +40,7 @@ impl Messenger {
         }
         let scope = &self.chats[id].scope;
         let request = if remove {
-            json!({"op":"remove_contact","scope":scope})
+            json!({"op":"delete_chat","scope":scope})
         } else {
             let name = self.contact_name.read(cx).value().trim().to_owned();
             if name.is_empty() || name.chars().count() > 48 || name.chars().any(char::is_control) {
@@ -50,14 +50,19 @@ impl Messenger {
             json!({"op":"save_contact","scope":scope,"name":name})
         };
         self.live.error = None;
-        self.live.block = self.ask(request, Wait::Contact);
+        let wait = if remove {
+            Wait::Delete(id)
+        } else {
+            Wait::Contact
+        };
+        self.live.block = self.ask(request, wait);
         cx.notify();
     }
 
     pub(crate) fn contact_dialog(&self, id: usize, remove: bool, p: Palette, cx: &Cx) -> Div {
         let c = &self.chats[id];
         let title = if remove {
-            "Удалить из контактов?"
+            "Удалить чат и контакт?"
         } else if c.saved_contact {
             "Изменить имя"
         } else {
@@ -88,8 +93,9 @@ impl Messenger {
                 .child(column().flex_1().gap(px(2.))
                     .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(div().text_color(p.muted).truncate().child(c.name.clone()))))
+            .when(!remove && !c.about.is_empty(),|el| el.child(div().text_color(p.muted).child(c.about.clone())))
             .when(remove,|el|el.child(div().line_height(px(20.))
-                .child("Сохранённое имя исчезнет только на этом устройстве. Чат и переписка останутся. Собеседник по-прежнему сможет вам писать.")))
+                .child("На этом устройстве исчезнут контакт, история, вложения и очередь отправки. Отменить удаление нельзя. Переписка у собеседника и файлы, сохранённые отдельно, останутся.")))
             .when(!remove,|el|el
                 .child(strip().w_full().h(px(40.)).px(px(10.)).rounded(px(8.))
                     .border_1().border_color(p.accent).bg(p.field)

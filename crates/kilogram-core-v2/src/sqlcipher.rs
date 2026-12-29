@@ -12,6 +12,10 @@ use storage::{Binding, CardReader, CommitResult, ProfileStore, Update};
 
 mod connection;
 #[cfg(all(windows, feature = "direct"))]
+mod files;
+#[cfg(all(windows, feature = "direct"))]
+pub(crate) use files::PART;
+#[cfg(all(windows, feature = "direct"))]
 mod contacts;
 #[cfg(all(windows, feature = "direct"))]
 pub(crate) use contacts::Observation;
@@ -136,6 +140,8 @@ pub struct Rows {
     // Only the unsaved tail needs transient arrival times.
     pub(crate) arrivals: std::collections::BTreeMap<u64, i64>,
     pub(crate) clear_draft: bool,
+    #[cfg(all(windows, feature = "direct"))]
+    pub(crate) upload: Option<(Id, Vec<u8>)>,
     inner: Rc<Shared>,
     state: State,
 }
@@ -198,6 +204,8 @@ impl Database {
             inner: self.0.clone(),
             arrivals: Default::default(),
             clear_draft: false,
+            #[cfg(all(windows, feature = "direct"))]
+            upload: None,
             state,
         }
     }

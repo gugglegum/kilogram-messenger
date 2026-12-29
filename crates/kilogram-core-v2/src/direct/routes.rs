@@ -15,7 +15,7 @@ struct Watch {
 }
 
 impl Watch {
-    fn attach(slot: &mut Option<Self>, conn: &Connection) {
+    fn attach(slot: &mut Option<Self>, conn: &Connection, scope: Id) {
         if slot
             .as_ref()
             .and_then(|w| w.link.upgrade())
@@ -31,9 +31,12 @@ impl Watch {
         *slot = Some(Self {
             link: conn.weak_handle(),
             changes: conn.path_events(),
-            idle_close: Box::pin(
-                async move { closed.await.is_some_and(|c| pool::released(&c.reason)) },
-            ),
+            idle_close: Box::pin(async move {
+                closed.await.is_some_and(|c| {
+                    field::Trace::peer(&scope).closed(&c.reason);
+                    pool::released(&c.reason)
+                })
+            }),
         });
     }
 
@@ -179,6 +182,7 @@ impl Routes {
     }
 
     pub(super) fn retire(&mut self, scope: Id) -> Option<Event> {
+        field::Trace::peer(&scope).mark("idle_release");
         for w in [&self.incoming, &self.outgoing].into_iter().flatten() {
             if let Some(c) = w.link.upgrade() {
                 pool::release(&c);
@@ -250,13 +254,32 @@ impl Routes {
             return None;
         }
         self.shown = Some(kind);
-        phase(match kind {
+        let label = match kind {
             "direct" => "route_direct",
             "relay" => "route_relay",
             "connecting" => "route_connecting",
             "unavailable" => "route_unavailable",
             _ => "route_unknown",
-        });
+        };
+        phase(label);
+        let trace = field::Trace::peer(&scope);
+        trace.mark(label);
+        if field::enabled() && matches!(kind, "relay" | "direct") {
+            let selected = self
+                .trial
+                .as_ref()
+                .and_then(fresh::Trial::selected)
+                .or_else(|| {
+                    [&self.outgoing, &self.incoming]
+                        .into_iter()
+                        .flatten()
+                        .filter(|w| w.current() == Some(kind))
+                        .find_map(|w| w.link.upgrade())
+                });
+            if let Some(link) = selected {
+                trace.connection(&link);
+            }
+        }
         let scope = encode(&scope);
         Some(match kind {
             "connecting" => Event::Connecting { scope },
@@ -337,9 +360,9 @@ impl Routes {
             self.remember(recent);
         }
         if conn.side() == Side::Server {
-            Watch::attach(&mut self.incoming, conn);
+            Watch::attach(&mut self.incoming, conn, scope);
         } else {
-            Watch::attach(&mut self.outgoing, conn);
+            Watch::attach(&mut self.outgoing, conn, scope);
         }
         self.refresh(scope)
     }

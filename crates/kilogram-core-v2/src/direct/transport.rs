@@ -20,6 +20,8 @@ pub(super) enum Action {
     Push(Envelope),
     Saved(RangeReceipt),
     Read { through: u64, event: Id },
+    Typing(bool),
+    Fetch { token: Id, part: u32 },
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Reply {
@@ -27,6 +29,7 @@ pub(super) enum Reply {
     Buffered,
     Stored(Receipt),
     Gap,
+    Part(Vec<u8>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -409,7 +412,7 @@ async fn receive(
     timeout(WAIT, async {
         let packet = decode::<Packet>(&receive.read_to_end(MAX_FRAME).await?)?;
         if let Some((parent,expected))=fresh {
-            ensure!(matches!(&packet,Packet::Chat{scope,action:Action::Push(_)|Action::Saved(_)|Action::Read{..},..} if *scope==expected)
+            ensure!(matches!(&packet,Packet::Chat{scope,action:Action::Push(_)|Action::Saved(_)|Action::Read{..}|Action::Fetch{..}|Action::Typing(_),..} if *scope==expected)
                 && parent.close_reason().is_none() && selected(conn)=="direct");
         }
         if conn.side() == iroh::endpoint::Side::Client {
@@ -445,6 +448,8 @@ async fn receive(
             }
         );
         phase(match &packet {
+            Packet::Chat { action: Action::Typing(_), .. } => "incoming_typing",
+            Packet::Chat { action: Action::Fetch { .. }, .. } => "incoming_file",
             Packet::Join(_) => "incoming_join",
             Packet::Chat {
                 action: Action::Hello,
@@ -864,6 +869,29 @@ pub(super) async fn attempt(
         bytes: &bytes,
     };
     let mut stage = Stage::Dial;
+    let trace = match &packet {
+        Packet::Chat { scope, .. } => field::Trace::peer(scope),
+        Packet::Join(_) => field::Trace::default(),
+    };
+    let greeting = matches!(
+        &packet,
+        Packet::Chat {
+            action: Action::Hello,
+            ..
+        }
+    );
+    let joining = matches!(&packet, Packet::Join(_));
+    let started = Instant::now();
+    if greeting || joining {
+        trace.record(
+            if joining { "join_start" } else { "hello_start" },
+            &[
+                handover.into(),
+                link.is_some().into(),
+                recent.is_some().into(),
+            ],
+        );
+    }
     let result = timeout(WAIT, async {
         if let (Some(direct), Some(parent)) = (fresh, link.as_ref())
             && priority.is_none()
@@ -872,7 +900,11 @@ pub(super) async fn attempt(
             && matches!(
                 packet,
                 Packet::Chat {
-                    action: Action::Push(_) | Action::Saved(_) | Action::Read { .. },
+                    action: Action::Push(_)
+                        | Action::Saved(_)
+                        | Action::Read { .. }
+                        | Action::Fetch { .. }
+                        | Action::Typing(_),
                     ..
                 }
             )
@@ -891,6 +923,7 @@ pub(super) async fn attempt(
                 return Ok(Completion::Reply((parent.clone(), reply)));
             }
             phase("fresh_fallback");
+            trace.mark("fresh_fallback");
             direct.close(0u32.into(), b"retry via parent");
         }
         if let Some(tx) = stalled {
@@ -952,6 +985,43 @@ pub(super) async fn attempt(
         }
     })
     .await;
+    if field::enabled() {
+        let duration = started.elapsed().as_millis() as u64;
+        let status = match &result {
+            Err(_) => "exchange_timeout",
+            Ok(Err(_)) => "exchange_error",
+            Ok(Ok(Completion::Reply((_, Response::Refused)))) => "exchange_refused",
+            Ok(Ok(Completion::Primed(..))) => "exchange_yielded",
+            _ => "exchange_reply",
+        };
+        let failed = matches!(
+            status,
+            "exchange_timeout" | "exchange_error" | "exchange_refused"
+        );
+        if greeting || joining || failed || push {
+            let operation = if joining {
+                1
+            } else if greeting {
+                2
+            } else if push {
+                3
+            } else {
+                4
+            };
+            let at = match stage {
+                Stage::Dial => 1,
+                Stage::Path => 2,
+                Stage::Open => 3,
+                Stage::Write => 4,
+                Stage::Read => 5,
+                Stage::Decode => 6,
+            };
+            trace.record(status, &[operation, at, duration]);
+            if greeting || joining || failed {
+                trace.network(&ep);
+            }
+        }
+    }
     if !matches!(result, Ok(Ok(_))) {
         stage.trace();
         phase(if result.is_err() {
