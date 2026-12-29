@@ -100,7 +100,7 @@ fn direct_relay_comparable_web_probes() {
 
 #[test]
 fn direct_relay_watch_on_demand() {
-    use iroh::endpoint::route_policy::RelayWatch;
+    use iroh::endpoint::route_policy::{InitialRank::*, RelayWatch};
     let mut watch = RelayWatch::default();
     let start = tokio::time::Instant::now();
     let ms = Duration::from_millis;
@@ -124,12 +124,38 @@ fn direct_relay_watch_on_demand() {
     assert!(watch.pending() && watch.deadline().is_none());
     assert!(watch.received(Some([1; 8])));
     assert!(!watch.pending() && watch.deadline().is_none());
+    for best in [Normal, Unanswered, Backoff] {
+        assert_eq!(best.delay(best), Duration::ZERO);
+        assert_eq!(Normal.delay(best), Duration::ZERO);
+    }
+    assert_eq!(Unanswered.delay(Normal), ms(650));
+    assert_eq!(Backoff.delay(Normal), ms(650));
+    assert_eq!(Backoff.delay(Unanswered), ms(650));
 }
 
 #[test]
-fn direct_traversal_coalesces_new_addresses() {
-    use iroh::endpoint::route_policy::{Decision::*, Trigger::*, next_round};
+fn direct_traversal_coalesces_new_addresses() -> Result<()> {
+    use iroh::endpoint::route_policy::{Decision::*, Discovery, Trigger::*, next_round};
     let ms = Duration::from_millis;
+    let lan = [
+        "192.168.1.1:1234".parse::<SocketAddr>()?,
+        "100.64.1.1:1234".parse()?,
+        "[fd00::1]:2345".parse()?,
+        "[fe80::1]:1234".parse()?,
+    ];
+    let public = ["1.1.1.1:1234".parse::<SocketAddr>()?];
+    let changed = ["[::ffff:1.1.1.1]:4321".parse::<SocketAddr>()?];
+    let v6 = ["[2606:4700::1]:1234".parse::<SocketAddr>()?];
+    let start = Discovery::default().including(lan.iter(), lan.iter());
+    assert_eq!(start, Discovery::default());
+    let remote = start.including(lan.iter(), public.iter());
+    assert_ne!(remote, start);
+    let both = remote.including(public.iter(), public.iter());
+    assert_ne!(both, remote);
+    assert_eq!(both.including(lan.iter(), lan.iter()), both);
+    assert_eq!(both.including(changed.iter(), changed.iter()), both);
+    assert_ne!(both.including(v6.iter(), lan.iter()), both);
+    assert_ne!(both.including(lan.iter(), v6.iter()), both);
     assert_eq!(next_round(Update, None, true, true, false), After(ms(600)));
     assert_eq!(next_round(Due, None, true, true, false), Start);
     // Send-only REACH_OUT must not postpone the first real target.
@@ -159,6 +185,7 @@ fn direct_traversal_coalesces_new_addresses() {
         next_round(Network, Some(ms(40)), false, false, false),
         Start
     );
+    Ok(())
 }
 
 #[test]

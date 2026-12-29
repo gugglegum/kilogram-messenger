@@ -1165,16 +1165,28 @@ fn direct_stalled_greeting_reply_and_dial() -> Result<()> {
 #[test]
 #[ignore = "integration"]
 fn direct_relay_home_loss_redials_other_server() -> Result<()> {
-    dual_relay(false)
+    dual_relay(RelayCase::Loss)
 }
 
 #[test]
 #[ignore = "integration"]
 fn direct_relay_different_homes() -> Result<()> {
-    dual_relay(true)
+    dual_relay(RelayCase::Distinct)
 }
 
-fn dual_relay(distinct: bool) -> Result<()> {
+#[test]
+#[ignore = "integration"]
+fn direct_unanswered_stream_uses_other_relay() -> Result<()> {
+    dual_relay(RelayCase::Silent)
+}
+
+enum RelayCase {
+    Loss,
+    Distinct,
+    Silent,
+}
+
+fn dual_relay(case: RelayCase) -> Result<()> {
     use iroh::{EndpointAddr, RelayUrl, TransportAddr, Watcher};
     const TEST: &[u8] = b"kilogram/test/relay-change";
 
@@ -1233,7 +1245,7 @@ fn dual_relay(distinct: bool) -> Result<()> {
             let (first, x) = relay().await?;
             let (second, y) = relay().await?;
             let urls = [x.clone(), y.clone()];
-            if distinct {
+            if !matches!(case, RelayCase::Loss) {
                 ensure!(x != y);
                 let a = endpoint([x.clone()]).await?;
                 let b = endpoint([y.clone()]).await?;
@@ -1254,6 +1266,39 @@ fn dual_relay(distinct: bool) -> Result<()> {
                     for (ep, other) in [(&a, &y), (&b, &x)] {
                         let cfg = map.get(other).context("relay config")?.clone();
                         ensure!(ep.insert_relay(other.clone(), cfg).await.is_none());
+                    }
+                    if matches!(case, RelayCase::Silent) {
+                        // Reach both relays without giving the caller a second
+                        // path to this peer before the silent exchange.
+                        let witness = endpoint([x.clone()]).await?;
+                        witness.online().await;
+                        let warm = echo(&b, &witness, vec![x.clone()], 7).await?;
+                        let target = EndpointAddr::new(b.id()).with_relay_url(y.clone());
+                        let (c, s) = tokio::try_join!(
+                            async { Ok::<_, anyhow::Error>(a.connect(target, TEST).await?) },
+                            async {
+                                Ok::<_, anyhow::Error>(
+                                    b.accept().await.context("missing silent dial")?.await?,
+                                )
+                            }
+                        )?;
+                        relay_sample(&c, &s, 8).await?;
+                        ensure!(c.stats().frame_rx.stream == 0 && c.stats().frame_tx.stream > 0);
+                        ensure!(c.paths().iter().any(|p| p.is_selected()
+                            && p.remote_addr() == &TransportAddr::Relay(y.clone())));
+                        let fresh = echo(&a, &b, urls.to_vec(), 9).await?;
+                        for conn in [&fresh.0, &fresh.1] {
+                            ensure!(
+                                conn.paths().iter().any(|p| p.is_selected()
+                                    && p.remote_addr() == &TransportAddr::Relay(x.clone())),
+                                "second Initial reused unanswered relay"
+                            );
+                        }
+                        // A late reply on the first connection is still possible.
+                        relay_sample(&s, &c, 10).await?;
+                        drop(warm);
+                        witness.close().await;
+                        return Ok(());
                     }
                     for (caller, callee, byte) in [(&a, &b, 10), (&b, &a, 12)] {
                         let (c, s) = echo(caller, callee, urls.to_vec(), byte).await?;
@@ -1413,6 +1458,99 @@ async fn selected_greeting(network: Network) -> Result<()> {
             .all(|e| !matches!(e, Event::Incoming { .. }))
     );
     drop((silent, held, rx, a, b));
+    tokio::try_join!(sa.close(), sb.close())?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "integration"]
+fn direct_crossed_probe_uses_verified_return_path() -> Result<()> {
+    isolated(crossed_probe)
+}
+
+async fn crossed_probe(network: Network) -> Result<()> {
+    let area = tempfile::tempdir()?;
+    let (left, right) = (area.path().join("a"), area.path().join("b"));
+    let scope = establish(&left, &right, network).await?;
+    let id = parse(&scope)?;
+    let (mut a, sa) = device::open(&left, false, network, true).await?;
+    let (mut b, sb) = device::open(&right, false, network, true).await?;
+    let ea = sa.endpoint().context("missing a")?;
+    let eb = sb.endpoint().context("missing b")?;
+    tokio::join!(ea.online(), eb.online());
+    let (mut ja, mut jb) = (JoinSet::new(), JoinSet::new());
+    let (mut ao, mut bo) = (vec![], vec![]);
+    a.control(Command::Select { scope }, false, Some(ea), &mut ja, &mut ao)?;
+    a.schedule(Some(ea), &mut ja, &mut ao)?;
+    let old = eb.accept().await.context("first")?.await?;
+    answer(&old, &mut b, &mut bo).await?;
+    a.complete(ja.join_next().await.context("initial")??, &mut ao)?;
+    let stale = a.peers[&id].link.clone().context("cached relay")?;
+    a.network_changed(true, &mut ao)?;
+    a.schedule(Some(ea), &mut ja, &mut ao)?;
+    ensure!(matches!(a.peers[&id].flight, Some(Flight::Probe(_))));
+    let held = eb.accept().await.context("held")?.await?;
+    let (tx, mut rx) = held.accept_bi().await?;
+    let original = rx.read_to_end(MAX_BYTES + 4096).await?;
+    ensure!(matches!(
+        decode::<Packet>(&original)?,
+        Packet::Chat {
+            action: Action::Hello,
+            ..
+        }
+    ));
+    b.network_changed(true, &mut bo)?;
+    b.schedule(Some(eb), &mut jb, &mut bo)?;
+    let incoming = ea.accept().await.context("crossed")?.await?;
+    let mut readers = JoinSet::new();
+    let (requests, mut pending) = mpsc::channel(2);
+    answer(&incoming, &mut a, &mut ao).await?;
+    b.complete_and_listen(
+        jb.join_next().await.context("crossed Ready")??,
+        &mut bo,
+        &mut readers,
+        &requests,
+    )?;
+    let RequestIn {
+        link,
+        packet,
+        response,
+    } = timeout(Duration::from_secs(4), pending.recv())
+        .await?
+        .context("no reverse probe")?;
+    ensure!(postcard::to_allocvec(&packet)? == original);
+    let reply = b.dispatch(&link, packet, &mut bo)?;
+    ensure!(response.send(reply).is_ok());
+    ensure!(
+        a.complete(
+            timeout(Duration::from_secs(1), ja.join_next())
+                .await?
+                .context("probe result")??,
+            &mut ao
+        )? == Some(id)
+    );
+    let peer = a.peers.get_mut(&id).context("contact")?;
+    ensure!(peer.link.as_ref().context("live")?.stable_id() == incoming.stable_id());
+    ensure!(peer.routes.reachable() && ja.is_empty() && peer.flight.is_none());
+    // Isolate the selection rule for a Read when a previous outbound
+    // relay would win the normal simultaneous-dial tie break.
+    peer.link = Some(stale.clone());
+    peer.flight = Some(Flight::Read);
+    ensure!(
+        peer.for_send([0; 32], network)
+            .context("ordinary")?
+            .stable_id()
+            == stale.stable_id()
+    );
+    peer.read.replay_on = Some(incoming.stable_id());
+    ensure!(
+        peer.for_send([0; 32], network)
+            .context("replay")?
+            .stable_id()
+            == incoming.stable_id()
+    );
+    readers.shutdown().await;
+    drop((a, b, old, stale, held, tx, rx, incoming, link));
     tokio::try_join!(sa.close(), sb.close())?;
     Ok(())
 }

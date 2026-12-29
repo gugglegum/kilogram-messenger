@@ -1057,6 +1057,8 @@ pub(super) struct RelayActor {
     cancel_token: CancellationToken,
 }
 
+pub(super) type RelayBackoff = BTreeMap<RelayUrl, Instant>;
+
 // Preserve the upstream RTT/hysteresis choice while it is healthy. On
 // failure, prefer a recently measured alternative and avoid oscillating
 // between broken servers. No disk state or timer for expiry.
@@ -1078,12 +1080,17 @@ impl RelayRanking {
         }
     }
 
-    fn failure(&mut self, now: Instant, url: RelayUrl) {
+    fn failure(&mut self, now: Instant, url: RelayUrl) -> Instant {
         let entry = self.failed.entry(url).or_insert((now, 0));
         if now.duration_since(entry.0) > Duration::from_secs(300) {
             entry.1 = 0;
         }
         *entry = (now, (entry.1 + 1).min(4));
+        now + Self::cooldown(entry.1)
+    }
+
+    fn cooldown(n: u32) -> Duration {
+        Duration::from_secs(30 << (n - 1))
     }
 
     fn choose(
@@ -1102,7 +1109,7 @@ impl RelayRanking {
         let healthy = |url: &RelayUrl| {
             self.failed
                 .get(url)
-                .is_none_or(|(at, n)| now.duration_since(*at) >= Duration::from_secs(30 << (n - 1)))
+                .is_none_or(|(at, n)| now.duration_since(*at) >= Self::cooldown(*n))
         };
         if healthy(preferred) {
             return preferred.clone();
@@ -1376,7 +1383,14 @@ impl RelayActor {
                 }
                 Some(url) = self.failures.1.recv() => {
                     if self.config.relay_map.contains(&url) {
-                        self.ranking.failure(Instant::now(), url.clone());
+                        let now = Instant::now();
+                        let until = self.ranking.failure(now, url.clone());
+                        // Share only local transport failures with Initial senders.
+                        // No timer, no global history and no penalty for offline peers.
+                        datagram_send_channel.updates.send_modify(|map| {
+                            map.retain(|_, expiry| *expiry > now);
+                            map.insert(url.clone(), until);
+                        });
                         if self.config.my_relay.get().as_ref().map(RelayStatus::url) == Some(&url) {
                             let token = self.cancel_token.child_token();
                             token.run_until_cancelled(self.select_home(Some(url))).await;

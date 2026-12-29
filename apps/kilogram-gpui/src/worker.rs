@@ -43,6 +43,10 @@ fn record_phases(input: impl Read, mut file: std::fs::File) {
             && let Ok(ms) = t.parse::<u64>()
             && tag.len() <= 48
             && (matches!(tag, "selected_ipv4" | "selected_ipv6")
+                || (tag.starts_with("wire_") || tag.starts_with("quic_"))
+                    && tag
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
                 || tag.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'))
             && writeln!(file, "{ms} {tag}").is_err()
         {

@@ -20,18 +20,7 @@ pub struct Reply {
 }
 
 fn public(a: Addr) -> bool {
-    let ip = a.ip();
-    let [x, y, z, _] = ip.octets();
-    a.port() >= 1024
-        && x > 0
-        && x < 224
-        && !ip.is_private()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
-        && !ip.is_documentation()
-        && !(x == 100 && (64..=127).contains(&y))
-        && !(x == 198 && (18..=19).contains(&y))
-        && !(x == 192 && ((y == 0 && z == 0) || (y == 88 && z == 99)))
+    a.port() >= 1024 && crate::endpoint::route_policy::public_v4(*a.ip())
 }
 
 fn address(value: &[u8], xor: bool) -> Option<Addr> {

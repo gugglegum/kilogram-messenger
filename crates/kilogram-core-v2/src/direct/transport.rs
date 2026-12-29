@@ -271,6 +271,8 @@ pub(super) async fn connect(
         "unexpected transport path"
     );
     phase("connected");
+    #[cfg(debug_assertions)]
+    super::wire_trace::watch(&conn);
     Ok(conn)
 }
 
@@ -338,6 +340,8 @@ pub(super) async fn accept(
         .inspect_err(|_| phase("incoming_handshake_error"))?;
     phase("incoming_connected");
     ensure!(conn.alpn() == ALPN);
+    #[cfg(debug_assertions)]
+    super::wire_trace::watch(&conn);
     if network.nearby_active() {
         let _ = links.try_send(conn.clone());
     }
@@ -503,6 +507,7 @@ impl Greeting {
 
 #[derive(Default)]
 pub(super) struct Signals {
+    pub crossed: Option<oneshot::Receiver<Connection>>,
     pub recent: Option<SocketAddr>,
     pub priority: Option<tokio::sync::watch::Receiver<Greeting>>,
     pub stalled: Option<oneshot::Sender<()>>,
@@ -564,12 +569,21 @@ impl Request<'_> {
         priority: Option<tokio::sync::watch::Receiver<Greeting>>,
         stage: &mut Stage,
     ) -> Result<Completion> {
-        let id = iroh::EndpointId::from_bytes(&self.route.endpoint)?;
         let link = match link {
             Some(link) if link.close_reason().is_none() => link,
             _ => connect(self.ep, self.network, self.route, handover, self.recent).await?,
         };
+        self.on_link(link, priority, stage).await
+    }
+
+    async fn on_link(
+        &self,
+        link: Connection,
+        priority: Option<tokio::sync::watch::Receiver<Greeting>>,
+        stage: &mut Stage,
+    ) -> Result<Completion> {
         *stage = Stage::Path;
+        let id = iroh::EndpointId::from_bytes(&self.route.endpoint)?;
         ensure!(
             link.alpn() == ALPN && link.remote_id() == id,
             "wrong connection"
@@ -733,6 +747,7 @@ pub(super) async fn attempt(
     signals: Signals,
 ) -> Result<Completion> {
     let Signals {
+        crossed,
         priority,
         stalled,
         recent,
@@ -772,7 +787,53 @@ pub(super) async fn attempt(
         } else if network.uses_relay()
             && let Some(interest) = priority
         {
-            request.greet(link, handover, interest, &mut stage).await
+            let start = tokio::time::Instant::now();
+            let original = link.as_ref().map(|c| c.stable_id());
+            let normal = request.greet(link, handover, interest, &mut stage);
+            let Some(rx) = crossed else {
+                return normal.await;
+            };
+            // Both peers may be probing at once. Do not cancel either
+            // merely because an incoming Hello arrived. A fresh server
+            // connection must complete our own request in reverse too.
+            tokio::pin!(normal);
+            let incoming = tokio::select! {
+                biased;
+                result = &mut normal => return result,
+                candidate = async {
+                    let incoming = rx.await.ok()?;
+                    tokio::time::sleep_until(start + STALL).await;
+                    Some(incoming)
+                } => candidate,
+            };
+            let Some(incoming) = incoming.filter(|c| {
+                c.side() == iroh::endpoint::Side::Server
+                    && Some(c.stable_id()) != original
+                    && c.close_reason().is_none()
+            }) else {
+                return normal.await;
+            };
+            phase("probe_reverse");
+            let mut other = Stage::Path;
+            let reverse = async {
+                let result = request.on_link(incoming, None, &mut other).await?;
+                ensure!(
+                    matches!(
+                        result,
+                        Completion::Reply((
+                            _,
+                            Response::Chat {
+                                reply: Reply::Ready,
+                                ..
+                            }
+                        ))
+                    ),
+                    "reverse probe refused"
+                );
+                phase("probe_reverse_reply");
+                Ok(result)
+            };
+            first_success(normal, reverse).await
         } else {
             request.transmit(link, handover, priority, &mut stage).await
         }

@@ -45,7 +45,7 @@ mod path_state;
 mod path_watcher;
 mod remote_info;
 
-use crate::endpoint::route_policy::{Decision, Trigger, next_round};
+use crate::endpoint::route_policy::{Decision, Discovery, InitialRank, Trigger, next_round};
 
 // TODO: use this
 // /// How long since the last activity we try to keep an established endpoint peering alive.
@@ -378,8 +378,26 @@ impl RemoteStateActor {
     ) {
         match msg {
             RemoteStateMessage::SendDatagram(sender, transmit) => {
+                let unanswered = self
+                    .state
+                    .selected_path
+                    .as_ref()
+                    .filter(|path| {
+                        path.is_relay()
+                            && self.connections.values().any(|state| {
+                                state.paths.values().any(|p| p == *path)
+                                    && state.handle.upgrade().is_some_and(|conn| {
+                                        if !conn.side().is_client() {
+                                            return false;
+                                        }
+                                        let stats = conn.stats();
+                                        stats.frame_tx.stream > 0 && stats.frame_rx.stream == 0
+                                    })
+                            })
+                    })
+                    .cloned();
                 self.state
-                    .handle_msg_send_datagram(sender, transmit, send_tasks);
+                    .handle_msg_send_datagram(sender, transmit, send_tasks, unanswered);
             }
             RemoteStateMessage::AddConnection(handle, tx) => {
                 self.handle_msg_add_connection(handle, tx);
@@ -526,6 +544,17 @@ impl RemoteStateActor {
         }) {
             self.select_path();
         }
+        // A losing dial may have owned all traversal work. An already
+        // open replacement need not receive another address notification.
+        if self
+            .state
+            .last_holepunch
+            .as_ref()
+            .is_some_and(|last| last.connection == conn_id.0)
+        {
+            self.state.last_holepunch = None;
+            self.trigger_holepunching();
+        }
     }
 
     /// Updates the local [`DirectAddr`]s to all connections.
@@ -613,14 +642,19 @@ impl RemoteStateActor {
             !remote_candidates.is_subset(&last.remote_candidates)
                 || !local.is_subset(&last.local_candidates)
         });
-        let first_targets = !remote_candidates.is_empty()
-            && previous.is_some_and(|last| last.remote_candidates.is_empty());
+        let first_opportunity = previous.is_some_and(|last| {
+            (!remote_candidates.is_empty() && last.remote_candidates.is_empty())
+                || last
+                    .discovery
+                    .including(local.iter(), remote_candidates.iter())
+                    != last.discovery
+        });
         match next_round(
             trigger,
             previous.map(|last| now.duration_since(last.when)),
             added,
             remote_candidates.is_empty(),
-            first_targets,
+            first_opportunity,
         ) {
             Decision::Skip => return,
             Decision::After(delay) => {
@@ -871,6 +905,7 @@ impl State {
         sender: Box<TransportsSender>,
         transmit: OwnedTransmit,
         send_tasks: &mut FuturesUnorderedBounded<Boxed<()>>,
+        unanswered: Option<transports::FourTuple>,
     ) {
         // Sending datagrams might fail, e.g. because we don't have the right transports set
         // up to handle sending this owned transmit to.
@@ -933,7 +968,7 @@ impl State {
             async move {
                 if time::timeout(
                     DATAGRAM_SEND_TIMEOUT,
-                    send_datagram_to_targets(sender, transmit, targets),
+                    send_datagram_to_targets(sender, transmit, targets, unanswered),
                 )
                 .await
                 .is_err()
@@ -1032,7 +1067,7 @@ impl State {
                 self.metrics
                     .holepunch_targets
                     .inc_by(remote_candidates.len() as u64);
-                let remote_candidates = remote_candidates
+                let remote_candidates: BTreeSet<_> = remote_candidates
                     .iter()
                     .map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port()))
                     .collect();
@@ -1043,7 +1078,15 @@ impl State {
                     ?local_candidates,
                     ?remote_candidates,
                 );
+                let discovery = self
+                    .last_holepunch
+                    .as_ref()
+                    .filter(|last| last.connection == conn.stable_id())
+                    .map(|last| last.discovery)
+                    .unwrap_or_default()
+                    .including(local_candidates.iter(), remote_candidates.iter());
                 self.last_holepunch = Some(HolepunchAttempt {
+                    discovery,
                     connection: conn.stable_id(),
                     when: Instant::now(),
                     local_candidates,
@@ -1276,13 +1319,45 @@ async fn send_datagram_to_targets(
     sender: Box<TransportsSender>,
     transmit: OwnedTransmit,
     targets: SmallVec<[transports::FourTuple; 8]>,
+    unanswered: Option<transports::FourTuple>,
 ) {
-    let mut sends = targets
+    // Take one snapshot per race. A relay which won a previous handshake
+    // can still lose every subsequent STREAM. Never delay the IP branch
+    // or a lone relay, even if an IP hint is also present.
+    let mut best = InitialRank::Backoff;
+    let ranked: SmallVec<[_; 8]> = targets
         .into_iter()
         .map(|target| {
+            let rank = if let transports::FourTuple::Relay { url, .. } = &target {
+                let rank = if sender.relay_backed_off(url) {
+                    InitialRank::Backoff
+                } else if Some(&target) == unanswered.as_ref() {
+                    InitialRank::Unanswered
+                } else {
+                    InitialRank::Normal
+                };
+                best = best.min(rank);
+                rank
+            } else {
+                InitialRank::Normal
+            };
+            (target, rank)
+        })
+        .collect();
+    let mut sends = ranked
+        .into_iter()
+        .map(|(target, rank)| {
             let mut sender = sender.clone();
             let transmit = transmit.clone();
             async move {
+                let delay = rank.delay(best);
+                if !delay.is_zero() {
+                    #[cfg(feature = "unstable-net-report")]
+                    if let transports::FourTuple::Relay { url, .. } = &target {
+                        crate::endpoint::relay_mark(url, "defer", 0);
+                    }
+                    time::sleep(delay).await;
+                }
                 if let Err(err) = send_datagram(&mut sender, target.clone(), transmit).await {
                     debug!(?target, "failed to send datagram: {err:#}");
                 }
@@ -1340,6 +1415,7 @@ pub(crate) enum RemoteStateMessage {
 /// Addresses are always stored in canonical form.
 #[derive(Debug)]
 struct HolepunchAttempt {
+    discovery: Discovery,
     connection: usize,
     when: Instant,
     /// The set of local addresses which could take part in holepunching.
@@ -1723,6 +1799,7 @@ mod tests {
                     receiver.local_addr().unwrap(),
                 )),
             ],
+            None,
         );
         let mut buf = [0; 64];
         // The Relay queue stays full while the later Direct target receives its Initial.

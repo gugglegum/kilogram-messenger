@@ -2,6 +2,78 @@
 use n0_future::time::Instant;
 use std::time::Duration;
 
+/// One race for a mixed QUIC Initial. Never delay a sole relay, an IP,
+/// or all relays at once. A slow copy remains available if it turns out
+/// to be the only way to reach this particular peer.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum InitialRank {
+    /// No current evidence of a fault.
+    Normal,
+    /// The peer has not answered any stream on this open connection yet.
+    Unanswered,
+    /// The local relay actor recently lost its underlying connection.
+    Backoff,
+}
+
+impl InitialRank {
+    /// Grant alternatives a head start, within the existing send timeout.
+    pub fn delay(self, best: Self) -> Duration {
+        if self > best {
+            Duration::from_millis(650)
+        } else {
+            Duration::ZERO
+        }
+    }
+}
+
+/// Candidate quality only. Neither an identity check nor a routing decision.
+pub(crate) fn public_v4(ip: std::net::Ipv4Addr) -> bool {
+    let [x, y, z, _] = ip.octets();
+    x > 0
+        && x < 224
+        && !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_documentation()
+        && !(x == 100 && (64..=127).contains(&y))
+        && !(x == 198 && (18..=19).contains(&y))
+        && !(x == 192 && ((y == 0 && z == 0) || (y == 88 && z == 99)))
+}
+
+/// Record the first public candidate per family and side in submitted rounds.
+/// A withdrawal, reannouncement or port change must not bypass cooldown again.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Discovery(u8);
+
+impl Discovery {
+    /// Include these candidates, retaining previously observed families.
+    pub fn including<'a>(
+        mut self,
+        local: impl Iterator<Item = &'a std::net::SocketAddr>,
+        remote: impl Iterator<Item = &'a std::net::SocketAddr>,
+    ) -> Self {
+        let family = |addr: &std::net::SocketAddr| match addr.ip().to_canonical() {
+            std::net::IpAddr::V4(ip) if public_v4(ip) => 1,
+            std::net::IpAddr::V6(ip) => {
+                let [a, b, ..] = ip.segments();
+                if a >> 13 == 1 && (a, b) != (0x2001, 0xdb8) && (a, b >> 12) != (0x3fff, 0) {
+                    2
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        for addr in local {
+            self.0 |= family(addr);
+        }
+        for addr in remote {
+            self.0 |= family(addr) << 2;
+        }
+        self
+    }
+}
+
 /// Expected mapping for a single idle recheck. The caller must confirm
 /// it independently on this same binding before skipping a QAD round.
 pub fn idle_recheck(
@@ -114,12 +186,13 @@ pub enum Decision {
 /// A new NOQ round cancels all probes in the previous one. Give the
 /// current round time to finish. A send-only round with no remote targets
 /// must not delay the first opportunity to actually probe the peer.
+/// Also allow a first public candidate after a LAN-only round.
 pub fn next_round(
     trigger: Trigger,
     elapsed: Option<Duration>,
     added: bool,
     empty: bool,
-    first_targets: bool,
+    first_opportunity: bool,
 ) -> Decision {
     use Decision::*;
     use Trigger::*;
@@ -135,7 +208,7 @@ pub fn next_round(
         if !added {
             return Skip;
         }
-        if !first_targets && age < COOLDOWN {
+        if !first_opportunity && age < COOLDOWN {
             return After((COOLDOWN - age).max(BATCH));
         }
     }

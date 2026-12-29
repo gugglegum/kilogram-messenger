@@ -47,6 +47,7 @@ impl BoundedRetry {
 // a durable receipt. Keep one pending boundary, including the unsaved tail.
 #[derive(Default)]
 pub(super) struct ReadProgress {
+    pub(super) replay_on: Option<usize>,
     local: Option<(u64, Id)>,
     pending: bool,
     retry: BoundedRetry,
@@ -64,6 +65,7 @@ impl ReadProgress {
     }
 
     fn replay(&mut self) {
+        self.replay_on = None;
         self.pending = self.local.is_some();
         self.retry = BoundedRetry::Ready;
     }
@@ -148,6 +150,7 @@ impl Peer {
             link: None,
             reverse: None,
             expedite: None,
+            crossed: None,
             greeting: None,
             routes: routes::Routes::default(),
             retry: None,
@@ -162,6 +165,7 @@ impl Peer {
     }
 
     fn supersede(&mut self) {
+        self.crossed = None;
         self.stalled = None;
         self.flight = Some(Flight::Superseded);
         self.cancel = None;
@@ -559,10 +563,22 @@ impl Node {
                     "wrong peer connection"
                 );
                 peer.authenticate(&self.database, &self.signer, signature, events)?;
+                let hello = matches!(action, Action::Hello);
                 let reply = peer.incoming(&self.database, &self.signer, action, events)?;
                 if self.online {
                     events.extend(peer.routes.received(scope, link));
                     peer.probe = None;
+                    if hello
+                        && link.side() == iroh::endpoint::Side::Server
+                        && transport::matches_route(self.network, link, peer.contact.remote)
+                    {
+                        if peer.read.pending {
+                            peer.read.replay_on = Some(link.stable_id());
+                        }
+                        if let Some(tx) = peer.crossed.take() {
+                            let _ = tx.send(link.clone());
+                        }
+                    }
                 }
                 Ok(Response::Chat {
                     signature: peer.signature.clone(),
@@ -607,6 +623,7 @@ impl Node {
             return Ok(None);
         };
         peer.cancel = None;
+        peer.crossed = None;
         peer.stalled = None;
         peer.expedite = None;
         let flight = peer.flight.take().context("missing request")?;
@@ -751,6 +768,8 @@ impl Node {
             .context("network epoch exhausted")?;
         for (&scope, peer) in &mut self.peers {
             peer.cancel = None;
+            peer.crossed = None;
+            peer.read.replay_on = None;
             peer.stalled = None;
             peer.expedite = None;
             peer.greeting = None;
@@ -899,6 +918,9 @@ impl Node {
                 let route = peer.contact.remote;
                 let ep = ep.clone();
                 let link = peer.for_send(self.local.endpoint, self.network);
+                if matches!(flight, Flight::Read) {
+                    peer.read.replay_on = None;
+                }
                 peer.link = link.clone();
                 let network = self.network;
                 let (cancel, cancelled) = tokio::sync::oneshot::channel();
@@ -945,7 +967,16 @@ impl Node {
                     } else {
                         None
                     };
+                let crossed =
+                    if matches!(flight, Flight::Probe(_)) && peer.active && network.uses_relay() {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        peer.crossed = Some(tx);
+                        Some(rx)
+                    } else {
+                        None
+                    };
                 let signals = transport::Signals {
+                    crossed,
                     priority,
                     stalled,
                     recent,

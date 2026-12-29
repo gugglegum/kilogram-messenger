@@ -27,6 +27,8 @@ mod pair;
 mod relay_tests;
 mod routes;
 mod sockets;
+#[cfg(debug_assertions)]
+mod wire_trace;
 
 // Test operators can correlate handover phases on one monotonic clock.
 // No file, network sink, identifiers, packet data or per-contact labels.
@@ -396,6 +398,8 @@ struct Peer {
     reverse: Option<routes::Reverse>,
     // Only active contacts may pipeline work after their greeting.
     expedite: Option<tokio::sync::watch::Sender<transport::Greeting>>,
+    // At most one authenticated incoming path can rescue a handover probe.
+    crossed: Option<tokio::sync::oneshot::Sender<Connection>>,
     greeting: Option<iroh::endpoint::RecvStream>,
     routes: routes::Routes,
     retry: Option<Instant>,
@@ -458,6 +462,8 @@ async fn run_watched(
     mut monitor: Option<Monitor>,
 ) -> Result<()> {
     let online = monitor.as_ref().is_none_or(|m| m.initial);
+    #[cfg(debug_assertions)]
+    wire_trace::start();
     phase(if online {
         "start_online"
     } else {

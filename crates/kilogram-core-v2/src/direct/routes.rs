@@ -364,6 +364,18 @@ impl Peer {
         let Some(inbound) = self.routes.accepted().filter(usable) else {
             return current;
         };
+        // A peer may have changed networks while our old relay still looks
+        // live. Replay its read boundary on the just-authenticated session.
+        // Keep a working direct path and the normal tie break for other work.
+        if matches!(self.flight, Some(Flight::Read))
+            && self.read.replay_on == Some(inbound.stable_id())
+            && current.as_ref().is_some_and(|c| {
+                c.stable_id() != inbound.stable_id() && transport::selected(c) == "relay"
+            })
+        {
+            phase("read_on_fresh_link");
+            return Some(inbound);
+        }
         // Crossed dials must converge on the same initiator at both ends.
         // Path quality takes precedence over that deterministic tie break.
         if let Some(c) = current {

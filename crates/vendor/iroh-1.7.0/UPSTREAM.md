@@ -47,6 +47,16 @@ are unnecessary for the library build.
   connection. NOQ starts a complete new round on every invocation, so
   avoid cancelling a useful round for every additional candidate.
   The first remote targets following an empty round bypass the cooldown.
+  So does the first public candidate of each address family on each
+  side of a connection. Remember the submitted families across withdrawals
+  and port changes. Reconsider traversal when the client owning the
+  previous round closes and a replacement connection remains.
+* Share the relay actor's local failure deadlines with senders on the same
+  endpoint. For mixed QUIC Initials only, let working alternatives lead a
+  backed-off relay or a previous unanswered relay by 650 ms. Do not delay
+  IP paths or all relays, suppress the fallback, retry application data
+  or equate an offline peer with a failed relay. The original bounded
+  send tasks own any stagger, with no background polling.
 * With `unstable-net-report`, an optional process observer can trace
   transport boundaries in the two-device diagnostic. The consumer
   uses a bounded buffer of phase, time, region and counts, enabled by

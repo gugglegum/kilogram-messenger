@@ -961,6 +961,12 @@ pub(crate) struct TransportsSender {
 }
 
 impl TransportsSender {
+    pub(crate) fn relay_backed_off(&self, url: &RelayUrl) -> bool {
+        self.relay
+            .first()
+            .is_some_and(|sender| sender.backed_off(url))
+    }
+
     /// The IP sockets' limit is read on each call: noq-udp lowers it after the kernel refuses a
     /// segmented send.
     fn max_transmit_segments(&self) -> NonZeroUsize {
