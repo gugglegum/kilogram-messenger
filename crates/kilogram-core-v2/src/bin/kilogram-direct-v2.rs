@@ -32,17 +32,19 @@ fn main() -> anyhow::Result<()> {
         );
     }
     #[cfg(feature = "direct-diagnostics")]
-    if mode == "link-check" {
+    if mode == "link-check" || mode == "direction-check" {
         let role = args.next().context("expected listen or dial")?;
+        let role = role.to_str().context("bad role")?;
+        if mode == "direction-check" {
+            ensure!(args.next().is_none(), "direction check pins its relay");
+            return kilogram_core_v2::direct::diagnostics::direction_check(role);
+        }
         let relay = args
             .next()
             .map(|arg| arg.into_string().map_err(|_| anyhow::anyhow!("bad relay")))
             .transpose()?;
         ensure!(args.next().is_none(), "unexpected arguments");
-        return kilogram_core_v2::direct::diagnostics::run(
-            role.to_str().unwrap_or_default(),
-            relay.as_deref(),
-        );
+        return kilogram_core_v2::direct::diagnostics::run(role, relay.as_deref());
     }
     let path = PathBuf::from(args.next().context("expected a profile directory")?);
     let network = match args.next() {

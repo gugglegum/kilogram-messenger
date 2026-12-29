@@ -1,0 +1,242 @@
+//! Cross the dialer role without reusing a peer pair or sending address hints.
+//! Only the control streams disable UDP. Each measured leg starts via the same
+//! built-in relay and uses normal Internet discovery and path selection.
+use super::*;
+
+const CONTROL: &[u8] = b"kilogram/direction/control/1";
+const DATA: &[u8] = b"kilogram/direction/probe/1";
+const RELAY: &str = "aps1";
+const PHASES: [&str; 3] = ["home", "mobile", "back"];
+// (label, PC socket, laptop socket, PC initiates). ABBA, with each socket
+// serving once and dialing once. No two legs share both endpoint identities.
+const LEGS: [(&str, usize, usize, bool); 4] = [
+    ("pc_to_kept", 0, 0, true),
+    ("new_to_pc", 0, 1, false),
+    ("kept_to_pc", 1, 0, false),
+    ("pc_to_new", 1, 1, true),
+];
+
+async fn bind(key: &SecretKey, control: bool) -> Result<Endpoint> {
+    let builder = if control {
+        transport::builder(key.clone(), CONTROL).clear_ip_transports()
+    } else {
+        transport::internet(transport::builder(key.clone(), DATA))
+    };
+    let ep = builder.relay_mode(relay_only(RELAY)?).bind().await?;
+    timeout(WAIT, ep.online()).await?;
+    Ok(ep)
+}
+
+async fn connect(ep: &Endpoint, id: EndpointId, alpn: &[u8], dial: bool) -> Result<Connection> {
+    let c = if dial {
+        let urls = relay_only(RELAY)?.relay_map().urls::<Vec<_>>();
+        let addr = EndpointAddr::from_parts(id, urls.into_iter().map(TransportAddr::Relay));
+        ep.connect(addr, alpn).await?
+    } else {
+        // A previous attempt can leave an incomplete handshake in the
+        // accept queue. Keep the original deadline and require the exact
+        // peer and ALPN before any application bytes can be exchanged.
+        let mut skipped = 0;
+        loop {
+            let incoming = ep.accept().await.context("listener closed")?;
+            match incoming.await {
+                Ok(c) if c.remote_id() == id && c.alpn() == alpn => break c,
+                Ok(c) => {
+                    c.close(0u32.into(), b"unexpected");
+                    emit(json!({"event":"unexpected_peer"}))?;
+                }
+                Err(_) => emit(json!({"event":"incomplete_handshake"}))?,
+            }
+            skipped += 1;
+            ensure!(skipped < 4, "too many invalid handshakes");
+        }
+    };
+    ensure!(c.remote_id() == id && c.alpn() == alpn, "unexpected peer");
+    Ok(c)
+}
+
+async fn echo(c: &Connection, dial: bool, tag: u8) -> Result<()> {
+    if dial {
+        let (mut send, mut recv) = c.open_bi().await?;
+        send.write_all(&[tag]).await?;
+        send.finish()?;
+        ensure!(recv.read_to_end(1).await? == [tag]);
+    } else {
+        let (mut send, mut recv) = c.accept_bi().await?;
+        ensure!(recv.read_to_end(1).await? == [tag]);
+        send.write_all(&[tag]).await?;
+        send.finish()?;
+    }
+    Ok(())
+}
+
+struct Socket {
+    ep: Endpoint,
+    bound: Vec<SocketAddr>,
+    initial: Vec<SocketAddr>,
+}
+
+fn public(ep: &Endpoint) -> Vec<SocketAddr> {
+    ep.addr().ip_addrs().copied().filter(external).collect()
+}
+
+impl Socket {
+    fn new(ep: Endpoint) -> Self {
+        Self {
+            bound: ep.bound_sockets(),
+            initial: public(&ep),
+            ep,
+        }
+    }
+
+    fn sample(&self, stage: &str, dial: bool) -> Result<()> {
+        let now = public(&self.ep);
+        let bound = self.ep.bound_sockets();
+        emit(json!({"stage":stage,"event":"binding","dial":dial,
+            "same_binding4":bound.iter().any(|a|a.is_ipv4() && self.bound.contains(a)),
+            "initial4":self.initial.iter().filter(|a|a.is_ipv4()).count(),
+            "unchanged4":now.iter().any(|a|a.is_ipv4() && self.initial.contains(a)),
+            "external4":now.iter().filter(|a|a.is_ipv4()).count(),
+            "external6":now.iter().filter(|a|a.is_ipv6()).count()}))
+    }
+
+    async fn probe(&self, stage: &str, peer: EndpointId, dial: bool) -> Result<()> {
+        self.sample(stage, dial)?;
+        let start = Instant::now();
+        snapshot(&self.ep, stage, start, None, "before")?;
+        let c = match connect(&self.ep, peer, DATA, dial).await {
+            Ok(c) => c,
+            Err(error) => {
+                emit(json!({"stage":stage,"event":"handshake_error"}))?;
+                return Err(error);
+            }
+        };
+        snapshot(&self.ep, stage, start, Some(&c), "accept")?;
+        let connected = Instant::now();
+        echo(&c, dial, 1).await?;
+        snapshot(&self.ep, stage, start, Some(&c), "first")?;
+        for secs in [1, 3, 7] {
+            sleep_until((connected + Duration::from_secs(secs)).into()).await;
+            snapshot(&self.ep, stage, start, Some(&c), "sample")?;
+        }
+        echo(&c, dial, 2).await?;
+        snapshot(&self.ep, stage, start, Some(&c), "echo")?;
+        // Let the client prove receipt before the server drops its handle.
+        if dial {
+            c.close(0u32.into(), b"done");
+        } else {
+            let _ = timeout(Duration::from_secs(2), c.closed()).await;
+        }
+        Ok(())
+    }
+}
+
+async fn series(
+    ctrl: &Connection,
+    pc: bool,
+    sockets: [&Socket; 2],
+    peers: &[EndpointId],
+) -> Result<bool> {
+    let mut ok = true;
+    for (i, (stage, a, b, pc_dials)) in LEGS.into_iter().enumerate() {
+        // A start and completion barrier on a separate authenticated connection
+        // keep the next leg from overlapping, even if a probe fails.
+        echo(ctrl, !pc, 10 + i as u8).await?;
+        let (socket, peer) = if pc {
+            (sockets[a], peers[b])
+        } else {
+            (sockets[b], peers[a])
+        };
+        let probe = socket.probe(stage, peer, pc == pc_dials);
+        let result = match timeout(Duration::from_secs(17), probe).await {
+            Ok(Ok(())) => "complete",
+            Ok(Err(_)) => "probe_error",
+            Err(_) => "timeout",
+        };
+        emit(json!({"stage":stage,"event":result}))?;
+        ok &= result == "complete";
+        echo(ctrl, !pc, 20 + i as u8).await?;
+    }
+    Ok(ok)
+}
+
+pub(super) async fn run(
+    pc: bool,
+    keys: Vec<SecretKey>,
+    peers: Vec<EndpointId>,
+    mut rx: mpsc::Receiver<String>,
+) -> Result<()> {
+    if pc {
+        let (control, first, second) = tokio::try_join!(
+            bind(&keys[0], true),
+            bind(&keys[1], false),
+            bind(&keys[2], false)
+        )?;
+        let sockets = [Socket::new(first), Socket::new(second)];
+        emit(json!({"event":"ready"}))?;
+        for (i, stage) in PHASES.into_iter().enumerate() {
+            tokio::select! {
+                _=rx.recv()=>break,
+                session=connect(&control,peers[i],CONTROL,false)=>{
+                    let c = session?;
+                    emit(json!({"stage":stage,"event":"accept"}))?;
+                    timeout(WAIT,echo(&c,false,1)).await??;
+                    if stage=="mobile" {
+                        timeout(Duration::from_secs(110),series(&c,true,[&sockets[0],&sockets[1]],&peers[3..])).await??;
+                    }
+                    timeout(WAIT,echo(&c,false,2)).await??;
+                    emit(json!({"stage":stage,"event":"reply"}))?;
+                    let _ = timeout(Duration::from_secs(2),c.closed()).await;
+                    if stage == "back" {
+                        let _ = rx.recv().await;
+                    }
+                }
+            }
+        }
+        let _ = tokio::join!(
+            control.close(),
+            sockets[0].ep.close(),
+            sockets[1].ep.close()
+        );
+        emit(json!({"event":"end"}))
+    } else {
+        ensure!(rx.recv().await.as_deref() == Some("home"));
+        let (home, kept) = tokio::try_join!(bind(&keys[0], true), bind(&keys[3], false))?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let kept = Socket::new(kept);
+        let mut home = Some(home);
+        for (i, stage) in PHASES.into_iter().enumerate() {
+            if i != 0 {
+                let cmd = rx.recv().await;
+                if cmd.as_deref() == Some("stop") {
+                    break;
+                }
+                ensure!(cmd.as_deref() == Some(stage));
+            }
+            let control = match home.take() {
+                Some(ep) => ep,
+                None => bind(&keys[i], true).await?,
+            };
+            let c = timeout(WAIT, connect(&control, peers[0], CONTROL, true)).await??;
+            timeout(WAIT, echo(&c, true, 1)).await??;
+            snapshot(&kept.ep, stage, Instant::now(), None, "retained")?;
+            let mut ok = true;
+            if stage == "mobile" {
+                let fresh = Socket::new(bind(&keys[4], false).await?);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                ok = timeout(
+                    Duration::from_secs(100),
+                    series(&c, false, [&kept, &fresh], &peers[1..]),
+                )
+                .await??;
+                fresh.ep.close().await;
+            }
+            timeout(WAIT, echo(&c, true, 2)).await??;
+            c.close(0u32.into(), b"done");
+            control.close().await;
+            emit(json!({"completed":stage,"ok":ok}))?;
+        }
+        kept.ep.close().await;
+        Ok(())
+    }
+}

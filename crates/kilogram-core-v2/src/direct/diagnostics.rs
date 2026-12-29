@@ -10,6 +10,7 @@ use std::{
 };
 use tokio::time::{sleep_until, timeout};
 
+mod direction;
 mod lan6;
 pub use lan6::lan6;
 mod stun;
@@ -203,13 +204,25 @@ fn direct_relay_labels_pin_only_builtin_relays() -> Result<()> {
 }
 
 pub fn run(role: &str, relay: Option<&str>) -> Result<()> {
+    session(role, relay, false)
+}
+
+pub fn direction_check(role: &str) -> Result<()> {
+    session(role, None, true)
+}
+
+fn session(role: &str, relay: Option<&str>, directions: bool) -> Result<()> {
     ensure!(matches!(role, "listen" | "dial"), "bad role");
     let forced = relay.map(relay_only).transpose()?;
     let listener = role == "listen";
-    timeline::enable();
-    // A fresh identity per dial keeps Iroh's peer cache from helping an
-    // ostensibly cold attempt. One pinned listener keeps its UDP sockets.
-    let keys: Vec<_> = (0..if listener { 1 } else { STAGES.len() })
+    if !directions {
+        timeline::enable();
+    }
+    let pc_keys = if directions { 3 } else { 1 };
+    // Link checks have one pinned listener and a fresh identity per dial.
+    // Direction checks use one control and two data identities on the PC,
+    // three control identities (home/mobile/back) and two data on the laptop.
+    let keys: Vec<_> = (0..if listener { pc_keys } else { STAGES.len() })
         .map(|_| secret())
         .collect::<Result<_>>()?;
     let ids: Vec<_> = keys.iter().map(|k| encode(k.public().as_bytes())).collect();
@@ -237,10 +250,15 @@ pub fn run(role: &str, relay: Option<&str>) -> Result<()> {
                 .map(|s| Ok(EndpointId::from_bytes(&parse::<32>(s)?)?))
                 .collect::<Result<_>>()?;
             ensure!(
-                peers.len() == if listener { STAGES.len() } else { 1 },
+                peers.len() == if listener { STAGES.len() } else { pc_keys },
                 "wrong peer count"
             );
-            if listener {
+            if directions {
+                for (i, peer) in peers.iter().enumerate() {
+                    ensure!(!peers[..i].contains(peer), "duplicate peer");
+                }
+                direction::run(listener, keys, peers, rx).await
+            } else if listener {
                 listen(keys[0].clone(), peers, rx, forced).await
             } else {
                 dial(keys, peers[0], rx, forced).await
