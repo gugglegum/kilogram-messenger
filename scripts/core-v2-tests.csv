@@ -66,6 +66,7 @@ Integration,WindowsSqlCipher,sqlcipher::tests::sql_dpapi_roundtrip_and_lost_key,
 Integration,SqlCipher,sqlcipher::tests::sql_unknown_fences_entire_profile,2 dialogs with lost commit response after real COMMIT
 Fast,Direct,direct::pair::tests::direct_routes_require_explicit_private_addresses,local address policy without sockets
 Integration,Direct,direct::pair::tests::direct_handshake_binds_ticket_endpoint_and_answer,one in-memory pair with proposal and reply substitution controls
+Integration,Direct,direct::delivery::accounting::direct_private_chat_replay_accounting,38 local messages and loss of volatile tail with SQLCipher reopen and one durable range
 Fast,Direct,direct::connect::tests::direct_network_boundaries_and_offline,network policy without sockets
 Integration,Direct,direct::pair::tests::direct_callback_requires_exact_respondent,stale response and valid signed substitute
 Fast,Direct,direct::transport::tests::direct_handover_ready_only_before_payload,controlled pending dial and late relay readiness without sockets

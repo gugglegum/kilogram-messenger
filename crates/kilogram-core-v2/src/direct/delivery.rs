@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod accounting;
+
 fn grant(scope: Id, transcript: Id, from: DeviceId, to: DeviceId) -> Result<Id> {
     digest(&("kg.direct.v2.mutual-consent.1", scope, transcript, from, to))
 }
