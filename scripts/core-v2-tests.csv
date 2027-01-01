@@ -67,6 +67,7 @@ Integration,SqlCipher,sqlcipher::tests::sql_unknown_fences_entire_profile,2 dial
 Fast,Direct,direct::pair::tests::direct_routes_require_explicit_private_addresses,local address policy without sockets
 Integration,Direct,direct::pair::tests::direct_handshake_binds_ticket_endpoint_and_answer,one in-memory pair with proposal and reply substitution controls
 Integration,Direct,direct::delivery::accounting::direct_private_chat_replay_accounting,38 local messages and loss of volatile tail with SQLCipher reopen and one durable range
+Integration,Direct,direct::device::tests::direct_copied_profile_exclusion,offline process and duplicate folders with the same ID plus independent identity and crash recovery
 Fast,Direct,direct::connect::tests::direct_network_boundaries_and_offline,network policy without sockets
 Integration,Direct,direct::pair::tests::direct_callback_requires_exact_respondent,stale response and valid signed substitute
 Fast,Direct,direct::transport::tests::direct_handover_ready_only_before_payload,controlled pending dial and late relay readiness without sockets

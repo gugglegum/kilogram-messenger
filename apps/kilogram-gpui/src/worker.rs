@@ -113,15 +113,17 @@ pub fn launch(path: PathBuf, mode: Start) -> std::io::Result<Port> {
                 }
                 Ok(stopped)
             };
-            let success = std::panic::catch_unwind(std::panic::AssertUnwindSafe(drive))
-                .is_ok_and(|result| result.unwrap_or(false));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(drive));
+            let in_use = matches!(&result, Ok(Err(err)) if err.is::<direct::ProfileInUse>());
+            let success = matches!(result, Ok(Ok(true)));
             if !success {
                 let _ = events.send_blocking(json!({"event":"disconnected"}));
             }
             if let Some(log) = journal {
                 log.finish(success, None);
             }
-            let _ = events.send_blocking(json!({"event":"exit","success":success}));
+            let _ = events
+                .send_blocking(json!({"event":"exit","success":success,"profile_in_use":in_use}));
         })?;
     Ok(Port {
         send: Commands(send),

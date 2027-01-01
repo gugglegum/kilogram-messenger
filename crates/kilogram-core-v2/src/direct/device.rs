@@ -4,7 +4,35 @@ use super::*;
 use std::io::{Read, Write};
 use stellar_agent_windows_identity::{dpapi_protect, dpapi_unprotect};
 
+#[cfg(all(test, feature = "direct-tests"))]
+mod tests;
+
 const PREFIX: &[u8] = b"Kilogram-Direct-v2-1\0";
+
+/// Another Direct owner on this machine already holds this device identity.
+#[derive(Debug)]
+pub struct ProfileInUse;
+
+impl std::fmt::Display for ProfileInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Kilogram device profile already open")
+    }
+}
+
+impl std::error::Error for ProfileInUse {}
+
+fn claim(local: DeviceId) -> Result<single_instance::SingleInstance> {
+    // Windows kernel object, shared across logon sessions. Derive its name
+    // from the stable public identity, never from a directory or a secret.
+    // The last handle closes on process termination, including abnormal exit.
+    let id = blake3::hash(local.as_bytes()).to_hex();
+    let lease = single_instance::SingleInstance::new(&format!(r"Global\Kilogram.Device.{id}"))
+        .context("could not claim device profile")?;
+    if !lease.is_single() {
+        return Err(ProfileInUse.into());
+    }
+    Ok(lease)
+}
 
 fn identity(file: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let mut blob = Vec::new();
@@ -26,6 +54,7 @@ impl Network {
         Self::resume(path)?;
         let bytes = identity(&path.join("device.dpapi"))?;
         let signer = DeviceIdentity::from_secret_bytes(bytes[PREFIX.len()..][..32].try_into()?);
+        let _lease = claim(signer.device_id())?;
         let _profile = WindowsProfile::open(path, signer.device_id())?;
         Ok(())
     }
@@ -70,6 +99,7 @@ pub(super) async fn open(
         )
     };
     let local = signer.device_id();
+    let lease = claim(local)?;
     let (sockets, bound) = sockets::Sockets::open(key.clone(), network, port, online).await?;
     ensure!(port == 0 || port == bound, "port changed");
     let database = if create {
@@ -131,6 +161,7 @@ pub(super) async fn open(
             online,
             network_epoch: 0,
             cards: None,
+            _device_lease: lease,
         },
         sockets,
     ))

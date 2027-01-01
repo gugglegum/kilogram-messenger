@@ -15,6 +15,7 @@ mod control;
 mod delivery;
 mod desktop;
 mod device;
+pub use device::ProfileInUse;
 mod field;
 pub use field::with_diagnostics;
 pub(crate) mod files;
@@ -477,6 +478,8 @@ struct Node {
     shown: std::collections::VecDeque<(u64, String)>,
     cards: Option<sqlcipher::Cards>,
     serial: u64,
+    // Drop after all profile state, including SQLite and the per-folder lock.
+    _device_lease: single_instance::SingleInstance,
 }
 
 struct Peer {

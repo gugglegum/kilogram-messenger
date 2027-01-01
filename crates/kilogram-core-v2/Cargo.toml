@@ -10,7 +10,7 @@ publish = false
 [features]
 direct-tests = ["direct-diagnostics", "dep:iroh-relay"]
 direct-diagnostics = ["direct", "dep:portmapper"]
-direct = ["dep:ipconfig", "dep:windows", "dep:futures-core", "dep:netdev", "sqlcipher", "dep:iroh", "iroh/unstable-net-report", "dep:tokio", "dep:base64", "dep:igd-next"]
+direct = ["dep:ipconfig", "dep:windows", "dep:single-instance", "dep:futures-core", "dep:netdev", "sqlcipher", "dep:iroh", "iroh/unstable-net-report", "dep:tokio", "dep:base64", "dep:igd-next"]
 sqlcipher = ["dep:rusqlite", "dep:getrandom", "dep:serde_json", "dep:stellar-agent-windows-identity"]
 experimental-store = ["dep:chacha20poly1305", "dep:getrandom", "dep:serde_json"]
 redb-control = ["experimental-store", "dep:redb"]
@@ -51,6 +51,7 @@ vodozemac.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+single-instance = { version = "=0.3.3", optional = true }
 ipconfig = { version = "=0.3.4", optional = true, default-features = false }
 windows = { version = "=0.62.2", optional = true, features = ["Networking_Connectivity"] }
 iroh-relay = { version = "=1.7.0", optional = true, default-features = false, features = ["server", "tls-ring-ml-kem"] }
