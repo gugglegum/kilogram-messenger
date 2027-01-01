@@ -1,0 +1,24 @@
+[package]
+name = "kilogram-private-session-lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+
+# Deliberately separate from both shipping workspaces.
+[workspace]
+resolver = "3"
+
+[dependencies]
+anyhow = "1"
+futures-executor = "0.3"
+libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.110.0" }
+rand = "0.9.4"
+serde_json = "1"
+vodozemac = "=0.11.2"
+
+[profile.release]
+overflow-checks = true
+
+[lints.rust]
+unsafe_code = "forbid"
