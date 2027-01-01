@@ -29,7 +29,8 @@ function layout(signatureBytes) {
             // sqlcipher/write.rs uses postcard for (Option<Id>, text, signature).
             // Option tag, optional predecessor, then two length-prefixed fields.
             const previous = 1 + (n === 1 ? 0 : 32);
-            const signatureLength = signatureBytes === 64 ? 1 : 2;
+            // Zero models a new record format without a signature field.
+            const signatureLength = signatureBytes === 0 ? 0 : (signatureBytes === 64 ? 1 : 2);
             const payload = previous + 1 + 17 + signatureLength + signatureBytes;
             put.run(u64(n), Buffer.concat([u64(n), u64(n)]), payload, u64(n));
         }
@@ -48,6 +49,8 @@ function layout(signatureBytes) {
 
 const current = layout(64);
 const hypothetical = layout(3309);
+const sessionOnly = layout(0);
 assert.equal(current.overflow, 0);
 assert.equal(hypothetical.overflow, 38);
-console.table([current, hypothetical]);
+assert.equal(sessionOnly.overflow, 0);
+console.table([current, hypothetical, sessionOnly]);

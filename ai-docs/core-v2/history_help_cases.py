@@ -110,6 +110,28 @@ class Row:
     file: str | None = None  # verified file descriptor, not file contents
 
 
+@dataclass(frozen=True)
+class Restored:
+    # Only the current source is authenticated. The old author is a claim.
+    row: Row
+    source: str
+    received_at: int
+
+
+def merge_restored(archive, item, live, cleared):
+    """Local archive projection only. Never apply the row as a live event."""
+    row = item.row
+    key = (row.chat, row.generation, row.event)
+    if key in cleared:
+        return "cleared"
+    if key in live:
+        return "already live" if live[key] == row else "conflict"
+    if key in archive:
+        return "duplicate" if archive[key].row == row else "conflict"
+    archive[key] = item
+    return "restored"
+
+
 def recover(r, link, view, row, now, budget, *, cleared=(), file=None, verified=()):
     # This route is distinct from a community request. The caller supplies
     # a verified predecessor link and the current set of exportable rows.
@@ -121,11 +143,11 @@ def recover(r, link, view, row, now, budget, *, cleared=(), file=None, verified=
             and r.recipient == link.successor == view.recipient
             and row.generation == link.prior and row.author in (link.original_peer, link.holder)
             and r.event == row.event and row.event in view.allowed
-            and r.version == row.version == view.current.get(row.event)
+            and r.version and r.version == row.version == view.current.get(row.event)
             and row.event not in cleared):
         return None
     if file is None:
-        return row if budget.spend(now, 0, KIB) else None
+        return Restored(row, link.holder, now) if budget.spend(now, 0, KIB) else None
     # One requested chunk, after rechecking the same row and recipient.
     if row.file == file and (row, file) in verified:
         return file if budget.spend(now, 0, 64 * KIB) else None
@@ -156,8 +178,22 @@ def direct_examples():
     assert budget.used == [0] * 3
 
     # Both original directions are retained. The card needs no local file.
-    assert recover(r, link, view, row, 1, budget) == row
-    assert recover(replace(r, event="2", version="v1"), link, view, other, 1, budget) == other
+    restored = recover(r, link, view, row, 1, budget)
+    incoming = recover(replace(r, event="2", version="v1"), link, view, other, 1, budget)
+    assert restored == Restored(row, "B", 1) and incoming == Restored(other, "B", 1)
+    key = ("AB", 7, "1")
+    archive = {}
+    assert merge_restored(archive, restored, {}, {key}) == "cleared"
+    assert merge_restored(archive, restored, {key: row}, set()) == "already live"
+    assert merge_restored(archive, restored, {key: replace(row, author="B")}, set()) == "conflict"
+    assert not archive
+    assert merge_restored(archive, restored, {}, set()) == "restored"
+    retry = replace(restored, received_at=2)
+    assert merge_restored(archive, retry, {}, set()) == "duplicate"
+    changed = replace(restored, row=replace(row, version="v4"))
+    assert merge_restored(archive, changed, {}, set()) == "conflict"
+    assert archive == {key: restored}
+    assert merge_restored(archive, incoming, {}, set()) == "restored"
     for invalid in (dict(file="photo"), dict(file="other", verified=verified)):
         assert recover(r, link, view, row, 2, budget, **invalid) is None
     for changed in (replace(link, current=False), replace(link, sharing=False)):
@@ -354,7 +390,7 @@ def main():
     assert not offer(public, viewer, archive, 60, source, size)
     direct_examples()
     bulk_examples()
-    print("history help: defaults, direct restore, file cards, scope, revocation and budgets passed")
+    print("history help: defaults, restore source, duplicates, conflicts, files, scope, revocation and budgets passed")
 
 
 if __name__ == "__main__":
