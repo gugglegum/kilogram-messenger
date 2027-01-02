@@ -17,6 +17,7 @@ mod account;
 mod recovery_policy;
 mod recovery_quorum;
 
+pub use account::devices;
 pub use account::{
     AccountAuthoritySnapshot, AccountDeviceListSnapshot, AccountId, AccountRecoveryPhrase,
     AccountRootKeyLoadOutcome, AccountRootKeyProtection, AccountRootRecoveryCheckpointState,

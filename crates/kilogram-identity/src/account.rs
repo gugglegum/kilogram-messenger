@@ -14,6 +14,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{DeviceId, DeviceState, IdentityError, SECRET_KEY_BYTES, open_new_secret_file};
 
+pub mod devices;
 mod scoped;
 pub use scoped::ScopedCatalogueWitness;
 pub use scoped::{
