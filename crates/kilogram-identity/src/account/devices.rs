@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
+pub mod freshness;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid key, phrase or signature")]
@@ -117,6 +119,8 @@ pub struct Checkpoint {
 pub enum Admission {
     Added,
     Known,
+    /// Old delegation invalidated by an owner checkpoint. No prompt or queue.
+    Rejected,
     NeedsConfirmation,
 }
 
@@ -227,6 +231,21 @@ impl Roster {
         })
     }
 
+    // Historical provenance is relevant for late grants only. A key explicitly
+    // retained by the owner can still authorize a NEW pairing in this epoch.
+    fn stale_issuer_revoked(&self, mut issuer: Issuer) -> bool {
+        for _ in 0..=self.active.len() {
+            let Issuer::Device(id) = issuer else {
+                return false;
+            };
+            let Some(parent) = self.issuer(id) else {
+                return true;
+            };
+            issuer = parent;
+        }
+        true
+    }
+
     pub fn admit(&mut self, grant: &Grant) -> Result<Admission> {
         let req = &grant.request;
         if req.head.owner != self.head.owner || self.blocked.contains(&req.device) {
@@ -243,6 +262,8 @@ impl Roster {
             if req.head.revision < self.head.revision {
                 return Ok(if self.issuer(req.device) == Some(grant.issuer) {
                     Admission::Known
+                } else if self.stale_issuer_revoked(grant.issuer) {
+                    Admission::Rejected
                 } else {
                     Admission::NeedsConfirmation
                 });
@@ -339,57 +360,6 @@ impl Roster {
         }
         *self = trial;
         Ok(())
-    }
-}
-
-/// The database stamp covers the atomic session generation, send cursors and
-/// roster. Only a separate, local witness can decide whether a folder is current.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stamp {
-    pub device: DeviceId,
-    pub view: View,
-    pub database: Digest,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LocalWitness {
-    Absent,
-    InUseOrInterrupted,
-    Closed(Stamp),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Startup {
-    /// Acquire the exclusive lease and durably mark the witness dirty before use.
-    Current,
-    /// Reconcile authority, use a fresh device and sessions, recover history only.
-    Import,
-    /// Never auto-repair a conflicting chain or an inactive device.
-    Suspended,
-}
-
-impl Roster {
-    /// Preflight only. Assumes the caller has acquired the process lock and
-    /// loaded the witness independently of the portable folder.
-    pub fn startup(&self, stamp: Stamp, witness: LocalWitness) -> Result<Startup> {
-        let view = self.view()?;
-        if stamp.view != view || self.issuer(stamp.device).is_none() {
-            return Ok(Startup::Suspended);
-        }
-        let LocalWitness::Closed(last) = witness else {
-            return Ok(Startup::Import);
-        };
-        if last.device != stamp.device
-            || last.view.head.owner != view.head.owner
-            || (last.view.head.revision == view.head.revision && last.view.head != view.head)
-        {
-            return Ok(Startup::Suspended);
-        }
-        Ok(if last == stamp {
-            Startup::Current
-        } else {
-            Startup::Import
-        })
     }
 }
 
@@ -505,7 +475,7 @@ mod tests {
             Some(Issuer::Device(phone.device_id()))
         );
         assert_eq!(roster.admit(&known)?, Admission::Known);
-        assert_eq!(roster.admit(&late_grant)?, Admission::NeedsConfirmation);
+        assert_eq!(roster.admit(&late_grant)?, Admission::Rejected);
         assert_eq!(roster.issuer(late.device_id()), None);
         assert!(
             roster
@@ -566,43 +536,37 @@ mod tests {
     }
 
     #[test]
-    fn sequential_copy_same_roster_cannot_reuse_old_session_stamp() -> Result<()> {
+    fn offline_revocation_rejects_late_chains_in_either_order() -> Result<()> {
+        let phone = device()?;
+        let (words, mut owner, _) = Roster::create(&phone)?;
         let pc = device()?;
-        let (_, roster, _) = Roster::create(&pc)?;
-        let stamp = Stamp {
-            device: pc.device_id(),
-            view: roster.view()?,
-            database: [1; 32],
-        };
-        let old = Stamp {
-            database: [0; 32],
-            ..stamp
-        };
-        let witness = LocalWitness::Closed(stamp);
-        assert_eq!(roster.startup(stamp, witness)?, Startup::Current);
-        assert_eq!(roster.startup(old, witness)?, Startup::Import);
-        assert_eq!(
-            roster.startup(stamp, LocalWitness::Absent)?,
-            Startup::Import
-        );
-        assert_eq!(
-            roster.startup(stamp, LocalWitness::InUseOrInterrupted)?,
-            Startup::Import
-        );
-        let mut fork = stamp;
-        fork.view.head.digest[0] ^= 1;
-        assert_eq!(
-            roster.startup(stamp, LocalWitness::Closed(fork))?,
-            Startup::Suspended
-        );
-        let unknown = Stamp {
-            device: device()?.device_id(),
-            ..stamp
-        };
-        assert_eq!(
-            roster.startup(unknown, LocalWitness::Closed(unknown))?,
-            Startup::Suspended
-        );
+        link(&mut owner, &phone, &pc)?;
+        let mut replica = owner.clone();
+        let mut before = owner.clone();
+        let unknown = device()?;
+        let child = link(&mut before, &phone, &unknown)?;
+        let deep = link(&mut before, &unknown, &device()?)?;
+        let pending = link(&mut before, &pc, &device()?)?;
+        let change = owner.revoke(&words, &pc, &BTreeSet::from([phone.device_id()]))?;
+        owner.advance(&change)?;
+        let confirmed = owner.view()?;
+        drop(words);
+        drop(owner);
+        // A replica that saw the chain before revocation loses the unknown keys.
+        before.advance(&change)?;
+        assert_eq!(before.view()?, confirmed);
+        // A replica that saw the revocation first auto-denies all delayed grants.
+        replica.catch_up(
+            &[roundtrip(&change)?],
+            &[deep.clone(), child.clone()],
+            confirmed,
+        )?;
+        for stale in [&child, &deep, &pending] {
+            assert_eq!(replica.admit(stale)?, Admission::Rejected);
+            assert!(replica.issuer(stale.request.device).is_none());
+        }
+        assert_eq!(replica.view()?, confirmed);
+        link(&mut replica, &pc, &device()?)?;
         Ok(())
     }
 }
