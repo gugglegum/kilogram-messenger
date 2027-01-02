@@ -9,6 +9,37 @@ pub(super) struct Olm {
     alice: vodozemac::Curve25519PublicKey,
 }
 
+impl crate::storage::Persist for Olm {
+    fn snapshot(&self, side: usize) -> Result<Vec<u8>> {
+        let session = if side == 0 {
+            &self.sender
+        } else {
+            self.receiver.as_ref().context("missing receiver")?
+        };
+        Ok(serde_json::to_vec(&session.pickle())?)
+    }
+
+    fn restore([a, b]: [Vec<u8>; 2], _: [Vec<u8>; 2]) -> Result<Self> {
+        // After establishment the two pickles are sufficient. No new introduction.
+        let bob = Account::new();
+        Ok(Self {
+            sender: Session::from_pickle(serde_json::from_slice(&a)?),
+            receiver: Some(Session::from_pickle(serde_json::from_slice(&b)?)),
+            alice: bob.curve25519_key(),
+            bob,
+        })
+    }
+
+    fn replay(&mut self, body: &[u8]) -> Result<Vec<u8>> {
+        let msg = OlmMessage::from_parts(1, body)?;
+        Ok(self
+            .receiver
+            .as_mut()
+            .context("missing receiver")?
+            .decrypt(&msg)?)
+    }
+}
+
 impl Pair for Olm {
     fn prepare() -> Result<Self> {
         let alice = Account::new();
@@ -56,7 +87,7 @@ impl Pair for Olm {
         };
         ensure!(actual == plain);
         Ok(Frame {
-            bytes: body.len(),
+            body,
             prekey: kind == 0,
             pq_update: 0,
         })

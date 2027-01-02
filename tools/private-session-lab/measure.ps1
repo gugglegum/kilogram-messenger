@@ -7,7 +7,8 @@ if (!(Test-Path -LiteralPath $executable -PathType Leaf)) { throw 'Build the rel
 $hash = (Get-FileHash -LiteralPath $executable).Hash
 for ($round = 1; $round -le $Rounds; $round++) {
     # Alternate which library starts first. Each run gets a fresh process.
-    $engines = if ($round % 2) { 'olm', 'signal' } else { 'signal', 'olm' }
+    $engines = 'olm', 'signal', 'mls'
+    $engines = foreach ($i in 0..2) { $engines[($round - 1 + $i) % 3] }
     foreach ($engine in $engines) {
         $start = [System.Diagnostics.ProcessStartInfo]::new($executable, $engine)
         $start.UseShellExecute = $false

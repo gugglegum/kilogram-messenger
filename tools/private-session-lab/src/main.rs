@@ -3,12 +3,13 @@ use anyhow::{Result, bail, ensure};
 use serde_json::json;
 use std::time::Instant;
 
+mod mls;
 mod olm;
 mod signal;
+mod storage;
 
-#[derive(Clone, Copy)]
 struct Frame {
-    bytes: usize,
+    body: Vec<u8>,
     prekey: bool,
     pq_update: usize,
 }
@@ -29,8 +30,8 @@ fn sample<P: Pair>(engine: &str, case: &str, count: u32) -> Result<()> {
     if case != "no-reply" {
         let hello = peers.deliver(false, &[1; 17])?;
         let answer = peers.deliver(true, &[2; 17])?;
-        ensure!(hello.prekey && !answer.prekey);
-        intro = vec![hello.bytes, answer.bytes];
+        ensure!(hello.prekey == (engine != "mls") && !answer.prekey);
+        intro = vec![hello.body.len(), answer.body.len()];
     }
     let mut bytes = 0;
     let mut prekeys = 0;
@@ -41,10 +42,10 @@ fn sample<P: Pair>(engine: &str, case: &str, count: u32) -> Result<()> {
         let mut plain = [b'x'; 17];
         plain[..4].copy_from_slice(&n.to_le_bytes());
         let frame = peers.deliver(case == "alternate" && n % 2 == 1, &plain)?;
-        bytes += frame.bytes;
+        bytes += frame.body.len();
         prekeys += u32::from(frame.prekey);
         pq_updates += frame.pq_update;
-        largest = largest.max(frame.bytes);
+        largest = largest.max(frame.body.len());
     }
     let exchange_us = timer.elapsed().as_micros();
     // Re-load the actual encoded sessions before continuing in both directions.
@@ -79,6 +80,8 @@ fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("olm") => run::<olm::Olm>("olm"),
         Some("signal") => run::<signal::Signal>("signal"),
-        _ => bail!("expected olm or signal"),
+        Some("mls") => run::<mls::Mls>("mls"),
+        Some("db") => storage::run(),
+        _ => bail!("expected olm, signal or mls"),
     }
 }

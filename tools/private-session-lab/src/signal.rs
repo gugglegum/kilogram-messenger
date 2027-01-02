@@ -84,6 +84,64 @@ impl End {
 
 pub(super) struct Signal(End, End);
 
+impl crate::storage::Persist for Signal {
+    fn identity(&self, side: usize) -> Result<Vec<u8>> {
+        let end = if side == 0 { &self.0 } else { &self.1 };
+        Ok(block_on(end.store.get_identity_key_pair())?
+            .serialize()
+            .into_vec())
+    }
+    fn snapshot(&self, side: usize) -> Result<Vec<u8>> {
+        let (end, peer) = if side == 0 {
+            (&self.0, &self.1)
+        } else {
+            (&self.1, &self.0)
+        };
+        Ok(block_on(end.store.load_session(&peer.address))?
+            .context("missing state")?
+            .serialize()?)
+    }
+    fn restore([a, b]: [Vec<u8>; 2], [id_a, id_b]: [Vec<u8>; 2]) -> Result<Self> {
+        let ka = IdentityKeyPair::try_from(id_a.as_slice())?;
+        let kb = IdentityKeyPair::try_from(id_b.as_slice())?;
+        let mut alice = End {
+            address: ProtocolAddress::new("alice".into(), DeviceId::new(1)?),
+            store: Store::new(ka, 1)?,
+        };
+        let mut bob = End {
+            address: ProtocolAddress::new("bob".into(), DeviceId::new(1)?),
+            store: Store::new(kb, 2)?,
+        };
+        block_on(alice.store.save_identity(&bob.address, kb.identity_key()))?;
+        block_on(bob.store.save_identity(&alice.address, ka.identity_key()))?;
+        block_on(
+            alice
+                .store
+                .store_session(&bob.address, &SessionRecord::deserialize(&a)?),
+        )?;
+        block_on(
+            bob.store
+                .store_session(&alice.address, &SessionRecord::deserialize(&b)?),
+        )?;
+        Ok(Self(alice, bob))
+    }
+    fn replay(&mut self, body: &[u8]) -> Result<Vec<u8>> {
+        let packet = CiphertextMessage::SignalMessage(SignalMessage::try_from(body)?);
+        let store = &mut self.1.store;
+        Ok(block_on(message_decrypt(
+            &packet,
+            &self.0.address,
+            &self.1.address,
+            &mut store.session_store,
+            &mut store.identity_store,
+            &mut store.pre_key_store,
+            &store.signed_pre_key_store,
+            &mut store.kyber_pre_key_store,
+            &mut rand::rng(),
+        ))?)
+    }
+}
+
 impl Pair for Signal {
     fn prepare() -> Result<Self> {
         block_on(async {
@@ -158,7 +216,7 @@ impl Pair for Signal {
         ))?;
         ensure!(actual == plain);
         Ok(Frame {
-            bytes: body.len(),
+            body: body.to_vec(),
             prekey,
             pq_update,
         })
