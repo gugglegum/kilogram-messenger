@@ -52,7 +52,7 @@ zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 single-instance = { version = "=0.3.3", optional = true }
-ipconfig = { version = "=0.3.4", optional = true, default-features = false }
+ipconfig = { version = "=0.3.5", optional = true, default-features = false }
 windows = { version = "=0.62.2", optional = true, features = ["Networking_Connectivity"] }
 iroh-relay = { version = "=1.7.0", optional = true, default-features = false, features = ["server", "tls-ring-ml-kem"] }
 netdev = { version = "=0.45.1", optional = true }
@@ -61,7 +61,7 @@ igd-next = { version = "=0.18.0", optional = true, features = ["aio_tokio"], def
 stellar-agent-windows-identity = { version = "=0.1.0-alpha.6", optional = true }
 
 [dev-dependencies]
-fs4 = { version = "=1.1.0", default-features = false }
+fs4 = { version = "=1.1.1", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 tempfile.workspace = true
