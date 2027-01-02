@@ -81,7 +81,8 @@ fn main() -> Result<()> {
         Some("olm") => run::<olm::Olm>("olm"),
         Some("signal") => run::<signal::Signal>("signal"),
         Some("mls") => run::<mls::Mls>("mls"),
+        Some("groups") => mls::groups(),
         Some("db") => storage::run(),
-        _ => bail!("expected olm, signal or mls"),
+        _ => bail!("expected olm, signal, mls, groups or db"),
     }
 }
