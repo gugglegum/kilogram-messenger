@@ -22,18 +22,21 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
-def invoke(engine, area, keys, mode, layout, counters=None):
+def invoke(engine, area, keys, mode, layout, page, counters=None):
     result = {}
-    with subprocess.Popen([EXE, "db", engine, area, mode, layout], stdin=subprocess.PIPE,
+    with subprocess.Popen([EXE, "db", engine, area, mode, layout, str(page)], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW) as child:
         watchdog = threading.Timer(45, child.kill)
         watchdog.start()
         try:
             child.stdin.write(keys)
             child.stdin.flush()
-            if mode in ("loss", "batch", "alternate", "state"):
+            if mode == "footprint":
+                result = json.loads(child.stdout.readline())
+                check(result["page"] == page, "wrong ledger page size")
+            elif mode in ("loss", "batch", "alternate", "state"):
                 ready = json.loads(child.stdout.readline())
-                check(ready["event"] == "ready", "handshake failed")
+                check(ready["event"] == "ready" and ready["page"] == page, "handshake failed")
                 if counters:
                     before = counters.snapshot()
                 child.stdin.write(b"\x01")
@@ -59,32 +62,51 @@ def invoke(engine, area, keys, mode, layout, counters=None):
     return result
 
 
-def exercise(counters, repeats):
+def recovery(page, rowid):
     SCRATCH.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=SCRATCH) as area:
+        layout = "inline-rowid" if rowid else "inline"
+        print(json.dumps(invoke("ledger", area, secrets.token_bytes(64), "footprint", layout, page)))
     for engine in ("olm", "signal"):
-        for layout in ("separate", "inline"):
+        for layout in (("inline-rowid",) if rowid else ("separate", "inline")):
             with tempfile.TemporaryDirectory(dir=SCRATCH) as area:
                 keys = secrets.token_bytes(64)
                 for step in ("loss", "replay", "confirm", "verify"):
-                    invoke(engine, area, keys, step, layout)
+                    invoke(engine, area, keys, step, layout, page)
                     for db in ("a.db", "b.db"):
                         with (Path(area) / db).open("rb") as f:
                             header = f.read(16)
                         check(len(header) == 16 and not header.startswith(b"SQLite format"), "unencrypted DB")
-                print(json.dumps(dict(engine=engine, layout=layout, recovery="passed")))
+                print(json.dumps(dict(engine=engine, layout=layout, page=page, recovery="passed")))
+
+
+def exercise(counters, repeats, pages, batch_only, rowid):
+    for page in pages:
+        recovery(page, rowid)
+    cases = (("state", "separate"), ("batch", "separate"),
+             ("batch", "inline"), ("alternate", "separate"))
+    if rowid:
+        cases = (("batch", "inline-rowid"),)
     for i in range(repeats):
-        for mode, layout in (("state", "separate"), ("batch", "separate"),
-                             ("batch", "inline"), ("alternate", "separate")):
-            for engine in (("olm", "signal") if i % 2 == 0 else ("signal", "olm")):
-                with tempfile.TemporaryDirectory(dir=SCRATCH) as area:
-                    data = invoke(engine, area, secrets.token_bytes(64), mode, layout, counters)
-                    print(json.dumps(dict(engine=engine, mode=mode, layout=layout, trial=i, **data)))
+        for mode, layout in cases:
+            if batch_only and mode != "batch":
+                continue
+            for page in (pages[i:] + pages[:i]):
+                for engine in (("olm", "signal") if i % 2 == 0 else ("signal", "olm")):
+                    with tempfile.TemporaryDirectory(dir=SCRATCH) as area:
+                        data = invoke(engine, area, secrets.token_bytes(64), mode, layout, page, counters)
+                        print(json.dumps(dict(engine=engine, mode=mode, layout=layout,
+                                              trial=i, page=page, **data)))
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--physical", help="Windows PDH PhysicalDisk instance containing the workspace")
     parser.add_argument("--rounds", type=int, choices=range(6), default=1)
+    parser.add_argument("--pages", nargs="+", type=int, choices=(1024, 2048, 4096, 8192),
+                        default=[4096])
+    parser.add_argument("--batch-only", action="store_true", help="omit state and alternating workloads")
+    parser.add_argument("--rowid", action="store_true", help="only batch with rowid and inline queue")
     args = parser.parse_args()
     check(os.name == "nt", "Windows required")
     print(json.dumps(dict(sha256=hashlib.sha256(EXE.read_bytes()).hexdigest())))
@@ -94,7 +116,7 @@ def main():
         from windows_disk import Disks
         counters = Disks(ROOT, args.physical)
     try:
-        exercise(counters, args.rounds)
+        exercise(counters, args.rounds, args.pages, args.batch_only, args.rowid)
     finally:
         if counters:
             counters.close()

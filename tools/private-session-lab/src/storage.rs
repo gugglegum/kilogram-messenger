@@ -24,7 +24,7 @@ pub(super) trait Persist: Pair {
     fn replay(&mut self, body: &[u8]) -> Result<Vec<u8>>;
 }
 
-fn open(path: &Path, key: &[u8; 32], init: bool, inline: bool) -> Result<Connection> {
+fn open(path: &Path, key: &[u8; 32], init: bool, layout: &str, page: u32) -> Result<Connection> {
     if init {
         fs::File::create_new(path)?;
     }
@@ -39,8 +39,11 @@ fn open(path: &Path, key: &[u8; 32], init: bool, inline: bool) -> Result<Connect
     }
     raw.push(b'\'');
     db.key(Some("main"), raw.as_slice(), false)?;
+    // Must precede the first access on every open, including recovery.
+    db.pragma_update(None, "cipher_page_size", page)?;
+    let bytes = page.to_string();
     for (setting, expected) in [
-        ("cipher_page_size", "4096"),
+        ("cipher_page_size", bytes.as_str()),
         ("cipher_use_hmac", "1"),
         ("cipher_plaintext_header_size", "0"),
     ] {
@@ -55,15 +58,34 @@ fn open(path: &Path, key: &[u8; 32], init: bool, inline: bool) -> Result<Connect
     let sync: i64 = db.pragma_query_value(None, "synchronous", |r| r.get(0))?;
     ensure!(mode == "wal" && sync == 2);
     if init {
-        db.execute_batch(SCHEMA)?;
+        if layout == "inline-rowid" {
+            let (before, table) = SCHEMA
+                .split_once("CREATE TABLE messages (")
+                .context("messages")?;
+            let (definition, after) = table
+                .split_once(") STRICT, WITHOUT ROWID;")
+                .context("without rowid")?;
+            ensure!(!definition.contains(';'));
+            db.execute_batch(&format!(
+                "{before}CREATE TABLE messages ({definition}) STRICT;{after}"
+            ))?;
+        } else {
+            db.execute_batch(SCHEMA)?;
+        }
         db.execute_batch(
             "CREATE TABLE fixture (id INTEGER PRIMARY KEY,identity BLOB NOT NULL) STRICT;
         INSERT INTO dialogs VALUES(1,zeroblob(32),zeroblob(32),0,zeroblob(128),zeroblob(8));",
         )?;
-        if inline {
+        if layout != "separate" {
             db.execute_batch("ALTER TABLE messages ADD COLUMN pending BLOB;")?;
         }
     }
+    let without: i32 = db.query_row(
+        "SELECT wr FROM pragma_table_list WHERE schema='main' AND name='messages'",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!((without == 0) == (layout == "inline-rowid"));
     Ok(db)
 }
 fn checkpoint(db: &Connection) -> Result<()> {
@@ -183,12 +205,42 @@ fn gate(event: serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-fn trial<P: Persist>(dir: &Path, keys: &Keys, mode: &str, inline: bool) -> Result<()> {
+// Compare the cost of the same ledger and indexes at different page sizes.
+// Roll back each sample. The logical page count is not a disk-write counter.
+fn footprint(dir: &Path, keys: &Keys, page: u32, layout: &str) -> Result<()> {
+    let mut db = open(&dir.join("ledger.db"), &keys[0], true, layout, page)?;
+    let count = |d: &Connection| d.pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0));
+    let start = count(&db)?;
+    let mut samples = vec![];
+    let rows = 512u64;
+    for len in [17, 128, 256, 512, 1024] {
+        let tx = db.transaction()?;
+        {
+            let mut add=tx.prepare("INSERT INTO messages(dialog,outgoing,n,request,event,wire,pos,stamp,payload,binding)
+                VALUES(1,0,?1,zeroblob(16),zeroblob(32),zeroblob(32),?1,1798689661,zeroblob(?2),zeroblob(16))")?;
+            for n in 1..=rows {
+                add.execute(params![n.to_be_bytes(), len])?;
+            }
+        }
+        let growth = (count(&tx)? - start) * i64::from(page);
+        samples.push(json!({"len":len,"growth":growth}));
+        tx.rollback()?;
+        ensure!(count(&db)? == start);
+    }
+    println!(
+        "{}",
+        json!({"page":page,"rows":rows,"ledger":samples,"layout":layout})
+    );
+    Ok(())
+}
+
+fn trial<P: Persist>(dir: &Path, keys: &Keys, mode: &str, layout: &str, page: u32) -> Result<()> {
+    let inline = layout != "separate";
     let path = |n: &str| dir.join(format!("{n}.db"));
     let fresh = matches!(mode, "batch" | "loss" | "alternate" | "state");
     let mut db = [
-        open(&path("a"), &keys[0], fresh, inline)?,
-        open(&path("b"), &keys[1], fresh, inline)?,
+        open(&path("a"), &keys[0], fresh, layout, page)?,
+        open(&path("b"), &keys[1], fresh, layout, page)?,
     ];
     let version: String = db[0].pragma_query_value(None, "cipher_version", |r| r.get(0))?;
     ensure!(version.starts_with("4."));
@@ -206,7 +258,12 @@ fn trial<P: Persist>(dir: &Path, keys: &Keys, mode: &str, inline: bool) -> Resul
         }
         let mut pair = sessions::<P>(&db)?;
         ensure!(files(dir, "-wal")? == 0);
-        gate(json!({"event":"ready","version":version}))?;
+        let initial = files(dir, "")?;
+        for (d, name) in db.iter().zip(["a", "b"]) {
+            let pages: u32 = d.pragma_query_value(None, "page_count", |r| r.get(0))?;
+            ensure!(u64::from(pages) * u64::from(page) == fs::metadata(path(name))?.len());
+        }
+        gate(json!({"event":"ready","version":version,"page":page}))?;
         let alt = mode == "alternate";
         let state_only = mode == "state";
         for n in 1..=N {
@@ -251,7 +308,7 @@ fn trial<P: Persist>(dir: &Path, keys: &Keys, mode: &str, inline: bool) -> Resul
         }
         gate(
             json!({"event":"done","send":sent,"receive":received-sent,"ack":wal-received,
-            "wal":wal,"db_bytes":files(dir,"")?,"states":[pair.snapshot(0)?.len(),pair.snapshot(1)?.len()]}),
+            "wal":wal,"initial_bytes":initial,"db_bytes":files(dir,"")?,"states":[pair.snapshot(0)?.len(),pair.snapshot(1)?.len()]}),
         )?;
         for d in &db {
             ensure!(rows(d)? == if state_only { 0 } else { N });
@@ -310,7 +367,14 @@ pub(super) fn run() -> Result<()> {
     let dir = args.next().context("path")?;
     let mode = args.next().context("mode")?;
     let layout = args.next().context("layout")?;
-    ensure!(layout == "separate" || layout == "inline");
+    let layout = layout.to_str().context("layout")?;
+    ensure!(matches!(layout, "separate" | "inline" | "inline-rowid"));
+    let page = args
+        .next()
+        .map(|s| s.to_string_lossy().parse::<u32>())
+        .transpose()?
+        .unwrap_or(4096);
+    ensure!(matches!(page, 1024 | 2048 | 4096 | 8192) && args.next().is_none());
     let mut keys = Zeroizing::new([[0u8; 32]; 2]);
     for key in keys.iter_mut() {
         io::stdin().read_exact(key)?;
@@ -319,8 +383,9 @@ pub(super) fn run() -> Result<()> {
     ensure!(dir.is_dir() && dir.is_absolute());
     let mode = mode.to_str().context("mode")?;
     match engine.to_str() {
-        Some("olm") => trial::<Olm>(dir, &keys, mode, layout == "inline"),
-        Some("signal") => trial::<Signal>(dir, &keys, mode, layout == "inline"),
+        Some("ledger") if mode == "footprint" => footprint(dir, &keys, page, layout),
+        Some("olm") => trial::<Olm>(dir, &keys, mode, layout, page),
+        Some("signal") => trial::<Signal>(dir, &keys, mode, layout, page),
         _ => bail!("unsupported storage engine"),
     }
 }
